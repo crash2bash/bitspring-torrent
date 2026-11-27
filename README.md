@@ -1,0 +1,109 @@
+# BitSpring Torrent
+
+A BitTorrent client for Mac, Windows, Linux and Android, built to hand files to the BitSpring
+players while they are still downloading.
+
+## Status
+
+Early. What is there today. The engine has been run for real on the Mac through the
+command-line client (a magnet link to a finished download, a restart, a stream read from the
+middle of a file as it arrived); the app's windows have so far been exercised on stand-in data.
+
+- Adding a torrent from a magnet link, the address of a .torrent file, an info hash, or a
+  .torrent file (chosen, or dropped on the window); a look at what is in it before it is added,
+  with the files to download and the folder to save into
+- Opening what the system hands over: a magnet link clicked in a browser, a .torrent file
+  opened from a file manager, whether the app is running or is started for it. The app
+  declares itself able to open both and never asks the system to make it the default. On a
+  Mac where no default has been chosen for magnet links, the system picks one by itself, and
+  it picks this app once it is in /Applications
+- DHT, trackers (HTTP and UDP), peer exchange, local peer discovery, uTP next to TCP, UPnP port
+  forwarding (TCP and UDP), IPv6, a SOCKS5 proxy
+- Holepunching (BEP 55), for peers that cannot be connected to, which behind a provider's
+  NAT is every peer and oneself: a peer connected to both introduces the two, and they
+  connect to each other over uTP at the same moment. The app asks to be introduced,
+  connects when told to, and introduces its own peers to each other
+- Protocol encryption: tried first with every peer, with a connection in the open for those
+  that do not do it; peers that connect to us are taken either way
+- Pause, resume, remove (with or without the files); choosing files after adding
+- A menu on a right click on a torrent, or on several chosen ones (a long press on a
+  phone): start and stop, priority, its limits and files, its folder, copying its magnet
+  link, name or info hash, removing
+- The list of torrents and their state survive a restart; files already on disk are checked
+  and continued, not downloaded again
+- Speed limits over all torrents and for each torrent, set on a scale that shows the speed
+  it is limiting, and applied at once; the ones over all torrents also from the status bar
+- A priority for each torrent (low, normal, high). A speed limit shared by several torrents
+  is divided between them by it, two parts to one from each level to the next, and what a
+  torrent does not use goes to the others. With no limit set and torrents of different
+  priority, what the line has been seen to carry is divided the same way, so a low torrent
+  gives way when a higher one can use the room
+- A queue: only so many torrents download at once, the rest wait their turn, the higher
+  priorities first; a torrent can be started past the queue, and one that is played is
+- A priority for each file of a torrent: the higher are downloaded first
+- The port, peers per torrent
+- Every torrent drawn as its piece map: which parts of it are on disk
+- The list's columns are as wide as they are dragged to be (by the edge between two heads;
+  a double click puts a column back), and stay so after a restart
+- A stream of any file over HTTP on this machine, with range requests: a player opens the
+  address and seeks in a file that is still downloading, and the pieces at the read position
+  are fetched first
+- "Watch" on a video: BitSpring Video is started on the stream and plays the file while it
+  downloads (on a computer; the player is found where it is installed, or chosen in the
+  settings). For any other player, the stream's address is copied instead
+- The download speed without the window: on the app's icon in the Dock on a Mac, in the
+  window's title on Windows and Linux
+- English and Russian
+
+Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
+BitTorrent v2, web seeds, sequential download as a switch, a queue that passes over
+torrents nobody is seeding, seeding limits (ratio, time), categories and tags, RSS, search,
+a second set of speed limits and a schedule for it, creating torrents, an IP filter in the interface, a remote
+(web) interface, a switch to make the app the default for magnet links, a background service
+on Android.
+
+## Layout
+
+- `crates/engine`: the engine (`torrent-engine`). Everything the apps know about BitTorrent
+  goes through its `Engine`; [librqbit](https://github.com/ikatson/rqbit) does the protocol
+  work underneath and does not appear in the crate's interface
+- `vendor/`: librqbit and two of its crates with what the published ones do not have:
+  protocol encryption, speed limits and a file order that can be changed while a torrent
+  runs, holepunching, a UDP port forwarded on the router (what was changed is in
+  `vendor/README.md`)
+- `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
+- `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
+
+## Building
+
+Needs Rust and Node.js. From `apps/desktop`:
+
+```
+npm ci
+npx tauri dev                 # run the desktop app
+npx tauri build               # installer for this computer
+npx tauri android build       # Android (needs ANDROID_HOME and NDK_HOME)
+npm run dev                   # the interface alone in a browser, on stand-in data
+```
+
+The engine alone:
+
+```
+cargo test -p torrent-engine
+cargo run -p torrent-cli -- "magnet:?xt=urn:btih:..."   # prints a stream address to play
+cargo run -p torrent-cli -- --limit 2000 --priority high "magnet:..." --priority low "magnet:..."
+```
+
+The second line is the limits at work: 2000 KiB/s over both torrents, divided four parts to
+one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit.
+
+## For players
+
+In the same process, `Engine::open_stream(id, file)` gives a file as `AsyncRead + AsyncSeek`.
+From another process, `Engine::stream_url(id, file)` gives an address on the loopback
+interface that answers range requests; it carries a key made at start, so nothing else on the
+machine can guess it.
+
+## License
+
+MIT. Third-party libraries keep their own licenses (librqbit is Apache-2.0).

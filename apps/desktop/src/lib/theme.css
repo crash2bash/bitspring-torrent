@@ -1,0 +1,403 @@
+/* Design tokens. The BitSpring family's panel, behind glass: a slate housing, and over it the
+   app's chrome as translucent layers that blur and brighten what passes under them.
+
+   Colour means data and nothing else. Brass is what has arrived and been verified (the piece
+   map, the download speed); patina, the green brass turns when it is left out in the open,
+   is what we give to others (seeding, the upload speed). Glass has no colour of its own: it
+   is porcelain let through thinly, and takes its colour from the data under it. Alarm is for
+   errors only. */
+:root {
+  --slate-900: #121d23;
+  --slate-800: #16232a;
+  --slate-700: #1f3039;
+  --slate-600: #2b414c;
+  --slate-500: #3d5763;
+  --porcelain: #e8edea;
+  --mist: #9db0b4;
+  --mist-dim: #71868c;
+  --brass: #c9a45c;
+  --patina: #5fb3a3;
+  --alarm: #e5625e;
+  --ink: #121d23;
+
+  /* Glass, from the thinnest to the thickest. A control is a thin pane; what is pressed or
+     chosen is a thicker one; the one thing a view is for is the brightest. Panels that carry
+     text keep some of the housing in them, so the text stays readable over anything. */
+  --glass: color-mix(in srgb, var(--porcelain) 7%, transparent);
+  --glass-hover: color-mix(in srgb, var(--porcelain) 12%, transparent);
+  --glass-on: color-mix(in srgb, var(--porcelain) 15%, transparent);
+  --glass-bright: color-mix(in srgb, var(--porcelain) 27%, transparent);
+  --glass-bright-hover: color-mix(in srgb, var(--porcelain) 36%, transparent);
+  --glass-panel: color-mix(in srgb, var(--slate-700) 62%, transparent);
+  --glass-sheet: color-mix(in srgb, var(--slate-700) 74%, transparent);
+  /* A track for something that slides in it (the tabs of a panel), and a place where a
+     value is only shown: sunk into the surface. */
+  --well: color-mix(in srgb, #000 22%, transparent);
+  --hairline: color-mix(in srgb, var(--porcelain) 9%, transparent);
+  /* Fields, as in the BitSpring player's glass look: a faint pane with a fine edge, and a
+     soft ring round the one that is being typed into. */
+  --field: rgba(255, 255, 255, 0.07);
+  --field-edge: rgba(255, 255, 255, 0.13);
+  --field-ring: 0 0 0 3px rgba(232, 237, 234, 0.12);
+  /* What opens over everything from a control (a list of choices): frosted enough to be
+     read over anything. */
+  --glass-menu: rgba(22, 30, 38, 0.66);
+  --spring-soft: cubic-bezier(0.3, 1.2, 0.6, 1);
+
+  --blur: blur(22px) saturate(170%);
+  --blur-deep: blur(36px) saturate(180%);
+  /* Light caught on a pane's upper rim, and the faint line of its edge all round. */
+  --rim: inset 0 1px 0 rgba(255, 255, 255, 0.17), inset 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --rim-bright: inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  /* The same light a little way into the pane. */
+  --sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0) 48%);
+  --lift: 0 12px 32px rgba(0, 0, 0, 0.3);
+
+  --font: "Barlow", system-ui, sans-serif;
+  /* Figures: narrower, so a row of numbers takes less of the line than the name does. */
+  --font-figures: "Barlow Semi Condensed", "Barlow", system-ui, sans-serif;
+
+  /* Type scale (1.25 ratio) */
+  --t-xs: 0.75rem;
+  --t-sm: 0.875rem;
+  --t-md: 1rem;
+  --t-lg: 1.25rem;
+  --t-xl: 1.563rem;
+
+  /* Radii by what a thing is: cells of the map are cut square; fields and rows are rounded;
+     panels more so; controls are capsules. */
+  --r-sm: 3px;
+  --r-md: 10px;
+  --r-lg: 18px;
+  --r-pill: 999px;
+  --gutter: 20px;
+  /* How far a floating panel stands off the window's edge. */
+  --inset: 8px;
+
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+
+  color-scheme: dark;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  color: var(--porcelain);
+  font-family: var(--font);
+  font-size: 15px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  -webkit-user-select: none;
+  overflow: hidden;
+  overscroll-behavior: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+}
+html {
+  background: var(--slate-800);
+}
+/* The housing is lit from the upper left and falls off to the lower right: glass over a
+   flat colour is only a tint, and this gives it something to show. */
+body {
+  background:
+    radial-gradient(85% 70% at 8% 0%, #29414c 0%, transparent 62%),
+    radial-gradient(70% 60% at 100% 100%, #0e171c 0%, transparent 70%),
+    var(--slate-800);
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--porcelain);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+
+.figures {
+  font-family: var(--font-figures);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Buttons are panes of glass: a thin one for the many, the brightest for the single thing a
+   view is for. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 16px;
+  border-radius: var(--r-pill);
+  background: var(--sheen), var(--glass);
+  box-shadow: var(--rim);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.btn:hover:not(:disabled) {
+  background: var(--sheen), var(--glass-hover);
+}
+.btn:active:not(:disabled) {
+  background: var(--glass-on);
+}
+.btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.btn.primary {
+  background: var(--sheen), var(--glass-bright);
+  box-shadow:
+    var(--rim-bright),
+    0 6px 18px rgba(0, 0, 0, 0.22);
+  font-weight: 600;
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--sheen), var(--glass-bright-hover);
+}
+.btn.danger {
+  color: var(--alarm);
+}
+.btn.danger:hover:not(:disabled) {
+  background: var(--sheen), color-mix(in srgb, var(--alarm) 18%, transparent);
+}
+
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--r-pill);
+  color: var(--mist);
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--glass-hover);
+  color: var(--porcelain);
+}
+.icon-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.field {
+  width: 100%;
+  min-height: 34px;
+  padding: 7px 10px;
+  background: var(--field);
+  border: 1px solid var(--field-edge);
+  border-radius: var(--r-md);
+  font-size: var(--t-sm);
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* What a field says while it is empty is not a value: set apart from one. */
+.field::placeholder {
+  color: var(--mist-dim);
+  font-style: italic;
+}
+.field:focus {
+  outline: none;
+  border-color: var(--mist);
+  box-shadow: var(--field-ring);
+}
+/* The one field a dialog is opened for is larger than the fields of a form. */
+.field.lead {
+  padding: 10px 12px;
+  font-size: var(--t-md);
+}
+
+/* A control with several positions (tabs, the sections of the settings, a priority): its
+   pane of glass is one, and slides to the position that is chosen (see slide.ts, which puts
+   the pane in). It moves like the thumb of a phone's segmented control: off at once and
+   settling without a bounce (a bounce would carry it out over the end of its track), and
+   it gives a little under the finger. */
+[data-sliding] {
+  position: relative;
+}
+[data-sliding] > .thumb {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-radius: var(--r-pill);
+  background: var(--glass-on);
+  box-shadow: var(--rim);
+  pointer-events: none;
+  transition:
+    transform 0.38s cubic-bezier(0.22, 1, 0.3, 1),
+    width 0.38s cubic-bezier(0.22, 1, 0.3, 1),
+    scale 0.18s ease-out,
+    opacity 0.15s;
+}
+[data-sliding] > :not(.thumb) {
+  position: relative;
+  transition: color 0.2s;
+}
+/* The pane is what marks the chosen position, not the position itself. */
+[data-sliding] > .on {
+  background: none !important;
+  box-shadow: none !important;
+}
+[data-sliding]:has(> .on:active) > .thumb {
+  scale: 0.96;
+}
+
+/* Scroll bars (shown when the Mac is set to always show them, and on Windows): a thin
+   rounded thumb on no track, instead of the light system bar over the content. */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--porcelain) 24%, transparent);
+  background-clip: content-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in srgb, var(--porcelain) 38%, transparent);
+}
+
+/* A dialog is a thick sheet of glass over the app, which stays in sight under it; on a phone
+   it comes up from the bottom edge.
+
+   The scrim is a flex box and not a grid on purpose: a grid sizes its row by the dialog's
+   whole content, and WebKit then centres the dialog in that row and off the window. */
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(8, 13, 16, 0.42);
+  animation: dim 0.16s ease-out;
+}
+.dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(620px, 100%);
+  min-height: 0;
+  max-height: min(720px, 100%);
+  background: var(--sheen), var(--glass-sheet);
+  border-radius: var(--r-lg);
+  box-shadow:
+    var(--rim),
+    0 30px 80px rgba(0, 0, 0, 0.5);
+  -webkit-backdrop-filter: var(--blur-deep);
+  backdrop-filter: var(--blur-deep);
+  animation: arrive 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+@keyframes dim {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.975);
+  }
+}
+.dialog > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 12px 12px var(--gutter);
+}
+.dialog > header h2 {
+  margin: 0;
+  font-size: var(--t-lg);
+  font-weight: 600;
+}
+.dialog > .body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px var(--gutter) 16px;
+}
+.dialog > footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px var(--gutter) calc(16px + var(--safe-bottom));
+  border-top: 1px solid var(--hairline);
+}
+
+@media (max-width: 720px) {
+  /* A phone blurs a whole screen for every pane: less of it, for the same look. */
+  :root {
+    --blur: blur(14px) saturate(160%);
+    --blur-deep: blur(22px) saturate(170%);
+  }
+  .scrim {
+    padding: 0;
+    align-items: flex-end;
+  }
+  .dialog {
+    width: 100%;
+    max-height: 92%;
+    border-radius: 22px 22px 0 0;
+  }
+  /* A sheet's buttons sit at the screen's bottom edge, where Android draws its gesture bar
+     and reports no inset for it. */
+  .dialog > footer,
+  .dialog form > footer.in-form {
+    padding-bottom: max(calc(16px + var(--safe-bottom)), 34px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Where glass cannot blur what is behind it, it would be a thin tint with text over
+   whatever shows through: the panels are made solid instead. */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root {
+    --glass-panel: var(--slate-700);
+    --glass-sheet: var(--slate-700);
+  }
+}
+
+/* A damped spring for what appears (sampled from one; the curve above stands in for it
+   where linear() is not known). */
+@supports (transition-timing-function: linear(0, 1)) {
+  :root {
+    --spring-soft: linear(0, 0.028, 0.098, 0.195, 0.306, 0.42, 0.531, 0.634, 0.726, 0.805, 0.871, 0.924, 0.965, 0.996, 1.018, 1.033, 1.042, 1.045, 1.046, 1.044, 1.04, 1.035, 1.03, 1.025, 1.02, 1.015, 1.011, 1.008, 1.005, 1.003, 1.001, 1);
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass-menu: rgba(24, 32, 40, 0.97);
+  }
+}

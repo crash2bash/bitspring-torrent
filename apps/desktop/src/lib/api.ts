@@ -1,0 +1,201 @@
+// The backend, as the interface sees it. Types mirror crates/engine/src/model.rs.
+// Outside the app (vite dev in a browser) a stand-in answers instead, so the interface can be
+// worked on without a session running.
+
+import { invoke } from "@tauri-apps/api/core";
+import { mock } from "./mock";
+
+export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export type TorrentState = "checking" | "downloading" | "seeding" | "queued" | "paused" | "completed" | "error";
+
+/** Of a torrent among torrents, and of a file among a torrent's files. */
+export type Priority = "low" | "normal" | "high";
+
+export interface TorrentSummary {
+  id: string;
+  order: number;
+  name: string;
+  state: TorrentState;
+  error: string | null;
+  progress_bytes: number;
+  total_bytes: number;
+  uploaded_bytes: number;
+  download_speed: number;
+  upload_speed: number;
+  eta_secs: number | null;
+  peers_connected: number;
+  peers_seen: number;
+  output_folder: string;
+  /** Its part of a speed that is divided between torrents, and its place in the queue. */
+  priority: Priority;
+  /** Its own speed limits, bytes per second; null for none. */
+  download_limit: number | null;
+  upload_limit: number | null;
+  /** What it may use right now of a speed that is being divided; null while nothing is. */
+  download_share: number | null;
+  upload_share: number | null;
+  /** How much of each stretch of the torrent is there, 0-255; empty when not known yet. */
+  pieces: number[];
+}
+
+export interface FileEntry {
+  index: number;
+  path: string;
+  length: number;
+  progress_bytes: number;
+  included: boolean;
+  /** Among the torrent's other files: higher ones are downloaded first. */
+  priority: Priority;
+  /** What a player would make of it; null for a file that is not played. */
+  kind: "video" | "audio" | null;
+}
+
+export interface PeerEntry {
+  address: string;
+  client: string | null;
+  connection: string | null;
+  downloaded_bytes: number;
+  uploaded_bytes: number;
+}
+
+export interface TorrentDetails {
+  summary: TorrentSummary;
+  files: FileEntry[];
+  trackers: string[];
+  peers: PeerEntry[];
+  total_pieces: number;
+  piece_length: number;
+  pieces: number[];
+  play_file: number | null;
+}
+
+export interface SessionSummary {
+  download_speed: number;
+  upload_speed: number;
+  downloaded_bytes: number;
+  uploaded_bytes: number;
+  peers_connected: number;
+  listen_port: number | null;
+  dht_nodes: number | null;
+  /** The speed limits over all torrents, bytes per second; null for none. */
+  download_limit: number | null;
+  upload_limit: number | null;
+  /** How many torrents may download at once; null for all of them. */
+  active_downloads: number | null;
+}
+
+export interface Snapshot {
+  torrents: TorrentSummary[];
+  session: SessionSummary;
+}
+
+export type Source = { kind: "link"; value: string } | { kind: "path"; value: string } | { kind: "previewed"; value: string };
+
+export interface Preview {
+  id: string;
+  name: string;
+  total_bytes: number;
+  files: FileEntry[];
+  output_folder: string;
+  play_file: number | null;
+}
+
+export interface AddOptions {
+  folder: string | null;
+  only_files: number[] | null;
+  paused: boolean;
+}
+
+export interface Settings {
+  download_folder: string;
+  listen_port: number;
+  upnp: boolean;
+  utp: boolean;
+  dht: boolean;
+  local_discovery: boolean;
+  /** Bytes per second; null for no limit. */
+  download_limit: number | null;
+  upload_limit: number | null;
+  /** How many torrents download at once, the rest waiting their turn; null for all. */
+  active_downloads: number | null;
+  peers_per_torrent: number | null;
+  proxy: string | null;
+  /** The program videos are watched in; null for BitSpring Video wherever it is installed. */
+  video_player: string | null;
+}
+
+export interface SpeedWording {
+  /** The units' names from bytes up. */
+  units: string[];
+  /** A size made into a speed, with the size at `{size}`. */
+  per_second: string;
+  decimal: string;
+}
+
+export interface SettingsView {
+  settings: Settings;
+  restart_pending: boolean;
+}
+
+export interface Api {
+  snapshot(): Promise<Snapshot>;
+  details(id: string): Promise<TorrentDetails>;
+  preview(source: Source): Promise<Preview>;
+  cancelPending(): Promise<void>;
+  add(source: Source, options: AddOptions): Promise<{ id: string; already_present: boolean }>;
+  pause(ids: string[]): Promise<void>;
+  resume(ids: string[]): Promise<void>;
+  remove(ids: string[], deleteFiles: boolean): Promise<void>;
+  setFiles(id: string, files: number[]): Promise<void>;
+  /** Starts torrents whatever the queue says: a file of one is about to be played. */
+  startNow(ids: string[]): Promise<void>;
+  /** A torrent's own speed limits, bytes per second; null for none. */
+  setTorrentLimits(id: string, download: number | null, upload: number | null): Promise<void>;
+  setPriority(ids: string[], priority: Priority): Promise<void>;
+  setFilePriority(id: string, files: number[], priority: Priority): Promise<void>;
+  /** The speed limits over all torrents, without the rest of the settings. */
+  setSpeedLimits(download: number | null, upload: number | null): Promise<void>;
+  /** Magnet links and .torrent files the system asked the app to open since the last call. */
+  takeIncoming(): Promise<Source[]>;
+  streamUrl(id: string, file: number): Promise<string>;
+  /** Starts the video player on this file. Rejects when there is no player to start. */
+  play(id: string, file: number): Promise<void>;
+  getSettings(): Promise<SettingsView>;
+  /** Resolves to whether some of the changes wait for a restart. */
+  updateSettings(settings: Settings): Promise<boolean>;
+  systemLocales(): Promise<string[]>;
+  /** How a speed is written in the interface's language, for where the backend shows one. */
+  speedWording(wording: SpeedWording): Promise<void>;
+}
+
+const real: Api = {
+  snapshot: () => invoke("snapshot"),
+  details: (id) => invoke("details", { id }),
+  preview: (source) => invoke("preview", { source }),
+  cancelPending: () => invoke("cancel_pending"),
+  add: (source, options) => invoke("add", { source, options }),
+  pause: (ids) => invoke("pause", { ids }),
+  resume: (ids) => invoke("resume", { ids }),
+  remove: (ids, deleteFiles) => invoke("remove", { ids, deleteFiles }),
+  setFiles: (id, files) => invoke("set_files", { id, files }),
+  startNow: (ids) => invoke("start_now", { ids }),
+  setTorrentLimits: (id, download, upload) => invoke("set_torrent_limits", { id, download, upload }),
+  setPriority: (ids, priority) => invoke("set_priority", { ids, priority }),
+  setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
+  setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
+  takeIncoming: () => invoke("take_incoming"),
+  streamUrl: (id, file) => invoke("stream_url", { id, file }),
+  play: (id, file) => invoke("play", { id, file }),
+  getSettings: () => invoke("get_settings"),
+  updateSettings: (settings) => invoke("update_settings", { settings }),
+  systemLocales: () => invoke("system_locales"),
+  speedWording: (wording) => invoke("speed_wording", { wording }),
+};
+
+export const api: Api = inTauri ? real : mock;
+
+/** What a failed command says, as text for the interface. */
+export function message(e: unknown): string {
+  return typeof e === "string" ? e : e instanceof Error ? e.message : String(e);
+}

@@ -1,0 +1,19 @@
+[package]
+name = "torrent-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BitSpring Torrent's engine: sessions, torrents, and streams of files that are still downloading"
+
+[dependencies]
+# The BitTorrent implementation. `rust-tls` keeps the whole tree in Rust (rustls, ring's SHA-1),
+# so the same crate cross-compiles to Windows and Android with no OpenSSL to carry along.
+librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+# The local HTTP endpoint players read a downloading file from.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"

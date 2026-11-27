@@ -1,0 +1,390 @@
+//! The app's backend: the engine, and the commands the interface calls on it.
+
+mod incoming;
+#[cfg(desktop)]
+mod player;
+mod speed;
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri_plugin_fs::{FilePath, FsExt};
+use torrent_engine::{AddOptions, AddOutcome, AddSource, Engine, Paths, Preview, Priority, Settings, Snapshot, TorrentDetails};
+
+/// The engine, or why it did not start. The interface shows the reason instead of a list.
+struct Backend(Result<Arc<Engine>, String>);
+
+impl Backend {
+    fn engine(&self) -> Result<&Arc<Engine>, String> {
+        self.0.as_ref().map_err(Clone::clone)
+    }
+}
+
+type Cmd<T> = Result<T, String>;
+
+// Commands that touch the engine are `async` in Tauri's sense even when they do not await:
+// a plain one runs on the main thread, and the list is asked for every second.
+
+/// Errors cross to the interface as text, with their causes: "adding the torrent: ...".
+fn text(e: impl std::fmt::Display) -> String {
+    format!("{e:#}")
+}
+
+/// A .torrent file is a list of names and hashes: a few megabytes for the largest torrents
+/// there are. Anything far beyond that was given this name by mistake.
+const LARGEST_TORRENT_FILE: u64 = 64 * 1024 * 1024;
+
+/// Where a torrent comes from, as the interface says it, and as the system does when it hands
+/// the app something to open.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub(crate) enum Source {
+    /// A magnet link, the address of a .torrent file, or an info hash.
+    Link(String),
+    /// A .torrent file on this machine: its path, or on Android the `content://` address
+    /// another app lends it under.
+    Path(String),
+    /// A torrent open in the add dialog, by id.
+    Previewed(String),
+}
+
+impl Source {
+    fn read(self, app: &AppHandle) -> Cmd<AddSource> {
+        Ok(match self {
+            Source::Link(l) => AddSource::Link(l),
+            Source::Previewed(id) => AddSource::Previewed(id),
+            Source::Path(p) => AddSource::File(read_torrent_file(app, &p).map_err(|e| format!("{p}: {e}"))?),
+        })
+    }
+}
+
+fn read_torrent_file(app: &AppHandle, place: &str) -> std::io::Result<Vec<u8>> {
+    // Not a path: only the system can open it, which the file-system plugin asks it to do.
+    if place.starts_with("content://") {
+        let address = tauri::Url::parse(place).map_err(std::io::Error::other)?;
+        return app.fs().read(FilePath::Url(address));
+    }
+    read_local_torrent_file(std::path::Path::new(place))
+}
+
+fn read_local_torrent_file(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    if std::fs::metadata(file)?.len() > LARGEST_TORRENT_FILE {
+        return Err(std::io::Error::other("too large to be a .torrent file"));
+    }
+    std::fs::read(file)
+}
+
+#[derive(Serialize)]
+struct SettingsView {
+    settings: Settings,
+    /// Changes saved earlier are waiting for the app to be started again.
+    restart_pending: bool,
+}
+
+#[tauri::command(async)]
+fn snapshot(backend: State<'_, Backend>) -> Cmd<Snapshot> {
+    Ok(backend.engine()?.snapshot())
+}
+
+#[tauri::command(async)]
+fn details(backend: State<'_, Backend>, id: String) -> Cmd<TorrentDetails> {
+    backend.engine()?.details(&id).map_err(text)
+}
+
+#[tauri::command]
+async fn preview(app: AppHandle, backend: State<'_, Backend>, source: Source) -> Cmd<Preview> {
+    tracing::info!("the add dialog looks at {}", match &source {
+        Source::Link(_) => "a link",
+        Source::Path(_) => "a file",
+        Source::Previewed(_) => "a torrent it has seen",
+    });
+    backend.engine()?.preview(source.read(&app)?).await.map_err(text)
+}
+
+#[tauri::command(async)]
+fn cancel_pending(backend: State<'_, Backend>) -> Cmd<()> {
+    backend.engine()?.cancel_pending();
+    Ok(())
+}
+
+#[tauri::command]
+async fn add(app: AppHandle, backend: State<'_, Backend>, source: Source, options: AddOptions) -> Cmd<AddOutcome> {
+    backend.engine()?.add(source.read(&app)?, options).await.map_err(text)
+}
+
+/// What the system has asked the app to open since this was last called: magnet links and
+/// .torrent files, for the add dialog. The interface calls it when it comes up and on every
+/// [`incoming::EVENT`].
+#[tauri::command]
+fn take_incoming(app: AppHandle) -> Vec<Source> {
+    incoming::take(&app)
+}
+
+#[tauri::command]
+async fn pause(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.pause(&id).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.resume(&id).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove(backend: State<'_, Backend>, ids: Vec<String>, delete_files: bool) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.remove(&id, delete_files).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_files(backend: State<'_, Backend>, id: String, files: Vec<usize>) -> Cmd<()> {
+    backend.engine()?.set_files(&id, files).await.map_err(text)
+}
+
+/// Starts torrents whatever the queue says: a file of one is about to be played.
+#[tauri::command]
+async fn start_now(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.start_now(&id).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+/// A torrent's own speed limits, bytes per second; `null` for none.
+#[tauri::command(async)]
+fn set_torrent_limits(backend: State<'_, Backend>, id: String, download: Option<u32>, upload: Option<u32>) -> Cmd<()> {
+    backend.engine()?.set_torrent_limits(&id, download, upload).map_err(text)
+}
+
+#[tauri::command(async)]
+fn set_priority(backend: State<'_, Backend>, ids: Vec<String>, priority: Priority) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.set_priority(&id, priority).map_err(text)?;
+    }
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn set_file_priority(backend: State<'_, Backend>, id: String, files: Vec<usize>, priority: Priority) -> Cmd<()> {
+    backend.engine()?.set_file_priority(&id, &files, priority).map_err(text)
+}
+
+/// The speed limits over all torrents, from where they are set without the settings dialog.
+#[tauri::command(async)]
+fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: Option<u32>) -> Cmd<()> {
+    backend.engine()?.set_speed_limits(download, upload).map_err(text)
+}
+
+#[tauri::command(async)]
+fn stream_url(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<String> {
+    backend
+        .engine()?
+        .stream_url(&id, file)
+        .map_err(text)?
+        .ok_or_else(|| "the stream endpoint is not running".to_owned())
+}
+
+/// Starts the video player on a file of a torrent, to watch it while it downloads.
+#[tauri::command]
+async fn play(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<()> {
+    let engine = backend.engine()?;
+    let address = engine.stream_url(&id, file).map_err(text)?.ok_or("the stream endpoint is not running")?;
+    #[cfg(desktop)]
+    {
+        let chosen = engine.settings().video_player;
+        // Finding the player reads folders and starting it waits a moment: off the async threads.
+        tauri::async_runtime::spawn_blocking(move || player::start(&player::find(chosen.as_deref())?, &address))
+            .await
+            .map_err(text)?
+    }
+    #[cfg(mobile)]
+    {
+        let _ = address;
+        Err("starting a player from here is not there yet on a phone".to_owned())
+    }
+}
+
+#[tauri::command(async)]
+fn get_settings(backend: State<'_, Backend>) -> Cmd<SettingsView> {
+    let engine = backend.engine()?;
+    Ok(SettingsView { settings: engine.settings(), restart_pending: engine.restart_pending() })
+}
+
+/// Saves the settings. Returns whether some of them wait for a restart.
+#[tauri::command(async)]
+fn update_settings(backend: State<'_, Backend>, settings: Settings) -> Cmd<bool> {
+    backend.engine()?.update_settings(settings).map_err(text)
+}
+
+/// The OS's languages, most wanted first. The web view's own list is the browser engine's
+/// idea of them, which on some systems is just "en-US".
+#[tauri::command]
+fn system_locales() -> Vec<String> {
+    sys_locale::get_locales().collect()
+}
+
+/// The interface says how it writes a speed, at start and when its language changes.
+#[tauri::command]
+fn speed_wording(shown: State<speed::Shown>, wording: speed::Wording) {
+    shown.set(wording);
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
+        .init();
+
+    let mut builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    {
+        // A second start is turned away; what it was started with comes here instead.
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            incoming::deliver(app, args.iter().skip(1), Some(std::path::Path::new(&cwd)));
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }));
+    }
+
+    builder
+        .manage(incoming::Inbox::default())
+        .manage(speed::Shown::default())
+        .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        // Declares the app as one that opens magnet links (in the bundle, and on Android in
+        // the manifest). The links themselves come as "open" events and arguments, below.
+        .plugin(tauri_plugin_deep_link::init())
+        .setup(|app| {
+            let paths = app.path();
+            let engine = paths
+                .app_data_dir()
+                .map_err(text)
+                .and_then(|state| {
+                    // No Downloads folder (a bare Linux session, a phone): a folder of our own.
+                    let default_downloads = paths.download_dir().unwrap_or_else(|_| state.join("downloads"));
+                    tauri::async_runtime::block_on(Engine::start(Paths { state, default_downloads })).map_err(text)
+                });
+            if let Err(e) = &engine {
+                eprintln!("the engine did not start: {e}");
+            }
+            app.manage(Backend(engine));
+            #[cfg(desktop)]
+            speed::show(app.handle());
+            // Windows and Linux start the program with the link or the file as its argument.
+            #[cfg(desktop)]
+            incoming::deliver(app.handle(), std::env::args().skip(1), std::env::current_dir().ok().as_deref());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            snapshot,
+            details,
+            preview,
+            cancel_pending,
+            add,
+            pause,
+            resume,
+            remove,
+            set_files,
+            start_now,
+            set_torrent_limits,
+            set_priority,
+            set_file_priority,
+            set_speed_limits,
+            take_incoming,
+            stream_url,
+            play,
+            get_settings,
+            update_settings,
+            system_locales,
+            speed_wording,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building the application")
+        .run(|app, event| match event {
+            // The Mac and Android say what to open this way, whether the app was running or
+            // was started for it.
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+            RunEvent::Opened { urls } => incoming::deliver(app, urls.iter().map(|u| u.as_str()), None),
+            // Resume data is written on the way out, so the next start does not re-check files.
+            RunEvent::Exit => {
+                if let Ok(engine) = app.state::<Backend>().engine() {
+                    tauri::async_runtime::block_on(engine.shutdown());
+                }
+            }
+            _ => {}
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shapes src/lib/api.ts sends: a mismatch here fails at run time, in the add dialog.
+    #[test]
+    fn what_the_interface_sends() {
+        let link: Source = serde_json::from_str(r#"{"kind":"link","value":"magnet:?xt=urn:btih:abc"}"#).unwrap();
+        assert!(matches!(link, Source::Link(l) if l.starts_with("magnet:")));
+        let path: Source = serde_json::from_str(r#"{"kind":"path","value":"/tmp/a.torrent"}"#).unwrap();
+        assert!(matches!(path, Source::Path(p) if p == "/tmp/a.torrent"));
+        let seen: Source = serde_json::from_str(r#"{"kind":"previewed","value":"08ada5a7"}"#).unwrap();
+        assert!(matches!(seen, Source::Previewed(id) if id == "08ada5a7"));
+        // And back: what the system asked to open goes to the interface in the same shape.
+        assert_eq!(serde_json::to_string(&Source::Path("/tmp/a.torrent".into())).unwrap(), r#"{"kind":"path","value":"/tmp/a.torrent"}"#);
+
+        let options: AddOptions = serde_json::from_str(r#"{"folder":null,"only_files":[0,5],"paused":true}"#).unwrap();
+        assert_eq!((options.folder, options.only_files, options.paused), (None, Some(vec![0, 5]), true));
+
+        // Settings as the settings dialog saves them, limits in bytes per second.
+        let settings: Settings = serde_json::from_str(
+            r#"{"download_folder":"/d","listen_port":50000,"upnp":true,"utp":false,"dht":true,"local_discovery":true,
+                "download_limit":null,"upload_limit":524288,"peers_per_torrent":null,"proxy":null}"#,
+        )
+        .unwrap();
+        assert_eq!((settings.listen_port, settings.upload_limit, settings.utp), (50000, Some(524288), false));
+        // Saved by a version that had no queue: all of them download at once, as they did.
+        assert_eq!(settings.active_downloads, None);
+        let queued: Settings = serde_json::from_str(r#"{"download_folder":"/d","active_downloads":3}"#).unwrap();
+        assert_eq!(queued.active_downloads, Some(3));
+
+        // A priority, as the switch in the details panel sends it.
+        assert_eq!(serde_json::from_str::<Priority>(r#""high""#).unwrap(), Priority::High);
+    }
+
+    #[test]
+    fn torrent_files_from_disk() {
+        let dir = std::env::temp_dir().join(format!("torrent-desktop-test-{}-files", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let small = dir.join("small.torrent");
+        std::fs::write(&small, b"d4:infod4:name1:aee").unwrap();
+        assert_eq!(read_local_torrent_file(&small).unwrap(), b"d4:infod4:name1:aee");
+
+        // A film given the name of a torrent file is not read into memory to find that out.
+        // (The file takes no room on disk: it is all hole.)
+        let huge = dir.join("huge.torrent");
+        std::fs::File::create(&huge).unwrap().set_len(LARGEST_TORRENT_FILE + 1).unwrap();
+        let e = read_local_torrent_file(&huge).unwrap_err();
+        assert!(e.to_string().contains("too large"), "{e}");
+
+        assert!(read_local_torrent_file(&dir.join("gone.torrent")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

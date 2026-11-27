@@ -1,0 +1,1441 @@
+<script lang="ts">
+  import { onMount, tick } from "svelte";
+  import { api, inTauri, message, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
+  import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
+  import { i18n, plural, t } from "$lib/i18n.svelte";
+  import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
+  import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
+  import AddDialog from "$lib/AddDialog.svelte";
+  import ContextMenu, { type MenuGroup } from "$lib/ContextMenu.svelte";
+  import Details, { type Tab } from "$lib/Details.svelte";
+  import Icon from "$lib/Icon.svelte";
+  import PieceMap from "$lib/PieceMap.svelte";
+  import { CELLS } from "$lib/PrioritySwitch.svelte";
+  import SettingsDialog from "$lib/SettingsDialog.svelte";
+  import SpeedScale from "$lib/SpeedScale.svelte";
+
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+  const mobile = /Android|iPhone|iPad/.test(ua);
+  // The Mac window has no title bar of its own: the toolbar is one, with room for its buttons.
+  const mac = inTauri && !mobile && /Mac/.test(ua);
+
+  let snap = $state<Snapshot | null>(null);
+  let engineError = $state("");
+  let filter = $state<Filter>("all");
+  let query = $state("");
+  let sortKey = $state<SortKey>("order");
+  let sortDescending = $state(true);
+  let selected = $state<Set<string>>(new Set());
+  /** Where a shift-click range starts. */
+  let anchor: string | null = null;
+  /** The torrent open in the details panel. */
+  let focus = $state<string | null>(null);
+  let details = $state<TorrentDetails | null>(null);
+  let detailsTab = $state<Tab>("overview");
+  /** The menu a right click opened, and where. */
+  let menu = $state<{ x: number; y: number; label: string; groups: MenuGroup[] } | null>(null);
+  /** Torrents waiting for the add dialog: `null` is the dialog opened empty. */
+  let addQueue = $state<{ id: number; source: Source | null }[]>([]);
+  let nextAddId = 0;
+  /** Lines torrents up for the add dialog, behind whatever it is showing: a dialog a person
+   *  is in the middle of is not taken from under them. */
+  function queueAdd(...sources: (Source | null)[]) {
+    addQueue = [...addQueue, ...sources.map((source) => ({ id: nextAddId++, source }))];
+  }
+  let settingsOpen = $state(false);
+  /** The limits for all torrents, set from the status bar without opening the settings. */
+  let limitsOpen = $state(false);
+  let removing = $state<string[] | null>(null);
+  let toast = $state("");
+  let dropping = $state(false);
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const torrents = $derived(snap?.torrents ?? []);
+  const counts = $derived(Object.fromEntries(FILTERS.map((f) => [f, torrents.filter((x) => matches(x, f)).length])) as Record<Filter, number>);
+  const visible = $derived.by(() => {
+    const q = query.trim().toLocaleLowerCase();
+    const list = torrents.filter((x) => matches(x, filter) && (!q || x.name.toLocaleLowerCase().includes(q)));
+    return sorted(list, sortKey, sortDescending, i18n.locale);
+  });
+  const chosen = $derived(torrents.filter((x) => selected.has(x.id)));
+  const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || removing != null || menu != null);
+
+  /** `sized`: the column whose width the grip at this head's start changes. */
+  const COLUMNS: { key: SortKey; label: string; numeric?: boolean; sized?: Sized }[] = [
+    { key: "name", label: "col.name" },
+    { key: "size", label: "col.size", numeric: true, sized: "size" },
+    { key: "progress", label: "col.progress", sized: "map" },
+    { key: "down", label: "col.down", numeric: true, sized: "down" },
+    { key: "up", label: "col.up", numeric: true, sized: "up" },
+    { key: "eta", label: "col.eta", numeric: true, sized: "eta" },
+    { key: "peers", label: "col.peers", numeric: true, sized: "peers" },
+  ];
+
+  // Column widths. The name is first and takes what the others leave, and the list ends at
+  // the window's edge: so a column is sized by its starting edge, which then follows the
+  // pointer, and the name gives or takes the difference.
+  let head = $state<HTMLElement>();
+  /** "Downloaded" heads the map and the percent beside it: the map is what is sized. */
+  const PERCENT_AND_GAP = 44 + 12;
+
+  function widthNow(column: Sized): number {
+    const cell = head?.querySelector<HTMLElement>(`[data-sized="${column}"]`);
+    const w = cell?.getBoundingClientRect().width ?? 0;
+    return column === "map" ? w - PERCENT_AND_GAP : w;
+  }
+  /** How much wider a column may get before the name is down to its least. */
+  function spare(): number {
+    const name = head?.querySelector<HTMLElement>(".c-name");
+    return Math.max(0, (name?.getBoundingClientRect().width ?? NAME_LEAST) - NAME_LEAST);
+  }
+
+  function dragColumn(e: PointerEvent, column: Sized) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const grip = e.currentTarget as HTMLElement;
+    const from = widthNow(column);
+    const most = from + spare();
+    const x = e.clientX;
+    grip.setPointerCapture(e.pointerId);
+    grip.classList.add("held");
+    const move = (m: PointerEvent) => columns.set(column, from + (x - m.clientX), most);
+    const done = () => {
+      grip.classList.remove("held");
+      grip.removeEventListener("pointermove", move);
+      grip.removeEventListener("pointerup", done);
+      grip.removeEventListener("pointercancel", done);
+      columns.save();
+    };
+    grip.addEventListener("pointermove", move);
+    grip.addEventListener("pointerup", done);
+    grip.addEventListener("pointercancel", done);
+  }
+
+  const px = (w: number | undefined) => (w == null ? undefined : `${w}px`);
+
+  function nudgeColumn(e: KeyboardEvent, column: Sized) {
+    // The edge moves the way the arrow points: left makes the column wider.
+    const step = e.key === "ArrowLeft" ? 8 : e.key === "ArrowRight" ? -8 : 0;
+    if (step) {
+      e.preventDefault();
+      e.stopPropagation();
+      const from = widthNow(column);
+      columns.set(column, from + step, from + spare());
+      columns.save();
+    } else if (e.key === "Enter" || e.key === "Backspace" || e.key === "Delete") {
+      e.preventDefault();
+      e.stopPropagation();
+      columns.reset(column);
+    }
+  }
+
+  const STATE_ICON = { downloading: "down", seeding: "up", queued: "line", paused: "pause", completed: "check", checking: "scan", error: "alert" } as const;
+
+  /** A torrent's own limits, as its mark in the list says them. */
+  function ownLimits(x: TorrentSummary): string {
+    const parts = [x.download_limit ? `↓ ${rate(x.download_limit)}` : "", x.upload_limit ? `↑ ${rate(x.upload_limit)}` : ""];
+    return parts.filter(Boolean).join("  ");
+  }
+
+  function setLimits(download: number | null, upload: number | null) {
+    void run(() => api.setSpeedLimits(download, upload));
+  }
+
+  async function refresh() {
+    try {
+      snap = await api.snapshot();
+      engineError = "";
+    } catch (e) {
+      engineError = message(e);
+      return;
+    }
+    // Torrents removed since (here or by a finished "remove") drop out of the selection.
+    if ([...selected].some((id) => !snap!.torrents.some((x) => x.id === id))) {
+      selected = new Set([...selected].filter((id) => snap!.torrents.some((x) => x.id === id)));
+    }
+    if (focus) await loadDetails(focus);
+  }
+
+  async function loadDetails(id: string) {
+    try {
+      const d = await api.details(id);
+      if (focus === id) details = d;
+    } catch {
+      if (focus === id) closeDetails();
+    }
+  }
+
+  function closeDetails() {
+    focus = null;
+    details = null;
+  }
+
+  function say(text: string) {
+    toast = text;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ""), 5000);
+  }
+
+  /** Runs a command, shows what went wrong if it did, and redraws from the result. */
+  async function run(action: () => Promise<unknown>) {
+    try {
+      await action();
+    } catch (e) {
+      say(message(e));
+    }
+    await refresh();
+  }
+
+  function pick(e: MouseEvent | KeyboardEvent, id: string) {
+    if (!mobile && (e.metaKey || e.ctrlKey)) {
+      const next = new Set(selected);
+      if (!next.delete(id)) next.add(id);
+      selected = next;
+    } else if (!mobile && e.shiftKey && anchor) {
+      const ids = visible.map((x) => x.id);
+      const [a, b] = [ids.indexOf(anchor), ids.indexOf(id)].sort((x, y) => x - y);
+      selected = new Set(ids.slice(Math.max(a, 0), b + 1));
+    } else {
+      selected = new Set([id]);
+    }
+    if (!e.shiftKey) anchor = id;
+    focus = id;
+    if (details?.summary.id !== id) details = null;
+    void loadDetails(id);
+  }
+
+  // The details panel lies over the bottom of the list: the torrent it is about is brought
+  // out from under it (the list's scroll padding says how far).
+  $effect(() => {
+    const id = focus;
+    if (!id || mobile) return;
+    void tick().then(() => document.querySelector<HTMLElement>(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" }));
+  });
+
+  function sortBy(key: SortKey) {
+    if (sortKey === key) {
+      sortDescending = !sortDescending;
+    } else {
+      sortKey = key;
+      // Names read A to Z; of numbers, the biggest is what one looks for first.
+      sortDescending = key !== "name" && key !== "eta";
+    }
+  }
+
+  const pause = (ids: string[]) => run(() => api.pause(ids));
+  const resume = (ids: string[]) => run(() => api.resume(ids));
+
+  async function remove(deleteFiles: boolean) {
+    const ids = removing ?? [];
+    removing = null;
+    if (focus && ids.includes(focus)) closeDetails();
+    await run(() => api.remove(ids, deleteFiles));
+  }
+
+  async function reveal(id = focus) {
+    if (!id || !inTauri) return;
+    await run(async () => {
+      const d = details?.summary.id === id ? details : await api.details(id);
+      const { revealItemInDir } = await import("@tauri-apps/plugin-opener");
+      const folder = d.summary.output_folder;
+      // A single file sits right in the download folder: point at the file, not the folder.
+      await revealItemInDir(d.files.length === 1 ? `${folder}/${d.files[0].path}` : folder);
+    });
+  }
+
+  /** Puts text on the clipboard. The text may still be on its way (it is asked of the
+   *  engine): the clipboard is given the promise of it while the click that asked is still
+   *  fresh, which is the only moment a web view lets a page write there. */
+  async function copy(text: string | Promise<string>) {
+    try {
+      if (typeof text === "string") await navigator.clipboard.writeText(text);
+      else await navigator.clipboard.write([new ClipboardItem({ "text/plain": text.then((s) => new Blob([s], { type: "text/plain" })) })]);
+      say(t("toast.copied"));
+    } catch (e) {
+      say(message(e));
+    }
+  }
+
+  /** The link that adds this torrent anywhere: its hash, its name, and its trackers. */
+  async function magnetLinks(ids: string[]): Promise<string> {
+    const links = await Promise.all(
+      ids.map(async (id) => {
+        const d = await api.details(id);
+        const trackers = d.trackers.map((u) => `&tr=${encodeURIComponent(u)}`).join("");
+        return `magnet:?xt=urn:btih:${id}&dn=${encodeURIComponent(d.summary.name)}${trackers}`;
+      }),
+    );
+    return links.join("\n");
+  }
+
+  /** Opens the details panel on a torrent, on the tab meant. */
+  function openDetails(id: string, tab: Tab) {
+    selected = new Set([id]);
+    anchor = id;
+    focus = id;
+    detailsTab = tab;
+    if (details?.summary.id !== id) details = null;
+    void loadDetails(id);
+  }
+
+  /** Where a menu opens: at the pointer, or by the thing itself when it was asked for
+   *  from the keyboard (which reports no place). */
+  function menuAt(e: MouseEvent): { x: number; y: number } {
+    if (e.clientX || e.clientY) return { x: e.clientX, y: e.clientY };
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    return { x: r.left + 48, y: r.bottom - 6 };
+  }
+
+  /** What can be done with a torrent, or with all the chosen ones if it is one of them. */
+  function rowMenu(e: MouseEvent, x: TorrentSummary) {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!selected.has(x.id)) {
+      selected = new Set([x.id]);
+      anchor = x.id;
+    }
+    const ids = [...selected];
+    const these = torrents.filter((y) => selected.has(y.id));
+    const one = these.length === 1 ? these[0] : null;
+    const stopped = these.filter((y) => !isRunning(y.state));
+    const priority = (level: Priority) => ({
+      label: t(`priority.${level}`),
+      cells: CELLS[level],
+      checked: these.every((y) => y.priority === level),
+      onpick: () => void run(() => api.setPriority(ids, level)),
+    });
+
+    const groups: MenuGroup[] = [
+      {
+        items: [
+          {
+            // Waiting its turn already: "resume" can only mean now.
+            label: stopped.length > 0 && stopped.every((y) => y.state === "queued") ? t("action.startNow") : t("action.resume"),
+            icon: "down",
+            disabled: stopped.length === 0,
+            onpick: () => void resume(ids),
+          },
+          { label: t("action.pause"), icon: "pause", disabled: stopped.length === these.length, onpick: () => void pause(ids) },
+        ],
+      },
+      { title: t("priority.title"), items: [priority("high"), priority("normal"), priority("low")] },
+    ];
+    if (one) {
+      const look: MenuGroup = { items: [{ label: t("menu.limit"), icon: "stop", onpick: () => openDetails(one.id, "speed") }, { label: t("details.files"), icon: "line", onpick: () => openDetails(one.id, "files") }] };
+      if (inTauri && !mobile) look.items.push({ label: t("action.reveal"), icon: "folder", onpick: () => void reveal(one.id) });
+      groups.push(look);
+    }
+    groups.push({
+      items: [
+        { label: t("menu.copyMagnet"), icon: "copy", onpick: () => void copy(magnetLinks(ids)) },
+        { label: t("menu.copyName"), onpick: () => void copy(these.map((y) => y.name).join("\n")) },
+        { label: t("menu.copyHash"), onpick: () => void copy(ids.join("\n")) },
+      ],
+    });
+    groups.push({ items: [{ label: t("menu.remove"), icon: "trash", danger: true, onpick: () => (removing = ids) }] });
+    menu = { ...menuAt(e), label: one ? one.name : plural("list.selected", these.length), groups };
+  }
+
+  /** On the list, off any torrent. */
+  function listMenu(e: MouseEvent) {
+    e.preventDefault();
+    menu = {
+      ...menuAt(e),
+      label: t(`filter.${filter}`),
+      groups: [
+        {
+          items: [
+            { label: t("action.add"), icon: "plus", onpick: () => queueAdd(null) },
+            { label: t("menu.selectAll"), disabled: visible.length === 0, onpick: () => (selected = new Set(visible.map((y) => y.id))) },
+          ],
+        },
+        { items: [{ label: t("limit.quick"), icon: "stop", onpick: () => (limitsOpen = true) }, { label: t("action.settings"), icon: "gear", onpick: () => (settingsOpen = true) }] },
+      ],
+    };
+  }
+
+  /** The web view's own menu offers to reload the page and look things up, which is of no
+   *  use in an app: it is kept only where text is typed, for its cut, copy and paste. */
+  function oncontextmenu(e: MouseEvent) {
+    if (!typing(e)) e.preventDefault();
+  }
+
+  /** A file about to be played has to be coming: chosen for download, its torrent running. */
+  async function ready(id: string, file: number): Promise<boolean> {
+    const d = details?.summary.id === id ? details : await api.details(id);
+    // Only files chosen for download are offered; leaving one out means "do not fetch this".
+    if (!d.files[file]?.included) return false;
+    // Whatever the queue says: somebody is waiting to watch.
+    await api.startNow([id]);
+    return true;
+  }
+
+  /** Watch this video in the player while it downloads. */
+  async function play(id: string, file: number) {
+    await run(async () => {
+      if (await ready(id, file)) await api.play(id, file);
+    });
+  }
+
+  /** The address a player opens to play this file while it downloads. */
+  async function stream(id: string, file: number) {
+    await run(async () => {
+      if (!(await ready(id, file))) return;
+      const url = await api.streamUrl(id, file);
+      try {
+        await navigator.clipboard.writeText(url);
+        say(t("toast.streamCopied"));
+      } catch {
+        say(t("toast.streamAddress", { url }));
+      }
+    });
+  }
+
+  function added(id: string, alreadyPresent: boolean) {
+    addQueue = addQueue.slice(1);
+    void refresh().then(() => {
+      const name = torrents.find((x) => x.id === id)?.name;
+      say(alreadyPresent ? t("toast.alreadyPresent") : name ? t("toast.added", { name }) : "");
+      selected = new Set([id]);
+    });
+  }
+
+  const looksLikeTorrent = (text: string) => /^(magnet:\?|https?:\/\/\S+\.torrent(\?\S*)?$|[0-9a-f]{40}$)/i.test(text.trim());
+  const typing = (e: Event) => e.target instanceof HTMLElement && e.target.closest("input, textarea, select") != null;
+
+  function onpaste(e: ClipboardEvent) {
+    if (dialogOpen || typing(e)) return;
+    const text = e.clipboardData?.getData("text") ?? "";
+    if (looksLikeTorrent(text)) queueAdd({ kind: "link", value: text.trim() });
+  }
+
+  function onkeydown(e: KeyboardEvent) {
+    if (dialogOpen || typing(e)) return;
+    const ids = [...selected];
+    const command = e.metaKey || e.ctrlKey;
+    if (command && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      selected = new Set(visible.map((x) => x.id));
+    } else if (command && (e.key.toLowerCase() === "n" || e.key.toLowerCase() === "o")) {
+      e.preventDefault();
+      queueAdd(null);
+    } else if ((e.key === "Delete" || (e.key === "Backspace" && command)) && ids.length > 0) {
+      e.preventDefault();
+      removing = ids;
+    } else if (e.key === "Escape") {
+      if (limitsOpen) limitsOpen = false;
+      else if (focus) closeDetails();
+      else selected = new Set();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const list = visible.map((x) => x.id);
+      if (list.length === 0) return;
+      e.preventDefault();
+      const at = focus ? list.indexOf(focus) : -1;
+      const next = list[Math.min(list.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))];
+      pick(e, next);
+    }
+  }
+
+  /** What the system asked the app to open (a magnet link clicked in a browser, a .torrent
+   *  file opened from a file manager) goes to the add dialog, one torrent after another. */
+  async function takeIncoming() {
+    try {
+      queueAdd(...(await api.takeIncoming()));
+    } catch (e) {
+      say(message(e));
+    }
+  }
+
+  // The backend writes the download speed on the app's icon, in the words used here: told
+  // at start and again when the language changes.
+  $effect(() => void api.speedWording(speedWording()).catch(() => {}));
+
+  onMount(() => {
+    void refresh();
+    // The link the app was started with is waiting already.
+    void takeIncoming();
+    const timer = setInterval(() => {
+      // Nobody is looking: the engine goes on, the redrawing need not.
+      if (!document.hidden) void refresh();
+    }, 1000);
+
+    let unlisten: (() => void) | undefined;
+    let unlistenIncoming: (() => void) | undefined;
+    if (inTauri) {
+      void import("@tauri-apps/api/event").then(async ({ listen }) => {
+        unlistenIncoming = await listen("incoming", () => void takeIncoming());
+      });
+      void import("@tauri-apps/api/webview").then(async ({ getCurrentWebview }) => {
+        unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+          const p = event.payload;
+          if (p.type === "enter" || p.type === "over") dropping = true;
+          else if (p.type === "leave") dropping = false;
+          else if (p.type === "drop") {
+            dropping = false;
+            const files = p.paths.filter((path) => path.toLowerCase().endsWith(".torrent"));
+            queueAdd(...files.map((value): Source => ({ kind: "path", value })));
+          }
+        });
+      });
+    }
+    return () => {
+      clearInterval(timer);
+      unlisten?.();
+      unlistenIncoming?.();
+    };
+  });
+</script>
+
+<svelte:window {onkeydown} {onpaste} {oncontextmenu} />
+
+{#snippet stateMark(x: TorrentSummary)}
+  <span class="state {tone(x.state)}" title={t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
+{/snippet}
+
+<div
+  class="app"
+  class:mac
+  class:mobile
+  class:with-details={focus != null}
+  style:--w-size={px(columns.widths.size)}
+  style:--w-map={px(columns.widths.map)}
+  style:--w-down={px(columns.widths.down)}
+  style:--w-up={px(columns.widths.up)}
+  style:--w-eta={px(columns.widths.eta)}
+  style:--w-peers={px(columns.widths.peers)}
+>
+  <aside class="side">
+    <div class="lights" data-tauri-drag-region></div>
+    <nav aria-label={t("filter.label")}>
+      {#each FILTERS as f}
+        <button class:on={filter === f} aria-pressed={filter === f} onclick={() => (filter = f)}>
+          <span class="cell {f}"></span>
+          <span class="label">{t(`filter.${f}`)}</span>
+          <span class="count figures">{counts[f] || ""}</span>
+        </button>
+      {/each}
+    </nav>
+  </aside>
+
+  <header class="bar" data-tauri-drag-region>
+    <button class="btn primary add" onclick={() => queueAdd(null)} aria-label={t("action.add")}>
+      <Icon name="plus" size={18} /><span>{t("action.add")}</span>
+    </button>
+    <div class="selection">
+      <button class="icon-btn" disabled={!chosen.some((x) => !isRunning(x.state))} onclick={() => resume([...selected])} aria-label={t("action.resume")} title={t("action.resume")}><Icon name="down" /></button>
+      <button class="icon-btn" disabled={!chosen.some((x) => isRunning(x.state))} onclick={() => pause([...selected])} aria-label={t("action.pause")} title={t("action.pause")}><Icon name="pause" /></button>
+      <button class="icon-btn" disabled={chosen.length === 0} onclick={() => (removing = [...selected])} aria-label={t("action.remove")} title={t("action.remove")}><Icon name="trash" /></button>
+      {#if chosen.length > 1}<span class="selected-count figures">{plural("list.selected", chosen.length)}</span>{/if}
+    </div>
+    <div class="spacer" data-tauri-drag-region></div>
+    <label class="search">
+      <Icon name="search" size={16} />
+      <input type="search" bind:value={query} placeholder={t("action.search")} aria-label={t("action.search")} spellcheck="false" />
+    </label>
+    <button class="icon-btn" onclick={() => (settingsOpen = true)} aria-label={t("action.settings")} title={t("action.settings")}><Icon name="gear" /></button>
+  </header>
+
+  <main class="list" class:dropping>
+    {#if engineError}
+      <div class="notice">
+        <h1 class="alarm">{t("engine.failed")}</h1>
+        <p class="selectable">{engineError}</p>
+      </div>
+    {:else if snap && torrents.length === 0}
+      <div class="notice">
+        <div class="blank-map"><PieceMap pieces={Array(120).fill(0)} fraction={0} rows={3} label="" /></div>
+        <h1>{t("list.empty.title")}</h1>
+        <p>{t(mobile ? "list.empty.textPhone" : "list.empty.text")}</p>
+        <button class="btn primary" onclick={() => queueAdd(null)}><Icon name="plus" size={18} />{t("action.add")}</button>
+      </div>
+    {:else if snap}
+      <div class="head" bind:this={head}>
+        <span></span>
+        {#each COLUMNS as c}
+          <div class="col c-{c.key}" class:num={c.numeric} data-sized={c.sized}>
+            {#if c.sized}
+              {@const sized = c.sized}
+              <!-- A separator that can be moved is a control (a splitter), though the checker does not know it. -->
+              <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
+              <span
+                class="grip"
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t("col.width", { column: t(c.label) })}
+                aria-valuenow={columns.widths[sized]}
+                title={t("col.widthHint")}
+                tabindex="0"
+                onpointerdown={(e) => dragColumn(e, sized)}
+                ondblclick={() => columns.reset(sized)}
+                onkeydown={(e) => nudgeColumn(e, sized)}
+              ></span>
+            {/if}
+            <button class:on={sortKey === c.key} onclick={() => sortBy(c.key)} aria-label={t("sort.by", { column: t(c.label) })}>
+              {t(c.label)}{#if sortKey === c.key}<Icon name={sortDescending ? "down" : "up"} size={12} />{/if}
+            </button>
+          </div>
+        {/each}
+      </div>
+      <div class="rows" role="listbox" tabindex="-1" aria-multiselectable="true" aria-label={t(`filter.${filter}`)} oncontextmenu={listMenu}>
+        {#each visible as x (x.id)}
+          <div
+            class="row"
+            class:selected={selected.has(x.id)}
+            class:quiet={!isRunning(x.state)}
+            role="option"
+            tabindex="0"
+            aria-selected={selected.has(x.id)}
+            data-id={x.id}
+            onclick={(e) => pick(e, x.id)}
+            onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), pick(e, x.id))}
+            oncontextmenu={(e) => rowMenu(e, x)}
+          >
+            {@render stateMark(x)}
+            <span class="name" title={x.name}>
+              <span class="text">{x.name}</span>
+              {#if x.priority !== "normal"}
+                <span class="cells" title={t("priority.mark", { priority: t(`priority.${x.priority}`).toLocaleLowerCase(i18n.locale) })}>
+                  {#each [1, 2, 3] as n (n)}<i class:lit={n <= CELLS[x.priority]}></i>{/each}
+                </span>
+              {/if}
+              {#if x.download_limit || x.upload_limit}
+                <span class="held" title={t("limit.own", { limits: ownLimits(x) })}><Icon name="stop" size={14} /></span>
+              {/if}
+            </span>
+            <span class="size figures">{size(x.total_bytes)}</span>
+            <span class="map"><PieceMap pieces={x.pieces} fraction={x.total_bytes > 0 ? x.progress_bytes / x.total_bytes : 0} tone={tone(x.state)} label={t("map.label", { percent: percent(x.progress_bytes, x.total_bytes) })} /></span>
+            <span class="pct figures">{percent(x.progress_bytes, x.total_bytes)}</span>
+            {#if x.error}
+              <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
+              <span class="problem" title={x.error}>{x.error}</span>
+            {:else}
+              <span class="down figures">{speed(x.download_speed)}</span>
+              <span class="up figures">{speed(x.upload_speed)}</span>
+              <span class="eta figures">{eta(x.eta_secs)}</span>
+              <span class="peers figures">{x.peers_connected || ""}</span>
+            {/if}
+            <span class="meta figures">
+              <span>{t("details.of", { done: size(x.progress_bytes), total: size(x.total_bytes) })}</span>
+              <span>
+                {#if x.download_speed > 0}<span class="down">↓ {speed(x.download_speed)}</span>{/if}
+                {#if x.upload_speed > 0 && x.download_speed === 0}<span class="up">↑ {speed(x.upload_speed)}</span>{/if}
+                {#if x.eta_secs != null}<span>{eta(x.eta_secs)}</span>{/if}
+                {#if x.download_speed === 0 && x.upload_speed === 0}<span>{t(`state.${x.state}`)}</span>{/if}
+              </span>
+            </span>
+          </div>
+        {/each}
+        {#if visible.length === 0}
+          <div class="notice small">
+            <p>{t("list.noMatch")}</p>
+            <button
+              class="btn"
+              onclick={() => {
+                filter = "all";
+                query = "";
+              }}>{t("list.showAll")}</button
+            >
+          </div>
+        {/if}
+      </div>
+    {/if}
+    {#if dropping}<div class="drop">{t("list.drop")}</div>{/if}
+  </main>
+
+  {#if focus && details}
+    <div class="details-wrap">
+      <Details
+        {details}
+        bind:tab={detailsTab}
+        session={snap!.session}
+        canReveal={inTauri && !mobile}
+        onclose={closeDetails}
+        onpause={() => pause([focus!])}
+        onresume={() => resume([focus!])}
+        onremove={() => (removing = [focus!])}
+        onreveal={() => reveal()}
+        onplay={mobile ? undefined : (file) => play(focus!, file)}
+        onstream={(file) => stream(focus!, file)}
+        onfiles={(files) => run(() => api.setFiles(focus!, files))}
+        onlimits={(download, upload) => run(() => api.setTorrentLimits(focus!, download, upload))}
+        onpriority={(priority) => run(() => api.setPriority([focus!], priority))}
+        onfilepriority={(file, priority) => run(() => api.setFilePriority(focus!, [file], priority))}
+      />
+    </div>
+  {/if}
+
+  <footer class="status figures">
+    {#if snap}
+      {@const queued = torrents.filter((x) => x.state === "queued").length}
+      <!-- The speeds are also where their limits are set: the nearest place to the figures. -->
+      <button class="speeds" class:on={limitsOpen} onclick={() => (limitsOpen = !limitsOpen)} aria-expanded={limitsOpen} aria-controls="quick-limits" title={t("limit.quick")}>
+        <span class="down">↓ {speed(snap.session.download_speed) || "0"}{#if snap.session.download_limit}<span class="of"> / {rate(snap.session.download_limit)}</span>{/if}</span>
+        <span class="up">↑ {speed(snap.session.upload_speed) || "0"}{#if snap.session.upload_limit}<span class="of"> / {rate(snap.session.upload_limit)}</span>{/if}</span>
+        <Icon name="stop" size={14} />
+      </button>
+      <span>{plural("status.peers", snap.session.peers_connected)}</span>
+      {#if queued > 0}<span>{t("status.queued", { n: queued })}</span>{/if}
+      {#if snap.session.dht_nodes != null}<span class="wide-only">{plural("status.dht", snap.session.dht_nodes)}</span>{/if}
+      <span class="wide-only">{snap.session.listen_port ? t("status.port", { port: snap.session.listen_port }) : t("status.noPort")}</span>
+    {/if}
+  </footer>
+</div>
+
+{#if limitsOpen && snap}
+  <!-- Under the panel: a press anywhere else puts it away. -->
+  <div class="quick-away" role="presentation" onclick={() => (limitsOpen = false)}></div>
+  <section class="quick" id="quick-limits" aria-label={t("limit.quick")}>
+    <h2>{t("limit.quick")}</h2>
+    <SpeedScale label={t("limit.down")} tone="have" speed={snap.session.download_speed} limit={snap.session.download_limit} onchange={(limit) => setLimits(limit, snap!.session.upload_limit)} />
+    <SpeedScale label={t("limit.up")} tone="give" speed={snap.session.upload_speed} limit={snap.session.upload_limit} onchange={(limit) => setLimits(snap!.session.download_limit, limit)} />
+  </section>
+{/if}
+
+{#if addQueue.length > 0}
+  <!-- One dialog per torrent in the line, made anew for each: what is typed and chosen in
+       one does not carry over to the next. -->
+  {#key addQueue[0].id}
+    <AddDialog initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
+  {/key}
+{/if}
+
+{#if settingsOpen}
+  <SettingsDialog
+    {mobile}
+    session={snap?.session}
+    onclose={() => (settingsOpen = false)}
+    onsaved={(restart) => {
+      settingsOpen = false;
+      say(restart ? t("toast.savedRestart") : t("toast.saved"));
+    }}
+  />
+{/if}
+
+{#if removing}
+  {@const names = torrents.filter((x) => removing!.includes(x.id))}
+  <div class="scrim" role="presentation" onclick={(e) => e.target === e.currentTarget && (removing = null)}>
+    <div class="dialog remove" role="alertdialog" aria-modal="true" aria-labelledby="remove-title">
+      <header>
+        <h2 id="remove-title">{names.length === 1 ? t("remove.titleNamed", { name: names[0].name }) : plural("remove.title", names.length)}</h2>
+      </header>
+      <div class="body"><p>{t("remove.text")}</p></div>
+      <footer>
+        <button class="btn" onclick={() => (removing = null)}>{t("common.cancel")}</button>
+        <button class="btn danger" onclick={() => remove(true)}>{t("remove.deleteFiles")}</button>
+        <button class="btn primary" onclick={() => remove(false)}>{t("remove.keepFiles")}</button>
+      </footer>
+    </div>
+  </div>
+{/if}
+
+{#if menu}
+  {@const opened = menu}
+  <ContextMenu
+    x={opened.x}
+    y={opened.y}
+    label={opened.label}
+    groups={opened.groups}
+    onclose={() => {
+      menu = null;
+      // The keys go back to the list the menu was opened over.
+      void tick().then(() => document.querySelector<HTMLElement>(".row.selected")?.focus({ preventScroll: true }));
+    }}
+  />
+{/if}
+
+{#if toast}<div class="toast" role="status">{toast}</div>{/if}
+
+<style>
+  .app {
+    /* Each column's width is the one it was dragged to, or else the one written here. */
+    --cols: 22px minmax(160px, 3fr) var(--w-size, 72px) var(--w-map, minmax(120px, 1.4fr)) 44px var(--w-down, 82px) var(--w-up, 82px)
+      var(--w-eta, 86px) var(--w-peers, 40px);
+    /* The toolbar and the column heads float over the top of the list, the details panel
+       over its bottom: the list runs under all three, and is padded by their heights so
+       its first and last rows can still be scrolled clear of them. */
+    --bar: 56px;
+    --head: 30px;
+    --details: min(44vh, 340px);
+    display: grid;
+    grid-template-columns: 220px minmax(0, 1fr);
+    grid-template-rows: var(--bar) minmax(0, 1fr) 30px;
+    grid-template-areas:
+      "side bar"
+      "side list"
+      "side status";
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  /* ---------------------------------------------------------------- filters */
+  .side {
+    grid-area: side;
+    display: flex;
+    flex-direction: column;
+    margin: var(--inset) 0 var(--inset) var(--inset);
+    border-radius: var(--r-lg);
+    background: var(--sheen), var(--glass);
+    box-shadow: var(--rim);
+    min-height: 0;
+  }
+  .lights {
+    height: 12px;
+    flex: none;
+  }
+  /* The window's own buttons sit on this panel's upper left corner. */
+  .mac .lights {
+    height: 46px;
+  }
+  nav {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 0 10px;
+  }
+  nav button {
+    display: grid;
+    grid-template-columns: 10px 1fr auto;
+    align-items: center;
+    gap: 12px;
+    padding: 7px 10px;
+    border-radius: var(--r-md);
+    text-align: start;
+    color: var(--mist);
+  }
+  nav button:hover {
+    color: var(--porcelain);
+  }
+  nav button.on {
+    background: var(--glass-on);
+    box-shadow: var(--rim);
+    color: var(--porcelain);
+  }
+  /* Each filter is marked with one cell of the piece map, in its state's colour. */
+  .cell {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--mist-dim);
+  }
+  .cell.all {
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--mist);
+  }
+  .cell.downloading {
+    background: var(--brass);
+  }
+  .cell.seeding {
+    background: var(--patina);
+  }
+  .cell.completed {
+    background: var(--porcelain);
+  }
+  .cell.error {
+    background: var(--alarm);
+  }
+  .count {
+    color: var(--mist-dim);
+    font-size: var(--t-sm);
+  }
+
+  /* ---------------------------------------------------------------- toolbar */
+  .bar {
+    grid-area: bar;
+    z-index: 3;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 12px 0 var(--gutter);
+  }
+  /* What is done to the chosen torrents: three buttons in one capsule. */
+  .selection {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 3px;
+    border-radius: var(--r-pill);
+    background: var(--sheen), var(--glass);
+    box-shadow: var(--rim);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+  }
+  .selection .icon-btn {
+    width: 32px;
+    height: 28px;
+    margin-block: 3px;
+  }
+  .bar > .icon-btn {
+    background: var(--sheen), var(--glass);
+    box-shadow: var(--rim);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+  }
+  .bar > .icon-btn:hover {
+    background: var(--sheen), var(--glass-hover);
+  }
+  .selected-count {
+    margin-inline: 6px 10px;
+    color: var(--mist);
+    font-size: var(--t-sm);
+    white-space: nowrap;
+  }
+  .spacer {
+    flex: 1;
+    align-self: stretch;
+  }
+  .search {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 220px;
+    height: 34px;
+    padding: 0 12px;
+    background: var(--field);
+    border: 1px solid var(--field-edge);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+    border-radius: var(--r-pill);
+    color: var(--mist);
+    font-size: var(--t-sm);
+  }
+  .search:focus-within {
+    border-color: var(--mist);
+    box-shadow: var(--field-ring);
+  }
+  .search input {
+    flex: 1;
+    min-width: 0;
+    background: none;
+    border: 0;
+    outline: 0;
+    color: var(--porcelain);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .search input::placeholder {
+    color: var(--mist-dim);
+    font-style: italic;
+  }
+  .search input::-webkit-search-cancel-button {
+    filter: grayscale(1) brightness(1.6);
+  }
+
+  /* ---------------------------------------------------------------- list */
+  .list {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  /* Where the list passes under the toolbar it goes out of focus and dims, so what floats
+     there is read against a calm ground and the rows are still seen to go on. */
+  .list::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: calc(var(--bar) + var(--head) + 22px);
+    z-index: 1;
+    pointer-events: none;
+    background: linear-gradient(
+      color-mix(in srgb, var(--slate-800) 95%, transparent) calc(var(--bar) + var(--head) - 2px),
+      transparent
+    );
+    -webkit-backdrop-filter: blur(14px);
+    backdrop-filter: blur(14px);
+    -webkit-mask-image: linear-gradient(#000 calc(var(--bar) + var(--head) - 4px), transparent);
+    mask-image: linear-gradient(#000 calc(var(--bar) + var(--head) - 4px), transparent);
+  }
+  .head,
+  .row {
+    display: grid;
+    grid-template-columns: var(--cols);
+    align-items: center;
+    column-gap: 12px;
+    padding: 0 var(--gutter);
+  }
+  .head {
+    position: absolute;
+    inset: var(--bar) 0 auto;
+    z-index: 2;
+    height: var(--head);
+  }
+  .col {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    height: 100%;
+  }
+  .col.num {
+    justify-content: flex-end;
+  }
+  /* "Downloaded" heads the map and its percent together. */
+  .col.c-progress {
+    grid-column: span 2;
+  }
+  .head button {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    height: 100%;
+    overflow: hidden;
+    color: var(--mist);
+    font-size: var(--t-xs);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .head button:hover,
+  .head button.on {
+    color: var(--porcelain);
+  }
+  /* The edge a column is sized by: in the gap before it, wider to the hand than to the eye.
+     The lines show when the pointer is over the heads, so the list is not ruled by them. */
+  .grip {
+    position: absolute;
+    inset-block: 3px;
+    inset-inline-start: -11px;
+    width: 11px;
+    cursor: col-resize;
+    touch-action: none;
+    border-radius: var(--r-sm);
+  }
+  .grip::after {
+    content: "";
+    position: absolute;
+    inset-block: 5px;
+    inset-inline-start: 5px;
+    width: 1px;
+    background: var(--porcelain);
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  .head:hover .grip::after {
+    opacity: 0.2;
+  }
+  .grip:hover::after,
+  .grip:focus-visible::after,
+  :global(.grip.held)::after {
+    opacity: 0.9;
+    width: 2px;
+    inset-inline-start: 4.5px;
+  }
+
+  .rows {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding-block: calc(var(--bar) + var(--head) + 4px) var(--inset);
+    scroll-padding-block: calc(var(--bar) + var(--head) + 4px) var(--inset);
+  }
+  .with-details .rows {
+    padding-bottom: calc(var(--details) + 2 * var(--inset));
+    scroll-padding-bottom: calc(var(--details) + 2 * var(--inset));
+  }
+  /* A row is rounded and stands a little in from the edges, so a chosen one is a pane lying
+     on the list and not a band across the window. Head and row keep the same columns. */
+  .row {
+    height: 42px;
+    margin: 0 var(--inset) 2px;
+    padding: 0 calc(var(--gutter) - var(--inset));
+    border-radius: var(--r-md);
+    cursor: default;
+    outline-offset: -2px;
+  }
+  .row:hover {
+    background: var(--glass);
+  }
+  .row.selected {
+    background: var(--glass-on);
+    box-shadow: var(--rim);
+  }
+  .state {
+    display: grid;
+    place-items: center;
+    color: var(--mist);
+  }
+  .state.have {
+    color: var(--brass);
+  }
+  .state.give {
+    color: var(--patina);
+  }
+  .state.alarm {
+    color: var(--alarm);
+  }
+  .name {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
+    font-weight: 500;
+  }
+  .name .text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  /* What sets a torrent apart from the rest: its priority in cells of the map, as on the
+     switch that sets it, and a stop where it has a limit of its own. Nothing for the usual. */
+  .cells {
+    display: flex;
+    flex: none;
+    gap: 2px;
+    color: var(--porcelain);
+  }
+  .cells i {
+    width: 5px;
+    height: 5px;
+    border-radius: 1px;
+    background: currentColor;
+    opacity: 0.22;
+  }
+  .cells i.lit {
+    opacity: 1;
+  }
+  .held {
+    display: grid;
+    flex: none;
+    color: var(--mist);
+  }
+  .row.quiet .name {
+    color: color-mix(in srgb, var(--porcelain) 78%, var(--slate-800));
+  }
+  .problem {
+    grid-column: 6 / -1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--alarm);
+    font-size: var(--t-sm);
+  }
+  .size,
+  .pct,
+  .down,
+  .up,
+  .eta,
+  .peers {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: end;
+    white-space: nowrap;
+  }
+  .size,
+  .eta,
+  .peers,
+  .pct {
+    color: var(--mist);
+  }
+  .down {
+    color: var(--brass);
+  }
+  .up {
+    color: var(--patina);
+  }
+  .meta {
+    display: none;
+  }
+
+  .notice {
+    margin: auto;
+    padding: 24px;
+    max-width: 440px;
+    text-align: center;
+  }
+  .notice h1 {
+    margin: 0 0 6px;
+    font-size: var(--t-xl);
+    font-weight: 600;
+  }
+  .notice p {
+    margin: 0 0 18px;
+    color: var(--mist);
+  }
+  .notice.small {
+    margin-top: 48px;
+  }
+  .blank-map {
+    width: 240px;
+    margin: 0 auto 22px;
+  }
+  .alarm {
+    color: var(--alarm);
+  }
+  .selectable {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .drop {
+    position: absolute;
+    inset: calc(var(--bar) + 4px) var(--inset) var(--inset);
+    z-index: 4;
+    display: grid;
+    place-items: center;
+    border: 2px dashed var(--porcelain);
+    border-radius: var(--r-lg);
+    background: var(--glass-panel);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+    font-size: var(--t-lg);
+    font-weight: 500;
+  }
+
+  /* ---------------------------------------------------------------- details, status */
+  /* Over the bottom of the list, not below it: the rows go on under the panel. */
+  .details-wrap {
+    grid-area: list;
+    align-self: end;
+    z-index: 2;
+    height: var(--details);
+    min-height: 0;
+    margin: 0 var(--inset) var(--inset);
+  }
+  .status {
+    grid-area: status;
+    display: flex;
+    align-items: center;
+    gap: 22px;
+    padding: 0 var(--gutter) var(--safe-bottom);
+    color: var(--mist);
+    font-size: var(--t-sm);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+  .speeds {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    height: 24px;
+    margin-inline-start: -10px;
+    padding: 0 10px;
+    border-radius: var(--r-pill);
+    color: var(--mist);
+    font: inherit;
+    font-size: inherit;
+  }
+  .speeds:hover,
+  .speeds.on {
+    background: var(--glass-hover);
+    color: var(--porcelain);
+  }
+  .speeds .of {
+    color: var(--mist);
+  }
+  .quick-away {
+    position: fixed;
+    inset: 0;
+    z-index: 14;
+  }
+  /* The limits for all torrents, out of the status bar that shows the speeds they hold. */
+  .quick {
+    position: fixed;
+    z-index: 15;
+    left: calc(220px + var(--gutter) - 10px);
+    bottom: calc(34px + var(--safe-bottom));
+    display: grid;
+    gap: 12px;
+    width: min(460px, calc(100vw - 2 * var(--inset)));
+    padding: 14px 16px 10px;
+    border-radius: var(--r-lg);
+    background: var(--sheen), var(--glass-sheet);
+    box-shadow:
+      var(--rim),
+      0 24px 60px rgba(0, 0, 0, 0.45);
+    -webkit-backdrop-filter: var(--blur-deep);
+    backdrop-filter: var(--blur-deep);
+    transform-origin: bottom left;
+    animation: arrive 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .quick h2 {
+    margin: 0;
+    font-size: var(--t-sm);
+    font-weight: 500;
+    color: var(--mist);
+  }
+
+  .remove {
+    width: min(480px, 100%);
+  }
+  .remove h2 {
+    overflow-wrap: anywhere;
+  }
+  .remove p {
+    margin: 0;
+    color: var(--mist);
+  }
+  .remove footer {
+    flex-wrap: wrap;
+  }
+
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(44px + var(--safe-bottom));
+    transform: translateX(-50%);
+    z-index: 30;
+    max-width: min(560px, calc(100% - 32px));
+    padding: 9px 18px;
+    background: var(--sheen), var(--glass-bright);
+    border-radius: 20px;
+    font-weight: 500;
+    box-shadow: var(--rim-bright), var(--lift);
+    -webkit-backdrop-filter: var(--blur-deep);
+    backdrop-filter: var(--blur-deep);
+    overflow-wrap: anywhere;
+  }
+
+  /* Narrower than the columns need: the peers and upload columns go first. */
+  @media (max-width: 1040px) {
+    .app {
+      --cols: 22px minmax(140px, 3fr) var(--w-size, 72px) var(--w-map, minmax(100px, 1.4fr)) 44px var(--w-down, 82px) var(--w-eta, 86px);
+    }
+    .col.c-up,
+    .col.c-peers,
+    .row > .up,
+    .row > .peers {
+      display: none;
+    }
+  }
+
+  /* ---------------------------------------------------------------- a phone */
+  @media (max-width: 720px) {
+    .app {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: auto auto minmax(0, 1fr) auto;
+      grid-template-areas: "bar" "side" "list" "status";
+    }
+    /* Nothing floats over the list here: the toolbar and the filters are above it. */
+    .list {
+      grid-area: list;
+    }
+    .list::before {
+      content: none;
+    }
+    .rows,
+    .with-details .rows {
+      padding-block: 0 var(--inset);
+      scroll-padding-block: 0;
+    }
+    .selection,
+    .bar > .icon-btn {
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    .bar {
+      padding: calc(8px + var(--safe-top)) 10px 8px 12px;
+    }
+    .add span,
+    .selection,
+    .spacer {
+      display: none;
+    }
+    .add {
+      padding: 0;
+      width: 38px;
+      min-height: 38px;
+    }
+    .search {
+      flex: 1;
+      width: auto;
+      height: 38px;
+    }
+    .side {
+      margin: 0;
+      border-radius: 0;
+      background: none;
+      box-shadow: none;
+    }
+    .lights,
+    .mac .lights {
+      display: none;
+    }
+    nav {
+      flex-direction: row;
+      gap: 6px;
+      padding: 0 12px 10px;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    nav button {
+      grid-template-columns: 10px auto auto;
+      gap: 8px;
+      padding: 6px 13px;
+      background: var(--glass);
+      box-shadow: var(--rim);
+      border-radius: var(--r-pill);
+      white-space: nowrap;
+    }
+    nav button.on {
+      background: var(--glass-bright);
+      box-shadow: var(--rim-bright);
+    }
+    .head {
+      display: none;
+    }
+    .row {
+      grid-template-columns: 22px minmax(0, 1fr);
+      grid-template-rows: auto auto auto;
+      row-gap: 7px;
+      column-gap: 10px;
+      height: auto;
+      margin: 0 var(--inset) 4px;
+      padding: 12px 10px;
+    }
+    .row > .size,
+    .row > .pct,
+    .row > .down,
+    .row > .up,
+    .row > .eta,
+    .row > .peers {
+      display: none;
+    }
+    .row > .map,
+    .row > .meta {
+      grid-column: 1 / -1;
+    }
+    .meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--mist);
+      font-size: var(--t-sm);
+    }
+    .meta > span:last-child {
+      display: flex;
+      gap: 12px;
+    }
+    .row > .problem {
+      grid-column: 1 / -1;
+      white-space: normal;
+    }
+    .details-wrap {
+      position: fixed;
+      inset: 0;
+      z-index: 10;
+      /* The whole screen, not its bottom edge: without this the box keeps to the size of
+         its content and to the end it was aligned to. */
+      align-self: stretch;
+      height: auto;
+      margin: 0;
+    }
+    .status {
+      gap: 16px;
+      padding-inline: 14px;
+      min-height: 30px;
+    }
+    .quick {
+      left: var(--inset);
+      bottom: calc(44px + var(--safe-bottom));
+    }
+    /* Android draws its gesture bar over the page's bottom edge and reports no inset for it. */
+    .mobile .status {
+      padding-block: 6px max(var(--safe-bottom), 22px);
+    }
+    .wide-only {
+      display: none;
+    }
+  }
+</style>

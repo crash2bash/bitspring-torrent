@@ -1,0 +1,115 @@
+//! The settings a person changes, kept in `settings.json` in the state folder.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Context;
+use serde::{Deserialize, Serialize};
+
+/// Every field has a default, so a settings file written by an older version still loads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Where new torrents are saved unless another folder is chosen for one.
+    pub download_folder: PathBuf,
+    /// The port peers connect to. Chosen at random on the first start, then kept: a port
+    /// forwarded on the router by hand has to stay the same.
+    pub listen_port: u16,
+    /// Ask the router to forward the port (UPnP).
+    pub upnp: bool,
+    /// uTP next to TCP: BitTorrent over UDP, which yields to other traffic on the line.
+    pub utp: bool,
+    /// Find peers with no tracker.
+    pub dht: bool,
+    /// Find peers on the local network.
+    pub local_discovery: bool,
+    /// Bytes per second; `None` for no limit.
+    pub download_limit: Option<u32>,
+    pub upload_limit: Option<u32>,
+    /// How many torrents download at once, the rest waiting their turn; `None` for all of
+    /// them. Torrents that only seed are not counted.
+    pub active_downloads: Option<usize>,
+    /// Connected peers per torrent; `None` for the engine's own limit.
+    pub peers_per_torrent: Option<usize>,
+    /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
+    pub proxy: Option<String>,
+    /// The program a video is played in while it downloads (it is started with the stream's
+    /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
+    /// this; starting the player is the app's business.
+    pub video_player: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            download_folder: PathBuf::new(),
+            listen_port: 0,
+            upnp: true,
+            utp: true,
+            dht: true,
+            local_discovery: true,
+            download_limit: None,
+            upload_limit: None,
+            active_downloads: None,
+            peers_per_torrent: None,
+            proxy: None,
+            video_player: None,
+        }
+    }
+}
+
+impl Settings {
+    /// The saved settings, or the defaults on a first start (or when the file does not parse:
+    /// starting with defaults is better than not starting).
+    pub(crate) fn load(file: &Path, default_download_folder: &Path) -> Self {
+        let mut s: Settings = std::fs::read(file)
+            .ok()
+            .and_then(|bytes| match serde_json::from_slice(&bytes) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!("{}: {e}; starting with default settings", file.display());
+                    None
+                }
+            })
+            .unwrap_or_default();
+        if s.download_folder.as_os_str().is_empty() {
+            s.download_folder = default_download_folder.to_owned();
+        }
+        if s.listen_port == 0 {
+            s.listen_port = random_port();
+        }
+        s
+    }
+
+    pub(crate) fn save(&self, file: &Path) -> anyhow::Result<()> {
+        // Written beside and renamed over, so a crash mid-write leaves the old file whole.
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, file).with_context(|| format!("replacing {}", file.display()))
+    }
+
+    /// Whether going from `self` to `new` needs the engine started again. Speed limits, the queue and
+    /// the download folder apply at once; everything about the network is set up at start.
+    pub fn needs_restart(&self, new: &Settings) -> bool {
+        self.listen_port != new.listen_port
+            || self.upnp != new.upnp
+            || self.utp != new.utp
+            || self.dht != new.dht
+            || self.local_discovery != new.local_discovery
+            || self.peers_per_torrent != new.peers_per_torrent
+            || self.proxy != new.proxy
+    }
+}
+
+/// A random 64-bit number from the standard library's hash seed: enough for picking a port
+/// and for the stream endpoint's access key, without a dependency for it.
+pub(crate) fn random_u64() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    std::collections::hash_map::RandomState::new().build_hasher().finish()
+}
+
+/// A port from the dynamic range (49152-65535), away from the ports providers throttle as
+/// "BitTorrent" (6881-6889).
+fn random_port() -> u16 {
+    49152 + (random_u64() % (65536 - 49152)) as u16
+}

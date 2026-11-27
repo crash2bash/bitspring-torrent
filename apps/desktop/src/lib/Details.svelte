@@ -1,0 +1,540 @@
+<script lang="ts" module>
+  export type Tab = "overview" | "speed" | "files" | "peers" | "trackers";
+</script>
+
+<script lang="ts">
+  // Everything about one torrent: where its data is, its files, who it is talking to.
+  import type { Priority, SessionSummary, TorrentDetails } from "./api";
+  import { eta, percent, rate, ratio, size, speed } from "./format";
+  import { plural, t } from "./i18n.svelte";
+  import Icon from "./Icon.svelte";
+  import PieceMap from "./PieceMap.svelte";
+  import PrioritySwitch from "./PrioritySwitch.svelte";
+  import SpeedScale from "./SpeedScale.svelte";
+  import { isRunning, tone } from "./state";
+  import { slide } from "./slide";
+
+  let {
+    details,
+    tab = $bindable("overview"),
+    session,
+    canReveal,
+    onclose,
+    onpause,
+    onresume,
+    onremove,
+    onreveal,
+    onplay,
+    onstream,
+    onfiles,
+    onlimits,
+    onpriority,
+    onfilepriority,
+  }: {
+    details: TorrentDetails;
+    /** The tab that is open; the list's menu opens the panel on the one it means. */
+    tab?: Tab;
+    /** The limits over all torrents, which this one's stand under. */
+    session: SessionSummary;
+    /** The platform has a file manager to show the folder in. */
+    canReveal: boolean;
+    onclose: () => void;
+    onpause: () => void;
+    onresume: () => void;
+    onremove: () => void;
+    onreveal: () => void;
+    /** Watch this video in the player while it downloads; absent where no player can be started. */
+    onplay?: (file: number) => void;
+    /** Hand out the address a player opens to play this file. It need not be downloaded yet,
+     *  but it has to be chosen for download: a file left out is not played. */
+    onstream: (file: number) => void;
+    onfiles: (files: number[]) => void;
+    /** The torrent's own speed limits, bytes per second; null for none. */
+    onlimits: (download: number | null, upload: number | null) => void;
+    onpriority: (priority: Priority) => void;
+    onfilepriority: (file: number, priority: Priority) => void;
+  } = $props();
+
+
+  const s = $derived(details.summary);
+  const fraction = $derived(s.total_bytes > 0 ? s.progress_bytes / s.total_bytes : 0);
+  /** The file "watch" means for the torrent as a whole. */
+  const playFile = $derived(details.play_file != null ? details.files[details.play_file] : undefined);
+
+  const tabs = $derived<{ id: Tab; label: string; count?: number }[]>([
+    { id: "overview", label: t("details.overview") },
+    { id: "speed", label: t("details.speedTab") },
+    { id: "files", label: t("details.files"), count: details.files.length },
+    { id: "peers", label: t("details.peers"), count: details.peers.length },
+    { id: "trackers", label: t("details.trackers"), count: details.trackers.length },
+  ]);
+
+  function toggleFile(index: number) {
+    const chosen = details.files.filter((f) => (f.index === index ? !f.included : f.included)).map((f) => f.index);
+    // A torrent with no files chosen is a torrent to remove, not a selection.
+    if (chosen.length > 0) onfiles(chosen);
+  }
+
+  /** What stands over the torrent's own limit, said under its scale. */
+  function over(share: number | null, all: number | null): string {
+    if (share != null) return t("limit.share", { speed: rate(share) });
+    return all != null ? t("limit.all", { speed: rate(all) }) : "";
+  }
+</script>
+
+<section class="details" aria-label={s.name}>
+  <header>
+    <button class="icon-btn back" onclick={onclose} aria-label={t("common.back")}><Icon name="back" /></button>
+    <h2 title={s.name}>{s.name}</h2>
+    <div class="actions">
+      {#if playFile && onplay && playFile.kind === "video"}
+        <button class="btn primary" onclick={() => onplay(playFile.index)}><Icon name="play" size={14} />{t("action.watch")}</button>
+      {:else if playFile}
+        <button class="btn" onclick={() => onstream(playFile.index)}><Icon name="copy" size={16} />{t("action.streamShort")}</button>
+      {/if}
+      {#if isRunning(s.state)}
+        <button class="icon-btn" onclick={onpause} aria-label={t("action.pause")} title={t("action.pause")}><Icon name="pause" /></button>
+      {:else}
+        {@const start = s.state === "queued" ? t("action.startNow") : t("action.resume")}
+        <button class="icon-btn" onclick={onresume} aria-label={start} title={start}><Icon name="down" /></button>
+      {/if}
+      {#if canReveal}
+        <button class="icon-btn" onclick={onreveal} aria-label={t("action.reveal")} title={t("action.reveal")}><Icon name="folder" /></button>
+      {/if}
+      <button class="icon-btn" onclick={onremove} aria-label={t("action.remove")} title={t("action.remove")}><Icon name="trash" /></button>
+      <button class="icon-btn close" onclick={onclose} aria-label={t("common.close")} title={t("common.close")}><Icon name="close" /></button>
+    </div>
+  </header>
+
+  <div class="tabs" role="tablist" use:slide>
+    {#each tabs as item}
+      <button role="tab" aria-selected={tab === item.id} class:on={tab === item.id} onclick={() => (tab = item.id)}>
+        {item.label}{#if item.count}<span class="count figures">{item.count}</span>{/if}
+      </button>
+    {/each}
+  </div>
+
+  <div class="pane" role="tabpanel">
+    {#if tab === "overview"}
+      {#if s.error}
+        <p class="error"><Icon name="alert" size={18} />{s.error}</p>
+      {/if}
+      <PieceMap pieces={details.pieces} {fraction} tone={tone(s.state)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
+      <p class="map-note">{t("map.note")}</p>
+      <dl>
+        <div>
+          <dt>{t("col.status")}</dt>
+          <dd>{t(`state.${s.state}`)}{#if s.eta_secs != null}, {t("details.left", { time: eta(s.eta_secs) })}{/if}</dd>
+        </div>
+        <div>
+          <dt>{t("details.downloaded")}</dt>
+          <dd class="figures">{t("details.of", { done: size(s.progress_bytes), total: size(s.total_bytes) })} ({percent(s.progress_bytes, s.total_bytes)})</dd>
+        </div>
+        <div>
+          <dt>{t("details.uploaded")}</dt>
+          <dd class="figures">{size(s.uploaded_bytes)}{#if ratio(s.uploaded_bytes, s.progress_bytes)}, {t("details.ratio", { ratio: ratio(s.uploaded_bytes, s.progress_bytes) })}{/if}</dd>
+        </div>
+        <div>
+          <dt>{t("details.speed")}</dt>
+          <dd class="figures"><span class="have">↓ {speed(s.download_speed) || "0"}</span> <span class="give">↑ {speed(s.upload_speed) || "0"}</span></dd>
+        </div>
+        <div>
+          <dt>{t("details.peers")}</dt>
+          <dd class="figures">{t("details.peersOf", { connected: s.peers_connected, seen: s.peers_seen })}</dd>
+        </div>
+        <div>
+          <dt>{t("details.pieces")}</dt>
+          <dd class="figures">{details.total_pieces} × {size(details.piece_length)}</dd>
+        </div>
+        <div class="wide">
+          <dt>{t("details.folder")}</dt>
+          <dd class="selectable">{s.output_folder}</dd>
+        </div>
+        <div class="wide">
+          <dt>{t("details.hash")}</dt>
+          <dd class="selectable figures">{s.id}</dd>
+        </div>
+      </dl>
+    {:else if tab === "speed"}
+      <div class="speed">
+        <div class="scales">
+          <SpeedScale
+            label={t("limit.down")}
+            tone="have"
+            speed={s.download_speed}
+            limit={s.download_limit}
+            ceiling={session.download_limit}
+            share={s.download_share}
+            note={over(s.download_share, session.download_limit)}
+            onchange={(limit) => onlimits(limit, s.upload_limit)}
+          />
+          <SpeedScale
+            label={t("limit.up")}
+            tone="give"
+            speed={s.upload_speed}
+            limit={s.upload_limit}
+            ceiling={session.upload_limit}
+            share={s.upload_share}
+            note={over(s.upload_share, session.upload_limit)}
+            onchange={(limit) => onlimits(s.download_limit, limit)}
+          />
+        </div>
+        <div class="standing">
+          <h3 id="priority-title">{t("priority.title")}</h3>
+          <PrioritySwitch value={s.priority} label={t("priority.title")} onchange={onpriority} />
+          <p>{t("priority.note")}</p>
+          {#if s.state === "queued"}
+            <p class="queued"><Icon name="line" size={16} />{t("queue.waiting")}</p>
+          {/if}
+        </div>
+      </div>
+    {:else if tab === "files"}
+      <ul class="files">
+        {#each details.files as f (f.index)}
+          <li class:off={!f.included}>
+            <label>
+              <input type="checkbox" checked={f.included} onchange={() => toggleFile(f.index)} />
+              <span class="path" title={f.path}>{f.path}</span>
+            </label>
+            <span class="order">
+              {#if f.included && f.progress_bytes < f.length}
+                <PrioritySwitch bare value={f.priority} label={t("priority.ofFile", { name: f.path })} onchange={(p) => onfilepriority(f.index, p)} />
+              {/if}
+            </span>
+            <span class="figures dim">{percent(f.progress_bytes, f.length)}</span>
+            <span class="figures">{size(f.length)}</span>
+            <span class="file-actions">
+              {#if f.kind && f.included}
+                {#if onplay && f.kind === "video"}
+                  <button class="icon-btn" onclick={() => onplay(f.index)} aria-label={t("action.watchFile", { name: f.path })} title={t("action.watch")}><Icon name="play" size={14} /></button>
+                {/if}
+                <button class="icon-btn" onclick={() => onstream(f.index)} aria-label={t("action.streamFile", { name: f.path })} title={t("action.stream")}><Icon name="copy" size={16} /></button>
+              {/if}
+            </span>
+          </li>
+        {/each}
+      </ul>
+    {:else if tab === "peers"}
+      {#if details.peers.length === 0}
+        <p class="empty">{isRunning(s.state) ? t("peers.none") : t("peers.stopped")}</p>
+      {:else}
+        <table>
+          <thead>
+            <tr><th>{t("peers.address")}</th><th>{t("peers.client")}</th><th>{t("peers.via")}</th><th class="num">↓</th><th class="num">↑</th></tr>
+          </thead>
+          <tbody>
+            {#each details.peers as p (p.address)}
+              <tr>
+                <td class="figures selectable">{p.address}</td>
+                <td>{p.client ?? ""}</td>
+                <td>{p.connection ?? ""}</td>
+                <td class="num figures">{size(p.downloaded_bytes)}</td>
+                <td class="num figures">{size(p.uploaded_bytes)}</td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+        {#if s.peers_connected > details.peers.length}
+          <p class="empty">{plural("peers.more", s.peers_connected - details.peers.length)}</p>
+        {/if}
+      {/if}
+    {:else if details.trackers.length === 0}
+      <p class="empty">{t("trackers.none")}</p>
+    {:else}
+      <ul class="trackers">
+        {#each details.trackers as url}
+          <li class="selectable">{url}</li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+</section>
+
+<style>
+  .details {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+    border-radius: var(--r-lg);
+    background: var(--sheen), var(--glass-panel);
+    box-shadow: var(--rim), var(--lift);
+    -webkit-backdrop-filter: var(--blur);
+    backdrop-filter: var(--blur);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 10px 0 var(--gutter);
+  }
+  h2 {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    font-size: var(--t-md);
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  .actions .btn {
+    min-height: 30px;
+    margin-inline-end: 6px;
+  }
+  .back {
+    display: none;
+  }
+
+  /* One control with four positions: a track sunk into the panel, and a pane of glass over
+     the position it is in. */
+  .tabs {
+    display: flex;
+    align-self: flex-start;
+    gap: 2px;
+    max-width: calc(100% - 2 * (var(--gutter) - 4px));
+    margin: 8px calc(var(--gutter) - 4px) 0;
+    padding: 3px;
+    background: var(--well);
+    border-radius: var(--r-pill);
+    flex: none;
+  }
+  .tabs button {
+    padding: 4px 13px;
+    border-radius: var(--r-pill);
+    color: var(--mist);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .tabs button:hover {
+    color: var(--porcelain);
+  }
+  .tabs button.on {
+    color: var(--porcelain);
+    background: var(--glass-on);
+    box-shadow: var(--rim);
+  }
+  .count {
+    margin-inline-start: 6px;
+    color: var(--mist-dim);
+    font-size: var(--t-sm);
+  }
+
+  .pane {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 14px var(--gutter) calc(14px + var(--safe-bottom));
+  }
+  .map-note {
+    margin: 6px 0 14px;
+    color: var(--mist-dim);
+    font-size: var(--t-xs);
+  }
+  .error {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    margin: 0 0 12px;
+    color: var(--alarm);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  dl {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+    gap: 10px 24px;
+    margin: 0;
+  }
+  dl > div.wide {
+    grid-column: 1 / -1;
+  }
+  dt {
+    color: var(--mist);
+    font-size: var(--t-xs);
+  }
+  dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+  }
+  .have {
+    color: var(--brass);
+  }
+  .give {
+    color: var(--patina);
+    margin-inline-start: 10px;
+  }
+  .selectable {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .dim {
+    color: var(--mist);
+  }
+
+  /* The torrent's two scales, and beside them where it stands among the others. */
+  .speed {
+    display: grid;
+    /* Side by side where there is room for both; one under the other where there is not. */
+    grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+    gap: 20px 36px;
+    align-items: start;
+  }
+  .scales {
+    display: grid;
+    gap: 10px;
+  }
+  .standing h3 {
+    margin: 0 0 8px;
+    font-size: inherit;
+    font-weight: 500;
+  }
+  .standing p {
+    margin: 10px 0 0;
+    color: var(--mist);
+    font-size: var(--t-sm);
+    max-width: 44ch;
+  }
+  .standing .queued {
+    display: flex;
+    gap: 8px;
+    align-items: flex-start;
+    color: var(--porcelain);
+  }
+  .standing .queued :global(svg) {
+    flex: none;
+    margin-top: 2px;
+  }
+
+  .files,
+  .trackers {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .files li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 104px 52px 84px 68px;
+    align-items: center;
+    gap: 10px;
+    min-height: 36px;
+    border-bottom: 1px solid var(--hairline);
+    content-visibility: auto;
+    contain-intrinsic-size: auto 36px;
+  }
+  .files li > span {
+    text-align: end;
+  }
+  .files .order {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .file-actions {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .files li.off .path {
+    color: var(--mist-dim);
+  }
+  .files label {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    cursor: pointer;
+  }
+  .files input {
+    accent-color: var(--porcelain);
+    width: 16px;
+    height: 16px;
+    flex: none;
+  }
+  .path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    /* The file's name is at the end of its path: cut the folders, not the name. */
+    direction: rtl;
+    text-align: left;
+    unicode-bidi: plaintext;
+  }
+  .trackers li {
+    padding: 7px 0;
+    border-bottom: 1px solid var(--hairline);
+    overflow-wrap: anywhere;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+  th {
+    text-align: start;
+    font-weight: 500;
+    font-size: var(--t-xs);
+    color: var(--mist);
+    padding: 0 10px 6px 0;
+  }
+  td {
+    padding: 6px 10px 6px 0;
+    border-top: 1px solid var(--hairline);
+    white-space: nowrap;
+  }
+  .num {
+    text-align: end;
+    padding-inline-end: 0;
+  }
+  .empty {
+    margin: 12px 0 0;
+    color: var(--mist);
+  }
+
+  @media (max-width: 720px) {
+    /* The whole screen: a sheet with nothing left around it to float over. */
+    .details {
+      border-radius: 0;
+      box-shadow: none;
+      background: var(--glass-sheet);
+      padding-top: var(--safe-top);
+    }
+    header {
+      padding-inline-start: 6px;
+      flex-wrap: wrap;
+    }
+    .back {
+      display: inline-grid;
+    }
+    .close {
+      display: none;
+    }
+    /* The name gets the first line to itself; what can be done with the torrent, the second. */
+    h2 {
+      flex-basis: calc(100% - 50px);
+    }
+    .actions {
+      flex-basis: 100%;
+      padding-inline-start: 8px;
+    }
+    .tabs {
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .files li {
+      grid-template-columns: minmax(0, 1fr) auto 76px auto;
+    }
+    .files li .dim {
+      display: none;
+    }
+    table th:nth-child(3),
+    table td:nth-child(3) {
+      display: none;
+    }
+  }
+</style>

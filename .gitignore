@@ -1,0 +1,10 @@
+target/
+testdata/
+.DS_Store
+.remember/
+node_modules/
+.svelte-kit/
+.vite/
+/.claude/
+# Written when a vendored crate is tested by itself; the workspace has its own.
+vendor/*/Cargo.lock

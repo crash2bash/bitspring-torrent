@@ -1,0 +1,36 @@
+[package]
+name = "torrent-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BitSpring Torrent"
+
+[lib]
+# The `_lib` suffix keeps the library's name from colliding with the binary's on Windows
+# (https://github.com/rust-lang/cargo/issues/8519). Android loads the cdylib.
+name = "torrent_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2.8.4"
+# Showing a download in the file manager.
+tauri-plugin-opener = "2"
+# Being the program magnet links open in.
+tauri-plugin-deep-link = "2"
+# Reading a .torrent file Android hands over as a content:// address, which is not a path.
+tauri-plugin-fs = "2"
+torrent-engine = { path = "../../../crates/engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sys-locale = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Two copies of the app would write the same session files and fight over the port: the
+# second one hands what it was opened with to the first and quits.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+tauri-plugin-single-instance = "2"

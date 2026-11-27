@@ -1,0 +1,188 @@
+//! What the engine tells the apps, and what they ask of it. Plain data, serialised as is to
+//! the interface.
+
+use serde::{Deserialize, Serialize};
+
+use crate::care::Priority;
+
+/// What a torrent is doing, as a person would say it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TorrentState {
+    /// Checking the files already on disk against the torrent's hashes.
+    Checking,
+    Downloading,
+    /// Has everything it was asked to download and is giving it to others.
+    Seeding,
+    /// Waiting for its turn: only so many download at once, and others go first.
+    Queued,
+    /// Stopped by the user before it had everything.
+    Paused,
+    /// Stopped by the user with everything downloaded.
+    Completed,
+    Error,
+}
+
+/// One row of the torrent list.
+#[derive(Debug, Clone, Serialize)]
+pub struct TorrentSummary {
+    /// The info hash, in hex. The same torrent keeps it across restarts and machines.
+    pub id: String,
+    /// The order torrents were added in.
+    pub order: usize,
+    pub name: String,
+    pub state: TorrentState,
+    pub error: Option<String>,
+    /// Bytes downloaded and verified, of the files chosen for download.
+    pub progress_bytes: u64,
+    /// Size of what is chosen for download. Counted in whole pieces, so with only some files
+    /// chosen it is a little more than those files: a piece shared with a neighbour comes whole.
+    pub total_bytes: u64,
+    pub uploaded_bytes: u64,
+    /// Bytes per second.
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    /// Seconds left at the current speed; `None` when nothing is arriving.
+    pub eta_secs: Option<u64>,
+    pub peers_connected: u32,
+    /// Peers we know of, connected or not.
+    pub peers_seen: u32,
+    pub output_folder: String,
+    /// Among the other torrents: its part of a speed limit that is divided, its place in
+    /// the queue.
+    pub priority: Priority,
+    /// Its own speed limits, bytes per second; `None` for none.
+    pub download_limit: Option<u32>,
+    pub upload_limit: Option<u32>,
+    /// What it may use right now of a speed that is being divided between torrents; `None`
+    /// while nothing is divided (no limit, or it is the only one moving).
+    pub download_share: Option<u64>,
+    pub upload_share: Option<u64>,
+    /// The torrent from its first byte to its last, cut into equal stretches: how much of
+    /// each is downloaded, 0-255. Empty while that is not known yet (the files are being
+    /// checked); the interface then draws plain progress.
+    pub pieces: Vec<u8>,
+}
+
+/// A file inside a torrent.
+#[derive(Debug, Clone, Serialize)]
+pub struct FileEntry {
+    pub index: usize,
+    /// Path inside the torrent, with `/` between folders.
+    pub path: String,
+    pub length: u64,
+    /// Bytes of it downloaded and verified.
+    pub progress_bytes: u64,
+    /// Chosen for download.
+    pub included: bool,
+    /// Among the torrent's other files: higher ones are downloaded first.
+    pub priority: Priority,
+    /// What a player would make of it; `None` for a file that is not played (a picture, a
+    /// subtitle file, a document).
+    pub kind: Option<MediaKind>,
+}
+
+/// The two kinds of file a player opens. They go to different players.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MediaKind {
+    Video,
+    Audio,
+}
+
+/// A peer of one torrent.
+#[derive(Debug, Clone, Serialize)]
+pub struct PeerEntry {
+    pub address: String,
+    pub client: Option<String>,
+    /// `tcp`, `utp` or `socks`.
+    pub connection: Option<String>,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+}
+
+/// Everything about one torrent, for the details panel.
+#[derive(Debug, Clone, Serialize)]
+pub struct TorrentDetails {
+    pub summary: TorrentSummary,
+    pub files: Vec<FileEntry>,
+    pub trackers: Vec<String>,
+    pub peers: Vec<PeerEntry>,
+    pub total_pieces: u32,
+    pub piece_length: u32,
+    /// The same map as `summary.pieces`, finer.
+    pub pieces: Vec<u8>,
+    /// The file "play" opens for the torrent as a whole: the first video (else the first sound
+    /// file) among those chosen for download, in reading order; `None` when there is none.
+    /// See [`crate::media::pick_playable_file`].
+    pub play_file: Option<usize>,
+}
+
+/// The session as a whole, for the status bar.
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionSummary {
+    pub download_speed: u64,
+    pub upload_speed: u64,
+    pub downloaded_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub peers_connected: u32,
+    /// The port other peers reach us on, if we are listening.
+    pub listen_port: Option<u16>,
+    pub dht_nodes: Option<usize>,
+    /// The speed limits over all torrents, bytes per second; `None` for none.
+    pub download_limit: Option<u32>,
+    pub upload_limit: Option<u32>,
+    /// How many torrents may download at once; `None` for all of them.
+    pub active_downloads: Option<usize>,
+}
+
+/// The list and the session at one moment: what the interface redraws from every second.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub torrents: Vec<TorrentSummary>,
+    pub session: SessionSummary,
+}
+
+/// Where a torrent comes from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+pub enum AddSource {
+    /// A magnet link, or the http(s) address of a .torrent file.
+    Link(String),
+    /// The contents of a .torrent file.
+    File(Vec<u8>),
+    /// A torrent already looked at with [`crate::Engine::preview`], by its id. Adding it this
+    /// way does not ask the network for its description a second time.
+    Previewed(String),
+}
+
+/// A torrent looked at but not added: what the "add torrent" dialog shows.
+#[derive(Debug, Clone, Serialize)]
+pub struct Preview {
+    pub id: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub files: Vec<FileEntry>,
+    /// Where it would be saved with no folder chosen.
+    pub output_folder: String,
+    pub play_file: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AddOptions {
+    /// The folder to save into; the default one when `None`. A torrent of several files gets a
+    /// folder of its own inside it either way.
+    pub folder: Option<String>,
+    /// Files to download; all of them when `None`.
+    pub only_files: Option<Vec<usize>>,
+    /// Add it without starting.
+    #[serde(default)]
+    pub paused: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AddOutcome {
+    pub id: String,
+    /// It was in the list already; nothing was added.
+    pub already_present: bool,
+}

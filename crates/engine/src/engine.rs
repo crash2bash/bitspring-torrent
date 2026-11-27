@@ -1,0 +1,917 @@
+//! The engine: one BitTorrent session, the torrents in it, and the settings it runs with.
+
+use std::{
+    collections::{HashMap, HashSet},
+    net::{Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
+    api::{Api, TorrentIdOrHash},
+    dht::{DhtPersistenceConfig, Id20},
+    limits::LimitsConfig,
+};
+use tokio::{
+    io::{AsyncRead, AsyncSeek},
+    sync::Notify,
+};
+
+use crate::{
+    care::{Book, Care, Priority},
+    media,
+    model::*,
+    settings::Settings,
+    shares::{self, Capacity, Claim, InLine},
+    stream::{self, StreamServer},
+};
+
+/// How long to look for a magnet link's description (its file list and hashes, which come
+/// from other peers) before giving up. A torrent nobody is sharing never answers.
+const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How often order is kept: the queue looked over, the speed limits divided again.
+const ROUND: Duration = Duration::from_secs(1);
+
+/// The two ways bytes go, as indexes.
+const DOWN: usize = 0;
+const UP: usize = 1;
+
+/// Stretches in a list row's piece map, and in the details panel's.
+const ROW_MAP: usize = 64;
+const DETAILS_MAP: usize = 480;
+
+/// Where the engine keeps its own files, and where downloads go until a folder is chosen.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// Settings, the list of torrents, resume data, the DHT's routing table.
+    pub state: PathBuf,
+    /// The download folder of a first start (the system's Downloads, on a computer).
+    pub default_downloads: PathBuf,
+}
+
+/// A torrent whose description we have, looked at but not yet added.
+struct Resolved {
+    id: String,
+    name: String,
+    files: Vec<FileEntry>,
+    /// Its folder inside the download folder: empty for a single file, which is saved as is.
+    subfolder: PathBuf,
+    torrent_bytes: Vec<u8>,
+    /// Peers met while fetching the description: the download starts with them.
+    seen_peers: Vec<SocketAddr>,
+}
+
+/// What the last round of keeping order came to.
+#[derive(Default)]
+struct Order {
+    /// Torrent by torrent: what it may use down and up, where a speed is being divided.
+    shares: HashMap<String, [Option<u64>; 2]>,
+    /// What the line seems to carry each way, for when no limit says what there is to divide.
+    capacity: [Capacity; 2],
+}
+
+pub struct Engine {
+    session: Arc<Session>,
+    api: Api,
+    settings_file: PathBuf,
+    /// What the session was started with; network settings changed since need a restart.
+    started_with: Settings,
+    settings: RwLock<Settings>,
+    resolved: Mutex<HashMap<String, Arc<Resolved>>>,
+    cancel_resolving: Notify,
+    streams: Option<StreamServer>,
+    /// Priorities, limits and places in the queue, torrent by torrent.
+    book: Book,
+    order: Mutex<Order>,
+    /// Something changed that order depends on: it is kept now, not when the second is up.
+    disorder: Arc<Notify>,
+    /// One round of keeping order at a time.
+    keeping: tokio::sync::Mutex<()>,
+    stopped: AtomicBool,
+}
+
+impl Engine {
+    /// Starts the session and picks up the torrents of the last run where they were left.
+    /// Call it inside a Tokio runtime.
+    pub async fn start(paths: Paths) -> anyhow::Result<Arc<Self>> {
+        std::fs::create_dir_all(&paths.state).with_context(|| format!("creating {}", paths.state.display()))?;
+        let settings_file = paths.state.join("settings.json");
+        let settings = Settings::load(&settings_file, &paths.default_downloads);
+        // The first start chose a port: keep it.
+        if !settings_file.exists() {
+            settings.save(&settings_file)?;
+        }
+
+        let session = match Session::new_with_opts(settings.download_folder.clone(), session_options(&settings, &paths.state, settings.listen_port)).await {
+            Ok(s) => s,
+            // Most often the port is taken (a second copy, another client). Any free port is
+            // better than no session; the status bar shows the one we got.
+            Err(e) => {
+                tracing::warn!("starting on port {}: {e:#}; trying any free port", settings.listen_port);
+                Session::new_with_opts(settings.download_folder.clone(), session_options(&settings, &paths.state, 0))
+                    .await
+                    .context("starting the BitTorrent session")?
+            }
+        };
+        let api = Api::new(session.clone(), None);
+
+        // Without it everything but playing from the app still works.
+        let streams = match stream::serve(api.clone()).await {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!("stream endpoint: {e:#}");
+                None
+            }
+        };
+
+        let engine = Arc::new(Self {
+            session,
+            api,
+            settings_file,
+            started_with: settings.clone(),
+            settings: RwLock::new(settings),
+            resolved: Mutex::default(),
+            cancel_resolving: Notify::new(),
+            streams,
+            book: Book::open(paths.state.join("torrents.json")),
+            order: Mutex::default(),
+            disorder: Arc::default(),
+            keeping: tokio::sync::Mutex::default(),
+            stopped: AtomicBool::new(false),
+        });
+
+        // The session knows its torrents' files and not the order we were asked to fetch them in.
+        for t in engine.all() {
+            let care = engine.book.get(&t.info_hash().as_string());
+            if !care.files.is_empty()
+                && let Err(e) = order_files(&t, &care)
+            {
+                tracing::warn!("the file priorities of {}: {e:#}", t.info_hash().as_string());
+            }
+        }
+
+        // Order is kept for as long as there is an engine to keep it in.
+        let (weak, disorder) = (Arc::downgrade(&engine), engine.disorder.clone());
+        tokio::spawn(async move {
+            loop {
+                {
+                    let Some(engine) = weak.upgrade() else { break };
+                    if engine.stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    engine.keep_order().await;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(ROUND) => {}
+                    _ = disorder.notified() => {}
+                }
+            }
+        });
+
+        Ok(engine)
+    }
+
+    /// Stops the session, writing resume data. The engine is of no use after it.
+    pub async fn shutdown(&self) {
+        // First, so nothing is started or stopped by the queue on the way out.
+        self.stopped.store(true, Ordering::Relaxed);
+        let _round = self.keeping.lock().await;
+        self.session.stop().await;
+    }
+
+    // ---------------------------------------------------------------- reading
+
+    pub fn snapshot(&self) -> Snapshot {
+        let mut torrents: Vec<TorrentSummary> =
+            self.session.with_torrents(|all| all.map(|(_, t)| self.summarize(t, ROW_MAP)).collect());
+        torrents.sort_by_key(|t| t.order);
+
+        let stats = self.session.stats_snapshot();
+        let dht = self.session.get_dht().map(|d| d.stats());
+        let settings = self.settings.read().unwrap();
+        Snapshot {
+            torrents,
+            session: SessionSummary {
+                download_speed: stats.download_speed.as_bytes(),
+                upload_speed: stats.upload_speed.as_bytes(),
+                downloaded_bytes: stats.counters.fetched_bytes,
+                uploaded_bytes: stats.counters.uploaded_bytes,
+                peers_connected: stats.peers.live,
+                listen_port: self.session.announce_port(),
+                dht_nodes: dht.map(|d| d.routing_table_size + d.routing_table_size_v6),
+                download_limit: settings.download_limit,
+                upload_limit: settings.upload_limit,
+                active_downloads: settings.active_downloads,
+            },
+        }
+    }
+
+    /// Bytes per second, down and up, over all torrents. Costs nothing next to `snapshot`:
+    /// for what shows a speed and no list.
+    pub fn speeds(&self) -> (u64, u64) {
+        let stats = self.session.stats_snapshot();
+        (stats.download_speed.as_bytes(), stats.upload_speed.as_bytes())
+    }
+
+    pub fn details(&self, id: &str) -> anyhow::Result<TorrentDetails> {
+        let torrent = self.torrent(id)?;
+        let summary = self.summarize(&torrent, ROW_MAP);
+        let stats = torrent.stats();
+        let only = torrent.only_files();
+        let care = self.book.get(id);
+
+        let (files, total_pieces, piece_length) = torrent
+            .with_metadata(|m| {
+                let files = m
+                    .file_infos
+                    .iter()
+                    .enumerate()
+                    .map(|(index, f)| {
+                        let path = slash_path(&f.relative_filename);
+                        FileEntry {
+                            index,
+                            kind: media::kind(&path),
+                            path,
+                            length: f.len,
+                            progress_bytes: stats.file_progress.get(index).copied().unwrap_or(0),
+                            included: only.as_ref().is_none_or(|o| o.contains(&index)),
+                            priority: care.files.get(&index).copied().unwrap_or_default(),
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                (files, m.lengths().total_pieces(), m.lengths().default_piece_length())
+            })
+            .unwrap_or_default();
+
+        let mut trackers: Vec<String> = torrent.shared().trackers.iter().map(|u| u.to_string()).collect();
+        trackers.sort();
+
+        // Peers are known only while the torrent is running.
+        let mut peers: Vec<PeerEntry> = self
+            .api
+            .api_peer_stats(torrent_id(id)?, Default::default())
+            .map(|snapshot| {
+                snapshot
+                    .peers
+                    .into_iter()
+                    .map(|(address, p)| PeerEntry {
+                        address,
+                        client: p.client_name,
+                        connection: p.conn_kind.map(|k| format!("{k:?}").to_lowercase()),
+                        downloaded_bytes: p.counters.fetched_bytes,
+                        uploaded_bytes: p.counters.uploaded_bytes,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        peers.sort_by(|a, b| b.downloaded_bytes.cmp(&a.downloaded_bytes).then_with(|| a.address.cmp(&b.address)));
+
+        Ok(TorrentDetails {
+            play_file: media::pick_playable_file(&files),
+            pieces: self.piece_map(&torrent, summary.state, DETAILS_MAP),
+            summary,
+            files,
+            trackers,
+            peers,
+            total_pieces,
+            piece_length,
+        })
+    }
+
+    // ---------------------------------------------------------------- adding
+
+    /// Looks at a torrent without adding it: its name, size and files, for the "add" dialog.
+    /// For a magnet link this waits for the description to come from the network.
+    pub async fn preview(&self, source: AddSource) -> anyhow::Result<Preview> {
+        let r = self.resolve(source).await?;
+        let folder = self.settings().download_folder.join(&r.subfolder);
+        Ok(Preview {
+            id: r.id.clone(),
+            name: r.name.clone(),
+            total_bytes: r.files.iter().map(|f| f.length).sum(),
+            play_file: media::pick_playable_file(&r.files),
+            files: r.files.clone(),
+            output_folder: folder.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Gives up on every [`Engine::preview`] and [`Engine::add`] still waiting for a magnet
+    /// link's description (the dialog was closed).
+    pub fn cancel_pending(&self) {
+        self.cancel_resolving.notify_waiters();
+    }
+
+    /// Adds a torrent and, unless asked otherwise, starts it. Returns its id.
+    pub async fn add(&self, source: AddSource, options: AddOptions) -> anyhow::Result<AddOutcome> {
+        let r = self.resolve(source).await?;
+        let base = options.folder.map(PathBuf::from).unwrap_or_else(|| self.settings().download_folder.clone());
+        let opts = AddTorrentOptions {
+            paused: options.paused,
+            only_files: options.only_files,
+            // Files of the same name already in the folder are checked against the torrent's
+            // hashes and continued, which is what adding a half-downloaded torrent again means.
+            overwrite: true,
+            output_folder: Some(base.join(&r.subfolder).to_string_lossy().into_owned()),
+            initial_peers: Some(r.seen_peers.clone()),
+            ..Default::default()
+        };
+        let response = self
+            .session
+            .add_torrent(AddTorrent::from_bytes(r.torrent_bytes.clone()), Some(opts))
+            .await
+            .context("adding the torrent")?;
+        self.resolved.lock().unwrap().remove(&r.id);
+        // With only so many downloading at once, the newcomer may have to wait: said now,
+        // before it has been seen to start and stop.
+        self.keep_order().await;
+        match response {
+            AddTorrentResponse::Added(..) => Ok(AddOutcome { id: r.id.clone(), already_present: false }),
+            AddTorrentResponse::AlreadyManaged(..) => Ok(AddOutcome { id: r.id.clone(), already_present: true }),
+            AddTorrentResponse::ListOnly(_) => bail!("the torrent was listed instead of added"),
+        }
+    }
+
+    /// The torrent's description, from a .torrent file or, for a magnet link, from the network.
+    /// Kept until the torrent is added, so "look, then add" asks the network once.
+    async fn resolve(&self, source: AddSource) -> anyhow::Result<Arc<Resolved>> {
+        let add = match source {
+            AddSource::Previewed(id) => {
+                return self.resolved.lock().unwrap().get(&id).cloned().context("this torrent is no longer open in the add dialog");
+            }
+            AddSource::File(bytes) => AddTorrent::from_bytes(bytes),
+            AddSource::Link(link) => AddTorrent::from_url(normalize_link(&link)?),
+        };
+        let opts = AddTorrentOptions { list_only: true, ..Default::default() };
+        let response = tokio::select! {
+            r = self.session.add_torrent(add, Some(opts)) => r.context("reading the torrent")?,
+            _ = self.cancel_resolving.notified() => bail!("cancelled"),
+            _ = tokio::time::sleep(DESCRIPTION_TIMEOUT) => bail!(
+                "no peer answered with this torrent's description in {} s; it may have no one sharing it",
+                DESCRIPTION_TIMEOUT.as_secs()
+            ),
+        };
+        let list = match response {
+            AddTorrentResponse::ListOnly(l) => l,
+            AddTorrentResponse::AlreadyManaged(_, t) | AddTorrentResponse::Added(_, t) => {
+                bail!("\"{}\" is already in the list", t.name().unwrap_or_else(|| t.info_hash().as_string()))
+            }
+        };
+
+        let id = list.info_hash.as_string();
+        // Listing does not look at what the session already has; say it now, not after the
+        // person has chosen files and a folder for a torrent that will not be added.
+        if let Some(t) = self.session.get(TorrentIdOrHash::Hash(list.info_hash)) {
+            bail!("\"{}\" is already in the list", t.name().unwrap_or_else(|| id.clone()));
+        }
+        let files: Vec<FileEntry> = list
+            .info
+            .iter_file_details()
+            .enumerate()
+            .map(|(index, d)| {
+                let path = d.filename.to_vec().join("/");
+                FileEntry {
+                    index,
+                    kind: media::kind(&path),
+                    path,
+                    length: d.len,
+                    progress_bytes: 0,
+                    included: list.only_files.as_ref().is_none_or(|o| o.contains(&index)),
+                    priority: Priority::default(),
+                }
+            })
+            .collect();
+        // The session decided where it would put the torrent inside its own folder: the part
+        // it added is the torrent's own folder, which we keep under whatever folder is chosen.
+        let subfolder = list.output_folder.strip_prefix(&self.started_with.download_folder).map(Path::to_owned).unwrap_or_default();
+        let name = list
+            .info
+            .name()
+            .map(|n| n.into_owned())
+            .or_else(|| files.first().map(|f| f.path.clone()))
+            .unwrap_or_else(|| id.clone());
+
+        let r = Arc::new(Resolved {
+            id: id.clone(),
+            name,
+            files,
+            subfolder,
+            torrent_bytes: list.torrent_bytes.to_vec(),
+            seen_peers: list.seen_peers,
+        });
+        let mut cache = self.resolved.lock().unwrap();
+        // Dialogs closed without adding leave their torrents here; a few is all we keep.
+        if cache.len() >= 8 {
+            cache.clear();
+        }
+        cache.insert(id, r.clone());
+        Ok(r)
+    }
+
+    // ---------------------------------------------------------------- acting on a torrent
+
+    /// Stops a torrent until it is resumed. One that was waiting in the queue leaves it.
+    pub async fn pause(&self, id: &str) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.book.change(id, |c| {
+            c.waiting = false;
+            c.out_of_turn = false;
+        });
+        if !t.is_paused() {
+            self.session.pause(&t).await?;
+        }
+        // The place it leaves goes to the next in line.
+        self.keep_order().await;
+        Ok(())
+    }
+
+    /// Starts a stopped torrent, or puts it in the queue if only so many may download at
+    /// once. Asked for a torrent that is already waiting in the queue, it starts it past the
+    /// queue: asked for twice, it is wanted now.
+    pub async fn resume(&self, id: &str) -> anyhow::Result<()> {
+        self.set_going(id, false).await
+    }
+
+    /// Starts a torrent whatever the queue says, for a file somebody is about to play.
+    pub async fn start_now(&self, id: &str) -> anyhow::Result<()> {
+        self.set_going(id, true).await
+    }
+
+    async fn set_going(&self, id: &str, now: bool) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        let stats = t.stats();
+        let broken = matches!(stats.state, TorrentStatsState::Error);
+        let queued = self.settings().active_downloads.is_some();
+        if !t.is_paused() && !broken {
+            // Running; "now" still means the queue is not to stop it.
+            if now && queued && !stats.finished {
+                self.book.change(id, |c| c.out_of_turn = true);
+            }
+            return Ok(());
+        }
+        // Nothing to download: the queue has no say.
+        if broken || stats.finished {
+            return self.session.unpause(&t).await;
+        }
+        self.book.change(id, |c| {
+            if queued && (now || c.waiting) {
+                c.out_of_turn = true;
+            }
+            c.waiting = true;
+        });
+        self.keep_order().await;
+        Ok(())
+    }
+
+    /// Takes the torrent off the list; with `delete_files`, off the disk too.
+    pub async fn remove(&self, id: &str, delete_files: bool) -> anyhow::Result<()> {
+        self.session.delete(torrent_id(id)?, delete_files).await?;
+        self.book.forget(id);
+        self.order.lock().unwrap().shares.remove(id);
+        self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// Chooses which files to download. Files already there stay.
+    pub async fn set_files(&self, id: &str, files: Vec<usize>) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.session.update_only_files(&t, &files.into_iter().collect::<HashSet<_>>()).await
+    }
+
+    // ---------------------------------------------------------------- limits and priorities
+
+    /// A torrent's own speed limits, in bytes per second; `None` for none. They hold under
+    /// the limits over all torrents, never over them.
+    pub fn set_torrent_limits(&self, id: &str, download: Option<u32>, upload: Option<u32>) -> anyhow::Result<()> {
+        self.torrent(id)?;
+        self.book.change(id, |c| {
+            c.download_limit = download.filter(|&l| l > 0);
+            c.upload_limit = upload.filter(|&l| l > 0);
+        });
+        self.share_out();
+        Ok(())
+    }
+
+    /// A torrent's priority among the others: its part of a speed that is divided, and its
+    /// place in the queue.
+    pub fn set_priority(&self, id: &str, priority: Priority) -> anyhow::Result<()> {
+        self.torrent(id)?;
+        self.book.change(id, |c| c.priority = priority);
+        self.share_out();
+        self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// The priority of files inside a torrent: the higher are downloaded first. (Whether a
+    /// file is downloaded at all is [`Engine::set_files`].)
+    pub fn set_file_priority(&self, id: &str, files: &[usize], priority: Priority) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        let count = t.with_metadata(|m| m.file_infos.len())?;
+        if let Some(f) = files.iter().find(|&&f| f >= count) {
+            bail!("no file {f} in the torrent");
+        }
+        let care = self.book.change(id, |c| {
+            for &f in files {
+                if priority == Priority::Normal {
+                    c.files.remove(&f);
+                } else {
+                    c.files.insert(f, priority);
+                }
+            }
+        });
+        order_files(&t, &care)
+    }
+
+    /// The speed limits over all torrents, without the rest of the settings.
+    pub fn set_speed_limits(&self, download: Option<u32>, upload: Option<u32>) -> anyhow::Result<()> {
+        let mut settings = self.settings();
+        settings.download_limit = download.filter(|&l| l > 0);
+        settings.upload_limit = upload.filter(|&l| l > 0);
+        self.update_settings(settings).map(|_| ())
+    }
+
+    /// One round of keeping order: who downloads and who waits, then who may use how much.
+    async fn keep_order(&self) {
+        let _round = self.keeping.lock().await;
+        if self.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        self.line_up().await;
+        self.share_out();
+    }
+
+    /// The queue. Torrents that want to download are those with something left to fetch
+    /// that no person has stopped; of them, as many run as the settings say, by priority.
+    async fn line_up(&self) {
+        let places = self.settings().active_downloads;
+        let mut line = Vec::new();
+        let mut seats = Vec::new();
+        for t in self.all() {
+            let id = t.info_hash().as_string();
+            let care = self.book.get(&id);
+            let stats = t.stats();
+            let stopped = t.is_paused();
+            let broken = matches!(stats.state, TorrentStatsState::Error);
+            if stats.finished || broken {
+                // Nothing left to wait for. One the queue had stopped goes on to seed.
+                if care.waiting || care.out_of_turn {
+                    self.book.change(&id, |c| {
+                        c.waiting = false;
+                        c.out_of_turn = false;
+                    });
+                    if care.waiting && stopped && !broken {
+                        let _ = self.session.unpause(&t).await;
+                    }
+                }
+                continue;
+            }
+            // Stopped by a person: not in the line at all.
+            if stopped && !care.waiting {
+                continue;
+            }
+            line.push(InLine { priority: care.priority, order: t.id(), running: !stopped, out_of_turn: care.out_of_turn });
+            seats.push((t, id, stopped));
+        }
+        for ((t, id, stopped), runs) in seats.into_iter().zip(shares::line_up(places, &line)) {
+            let done = if runs && stopped {
+                self.session.unpause(&t).await.map(|()| false)
+            } else if !runs && !stopped {
+                self.session.pause(&t).await.map(|()| true)
+            } else {
+                continue;
+            };
+            match done {
+                Ok(waiting) => drop(self.book.change(&id, |c| c.waiting = waiting)),
+                Err(e) => tracing::warn!("the queue could not {} {id}: {e:#}", if runs { "start" } else { "hold" }),
+            }
+        }
+    }
+
+    /// The speed limits. Each torrent is held to its own; and where several are moving
+    /// under a limit over all of them, that limit is divided between them by priority, so
+    /// that it is not simply the torrent with the most peers that takes it. With no limit
+    /// set and torrents of different priority, what the line has been seen to carry is
+    /// divided the same way: a low torrent gives way when a higher one can use the room.
+    fn share_out(&self) {
+        struct Moving {
+            id: String,
+            care: Care,
+            speeds: [u64; 2],
+            downloading: bool,
+        }
+        let settings = self.settings();
+        let torrents = self.all();
+        let moving: Vec<Moving> = torrents
+            .iter()
+            .filter_map(|t| {
+                let stats = t.stats();
+                let live = stats.live?;
+                let id = t.info_hash().as_string();
+                Some(Moving {
+                    care: self.book.get(&id),
+                    id,
+                    speeds: [live.download_speed.as_bytes(), live.upload_speed.as_bytes()],
+                    downloading: !stats.finished,
+                })
+            })
+            .collect();
+
+        let mut order = self.order.lock().unwrap();
+        let mut shares: HashMap<String, [Option<u64>; 2]> = HashMap::new();
+        for (way, limit) in [(DOWN, settings.download_limit), (UP, settings.upload_limit)] {
+            let claimants: Vec<&Moving> = moving.iter().filter(|m| way == UP || m.downloading).collect();
+            let claims: Vec<Claim> = claimants
+                .iter()
+                .map(|m| Claim {
+                    priority: m.care.priority,
+                    cap: [m.care.download_limit, m.care.upload_limit][way].map(u64::from),
+                    speed: m.speeds[way],
+                    given: order.shares.get(&m.id).and_then(|s| s[way]),
+                })
+                .collect();
+            let uneven = claims.windows(2).any(|pair| pair[0].priority != pair[1].priority);
+            let to_divide = match limit {
+                // One torrent under a limit has all of it: nothing to divide.
+                Some(limit) if claims.len() > 1 => Some(u64::from(limit)),
+                None if uneven => Some(order.capacity[way].estimate(claims.iter().map(|c| c.speed).sum())),
+                _ => None,
+            };
+            if limit.is_some() || !uneven {
+                order.capacity[way].forget();
+            }
+            if let Some(amount) = to_divide {
+                for (m, share) in claimants.iter().zip(shares::divide(amount, &claims)) {
+                    shares.entry(m.id.clone()).or_default()[way] = Some(share);
+                }
+            }
+        }
+
+        let bps = |share: Option<u64>, own: Option<u32>| {
+            let limit = share.map(|s| s.min(u64::from(u32::MAX)) as u32).or(own);
+            limit.and_then(NonZeroU32::new)
+        };
+        for t in &torrents {
+            let id = t.info_hash().as_string();
+            let care = self.book.get(&id);
+            let share = shares.get(&id).copied().unwrap_or_default();
+            let limits = &t.shared().ratelimits;
+            limits.set_download_bps(bps(share[DOWN], care.download_limit));
+            limits.set_upload_bps(bps(share[UP], care.upload_limit));
+        }
+        order.shares = shares;
+    }
+
+    // ---------------------------------------------------------------- streaming
+
+    /// A file of a torrent as a byte stream and its length. Reading waits for pieces that
+    /// have not arrived, and the pieces at the read position are asked for first, so a player
+    /// can open a file that is still downloading and seek in it.
+    pub async fn open_stream(
+        &self,
+        id: &str,
+        file: usize,
+    ) -> anyhow::Result<(impl AsyncRead + AsyncSeek + Send + Unpin + 'static, u64)> {
+        let stream = self.torrent(id)?.stream(file).await?;
+        let len = stream.len();
+        Ok((stream, len))
+    }
+
+    /// The same stream as an address on this machine, for a player that opens URLs (HTTP with
+    /// range requests). `None` if the stream endpoint could not start.
+    pub fn stream_url(&self, id: &str, file: usize) -> anyhow::Result<Option<String>> {
+        let t = self.torrent(id)?;
+        let name = t.with_metadata(|m| m.file_infos.get(file).map(|f| slash_path(&f.relative_filename)))?.context("no such file in the torrent")?;
+        Ok(self.streams.as_ref().map(|s| s.url(id, file, name.rsplit('/').next().unwrap_or(&name))))
+    }
+
+    // ---------------------------------------------------------------- settings
+
+    pub fn settings(&self) -> Settings {
+        self.settings.read().unwrap().clone()
+    }
+
+    /// Saves the settings and applies what can be applied to a running session (speed limits,
+    /// the queue, the download folder of new torrents). Returns whether the rest needs a restart.
+    pub fn update_settings(&self, new: Settings) -> anyhow::Result<bool> {
+        if new.download_folder.as_os_str().is_empty() {
+            bail!("the download folder is empty");
+        }
+        new.save(&self.settings_file)?;
+        self.session.ratelimits.set_download_bps(new.download_limit.and_then(NonZeroU32::new));
+        self.session.ratelimits.set_upload_bps(new.upload_limit.and_then(NonZeroU32::new));
+        let restart = self.started_with.needs_restart(&new);
+        *self.settings.write().unwrap() = new;
+        self.share_out();
+        self.disorder.notify_one();
+        Ok(restart)
+    }
+
+    /// Whether settings saved since the start are waiting for a restart.
+    pub fn restart_pending(&self) -> bool {
+        self.started_with.needs_restart(&self.settings.read().unwrap())
+    }
+
+    fn all(&self) -> Vec<Arc<ManagedTorrent>> {
+        self.session.with_torrents(|all| all.map(|(_, t)| t.clone()).collect())
+    }
+
+    fn torrent(&self, id: &str) -> anyhow::Result<Arc<ManagedTorrent>> {
+        self.session.get(torrent_id(id)?).context("no such torrent")
+    }
+
+    /// Which parts of the torrent are downloaded, in `stretches` equal steps from its start
+    /// to its end.
+    fn piece_map(&self, t: &Arc<ManagedTorrent>, state: TorrentState, stretches: usize) -> Vec<u8> {
+        match state {
+            // Everything asked for is there. With all files chosen that is the whole map, and
+            // it is the common case, so it costs nothing; a partial choice falls through.
+            TorrentState::Seeding | TorrentState::Completed if t.only_files().is_none() => vec![255; stretches],
+            TorrentState::Checking => Vec::new(),
+            _ => self
+                .api
+                .api_dump_haves(TorrentIdOrHash::Hash(t.info_hash()))
+                .map(|(have, pieces)| stretch_fill(have.as_raw_slice(), pieces as usize, stretches))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn summarize(&self, t: &Arc<ManagedTorrent>, map: usize) -> TorrentSummary {
+        let mut s = summarize(t);
+        let care = self.book.get(&s.id);
+        // Held by the queue. (One held while its files were being checked is still "checking"
+        // to the session, which goes on with the check when the torrent's turn comes.)
+        let held = s.state == TorrentState::Paused || (s.state == TorrentState::Checking && t.is_paused());
+        if held && care.waiting {
+            s.state = TorrentState::Queued;
+        }
+        s.priority = care.priority;
+        s.download_limit = care.download_limit;
+        s.upload_limit = care.upload_limit;
+        let share = self.order.lock().unwrap().shares.get(&s.id).copied().unwrap_or_default();
+        s.download_share = share[DOWN];
+        s.upload_share = share[UP];
+        s.pieces = self.piece_map(t, s.state, map);
+        s
+    }
+}
+
+/// `have` is one bit per piece, the first piece in the highest bit of the first byte.
+/// Returns, for each of `stretches` equal runs of pieces, the share of them present (0-255).
+/// A torrent with fewer pieces than stretches gets one stretch per piece.
+fn stretch_fill(have: &[u8], pieces: usize, stretches: usize) -> Vec<u8> {
+    let stretches = stretches.min(pieces);
+    let has = |i: usize| have.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0);
+    (0..stretches)
+        .map(|s| {
+            let (from, to) = (s * pieces / stretches, (s + 1) * pieces / stretches);
+            let present = (from..to).filter(|&i| has(i)).count();
+            // Something there must show, and only everything there may look full.
+            match present {
+                0 => 0,
+                n if n == to - from => 255,
+                n => ((n * 255) / (to - from)).clamp(1, 254) as u8,
+            }
+        })
+        .collect()
+}
+
+fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
+    SessionOptions {
+        dht: s.dht.then(|| DhtSessionConfig {
+            bootstrap_addrs: None,
+            port: None,
+            // Its default is a per-user folder the OS names; Android has none it would find.
+            persistence: Some(DhtPersistenceConfig { dump_interval: None, config_filename: Some(state.join("dht.json")) }),
+        }),
+        fastresume: true,
+        persistence: Some(SessionPersistenceConfig::Json { folder: Some(state.join("session")) }),
+        listen: Some(ListenerOptions {
+            mode: if s.utp { ListenerMode::TcpAndUtp } else { ListenerMode::TcpOnly },
+            listen_addr: (Ipv6Addr::UNSPECIFIED, port).into(),
+            enable_upnp_port_forwarding: s.upnp,
+            ..Default::default()
+        }),
+        connect: Some(ConnectionOptions { proxy_url: s.proxy.clone().filter(|p| !p.trim().is_empty()), enable_tcp: true, peer_opts: None }),
+        ratelimits: LimitsConfig {
+            download_bps: s.download_limit.and_then(NonZeroU32::new),
+            upload_bps: s.upload_limit.and_then(NonZeroU32::new),
+        },
+        peer_limit: s.peers_per_torrent,
+        disable_local_service_discovery: !s.local_discovery,
+        client_name_and_version: Some(format!("BitSpring Torrent {}", env!("CARGO_PKG_VERSION"))),
+        ..Default::default()
+    }
+}
+
+fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
+    let stats = t.stats();
+    let state = match stats.state {
+        TorrentStatsState::Initializing { .. } => TorrentState::Checking,
+        TorrentStatsState::Live if stats.finished => TorrentState::Seeding,
+        TorrentStatsState::Live => TorrentState::Downloading,
+        TorrentStatsState::Paused if stats.finished => TorrentState::Completed,
+        TorrentStatsState::Paused => TorrentState::Paused,
+        TorrentStatsState::Error => TorrentState::Error,
+    };
+    let (download_speed, upload_speed, peers_connected, peers_seen) = match &stats.live {
+        Some(l) => (
+            l.download_speed.as_bytes(),
+            l.upload_speed.as_bytes(),
+            l.snapshot.peer_stats.live,
+            l.snapshot.peer_stats.seen,
+        ),
+        None => (0, 0, 0, 0),
+    };
+    let left = stats.total_bytes.saturating_sub(stats.progress_bytes);
+    TorrentSummary {
+        id: t.info_hash().as_string(),
+        order: t.id(),
+        name: t.name().unwrap_or_else(|| t.info_hash().as_string()),
+        state,
+        error: stats.error,
+        progress_bytes: stats.progress_bytes,
+        total_bytes: stats.total_bytes,
+        uploaded_bytes: stats.uploaded_bytes,
+        download_speed,
+        upload_speed,
+        eta_secs: (state == TorrentState::Downloading && download_speed > 0).then(|| left / download_speed),
+        peers_connected,
+        peers_seen,
+        output_folder: t.output_folder().to_string_lossy().into_owned(),
+        priority: Priority::default(),
+        download_limit: None,
+        upload_limit: None,
+        download_share: None,
+        upload_share: None,
+        pieces: Vec::new(),
+    }
+}
+
+/// Tells the session the order to fetch a torrent's files in: the higher priorities first,
+/// and by name among equals (which is the order the session uses when told nothing).
+fn order_files(t: &Arc<ManagedTorrent>, care: &Care) -> anyhow::Result<()> {
+    let mut files: Vec<(usize, PathBuf)> =
+        t.with_metadata(|m| m.file_infos.iter().enumerate().map(|(i, f)| (i, f.relative_filename.clone())).collect())?;
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    files.sort_by_key(|(i, _)| std::cmp::Reverse(care.files.get(i).copied().unwrap_or_default()));
+    t.set_file_order(files.into_iter().map(|(i, _)| i).collect())
+}
+
+fn torrent_id(id: &str) -> anyhow::Result<TorrentIdOrHash> {
+    Ok(TorrentIdOrHash::Hash(Id20::from_str(id).ok().context("not a torrent id")?))
+}
+
+/// A path inside a torrent with `/` between folders, whatever the OS writes.
+fn slash_path(p: &Path) -> String {
+    p.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+/// What people paste: a magnet link, the address of a .torrent file, or a bare info hash.
+fn normalize_link(link: &str) -> anyhow::Result<String> {
+    let link = link.trim();
+    if link.len() == 40 && link.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(format!("magnet:?xt=urn:btih:{link}"));
+    }
+    let lower = link.to_ascii_lowercase();
+    if lower.starts_with("magnet:") || lower.starts_with("http://") || lower.starts_with("https://") {
+        return Ok(link.to_owned());
+    }
+    bail!("not a magnet link, a .torrent address or an info hash")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn piece_maps() {
+        // 16 pieces: the first 8 present, then one of the next 4, then none.
+        let have = [0b1111_1111, 0b0100_0000];
+        assert_eq!(stretch_fill(&have, 16, 4), vec![255, 255, 63, 0]);
+        // One present piece of many still shows; one missing of many is not "full".
+        assert_eq!(stretch_fill(&[0b1000_0000, 0, 0, 0], 32, 1), vec![7]);
+        assert_eq!(stretch_fill(&[0xff, 0xff, 0xff, 0xfe], 32, 1), vec![247]);
+        // Fewer pieces than stretches: one stretch per piece.
+        assert_eq!(stretch_fill(&[0b1010_0000], 3, 64), vec![255, 0, 255]);
+        assert!(stretch_fill(&[], 0, 64).is_empty());
+    }
+
+    #[test]
+    fn links_people_paste() {
+        let hash = "cab507494d02ebb1178b38f2e9d7be299c86b862";
+        assert_eq!(normalize_link(&format!("  {hash}\n")).unwrap(), format!("magnet:?xt=urn:btih:{hash}"));
+        assert!(normalize_link(&format!("MAGNET:?xt=urn:btih:{hash}")).is_ok());
+        assert!(normalize_link("https://example.org/a.torrent").is_ok());
+        assert!(normalize_link("/home/me/a.torrent").is_err());
+        assert!(normalize_link("").is_err());
+    }
+}

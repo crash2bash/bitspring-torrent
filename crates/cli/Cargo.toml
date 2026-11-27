@@ -1,0 +1,16 @@
+[package]
+name = "torrent-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A command-line client for testing BitSpring Torrent's engine"
+
+[[bin]]
+name = "bst"
+path = "src/main.rs"
+
+[dependencies]
+torrent-engine = { path = "../engine" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
+anyhow = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

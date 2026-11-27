@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/engine", "crates/cli", "apps/desktop/src-tauri"]
+# Not ours: a copy of librqbit with protocol encryption added (see vendor/README.md).
+exclude = ["vendor"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+# Piece hashing (SHA-1) and the peer protocol have to keep up with the network even in debug
+# builds of the app; unoptimised, a fast swarm is throttled by our own CPU.
+[profile.dev.package."*"]
+opt-level = 2
+
+# librqbit as published lacks things a client cannot do without: protocol encryption, speed
+# limits that can be changed, holepunching, a UDP port forwarded on the router. The copies
+# in vendor/ add them (vendor/README.md says where); the rest of them is the published crates.
+[patch.crates-io]
+librqbit = { path = "vendor/librqbit" }
+librqbit-peer-protocol = { path = "vendor/librqbit-peer-protocol" }
+librqbit-upnp = { path = "vendor/librqbit-upnp" }

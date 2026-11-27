@@ -1,0 +1,233 @@
+// A stand-in backend for working on the interface in a browser (vite dev outside the app).
+// A handful of torrents in every state, moving a little each second.
+
+import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary } from "./api";
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+
+/** A map as a real download leaves it: a solid start, scattered pieces, a little of the end. */
+function scattered(n: number, done: number): number[] {
+  return Array.from({ length: n }, (_, i) => {
+    const x = i / n;
+    if (x < done * 0.8) return 255;
+    if (x > 0.97) return 255;
+    const noise = Math.abs(Math.sin(i * 12.9898) * 43758.5453) % 1;
+    return noise < done * 0.6 ? Math.round(80 + noise * 175) : 0;
+  });
+}
+
+function torrent(order: number, name: string, state: TorrentSummary["state"], total: number, done: number, extra: Partial<TorrentSummary> = {}): TorrentSummary {
+  return {
+    id: order.toString(16).padStart(40, "a"),
+    order,
+    name,
+    state,
+    error: null,
+    progress_bytes: Math.round(total * done),
+    total_bytes: total,
+    uploaded_bytes: 0,
+    download_speed: 0,
+    upload_speed: 0,
+    eta_secs: null,
+    peers_connected: 0,
+    peers_seen: 0,
+    output_folder: `/Users/me/Downloads/${name}`,
+    priority: "normal",
+    download_limit: null,
+    upload_limit: null,
+    download_share: null,
+    upload_share: null,
+    pieces: state === "checking" ? [] : done >= 1 ? Array(64).fill(255) : scattered(64, done),
+    ...extra,
+  };
+}
+
+let torrents: TorrentSummary[] = [
+  torrent(1, "Sintel (2010) 4K", "downloading", 5.2 * GIB, 0.42, { download_speed: 6.9 * MIB, upload_speed: 310 * 1024, eta_secs: 452, peers_connected: 38, peers_seen: 612, uploaded_bytes: 0.3 * GIB, priority: "high" }),
+  torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB }),
+  torrent(3, "ubuntu-26.10-desktop-amd64.iso", "downloading", 6.1 * GIB, 0.07, { download_speed: 820 * 1024, eta_secs: 7300, peers_connected: 12, peers_seen: 95, priority: "low", download_limit: MIB }),
+  torrent(8, "Spring (2019) Blender Open Movie", "queued", 1.4 * GIB, 0.02),
+  torrent(4, "Tears of Steel (2012)", "paused", 1.7 * GIB, 0.63),
+  torrent(5, "Cosmos Laundromat - First Cycle", "completed", 2.4 * GIB, 1, { uploaded_bytes: 0.8 * GIB }),
+  torrent(6, "Elephants Dream [FLAC soundtrack]", "checking", 412 * MIB, 0.3),
+  torrent(7, "archlinux-2026.11.01-x86_64.iso", "error", 1.3 * GIB, 0.18, { error: "No space left on device (os error 28)" }),
+];
+
+const files = (name: string, total: number): FileEntry[] => [
+  { index: 0, path: `${name}.mkv`, length: Math.round(total * 0.985), progress_bytes: Math.round(total * 0.4), included: true, priority: "normal", kind: "video" },
+  { index: 1, path: `${name}.en.srt`, length: 48_000, progress_bytes: 48_000, included: true, priority: "normal", kind: null },
+  { index: 2, path: `${name}.ru.srt`, length: 52_000, progress_bytes: 52_000, included: true, priority: "normal", kind: null },
+  { index: 3, path: `Extras/Making of.mp4`, length: Math.round(total * 0.015), progress_bytes: 0, included: false, priority: "normal", kind: "video" },
+  { index: 4, path: `Extras/Soundtrack.flac`, length: Math.round(total * 0.01), progress_bytes: 0, included: true, priority: "normal", kind: "audio" },
+];
+
+/** The priorities files were given, torrent by torrent. */
+const filePriorities = new Map<string, Map<number, Priority>>();
+
+const WEIGHT: Record<Priority, number> = { low: 1, normal: 2, high: 4 };
+
+/** The limits for all torrents divided between those downloading, by priority: the engine's
+    rule, without its care for who can use how much. */
+function shareOut() {
+  for (const way of ["download", "upload"] as const) {
+    const limit = settings[`${way}_limit`];
+    const moving = torrents.filter((t) => (way === "download" ? t.state === "downloading" : t.state === "downloading" || t.state === "seeding"));
+    const parts = moving.reduce((a, t) => a + WEIGHT[t.priority], 0);
+    for (const t of torrents) {
+      const mine = moving.includes(t) && limit != null && moving.length > 1 ? Math.round((limit * WEIGHT[t.priority]) / parts) : null;
+      const own = t[`${way}_limit`];
+      t[`${way}_share`] = mine != null && own != null ? Math.min(mine, own) : mine;
+      // What holds it shows in what it moves.
+      const held = Math.min(t[`${way}_share`] ?? Infinity, own ?? Infinity, moving.includes(t) && moving.length === 1 ? (limit ?? Infinity) : Infinity);
+      if (t[`${way}_speed`] > held) t[`${way}_speed`] = Math.round(held * 0.97);
+    }
+  }
+}
+
+let settings: Settings = {
+  download_folder: "/Users/me/Downloads",
+  listen_port: 58342,
+  upnp: true,
+  utp: true,
+  dht: true,
+  local_discovery: true,
+  download_limit: null,
+  upload_limit: 512 * 1024,
+  active_downloads: 2,
+  peers_per_torrent: null,
+  proxy: null,
+  video_player: null,
+};
+
+function step() {
+  shareOut();
+  for (const t of torrents) {
+    if (t.state !== "downloading") continue;
+    t.progress_bytes = Math.min(t.total_bytes, t.progress_bytes + t.download_speed);
+    const done = t.progress_bytes / t.total_bytes;
+    t.pieces = scattered(64, done);
+    t.eta_secs = Math.round((t.total_bytes - t.progress_bytes) / t.download_speed);
+    if (done >= 1) Object.assign(t, { state: "seeding", download_speed: 0, eta_secs: null, pieces: Array(64).fill(255) });
+  }
+}
+
+const find = (id: string) => {
+  const t = torrents.find((x) => x.id === id);
+  if (!t) throw "no such torrent";
+  return t;
+};
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export const mock: Api = {
+  async snapshot() {
+    step();
+    const sum = (k: "download_speed" | "upload_speed" | "peers_connected") => torrents.reduce((a, t) => a + t[k], 0);
+    return {
+      torrents: structuredClone(torrents),
+      session: {
+        download_speed: sum("download_speed"),
+        upload_speed: sum("upload_speed"),
+        downloaded_bytes: 14.2 * GIB,
+        uploaded_bytes: 9.6 * GIB,
+        peers_connected: sum("peers_connected"),
+        listen_port: settings.listen_port,
+        dht_nodes: 384,
+        download_limit: settings.download_limit,
+        upload_limit: settings.upload_limit,
+        active_downloads: settings.active_downloads,
+      },
+    };
+  },
+  async details(id): Promise<TorrentDetails> {
+    const t = find(id);
+    const done = t.progress_bytes / t.total_bytes;
+    return {
+      summary: structuredClone(t),
+      files: files(t.name, t.total_bytes).map((f) => ({ ...f, priority: filePriorities.get(id)?.get(f.index) ?? "normal" })),
+      trackers: ["udp://tracker.opentrackr.org:1337/announce", "udp://explodie.org:6969/announce", "https://tracker.example.org/announce"],
+      peers:
+        t.peers_connected === 0
+          ? []
+          : Array.from({ length: Math.min(t.peers_connected, 14) }, (_, i) => ({
+              address: `185.21.${40 + i * 3}.${12 + i * 7}:${51000 + i * 113}`,
+              client: ["qBittorrent 5.1.2", "Transmission 4.1.0", "libtorrent 2.0.11", "rqbit 9.1.0", null][i % 5],
+              connection: i % 3 === 0 ? "utp" : "tcp",
+              downloaded_bytes: Math.round((14 - i) * 37 * MIB),
+              uploaded_bytes: Math.round(i * 2.5 * MIB),
+            })),
+      total_pieces: 2480,
+      piece_length: 2 * MIB,
+      pieces: t.state === "checking" ? [] : done >= 1 ? Array(480).fill(255) : scattered(480, done),
+      play_file: 0,
+    };
+  },
+  async preview(source) {
+    await wait(source.kind === "link" ? 1800 : 200);
+    const name = "Spring (2019) Blender Open Movie";
+    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0 };
+  },
+  async cancelPending() {},
+  async add(_source, options) {
+    const t = torrent(torrents.length + 1, "Spring (2019) Blender Open Movie", options.paused ? "paused" : "downloading", 1.4 * GIB, 0, options.paused ? {} : { download_speed: 4.1 * MIB, peers_connected: 21, peers_seen: 180 });
+    torrents.push(t);
+    return { id: t.id, already_present: false };
+  },
+  async pause(ids) {
+    for (const t of ids.map(find)) {
+      if (t.state === "downloading" || t.state === "seeding") Object.assign(t, { state: t.state === "seeding" ? "completed" : "paused", download_speed: 0, upload_speed: 0, eta_secs: null, peers_connected: 0 });
+    }
+  },
+  async resume(ids) {
+    for (const t of ids.map(find)) {
+      if (t.state === "paused" || t.state === "queued") Object.assign(t, { state: "downloading", download_speed: 2.3 * MIB, peers_connected: 14 });
+      if (t.state === "completed") Object.assign(t, { state: "seeding", upload_speed: 200 * 1024, peers_connected: 4 });
+    }
+  },
+  async remove(ids) {
+    torrents = torrents.filter((t) => !ids.includes(t.id));
+  },
+  async setFiles() {},
+  async startNow(ids) {
+    await this.resume(ids);
+  },
+  async setTorrentLimits(id, download, upload) {
+    Object.assign(find(id), { download_limit: download, upload_limit: upload });
+    shareOut();
+  },
+  async setPriority(ids, priority) {
+    for (const t of ids.map(find)) t.priority = priority;
+    shareOut();
+  },
+  async setFilePriority(id, list, priority) {
+    const of = filePriorities.get(id) ?? new Map<number, Priority>();
+    for (const f of list) of.set(f, priority);
+    filePriorities.set(id, of);
+  },
+  async setSpeedLimits(download, upload) {
+    settings = { ...settings, download_limit: download, upload_limit: upload };
+    shareOut();
+  },
+  async takeIncoming() {
+    return [];
+  },
+  async streamUrl(id, file) {
+    return `http://127.0.0.1:62698/468a8a470fc2207a/${id}/${file}/film.mkv`;
+  },
+  async play() {
+    throw "BitSpring Video was not found. Choose the player in the settings.";
+  },
+  async getSettings() {
+    return { settings: structuredClone(settings), restart_pending: false };
+  },
+  async updateSettings(s) {
+    const restart = s.listen_port !== settings.listen_port || s.dht !== settings.dht || s.utp !== settings.utp || s.upnp !== settings.upnp;
+    settings = structuredClone(s);
+    return restart;
+  },
+  async systemLocales() {
+    return [...navigator.languages];
+  },
+  async speedWording() {},
+};
