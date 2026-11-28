@@ -9,7 +9,7 @@
 //! link that started the app arrives before there is an interface to show it in.
 
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -65,51 +65,82 @@ pub fn source_of(item: &str, folder: Option<&Path>) -> Option<Source> {
 /// as soon as it has the link. A link that comes from outside (a page in a browser) was
 /// written by a stranger, who can name any address as a tracker: the router's, a printer's,
 /// a program listening on this machine. The request would go there from inside the network,
-/// where the stranger cannot reach. Such trackers are left out. (A link a person pastes into
-/// the dialog is theirs, and is not touched; nor is a name that only resolves to such an
-/// address, which cannot be told without asking.)
+/// where the stranger cannot reach. Only trackers that are plainly somewhere else are kept.
+/// (A link a person pastes into the dialog is theirs, and is not touched. And a name that
+/// only resolves to a local address passes: that cannot be told without asking.)
+///
+/// The link is read with the parser the engine reads it with, and what goes on to the
+/// engine is written out again from what was kept. A filter that read the link its own way
+/// would pass whatever the two readings differ on: `%74r` is `tr` to one and not the other.
 fn without_local_trackers(magnet: &str) -> String {
-    let Some((head, query)) = magnet.split_once('?') else {
+    let Ok(link) = tauri::Url::parse(magnet) else {
+        // Not a link to the engine either.
         return magnet.to_owned();
     };
-    let kept: Vec<&str> = query
-        .split('&')
-        .filter(|part| {
-            let (key, value) = part.split_once('=').unwrap_or((part, ""));
-            // "tr", and "tr.1", "tr.2" as some sites number them.
+    let all = link.query_pairs().count();
+    let kept: Vec<(String, String)> = link
+        .query_pairs()
+        .filter(|(key, value)| {
             let key = key.to_ascii_lowercase();
-            !(key == "tr" || key.starts_with("tr.")) || !is_local(&unescape(value))
+            if key == "tr" || key.starts_with("tr.") {
+                may_be_asked(value)
+            } else if key == "x.pe" {
+                // A peer to connect to straight away. The engine does not read these today.
+                host_elsewhere(&format!("http://{value}")).is_some()
+            } else {
+                true
+            }
         })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
-    let dropped = query.split('&').count() - kept.len();
-    if dropped > 0 {
-        tracing::info!("left out {dropped} tracker(s) at local addresses from a link the system handed over");
+    if kept.len() < all {
+        tracing::info!("left out {} tracker(s) from a link the system handed over: not plainly on the internet", all - kept.len());
     }
-    format!("{head}?{}", kept.join("&"))
+    let mut out = tauri::Url::parse("magnet:?").expect("a magnet link with nothing in it");
+    out.query_pairs_mut().clear().extend_pairs(&kept);
+    out.into()
 }
 
-/// Whether a tracker's address is on this machine or on a private network.
-fn is_local(tracker: &str) -> bool {
-    // Read as a web address whatever it is (udp://, ws://): that is the reading in which an
-    // address written oddly ("127.1", "2130706433", "0x7f000001") comes out as what it is.
+/// Whether a tracker named in a stranger's link may be asked: an ordinary tracker address
+/// with one reading, at a host that is plainly not on this machine or the network around it.
+fn may_be_asked(tracker: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(tracker) else {
+        return false;
+    };
+    // What a tracker is asked over. Anything else is not a tracker.
+    if !matches!(url.scheme(), "http" | "https" | "udp") {
+        return false;
+    }
     let Some((_, rest)) = tracker.split_once("://") else {
-        // Not an address at all: nothing will be asked of it.
         return false;
     };
-    let Ok(url) = tauri::Url::parse(&format!("http://{rest}")) else {
+    // A name before the host ("tracker.example@127.0.0.1") and a backslash (a slash to some
+    // readers and a letter to others) are how an address is made to look like another one.
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains(['@', '\\']) || !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    // Read once as it is and once as a web address. The second reading is the one in which
+    // an address written oddly ("127.1", "2130706433", "0x7f000001") comes out as what it
+    // is; a tracker the two readings place at different hosts is asked nothing.
+    let (Some(as_it_is), Some(as_web)) = (url.host_str(), host_elsewhere(&format!("http://{rest}"))) else {
         return false;
     };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    match host.parse::<IpAddr>() {
+    as_it_is.eq_ignore_ascii_case(&as_web) || as_it_is.trim_matches(['[', ']']).eq_ignore_ascii_case(&as_web)
+}
+
+/// The host of a web address, if it is not on this machine or on a private network.
+fn host_elsewhere(address: &str) -> Option<String> {
+    let url = tauri::Url::parse(address).ok()?;
+    let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+    let local = match host.parse::<IpAddr>() {
         Ok(ip) => is_local_ip(ip),
         Err(_) => {
             let name = host.trim_end_matches('.').to_ascii_lowercase();
-            name == "localhost" || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|end| name.ends_with(end))
+            name.is_empty() || name == "localhost" || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|end| name.ends_with(end))
         }
-    }
+    };
+    (!local).then_some(host)
 }
 
 fn is_local_ip(ip: IpAddr) -> bool {
@@ -119,38 +150,30 @@ fn is_local_ip(ip: IpAddr) -> bool {
             ip.is_loopback()
                 || ip.is_private()
                 || ip.is_link_local()
-                || ip.is_unspecified()
                 || ip.is_broadcast()
+                || ip.is_multicast()
+                // "This network" (0.0.0.0/8), which a machine takes for itself.
+                || a == 0
                 // The range providers put their customers in (100.64.0.0/10).
                 || (a == 100 && b & 0xc0 == 64)
         }
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unspecified() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    }
-}
-
-/// `%3A` and the like made back into the characters they stand for.
-fn unescape(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = |b: u8| (b as char).to_digit(16);
-        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
-            (b'%', Some(high), Some(low)) => {
-                out.push((high * 16 + low) as u8);
-                i += 3;
-            }
-            (b'+', ..) => {
-                out.push(b' ');
-                i += 1;
-            }
-            (b, ..) => {
-                out.push(b);
-                i += 1;
-            }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            // An IPv4 address carried inside an IPv6 one is still that address.
+            let carried = |high: u16, low: u16| is_local_ip(IpAddr::V4(Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)));
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local()
+                || ip.is_multicast()
+                // Site-local addresses: long retired, still routed inside networks.
+                || s[0] & 0xffc0 == 0xfec0
+                // "::a.b.c.d", the NAT64 prefix, and 6to4.
+                || (s[..6] == [0; 6] && carried(s[6], s[7]))
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && carried(s[6], s[7]))
+                || (s[0] == 0x2002 && carried(s[1], s[2]))
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Puts what the system asked for into the inbox and calls the interface (and the person:
@@ -195,21 +218,36 @@ mod tests {
         }
     }
 
+    /// The link's parts as the engine will read them.
+    fn parts(link: &str, named: &str) -> Vec<String> {
+        let url = tauri::Url::parse(link).unwrap();
+        url.query_pairs().filter(|(key, _)| key == named).map(|(_, value)| value.into_owned()).collect()
+    }
+
+    const HASH: &str = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel+%D1%84";
+
     #[test]
     fn links_from_a_browser() {
-        let magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.example%3A1337";
-        assert_eq!(link(magnet).as_deref(), Some(magnet));
-        assert_eq!(link(&format!("  {magnet}\n")).as_deref(), Some(magnet));
+        let magnet = format!("{HASH}&tr=udp%3A%2F%2Ftracker.example%3A1337&tr=https://tracker.example.org/announce?key=1%26b");
+        for given in [magnet.clone(), format!("  {magnet}\n")] {
+            let link = link(&given).unwrap();
+            // Written out anew, and saying what it said.
+            assert_eq!(parts(&link, "xt"), ["urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"]);
+            assert_eq!(parts(&link, "dn"), ["Sintel ф"]);
+            assert_eq!(parts(&link, "tr"), ["udp://tracker.example:1337", "https://tracker.example.org/announce?key=1&b"]);
+        }
         assert!(link("MAGNET:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10").is_some());
         assert!(link("https://example.org/sintel.torrent").is_some());
+        // What is no link to the engine either is left to it to say so.
+        assert_eq!(link("magnet:").as_deref(), Some("magnet:?"));
     }
 
     #[test]
     fn trackers_a_stranger_may_not_name() {
-        let hash = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel";
-        let real = "&tr=udp%3A%2F%2Ftracker.example%3A1337%2Fannounce&tr=https%3A%2F%2F93.184.216.34%2Fannounce";
-        // What is on this machine or on the network around it is left out; the rest stays
-        // as it was written, to the letter.
+        let real = ["udp://tracker.example:1337/announce", "https://93.184.216.34/announce", "http://[2606:2800:220:1::1]:6969/announce"];
+        let kept: String = real.iter().map(|t| format!("&tr={t}")).collect();
+        // What is on this machine or on the network around it is left out, however the
+        // address is written; the rest stays.
         for local in [
             "http%3A%2F%2F127.0.0.1%3A8080%2Fadmin%3Freset%3D1",
             "http://localhost:631/",
@@ -219,27 +257,58 @@ mod tests {
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.66/",
             "http://0.0.0.0:9000/",
-            "http://[::1]:8080/",
-            "http://[fd00::1]/announce",
-            "http://[fe80::1]/announce",
-            "http://[::ffff:127.0.0.1]/",
+            "http://0.1.2.3/",
+            "udp://224.0.0.1:6969",
             "http://printer.local/",
+            "http://nas.lan:8080/announce",
+            "udp://LOCALHOST.:6969/announce",
+            // Numbers that are addresses.
             "http://127.1/",
             "udp://2130706433:6969",
             "http://0x7f000001/",
-            "udp://LOCALHOST.:6969/announce",
-            "http://nas.lan:8080/announce",
+            "udp://0177.0.0.1:6969",
+            // IPv6, and IPv4 inside it.
+            "http://[::1]:8080/",
+            "http://[fd00::1]/announce",
+            "http://[fe80::1]/announce",
+            "http://[fec0::1]/announce",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::127.0.0.1]/",
+            "http://[64:ff9b::c0a8:1]/",
+            "http://[2002:c0a8:0001::1]/",
+            // An address dressed as another.
+            "http://tracker.example@127.0.0.1/",
+            "http://tracker.example:pw@10.0.0.1/",
+            "http://127.0.0.1%5C@tracker.example/",
+            "http://tracker.example%5C.local/",
+            // Not what a tracker is asked over.
+            "file:///etc/passwd",
+            "ftp://tracker.example/announce",
+            "gopher://127.0.0.1:6379/_SET%20a%20b",
+            "not an address",
+            "",
         ] {
-            assert_eq!(link(&format!("{hash}&tr={local}{real}")).unwrap(), format!("{hash}{real}"), "{local}");
+            let link = link(&format!("{HASH}&tr={local}{kept}")).unwrap();
+            assert_eq!(parts(&link, "tr"), real, "{local}");
         }
-        assert_eq!(link(&format!("{hash}&TR.1=http://127.0.0.1/&tr.2=http://10.1.1.1/{real}")).unwrap(), format!("{hash}{real}"));
-        // Nothing local: nothing changes. Nor does a link with no trackers, or one that is
-        // not put together as links are.
-        for whole in [format!("{hash}{real}"), hash.to_owned(), "magnet:".to_owned(), format!("{hash}&tr=not%20an%20address&tr=")] {
-            assert_eq!(link(&whole).unwrap(), whole);
+    }
+
+    #[test]
+    fn a_tracker_named_so_that_only_the_engine_sees_it() {
+        let local = "http://127.0.0.1:8080/";
+        // The name of the part encoded, in capitals, numbered, broken by a tab (which the
+        // parser takes out): the engine reads each of the first three as "tr".
+        for named in ["%74r", "t%72", "t\tr", "TR", "tr.1", "Tr.2"] {
+            let link = link(&format!("{HASH}&{named}={local}&tr=udp://tracker.example:1337")).unwrap();
+            let url = tauri::Url::parse(&link).unwrap();
+            assert!(url.query_pairs().all(|(_, value)| !value.contains("127.0.0.1")), "{named}: {link}");
+            assert_eq!(parts(&link, "tr"), ["udp://tracker.example:1337"], "{named}");
         }
+        // A peer to connect to at once, on this machine: not passed on either.
+        let link = link(&format!("{HASH}&x.pe=127.0.0.1:22&x.pe=93.184.216.34:6881")).unwrap();
+        assert_eq!(parts(&link, "x.pe"), ["93.184.216.34:6881"]);
         // A name is not looked up: only what says it is local is taken for it.
-        assert!(!is_local("http://localhost.example.org/") && !is_local("http://10.example.org/"));
+        assert!(may_be_asked("http://localhost.example.org/") && may_be_asked("udp://10.example.org:6969"));
     }
 
     #[cfg(unix)]

@@ -19,9 +19,9 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   opened from a file manager, whether the app is running or is started for it. The app
   declares itself able to open both and never asks the system to make it the default. On a
   Mac where no default has been chosen for magnet links, the system picks one by itself, and
-  it picks this app once it is in /Applications. Trackers at addresses on this machine or
-  on the local network are left out of a magnet link that comes this way: a link on a page
-  is a stranger's, and may not send requests inside the network
+  it picks this app once it is in /Applications. Of the trackers a magnet link that comes
+  this way names, only those plainly on the internet are kept: a link on a page is a
+  stranger's, and may not send requests to this machine or the network around it
 - DHT, trackers (HTTP and UDP), peer exchange, local peer discovery, uTP next to TCP, UPnP port
   forwarding (TCP and UDP), IPv6, a SOCKS5 proxy
 - Holepunching (BEP 55), for peers that cannot be connected to, which behind a provider's
