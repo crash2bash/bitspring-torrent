@@ -26,6 +26,10 @@
   let chosen = $state<Set<number>>(new Set());
   let folder = $state<string | null>(null);
   let startNow = $state(true);
+  /** Files of the torrent's names that are in the folder already, and whether the person
+      has said to go on over them. */
+  let existing = $state<number[]>([]);
+  let overExisting = $state(false);
   // Closing or going back while a magnet link is still being looked up: its answer, when it
   // comes, belongs to nobody.
   let attempt = 0;
@@ -42,6 +46,8 @@
       if (mine !== attempt) return;
       preview = p;
       chosen = new Set(p.files.map((f) => f.index));
+      existing = p.existing_files;
+      overExisting = false;
     } catch (e) {
       if (mine === attempt) error = message(e);
     } finally {
@@ -64,7 +70,15 @@
   async function chooseFolder() {
     if (!inTauri) return;
     const path = await open({ directory: true, defaultPath: folder ?? undefined });
-    if (typeof path === "string") folder = path;
+    if (typeof path !== "string" || !preview) return;
+    folder = path;
+    // Another folder, other files in it: asked about anew.
+    overExisting = false;
+    try {
+      existing = await api.existingFiles(preview.id, path);
+    } catch (e) {
+      error = message(e);
+    }
   }
 
   async function add() {
@@ -74,7 +88,7 @@
     try {
       const r = await api.add(
         { kind: "previewed", value: preview.id },
-        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow },
+        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow, over_existing: existing.length > 0 && overExisting },
       );
       onadded(r.id, r.already_present);
     } catch (e) {
@@ -181,6 +195,17 @@
           {#if inTauri}<button class="btn" onclick={chooseFolder}>{t("add.changeFolder")}</button>{/if}
         </div>
 
+        {#if existing.length > 0}
+          <!-- Not an error, and not to be passed by: these may be the person's own files. -->
+          <div class="there">
+            <Icon name="alert" size={18} />
+            <div>
+              <p>{plural("add.existing", existing.length)}</p>
+              <label><input type="checkbox" bind:checked={overExisting} />{t("add.overExisting")}</label>
+            </div>
+          </div>
+        {/if}
+
         <div class="files-head">
           <label><input type="checkbox" checked={allChosen} indeterminate={chosen.size > 0 && !allChosen} onchange={toggleAll} />{plural("add.files", preview.files.length)}</label>
           <span class="figures">{t("add.chosenSize", { chosen: size(chosenBytes), total: size(preview.total_bytes) })}</span>
@@ -189,6 +214,7 @@
           {#each preview.files as f (f.index)}
             <li>
               <label><input type="checkbox" checked={chosen.has(f.index)} onchange={() => toggle(f.index)} /><span class="name" title={f.path}>{f.path}</span></label>
+              {#if existing.includes(f.index)}<span class="there-mark">{t("add.existingMark")}</span>{/if}
               <span class="figures">{size(f.length)}</span>
             </li>
           {/each}
@@ -200,7 +226,7 @@
         {#if !initial}<button class="btn" onclick={back}>{t("common.back")}</button>{/if}
         <span class="spacer"></span>
         <button class="btn" onclick={close}>{t("common.cancel")}</button>
-        <button class="btn primary" onclick={add} disabled={chosen.size === 0 || adding}>{startNow ? t("add.download") : t("add.addPaused")}</button>
+        <button class="btn primary" onclick={add} disabled={chosen.size === 0 || adding || (existing.length > 0 && !overExisting)}>{startNow ? t("add.download") : t("add.addPaused")}</button>
       </footer>
     {/if}
   </div>
@@ -298,6 +324,48 @@
   }
   .where .path {
     overflow-wrap: anywhere;
+  }
+
+  /* Files of the torrent's names are in the folder already. Said plainly and held to: the
+     torrent is not added until it is answered. No colour: nothing has gone wrong yet. */
+  .there {
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+    margin-top: 10px;
+    padding: 11px 14px;
+    border-radius: var(--r-md);
+    background: var(--glass);
+    box-shadow: var(--rim);
+  }
+  .there :global(svg) {
+    flex: none;
+    margin-top: 1px;
+  }
+  .there p {
+    margin: 0 0 6px;
+    font-weight: 500;
+  }
+  .there label {
+    display: flex;
+    gap: 9px;
+    align-items: flex-start;
+    color: var(--mist);
+    font-size: var(--t-sm);
+    cursor: pointer;
+  }
+  .there input {
+    accent-color: var(--porcelain);
+    width: 16px;
+    height: 16px;
+    margin: 2px 0 0;
+    flex: none;
+  }
+  .there-mark {
+    flex: none;
+    color: var(--mist);
+    font-size: var(--t-xs);
+    white-space: nowrap;
   }
 
   .files-head {

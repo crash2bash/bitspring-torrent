@@ -99,12 +99,17 @@ export interface Preview {
   files: FileEntry[];
   output_folder: string;
   play_file: number | null;
+  /** The files, by index, that are in that folder already. */
+  existing_files: number[];
 }
 
 export interface AddOptions {
   folder: string | null;
   only_files: number[] | null;
   paused: boolean;
+  /** Files of the torrent's names that are in the folder already are to be continued,
+      what differs in them written over. The engine refuses to add over them without it. */
+  over_existing: boolean;
 }
 
 export interface Settings {
@@ -142,6 +147,9 @@ export interface Api {
   snapshot(): Promise<Snapshot>;
   details(id: string): Promise<TorrentDetails>;
   preview(source: Source): Promise<Preview>;
+  /** The files of a torrent open in the add dialog that are already in `folder` (the default
+      one if null), by index. */
+  existingFiles(id: string, folder: string | null): Promise<number[]>;
   cancelPending(): Promise<void>;
   add(source: Source, options: AddOptions): Promise<{ id: string; already_present: boolean }>;
   pause(ids: string[]): Promise<void>;
@@ -173,6 +181,7 @@ const real: Api = {
   snapshot: () => invoke("snapshot"),
   details: (id) => invoke("details", { id }),
   preview: (source) => invoke("preview", { source }),
+  existingFiles: (id, folder) => invoke("existing_files", { id, folder }),
   cancelPending: () => invoke("cancel_pending"),
   add: (source, options) => invoke("add", { source, options }),
   pause: (ids) => invoke("pause", { ids }),

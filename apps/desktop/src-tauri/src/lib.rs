@@ -102,6 +102,13 @@ async fn preview(app: AppHandle, backend: State<'_, Backend>, source: Source) ->
     backend.engine()?.preview(source.read(&app)?).await.map_err(text)
 }
 
+/// The files of a torrent open in the add dialog that are already in the folder it would be
+/// saved into, by index: asked again when another folder is chosen.
+#[tauri::command(async)]
+fn existing_files(backend: State<'_, Backend>, id: String, folder: Option<String>) -> Cmd<Vec<usize>> {
+    backend.engine()?.existing_files(&id, folder.as_deref()).map_err(text)
+}
+
 #[tauri::command(async)]
 fn cancel_pending(backend: State<'_, Backend>) -> Cmd<()> {
     backend.engine()?.cancel_pending();
@@ -296,6 +303,7 @@ pub fn run() {
             snapshot,
             details,
             preview,
+            existing_files,
             cancel_pending,
             add,
             pause,
@@ -350,6 +358,10 @@ mod tests {
 
         let options: AddOptions = serde_json::from_str(r#"{"folder":null,"only_files":[0,5],"paused":true}"#).unwrap();
         assert_eq!((options.folder, options.only_files, options.paused), (None, Some(vec![0, 5]), true));
+        // Writing over files that are there already is never the default: it is asked for.
+        assert!(!options.over_existing);
+        let over: AddOptions = serde_json::from_str(r#"{"folder":"/d","only_files":null,"paused":false,"over_existing":true}"#).unwrap();
+        assert!(over.over_existing);
 
         // Settings as the settings dialog saves them, limits in bytes per second.
         let settings: Settings = serde_json::from_str(

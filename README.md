@@ -12,11 +12,16 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - Adding a torrent from a magnet link, the address of a .torrent file, an info hash, or a
   .torrent file (chosen, or dropped on the window); a look at what is in it before it is added,
   with the files to download and the folder to save into
+- A torrent is not added over files of its names that are already in the folder until that
+  is asked for: they are continued, which is right for a download left half done and the
+  end of anything else that only shares a name
 - Opening what the system hands over: a magnet link clicked in a browser, a .torrent file
   opened from a file manager, whether the app is running or is started for it. The app
   declares itself able to open both and never asks the system to make it the default. On a
   Mac where no default has been chosen for magnet links, the system picks one by itself, and
-  it picks this app once it is in /Applications
+  it picks this app once it is in /Applications. Trackers at addresses on this machine or
+  on the local network are left out of a magnet link that comes this way: a link on a page
+  is a stranger's, and may not send requests inside the network
 - DHT, trackers (HTTP and UDP), peer exchange, local peer discovery, uTP next to TCP, UPnP port
   forwarding (TCP and UDP), IPv6, a SOCKS5 proxy
 - Holepunching (BEP 55), for peers that cannot be connected to, which behind a provider's

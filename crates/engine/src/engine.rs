@@ -296,6 +296,7 @@ impl Engine {
         let r = self.resolve(source).await?;
         let folder = self.settings().download_folder.join(&r.subfolder);
         Ok(Preview {
+            existing_files: existing(&folder, &r.files),
             id: r.id.clone(),
             name: r.name.clone(),
             total_bytes: r.files.iter().map(|f| f.length).sum(),
@@ -303,6 +304,16 @@ impl Engine {
             files: r.files.clone(),
             output_folder: folder.to_string_lossy().into_owned(),
         })
+    }
+
+    /// Which files of a torrent that is being looked at are already in the folder it would
+    /// be saved into (`folder`, or the default one), by index. Adding it there continues
+    /// them, which is what one wants of a download left half done, and is the end of a file
+    /// of one's own that happens to have the same name: so it is asked about first.
+    pub fn existing_files(&self, previewed: &str, folder: Option<&str>) -> anyhow::Result<Vec<usize>> {
+        let r = self.resolved.lock().unwrap().get(previewed).cloned().context("this torrent is no longer open in the add dialog")?;
+        let base = folder.map(PathBuf::from).unwrap_or_else(|| self.settings().download_folder.clone());
+        Ok(existing(&base.join(&r.subfolder), &r.files))
     }
 
     /// Gives up on every [`Engine::preview`] and [`Engine::add`] still waiting for a magnet
@@ -315,13 +326,27 @@ impl Engine {
     pub async fn add(&self, source: AddSource, options: AddOptions) -> anyhow::Result<AddOutcome> {
         let r = self.resolve(source).await?;
         let base = options.folder.map(PathBuf::from).unwrap_or_else(|| self.settings().download_folder.clone());
+        let folder = base.join(&r.subfolder);
+        // Files of the torrent's names that are there already would be written over wherever
+        // they differ from it. That is right for a download left half done and wrong for
+        // anything else, and only the person knows which it is.
+        let there = existing(&folder, &r.files);
+        if !there.is_empty() && !options.over_existing {
+            bail!(
+                "{} of this torrent's {} files are already in {}; adding it there continues them, writing over what differs",
+                there.len(),
+                r.files.len(),
+                folder.display()
+            );
+        }
         let opts = AddTorrentOptions {
             paused: options.paused,
             only_files: options.only_files,
-            // Files of the same name already in the folder are checked against the torrent's
-            // hashes and continued, which is what adding a half-downloaded torrent again means.
+            // The session opens files that exist only when told it may write over them, and
+            // it reopens the torrent's own files on every resume: so it is always told so.
+            // What stands between it and somebody's files is the check above.
             overwrite: true,
-            output_folder: Some(base.join(&r.subfolder).to_string_lossy().into_owned()),
+            output_folder: Some(folder.to_string_lossy().into_owned()),
             initial_peers: Some(r.seen_peers.clone()),
             ..Default::default()
         };
@@ -866,6 +891,11 @@ fn order_files(t: &Arc<ManagedTorrent>, care: &Care) -> anyhow::Result<()> {
     t.set_file_order(files.into_iter().map(|(i, _)| i).collect())
 }
 
+/// The files of a torrent, by index, that exist in `folder` already.
+fn existing(folder: &Path, files: &[FileEntry]) -> Vec<usize> {
+    files.iter().filter(|f| folder.join(&f.path).exists()).map(|f| f.index).collect()
+}
+
 fn torrent_id(id: &str) -> anyhow::Result<TorrentIdOrHash> {
     Ok(TorrentIdOrHash::Hash(Id20::from_str(id).ok().context("not a torrent id")?))
 }
@@ -903,6 +933,21 @@ mod tests {
         // Fewer pieces than stretches: one stretch per piece.
         assert_eq!(stretch_fill(&[0b1010_0000], 3, 64), vec![255, 0, 255]);
         assert!(stretch_fill(&[], 0, 64).is_empty());
+    }
+
+    #[test]
+    fn files_that_are_there_already() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-existing", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Extras")).unwrap();
+        std::fs::write(dir.join("film.mkv"), b"somebody's own").unwrap();
+        std::fs::write(dir.join("Extras").join("making of.mp4"), b"").unwrap();
+
+        let file = |index, path: &str| FileEntry { index, path: path.into(), length: 1, progress_bytes: 0, included: true, priority: Priority::Normal, kind: None };
+        let files = [file(0, "film.mkv"), file(1, "film.srt"), file(2, "Extras/making of.mp4")];
+        assert_eq!(existing(&dir, &files), [0, 2]);
+        assert!(existing(&dir.join("elsewhere"), &files).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

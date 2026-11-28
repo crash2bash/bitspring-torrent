@@ -166,6 +166,9 @@ pub struct Preview {
     /// Where it would be saved with no folder chosen.
     pub output_folder: String,
     pub play_file: Option<usize>,
+    /// The files, by index, that are in that folder already (see
+    /// [`crate::Engine::existing_files`]).
+    pub existing_files: Vec<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -178,6 +181,12 @@ pub struct AddOptions {
     /// Add it without starting.
     #[serde(default)]
     pub paused: bool,
+    /// Files of the torrent's names that are in the folder already are to be continued: the
+    /// parts of them that match the torrent are kept, the rest is written over. Without it
+    /// a torrent is not added where such files are: they may be somebody's own files that
+    /// only share a name with the torrent's.
+    #[serde(default)]
+    pub over_existing: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

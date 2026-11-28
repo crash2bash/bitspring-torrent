@@ -166,7 +166,10 @@ export const mock: Api = {
   async preview(source) {
     await wait(source.kind === "link" ? 1800 : 200);
     const name = "Spring (2019) Blender Open Movie";
-    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0 };
+    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
+  },
+  async existingFiles(_id, folder) {
+    return folder ? [] : [1, 2];
   },
   async cancelPending() {},
   async add(_source, options) {

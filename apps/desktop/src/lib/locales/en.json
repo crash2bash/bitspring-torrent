@@ -198,5 +198,9 @@
   "menu.remove": "Remove…",
   "menu.selectAll": "Select all",
   "toast.copied": "Copied",
+  "add.existing.one": "{n} file of this name is already in this folder.",
+  "add.existing.other": "{n} files of these names are already in this folder.",
+  "add.overExisting": "Continue over them: what matches the torrent is kept, the rest is written over",
+  "add.existingMark": "already there",
   "combo.none": "Nothing matches “{q}”"
 }

@@ -86,7 +86,11 @@ async fn main() -> anyhow::Result<()> {
         if preview.files.len() > 20 {
             println!("  ... and {} more", preview.files.len() - 20);
         }
-        let added = engine.add(AddSource::Previewed(preview.id), AddOptions::default()).await?;
+        // A terminal has nobody to ask twice: files already there are continued, and said so.
+        if !preview.existing_files.is_empty() {
+            println!("continuing {} file(s) already in {}", preview.existing_files.len(), preview.output_folder);
+        }
+        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, ..Default::default() }).await?;
         if added.already_present {
             println!("already in the list");
         }
