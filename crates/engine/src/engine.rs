@@ -832,6 +832,7 @@ fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
         },
         peer_limit: s.peers_per_torrent,
         disable_local_service_discovery: !s.local_discovery,
+        local_trackers: s.local_trackers,
         client_name_and_version: Some(format!("BitSpring Torrent {}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     }

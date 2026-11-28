@@ -22,6 +22,9 @@ pub struct Settings {
     pub dht: bool,
     /// Find peers on the local network.
     pub local_discovery: bool,
+    /// Ask trackers on this machine and the local network too. Off, no torrent can have
+    /// requests sent there: its trackers are whoever made it chose.
+    pub local_trackers: bool,
     /// Bytes per second; `None` for no limit.
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
@@ -47,6 +50,7 @@ impl Default for Settings {
             utp: true,
             dht: true,
             local_discovery: true,
+            local_trackers: false,
             download_limit: None,
             upload_limit: None,
             active_downloads: None,
@@ -96,6 +100,7 @@ impl Settings {
             || self.utp != new.utp
             || self.dht != new.dht
             || self.local_discovery != new.local_discovery
+            || self.local_trackers != new.local_trackers
             || self.peers_per_torrent != new.peers_per_torrent
             || self.proxy != new.proxy
     }

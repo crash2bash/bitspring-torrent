@@ -22,6 +22,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   it picks this app once it is in /Applications. Of the trackers a magnet link that comes
   this way names, only those plainly on the internet are kept: a link on a page is a
   stranger's, and may not send requests to this machine or the network around it
+- No tracker on this machine or the local network is asked, whatever names it: a torrent's
+  trackers are chosen by whoever made it. That is decided by the address a request would
+  go to at the moment it goes, so a name that points home, or a tracker on the internet
+  that sends the request on there, gets nowhere. A switch in the settings is for those who
+  run a tracker at home
 - DHT, trackers (HTTP and UDP), peer exchange, local peer discovery, uTP next to TCP, UPnP port
   forwarding (TCP and UDP), IPv6, a SOCKS5 proxy
 - Holepunching (BEP 55), for peers that cannot be connected to, which behind a provider's
@@ -72,10 +77,10 @@ on Android.
 - `crates/engine`: the engine (`torrent-engine`). Everything the apps know about BitTorrent
   goes through its `Engine`; [librqbit](https://github.com/ikatson/rqbit) does the protocol
   work underneath and does not appear in the crate's interface
-- `vendor/`: librqbit and two of its crates with what the published ones do not have:
+- `vendor/`: librqbit and three of its crates with what the published ones do not have:
   protocol encryption, speed limits and a file order that can be changed while a torrent
-  runs, holepunching, a UDP port forwarded on the router (what was changed is in
-  `vendor/README.md`)
+  runs, holepunching, a UDP port forwarded on the router, trackers kept off the local
+  network (what was changed is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
 

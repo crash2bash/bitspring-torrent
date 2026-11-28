@@ -92,6 +92,7 @@ let settings: Settings = {
   utp: true,
   dht: true,
   local_discovery: true,
+  local_trackers: false,
   download_limit: null,
   upload_limit: 512 * 1024,
   active_downloads: 2,

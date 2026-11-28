@@ -153,6 +153,8 @@
   "settings.dhtHint": "Needed for most magnet links.",
   "settings.lsd": "Find peers on the local network",
   "settings.lsdHint": "Other devices at home download from this one at full speed.",
+  "settings.localTrackers": "Ask trackers on the local network",
+  "settings.localTrackersHint": "Leave off unless you run a tracker at home: a torrent could otherwise send requests to this computer and the devices around it.",
   "settings.utp": "Use uTP as well as TCP",
   "settings.utpHint": "Yields to your other traffic when the line is busy.",
   "settings.proxy": "SOCKS5 proxy for connections to peers",

@@ -372,6 +372,8 @@ mod tests {
         assert_eq!((settings.listen_port, settings.upload_limit, settings.utp), (50000, Some(524288), false));
         // Saved by a version that had no queue: all of them download at once, as they did.
         assert_eq!(settings.active_downloads, None);
+        // Nor any word on trackers at home: none is asked.
+        assert!(!settings.local_trackers);
         let queued: Settings = serde_json::from_str(r#"{"download_folder":"/d","active_downloads":3}"#).unwrap();
         assert_eq!(queued.active_downloads, Some(3));
 

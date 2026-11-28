@@ -118,6 +118,10 @@ pub struct Session {
     dht: Option<Dht>,
     pub(crate) connector: Arc<StreamConnector>,
     reqwest_client: reqwest::Client,
+    // Ours: trackers are asked through a client of their own, which, unless
+    // `local_trackers` is set, asks nothing of this machine or the local network.
+    tracker_client: reqwest::Client,
+    local_trackers: bool,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -434,6 +438,10 @@ pub struct SessionOptions {
     /// Disable tracker communication
     pub disable_trackers: bool,
 
+    /// Ours: ask trackers on this machine and the local network too. Off (the default), a
+    /// torrent cannot have requests sent there (see librqbit-tracker-comms, reach.rs).
+    pub local_trackers: bool,
+
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
@@ -494,6 +502,7 @@ impl Default for SessionOptions {
             dht: Some(DhtSessionConfig::default()),
             bind_device_name: None,
             disable_trackers: false,
+            local_trackers: false,
             fastresume: false,
             persistence: None,
             peer_id: None,
@@ -710,7 +719,9 @@ impl Session {
                 .client_name_and_version
                 .unwrap_or_else(|| crate::client_name_and_version().to_owned());
 
-            let reqwest_client = {
+            // Ours: built twice, once for what the person asks for by its address (a
+            // .torrent file, a blocklist), once for trackers, which a torrent names.
+            let http_client = |internet_only: bool| -> anyhow::Result<reqwest::Client> {
                 let builder = if let Some(proxy_url) = proxy_url {
                     let proxy = reqwest::Proxy::all(proxy_url)
                         .context("error creating socks5 proxy for HTTP")?;
@@ -724,12 +735,19 @@ impl Session {
                     }
                     b
                 };
+                let builder = if internet_only {
+                    tracker_comms::internet_only(builder)
+                } else {
+                    builder
+                };
 
                 builder
                     .user_agent(&client_name_and_version)
                     .build()
-                    .context("error building HTTP(S) client")?
+                    .context("error building HTTP(S) client")
             };
+            let reqwest_client = http_client(false)?;
+            let tracker_client = http_client(!opts.local_trackers)?;
 
             let stream_connector = Arc::new(
                 StreamConnector::new(StreamConnectorArgs {
@@ -800,6 +818,8 @@ impl Session {
                 listen_addr: listen_result.as_ref().map(|l| l.addr),
                 default_storage_factory: opts.default_storage_factory,
                 reqwest_client,
+                tracker_client,
+                local_trackers: opts.local_trackers,
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1607,8 +1627,9 @@ impl Session {
             Box::new(tracker_rx_stats),
             force_tracker_interval,
             self.announce_port().unwrap_or(4240),
-            self.reqwest_client.clone(),
+            self.tracker_client.clone(),
             self.udp_tracker_client.clone(),
+            self.local_trackers,
         );
 
         let initial_peers_rx = if initial_peers.is_empty() {

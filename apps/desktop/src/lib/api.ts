@@ -119,6 +119,8 @@ export interface Settings {
   utp: boolean;
   dht: boolean;
   local_discovery: boolean;
+  /** Trackers on this machine and the local network are asked too. */
+  local_trackers: boolean;
   /** Bytes per second; null for no limit. */
   download_limit: number | null;
   upload_limit: number | null;

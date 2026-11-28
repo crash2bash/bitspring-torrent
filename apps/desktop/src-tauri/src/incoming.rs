@@ -9,7 +9,6 @@
 //! link that started the app arrives before there is an interface to show it in.
 
 use std::{
-    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -129,51 +128,12 @@ fn may_be_asked(tracker: &str) -> bool {
     as_it_is.eq_ignore_ascii_case(&as_web) || as_it_is.trim_matches(['[', ']']).eq_ignore_ascii_case(&as_web)
 }
 
-/// The host of a web address, if it is not on this machine or on a private network.
+/// The host of a web address, if it is not on this machine or on a private network (by the
+/// engine's reading of those, which is the one it asks trackers by).
 fn host_elsewhere(address: &str) -> Option<String> {
     let url = tauri::Url::parse(address).ok()?;
     let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
-    let local = match host.parse::<IpAddr>() {
-        Ok(ip) => is_local_ip(ip),
-        Err(_) => {
-            let name = host.trim_end_matches('.').to_ascii_lowercase();
-            name.is_empty() || name == "localhost" || [".localhost", ".local", ".lan", ".internal", ".home.arpa"].iter().any(|end| name.ends_with(end))
-        }
-    };
-    (!local).then_some(host)
-}
-
-fn is_local_ip(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            ip.is_loopback()
-                || ip.is_private()
-                || ip.is_link_local()
-                || ip.is_broadcast()
-                || ip.is_multicast()
-                // "This network" (0.0.0.0/8), which a machine takes for itself.
-                || a == 0
-                // The range providers put their customers in (100.64.0.0/10).
-                || (a == 100 && b & 0xc0 == 64)
-        }
-        IpAddr::V6(ip) => {
-            let s = ip.segments();
-            // An IPv4 address carried inside an IPv6 one is still that address.
-            let carried = |high: u16, low: u16| is_local_ip(IpAddr::V4(Ipv4Addr::new((high >> 8) as u8, high as u8, (low >> 8) as u8, low as u8)));
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_unique_local()
-                || ip.is_unicast_link_local()
-                || ip.is_multicast()
-                // Site-local addresses: long retired, still routed inside networks.
-                || s[0] & 0xffc0 == 0xfec0
-                // "::a.b.c.d", the NAT64 prefix, and 6to4.
-                || (s[..6] == [0; 6] && carried(s[6], s[7]))
-                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && carried(s[6], s[7]))
-                || (s[0] == 0x2002 && carried(s[1], s[2]))
-        }
-    }
+    (!torrent_engine::is_local_host(&host)).then_some(host)
 }
 
 /// Puts what the system asked for into the inbox and calls the interface (and the person:

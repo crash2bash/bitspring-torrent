@@ -90,6 +90,8 @@ pub use api_error::{ApiError, WithStatus, WithStatusError};
 pub use create_torrent_file::{CreateTorrentOptions, CreateTorrentResult, create_torrent};
 pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
+// Ours: what counts as this machine or the local network, for those who ask trackers.
+pub use tracker_comms::{is_local as is_local_address, is_local_host};
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{

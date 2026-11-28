@@ -2,8 +2,9 @@
 
 Code that is not ours, kept here because it had to be changed.
 
-Three crates of [rqbit](https://github.com/ikatson/rqbit) 9.1.0, as published on crates.io
-(Apache-2.0): `librqbit`, `librqbit-peer-protocol` and `librqbit-upnp`. The workspace's
+Four crates of [rqbit](https://github.com/ikatson/rqbit) 9.1.0, as published on crates.io
+(Apache-2.0): `librqbit`, `librqbit-peer-protocol`, `librqbit-upnp` and
+`librqbit-tracker-comms`. The workspace's
 `Cargo.toml` puts these copies in place of the crates (`[patch.crates-io]`) and keeps them
 out of the workspace, so our own lints and test runs leave them alone.
 
@@ -79,3 +80,27 @@ cargo test --manifest-path vendor/librqbit-peer-protocol/Cargo.toml --target-dir
 Asks the router to forward a port. Changed: `forward_port` in `src/lib.rs` is called for UDP
 as well as TCP. The published crate forwarded TCP alone, which leaves uTP unreachable from
 outside. (Its two examples were left out.)
+
+## librqbit-tracker-comms
+
+Asks trackers for peers. Added: no tracker on this machine or the local network is asked,
+unless that is asked for. A torrent names its trackers, so one "at" 127.0.0.1 or
+192.168.1.1 is a stranger's way to what only this machine can reach.
+
+- `src/reach.rs` (new): which addresses are local (`is_local`, `is_local_host`), and
+  `internet_only`, which makes an HTTP client that looks names up without the local
+  addresses they point to and is not sent on (redirected) to a local one. The check is of
+  the address the request goes to, when it goes: a name looked up beforehand may point
+  elsewhere by then. Its tests are in the same file
+- `src/tracker_comms.rs`: `TrackerComms::start` takes `local_trackers`; without it,
+  trackers local by their look are not started, and the address a UDP tracker's name
+  points to is checked each time it is looked up
+- in `librqbit`, `src/session.rs`: `SessionOptions::local_trackers`, and an HTTP client for
+  trackers apart from the one that fetches what the person asked for by its address
+
+Through a proxy the proxy looks names up, so only addresses written out and names that
+are local by their look are refused.
+
+```
+cargo test --manifest-path vendor/librqbit-tracker-comms/Cargo.toml --target-dir target/tracker-comms
+```

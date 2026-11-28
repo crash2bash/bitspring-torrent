@@ -15,6 +15,9 @@ mod shares;
 mod stream;
 
 pub use care::Priority;
+/// Whether a host, as an address has it written, is this machine or the local network by
+/// its look alone. (What a name points to is found out when a tracker is asked.)
+pub use librqbit::is_local_host;
 pub use engine::{Engine, Paths};
 pub use model::*;
 pub use settings::Settings;

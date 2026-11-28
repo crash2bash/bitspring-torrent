@@ -27,3 +27,4 @@ opt-level = 2
 librqbit = { path = "vendor/librqbit" }
 librqbit-peer-protocol = { path = "vendor/librqbit-peer-protocol" }
 librqbit-upnp = { path = "vendor/librqbit-upnp" }
+librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }
