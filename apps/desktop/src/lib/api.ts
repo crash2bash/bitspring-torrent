@@ -20,7 +20,17 @@ export interface TorrentSummary {
   error: string | null;
   progress_bytes: number;
   total_bytes: number;
+  /** Bytes given to others since the torrent was added, over every run. */
   uploaded_bytes: number;
+  /** Seconds spent seeding, over every run. */
+  seeded_secs: number;
+  /** For how long it seeds: by the settings, until stopped, or by limits of its own. */
+  seeding: SeedRule;
+  /** The limits that hold for it, wherever they come from; null for none. */
+  seed_ratio: number | null;
+  seed_minutes: number | null;
+  /** It has everything and stands stopped with a limit of its seeding reached. */
+  seeded_enough: boolean;
   download_speed: number;
   upload_speed: number;
   eta_secs: number | null;
@@ -42,6 +52,9 @@ export interface TorrentSummary {
   /** What the last check of its files came to since the app started; null if there was none. */
   check: CheckResult | null;
 }
+
+/** For how long a torrent that has everything goes on giving it to others. */
+export type SeedRule = { rule: "common" } | { rule: "forever" } | { rule: "own"; ratio: number | null; minutes: number | null };
 
 /** What a check of a torrent's files against its hashes found. */
 export interface CheckResult {
@@ -153,6 +166,10 @@ export interface Settings {
   upload_limit: number | null;
   /** How many torrents download at once, the rest waiting their turn; null for all. */
   active_downloads: number | null;
+  /** A torrent that has everything stops seeding at this many times its size given, or
+      after this many minutes of seeding; null for no such limit. */
+  seed_ratio: number | null;
+  seed_minutes: number | null;
   peers_per_torrent: number | null;
   proxy: string | null;
   /** The program videos are watched in; null for BitSpring Video wherever it is installed. */
@@ -195,6 +212,8 @@ export interface Api {
   recheck(ids: string[]): Promise<void>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
+  /** For how long torrents seed once they have everything. */
+  setSeeding(ids: string[], rule: SeedRule): Promise<void>;
   /** The speed limits over all torrents, without the rest of the settings. */
   setSpeedLimits(download: number | null, upload: number | null): Promise<void>;
   /** Magnet links and .torrent files the system asked the app to open since the last call. */
@@ -227,6 +246,7 @@ const real: Api = {
   setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
   recheck: (ids) => invoke("recheck", { ids }),
   setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
+  setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),

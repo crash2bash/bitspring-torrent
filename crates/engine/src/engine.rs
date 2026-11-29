@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, bail};
@@ -27,7 +27,7 @@ use tokio::{
 };
 
 use crate::{
-    care::{Book, Care, Priority},
+    care::{Book, Care, Priority, SeedRule, seeded_enough},
     media,
     model::*,
     settings::Settings,
@@ -45,6 +45,13 @@ const ROUND: Duration = Duration::from_secs(1);
 /// The two ways bytes go, as indexes.
 const DOWN: usize = 0;
 const UP: usize = 1;
+
+/// How often what torrents have given and how long they have seeded is written down. What
+/// was counted since is lost if the engine is killed, and only then.
+const COUNT_SAVED_EVERY: Duration = Duration::from_secs(30);
+
+/// A round longer than this did not happen: the machine slept, and nothing was seeded.
+const LONGEST_ROUND: Duration = Duration::from_secs(5);
 
 /// How many of the files that lost something to a check are told by name.
 const LOST_NAMES: usize = 5;
@@ -74,6 +81,31 @@ struct Resolved {
     seen_peers: Vec<SocketAddr>,
 }
 
+/// What a torrent has given and how long it has seeded, over every run. The session counts
+/// what is given from each start of a torrent anew; here it is added up.
+#[derive(Default, Clone, Copy)]
+struct Count {
+    uploaded: u64,
+    seeded_ms: u64,
+    /// The session's own count of bytes given when it was last looked at.
+    seen: u64,
+}
+
+impl Count {
+    /// Takes in the session's count of bytes given, which starts over whenever the torrent
+    /// is started: less than was last seen is a count begun anew.
+    fn give(&mut self, session_count: u64) {
+        self.uploaded += session_count.checked_sub(self.seen).unwrap_or(session_count);
+        self.seen = session_count;
+    }
+}
+
+struct Counts {
+    of: HashMap<String, Count>,
+    looked: Instant,
+    saved: Instant,
+}
+
 /// What the last round of keeping order came to.
 #[derive(Default)]
 struct Order {
@@ -98,6 +130,8 @@ pub struct Engine {
     order: Mutex<Order>,
     /// Something changed that order depends on: it is kept now, not when the second is up.
     disorder: Arc<Notify>,
+    /// What each torrent has given and how long it has seeded.
+    counts: Mutex<Counts>,
     /// Torrents whose files are being checked because somebody asked: the queue lets the
     /// check be, whoever else is downloading.
     rechecking: Mutex<HashSet<String>>,
@@ -152,6 +186,7 @@ impl Engine {
             book: Book::open(paths.state.join("torrents.json")),
             order: Mutex::default(),
             disorder: Arc::default(),
+            counts: Mutex::new(Counts { of: HashMap::new(), looked: Instant::now(), saved: Instant::now() }),
             rechecking: Mutex::default(),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -194,6 +229,7 @@ impl Engine {
         // First, so nothing is started or stopped by the queue on the way out.
         self.stopped.store(true, Ordering::Relaxed);
         let _round = self.keeping.lock().await;
+        self.count(true);
         self.session.stop().await;
     }
 
@@ -462,6 +498,7 @@ impl Engine {
         self.book.change(id, |c| {
             c.waiting = false;
             c.out_of_turn = false;
+            c.seed_on = false;
         });
         // A paused torrent that is being checked is paused already, and the check is not.
         let checking = matches!(t.stats().state, TorrentStatsState::Initializing { running: true, .. });
@@ -499,6 +536,15 @@ impl Engine {
         }
         // Nothing to download: the queue has no say.
         if broken || stats.finished {
+            // Asked to seed with its limit reached: it seeds until it is stopped by hand,
+            // and is not stopped again at the next look.
+            if stats.finished {
+                let (uploaded, seeded_secs) = self.counted(id);
+                let care = self.book.get(id);
+                if seeded_enough(uploaded, stats.total_bytes, seeded_secs, self.seed_limits(&care)) {
+                    self.book.change(id, |c| c.seed_on = true);
+                }
+            }
             return self.session.unpause(&t).await;
         }
         self.book.change(id, |c| {
@@ -515,6 +561,7 @@ impl Engine {
     pub async fn remove(&self, id: &str, delete_files: bool) -> anyhow::Result<()> {
         self.session.delete(torrent_id(id)?, delete_files).await?;
         self.book.forget(id);
+        self.counts.lock().unwrap().of.remove(id);
         self.rechecking.lock().unwrap().remove(id);
         self.order.lock().unwrap().shares.remove(id);
         self.disorder.notify_one();
@@ -530,6 +577,28 @@ impl Engine {
         let t = self.torrent(id)?;
         self.session.recheck(&t).await.context("checking the files")?;
         self.rechecking.lock().unwrap().insert(id.to_owned());
+        self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// For how long the torrent seeds once it has everything: by the settings, until it is
+    /// stopped, or by limits of its own (see [`SeedRule`]). A torrent stopped at the limit
+    /// it had is not started by a wider one: that is for a person to do.
+    pub fn set_seeding(&self, id: &str, rule: SeedRule) -> anyhow::Result<()> {
+        self.torrent(id)?;
+        let rule = match rule {
+            SeedRule::Own { ratio, minutes } => {
+                if ratio.is_some_and(|r| !r.is_finite() || r < 0.0) {
+                    bail!("a ratio is a number, zero or more");
+                }
+                SeedRule::Own { ratio: ratio.filter(|r| *r > 0.0), minutes: minutes.filter(|m| *m > 0) }
+            }
+            rule => rule,
+        };
+        self.book.change(id, |c| {
+            c.seeding = rule;
+            c.seed_on = false;
+        });
         self.disorder.notify_one();
         Ok(())
     }
@@ -608,7 +677,79 @@ impl Engine {
             return;
         }
         self.line_up().await;
+        self.count(false);
+        self.stop_seeding().await;
         self.share_out();
+    }
+
+    /// Adds what was given and seeded since the last round to each torrent's count, and
+    /// writes the counts down now and then (`now`: at once).
+    fn count(&self, now: bool) {
+        let torrents = self.all();
+        let mut counts = self.counts.lock().unwrap();
+        let round = counts.looked.elapsed();
+        counts.looked = Instant::now();
+        let round_ms = if round > LONGEST_ROUND { 0 } else { round.as_millis() as u64 };
+        for t in &torrents {
+            let id = t.info_hash().as_string();
+            let stats = t.stats();
+            let count = counts.of.entry(id).or_insert_with_key(|id| {
+                let care = self.book.get(id);
+                Count { uploaded: care.uploaded, seeded_ms: care.seeded_secs * 1000, seen: 0 }
+            });
+            // The session's count starts over with every start of the torrent.
+            let given = if stats.live.is_some() { stats.uploaded_bytes } else { 0 };
+            count.give(given);
+            if stats.live.is_some() && stats.finished {
+                count.seeded_ms += round_ms;
+            }
+        }
+        if now || counts.saved.elapsed() >= COUNT_SAVED_EVERY {
+            counts.saved = Instant::now();
+            let all: Vec<(String, u64, u64)> = counts.of.iter().map(|(id, c)| (id.clone(), c.uploaded, c.seeded_ms / 1000)).collect();
+            drop(counts);
+            self.book.count(&all);
+        }
+    }
+
+    /// What a torrent has given and the seconds it has seeded, over every run.
+    fn counted(&self, id: &str) -> (u64, u64) {
+        match self.counts.lock().unwrap().of.get(id) {
+            Some(c) => (c.uploaded, c.seeded_ms / 1000),
+            None => {
+                let care = self.book.get(id);
+                (care.uploaded, care.seeded_secs)
+            }
+        }
+    }
+
+    /// The limits of seeding that hold for a torrent: its own, or the settings'.
+    fn seed_limits(&self, care: &Care) -> (Option<f32>, Option<u32>) {
+        let settings = self.settings.read().unwrap();
+        let (ratio, minutes) = care.seeding.limits((settings.seed_ratio, settings.seed_minutes));
+        (ratio.filter(|r| *r > 0.0), minutes.filter(|m| *m > 0))
+    }
+
+    /// Stops the torrents that have seeded enough: given so many times their size, or
+    /// seeded for so long, by their own limits or the settings'. One a person started
+    /// with its limit reached is theirs to stop.
+    async fn stop_seeding(&self) {
+        for t in self.all() {
+            let stats = t.stats();
+            if stats.live.is_none() || !stats.finished {
+                continue;
+            }
+            let id = t.info_hash().as_string();
+            let care = self.book.get(&id);
+            let (uploaded, seeded_secs) = self.counted(&id);
+            if care.seed_on || !seeded_enough(uploaded, stats.total_bytes, seeded_secs, self.seed_limits(&care)) {
+                continue;
+            }
+            match self.session.pause(&t).await {
+                Ok(()) => tracing::info!("{id} has seeded enough ({uploaded} bytes given, {seeded_secs} s) and is stopped"),
+                Err(e) => tracing::warn!("stopping {id}, which has seeded enough: {e:#}"),
+            }
+        }
     }
 
     /// The queue. Torrents that want to download are those with something left to fetch
@@ -778,6 +919,9 @@ impl Engine {
         if new.download_folder.as_os_str().is_empty() {
             bail!("the download folder is empty");
         }
+        if new.seed_ratio.is_some_and(|r| !r.is_finite() || r < 0.0) {
+            bail!("a ratio is a number, zero or more");
+        }
         new.save(&self.settings_file)?;
         self.session.ratelimits.set_download_bps(new.download_limit.and_then(NonZeroU32::new));
         self.session.ratelimits.set_upload_bps(new.upload_limit.and_then(NonZeroU32::new));
@@ -826,6 +970,10 @@ impl Engine {
             s.state = TorrentState::Queued;
         }
         s.in_order = care.in_order;
+        (s.uploaded_bytes, s.seeded_secs) = self.counted(&s.id);
+        s.seeding = care.seeding;
+        (s.seed_ratio, s.seed_minutes) = self.seed_limits(&care);
+        s.seeded_enough = s.state == TorrentState::Completed && seeded_enough(s.uploaded_bytes, s.total_bytes, s.seeded_secs, (s.seed_ratio, s.seed_minutes));
         s.check = t.last_check().map(|report| {
             let names = t
                 .with_metadata(|m| {
@@ -943,6 +1091,11 @@ fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
         progress_bytes: stats.progress_bytes,
         total_bytes: stats.total_bytes,
         uploaded_bytes: stats.uploaded_bytes,
+        seeded_secs: 0,
+        seeding: SeedRule::Common,
+        seed_ratio: None,
+        seed_minutes: None,
+        seeded_enough: false,
         download_speed,
         upload_speed,
         eta_secs: (state == TorrentState::Downloading && download_speed > 0).then(|| left / download_speed),
@@ -1004,6 +1157,23 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_given_adds_up_over_starts() {
+        let mut count = Count { uploaded: 100, seeded_ms: 0, seen: 0 };
+        count.give(10);
+        count.give(25);
+        assert_eq!(count.uploaded, 125);
+        // Paused: the session counts nothing. Started again: it counts from nothing.
+        count.give(0);
+        count.give(0);
+        assert_eq!(count.uploaded, 125);
+        count.give(5);
+        assert_eq!(count.uploaded, 130);
+        // Started anew between two looks, and already giving.
+        count.give(3);
+        assert_eq!(count.uploaded, 133);
+    }
 
     #[test]
     fn piece_maps() {

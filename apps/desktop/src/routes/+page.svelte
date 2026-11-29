@@ -686,6 +686,7 @@
         onfilepriority={(file, priority) => run(() => api.setFilePriority(focus!, [file], priority))}
         oncheck={() => run(() => api.recheck([focus!]))}
         oninorder={(inOrder) => run(() => api.setInOrder([focus!], inOrder))}
+        onseeding={(rule) => run(() => api.setSeeding([focus!], rule))}
       />
     </div>
   {/if}

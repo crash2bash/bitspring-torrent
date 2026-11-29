@@ -1,6 +1,7 @@
 //! `bst`: the engine from a terminal, for testing it without the app.
 //!
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
+//!         [--seed-ratio R] [--seed-minutes M]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
 //!          MAGNET | URL | FILE.torrent]...
 //!
@@ -10,6 +11,8 @@
 //! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
 //! `--check` are for the torrent that follows them. `--in-order` downloads it from each
 //! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--seed-ratio` and `--seed-minutes` are when a torrent that has everything stops seeding:
+//! having given so many times its size, or seeded for so long (0 for no such limit; saved).
 //! `--check` reads the files of a torrent that is in the list already and checks them
 //! against its hashes again; what that came to is printed when it is done.
 
@@ -30,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
     let mut sources: Vec<(String, Priority, Option<u32>, bool, bool)> = Vec::new();
     let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
+    let (mut seed_ratio, mut seed_minutes) = (None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
     };
@@ -42,6 +46,8 @@ async fn main() -> anyhow::Result<()> {
             "--up-limit" => up_limit = Some(kib(args.next(), "--up-limit")?),
             "--active" => active = Some(args.next().context("--active needs a number")?.parse::<usize>().context("--active needs a number")?),
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
+            "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
+            "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
             "--in-order" => in_order = true,
             "--check" => check = true,
             "--priority" => {
@@ -54,7 +60,7 @@ async fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     MAGNET | URL | FILE.torrent]..."
+                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [--seed-ratio R] [--seed-minutes M]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     MAGNET | URL | FILE.torrent]..."
                 );
                 return Ok(());
             }
@@ -65,7 +71,13 @@ async fn main() -> anyhow::Result<()> {
     let engine = Engine::start(Paths { state, default_downloads: downloads }).await?;
     let mut settings = engine.settings();
     println!("saving to {}", settings.download_folder.display());
-    if limit.is_some() || up_limit.is_some() || active.is_some() {
+    if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() {
+        if let Some(r) = seed_ratio {
+            settings.seed_ratio = Some(r).filter(|&r| r > 0.0);
+        }
+        if let Some(m) = seed_minutes {
+            settings.seed_minutes = Some(m).filter(|&m| m > 0);
+        }
         if let Some(l) = limit {
             settings.download_limit = Some(l).filter(|&l| l > 0);
         }
@@ -185,9 +197,12 @@ async fn main() -> anyhow::Result<()> {
                 (None, None) => " ".repeat(18),
             };
             println!(
-                "{state:<11} {percent:5.1}%  ↓ {:>10}/s  {held}  ↑ {:>10}/s  peers {:>3}/{:<4} {:<6} {}{}{}",
+                "{state:<11} {percent:5.1}%  ↓ {:>10}/s  {held}  ↑ {:>10}/s  given {:>10} seeded {:>5} s{}  peers {:>3}/{:<4} {:<6} {}{}{}",
                 size(t.download_speed),
                 size(t.upload_speed),
+                size(t.uploaded_bytes),
+                t.seeded_secs,
+                if t.seeded_enough { " (enough)" } else { "" },
                 t.peers_connected,
                 t.peers_seen,
                 format!("{:?}", t.priority).to_lowercase(),

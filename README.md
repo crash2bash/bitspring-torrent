@@ -50,6 +50,10 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   gives way when a higher one can use the room
 - A queue: only so many torrents download at once, the rest wait their turn, the higher
   priorities first; a torrent can be started past the queue, and one that is played is
+- What a torrent has given, its ratio and how long it has seeded are counted over every
+  run, not from each start anew. Seeding stops by itself at a ratio or after a time, set
+  for all torrents and, where wanted, for one (its own limits, or none); a torrent started
+  again after it stopped at its limit seeds until it is stopped by hand
 - A priority for each file of a torrent: the higher are downloaded first
 - The pieces the fewest peers have are downloaded first, which is what gets a torrent few
   are sharing finished before the one peer with its last piece leaves. A torrent can be
@@ -77,11 +81,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
-BitTorrent v2, web seeds, sequential download as a switch, a queue that passes over
-torrents nobody is seeding, seeding limits (ratio, time), categories and tags, RSS, search,
-a second set of speed limits and a schedule for it, creating torrents, an IP filter in the interface, a remote
-(web) interface, a switch to make the app the default for magnet links, a background service
-on Android.
+BitTorrent v2, web seeds, a queue that passes over torrents nobody is seeding, a list of
+a torrent's trackers with their state, moving a torrent's files, categories and tags, RSS,
+search, a second set of speed limits and a schedule for it, creating torrents, an IP
+filter in the interface, a remote (web) interface, a switch to make the app the default
+for magnet links, a background service on Android.
 
 ## Layout
 

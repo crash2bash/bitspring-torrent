@@ -4,8 +4,8 @@
 
 <script lang="ts">
   // Everything about one torrent: where its data is, its files, who it is talking to.
-  import type { Priority, SessionSummary, TorrentDetails } from "./api";
-  import { eta, percent, rate, ratio, size, speed } from "./format";
+  import type { Priority, SeedRule, SessionSummary, TorrentDetails } from "./api";
+  import { eta, percent, rate, ratio, size, speed, times, typed } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
   import PieceMap from "./PieceMap.svelte";
@@ -32,6 +32,7 @@
     onfilepriority,
     oncheck,
     oninorder,
+    onseeding,
   }: {
     details: TorrentDetails;
     /** The tab that is open; the list's menu opens the panel on the one it means. */
@@ -59,6 +60,8 @@
     oncheck: () => void;
     /** Download from each file's start to its end, or the rarest pieces first. */
     oninorder: (inOrder: boolean) => void;
+    /** For how long it seeds once it has everything. */
+    onseeding: (rule: SeedRule) => void;
   } = $props();
 
 
@@ -74,6 +77,29 @@
     { id: "peers", label: t("details.peers"), count: details.peers.length },
     { id: "trackers", label: t("details.trackers"), count: details.trackers.length },
   ]);
+
+  /** The limits of seeding in words: "until 2.00 given or 600 min", or that there are none. */
+  function limits(r: number | null, m: number | null): string {
+    const parts = [r ? t("seed.toRatio", { ratio: times(r) }) : "", m ? t("seed.toTime", { time: eta(m * 60) }) : ""].filter(Boolean);
+    return parts.length ? parts.join(t("seed.or")) : t("seed.noLimit");
+  }
+
+  // The torrent's own limits as they are being typed; sent when a field is left.
+  let ownRatio = $state("");
+  let ownMinutes = $state("");
+  let ownOf = "";
+  $effect(() => {
+    // Another torrent, or its rule changed elsewhere: the fields show what holds.
+    const key = `${s.id} ${JSON.stringify(s.seeding)}`;
+    if (key === ownOf) return;
+    ownOf = key;
+    ownRatio = s.seeding.rule === "own" && s.seeding.ratio ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 }).format(s.seeding.ratio) : "";
+    ownMinutes = s.seeding.rule === "own" && s.seeding.minutes ? String(s.seeding.minutes) : "";
+  });
+  function sendOwn() {
+    const minutes = typed(ownMinutes);
+    onseeding({ rule: "own", ratio: typed(ownRatio), minutes: minutes ? Math.round(minutes) : null });
+  }
 
   /** Everything chosen for download is there. */
   const whole = $derived(s.total_bytes > 0 && s.progress_bytes >= s.total_bytes);
@@ -162,6 +188,12 @@
           <dd class="figures">{size(s.uploaded_bytes)}{#if ratio(s.uploaded_bytes, s.progress_bytes)}, {t("details.ratio", { ratio: ratio(s.uploaded_bytes, s.progress_bytes) })}{/if}</dd>
         </div>
         <div>
+          <dt>{t("seed.title")}</dt>
+          <dd class="figures" class:reached={s.seeded_enough}>
+            {[s.seeded_secs > 0 ? t("seed.for", { time: eta(s.seeded_secs) }) : "", limits(s.seed_ratio, s.seed_minutes)].filter(Boolean).join("; ")}{s.seeded_enough ? `. ${t("seed.enough")}` : ""}
+          </dd>
+        </div>
+        <div>
           <dt>{t("details.speed")}</dt>
           <dd class="figures"><span class="have">↓ {speed(s.download_speed) || "0"}</span> <span class="give">↑ {speed(s.upload_speed) || "0"}</span></dd>
         </div>
@@ -229,6 +261,19 @@
           <label class="in-order"><input type="checkbox" checked={s.in_order} onchange={(e) => oninorder(e.currentTarget.checked)} />{t("order.inOrder")}</label>
           <p>{t("order.note")}</p>
         </div>
+        <fieldset class="standing seeding">
+          <legend>{t("seed.title")}</legend>
+          <label><input type="radio" name="seed-rule" checked={s.seeding.rule === "common"} onchange={() => onseeding({ rule: "common" })} />{t("seed.common")}</label>
+          <label><input type="radio" name="seed-rule" checked={s.seeding.rule === "forever"} onchange={() => onseeding({ rule: "forever" })} />{t("seed.forever")}</label>
+          <label><input type="radio" name="seed-rule" checked={s.seeding.rule === "own"} onchange={sendOwn} />{t("seed.own")}</label>
+          {#if s.seeding.rule === "own"}
+            <div class="own">
+              <label>{t("seed.ratio")}<input class="field figures" inputmode="decimal" bind:value={ownRatio} onchange={sendOwn} placeholder="—" /></label>
+              <label>{t("seed.minutes")}<input class="field figures" inputmode="numeric" bind:value={ownMinutes} onchange={sendOwn} placeholder="—" /></label>
+            </div>
+          {/if}
+          <p>{t("seed.holds", { limits: limits(s.seed_ratio, s.seed_minutes) })}{s.seeded_enough ? ` ${t("seed.enough")}` : ""}</p>
+        </fieldset>
       </div>
     {:else if tab === "files"}
       <ul class="files">
@@ -425,8 +470,8 @@
   .speed {
     display: grid;
     /* Side by side where there is room for both; one under the other where there is not. */
-    grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
-    gap: 20px 36px;
+    grid-template-columns: repeat(auto-fit, minmax(min(264px, 100%), 1fr));
+    gap: 20px 32px;
     align-items: start;
   }
   .scales {
@@ -443,6 +488,51 @@
     color: var(--mist);
     font-size: var(--t-sm);
     max-width: 44ch;
+  }
+  .seeding {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    min-width: 0;
+  }
+  .seeding legend {
+    padding: 0;
+    margin-bottom: 8px;
+    font-weight: 500;
+  }
+  .seeding label {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+  .seeding input[type="radio"] {
+    accent-color: var(--porcelain);
+    width: 16px;
+    height: 16px;
+    margin: 0;
+    flex: none;
+  }
+  .seeding .own {
+    display: flex;
+    gap: 12px;
+    padding-inline-start: 24px;
+  }
+  .seeding .own label {
+    color: var(--mist);
+    font-size: var(--t-sm);
+  }
+  .seeding .own .field {
+    width: 58px;
+    min-width: 0;
+    color: var(--porcelain);
+  }
+  .seeding p {
+    margin-top: 4px;
+  }
+  .reached {
+    color: var(--brass);
   }
   .in-order {
     display: flex;

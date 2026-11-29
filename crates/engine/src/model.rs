@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::care::Priority;
+use crate::care::{Priority, SeedRule};
 
 /// What a torrent is doing, as a person would say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,7 +38,19 @@ pub struct TorrentSummary {
     /// Size of what is chosen for download. Counted in whole pieces, so with only some files
     /// chosen it is a little more than those files: a piece shared with a neighbour comes whole.
     pub total_bytes: u64,
+    /// Bytes given to others since the torrent was added, over every run of the engine.
     pub uploaded_bytes: u64,
+    /// Seconds it has spent seeding (running, with everything asked for there), over
+    /// every run.
+    pub seeded_secs: u64,
+    /// For how long it seeds: by the settings, forever, or by limits of its own.
+    pub seeding: SeedRule,
+    /// The limits that hold for it, wherever they come from: times its size given, and
+    /// minutes of seeding. `None` for none.
+    pub seed_ratio: Option<f32>,
+    pub seed_minutes: Option<u32>,
+    /// It has everything and stands stopped with a limit of its seeding reached.
+    pub seeded_enough: bool,
     /// Bytes per second.
     pub download_speed: u64,
     pub upload_speed: u64,

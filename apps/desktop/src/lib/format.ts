@@ -77,3 +77,15 @@ export function ratio(uploaded: number, downloaded: number): string {
   if (downloaded <= 0) return "";
   return new Intl.NumberFormat(i18n.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(uploaded / downloaded);
 }
+
+/** A ratio or a count somebody typed, with a comma or a point; null for nothing, or nothing
+    that is a number above zero. */
+export function typed(text: string): number | null {
+  const n = Number.parseFloat(text.trim().replace(",", "."));
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/** A ratio as it is shown: "2.00". */
+export function times(ratio: number): string {
+  return new Intl.NumberFormat(i18n.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(ratio);
+}

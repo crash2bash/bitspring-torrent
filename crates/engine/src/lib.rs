@@ -14,7 +14,7 @@ mod settings;
 mod shares;
 mod stream;
 
-pub use care::Priority;
+pub use care::{Priority, SeedRule};
 /// Whether a host, as an address has it written, is this machine or the local network by
 /// its look alone. (What a name points to is found out when a tracker is asked.)
 pub use librqbit::is_local_host;

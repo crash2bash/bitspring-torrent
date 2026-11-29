@@ -27,6 +27,11 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
     progress_bytes: Math.round(total * done),
     total_bytes: total,
     uploaded_bytes: 0,
+    seeded_secs: 0,
+    seeding: { rule: "common" },
+    seed_ratio: null,
+    seed_minutes: null,
+    seeded_enough: false,
     download_speed: 0,
     upload_speed: 0,
     eta_secs: null,
@@ -47,11 +52,11 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
 
 let torrents: TorrentSummary[] = [
   torrent(1, "Sintel (2010) 4K", "downloading", 5.2 * GIB, 0.42, { download_speed: 6.9 * MIB, upload_speed: 310 * 1024, eta_secs: 452, peers_connected: 38, peers_seen: 612, uploaded_bytes: 0.3 * GIB, priority: "high" }),
-  torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB }),
+  torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB, seeded_secs: 5 * 3600 + 720 }),
   torrent(3, "ubuntu-26.10-desktop-amd64.iso", "downloading", 6.1 * GIB, 0.07, { download_speed: 820 * 1024, eta_secs: 7300, peers_connected: 12, peers_seen: 95, priority: "low", download_limit: MIB }),
   torrent(8, "Spring (2019) Blender Open Movie", "queued", 1.4 * GIB, 0.02),
   torrent(4, "Tears of Steel (2012)", "paused", 1.7 * GIB, 0.63),
-  torrent(5, "Cosmos Laundromat - First Cycle", "completed", 2.4 * GIB, 1, { uploaded_bytes: 0.8 * GIB }),
+  torrent(5, "Cosmos Laundromat - First Cycle", "completed", 2.4 * GIB, 1, { uploaded_bytes: 4.9 * GIB, seeded_secs: 31 * 3600, seeding: { rule: "own", ratio: 2, minutes: null } }),
   torrent(6, "Elephants Dream [FLAC soundtrack]", "checking", 412 * MIB, 0.3),
   torrent(7, "archlinux-2026.11.01-x86_64.iso", "error", 1.3 * GIB, 0.18, { error: "No space left on device (os error 28)" }),
 ];
@@ -98,12 +103,34 @@ let settings: Settings = {
   download_limit: null,
   upload_limit: 512 * 1024,
   active_downloads: 2,
+  seed_ratio: 6,
+  seed_minutes: null,
   peers_per_torrent: null,
   proxy: null,
   video_player: null,
 };
 
+/** The limits that hold for each torrent, and the seeders that reach theirs stopped. */
+function stepSeeding() {
+  for (const t of torrents) {
+    const own = t.seeding.rule === "own" ? t.seeding : null;
+    t.seed_ratio = t.seeding.rule === "common" ? settings.seed_ratio : (own?.ratio ?? null);
+    t.seed_minutes = t.seeding.rule === "common" ? settings.seed_minutes : (own?.minutes ?? null);
+    if (t.state === "seeding") {
+      t.seeded_secs += 1;
+      t.uploaded_bytes += t.upload_speed;
+    }
+    const enough = (t.seed_ratio != null && t.uploaded_bytes >= t.seed_ratio * t.total_bytes) || (t.seed_minutes != null && t.seeded_secs >= t.seed_minutes * 60);
+    if (t.state === "seeding" && enough && !seedOn.has(t.id)) Object.assign(t, { state: "completed", upload_speed: 0, peers_connected: 0 });
+    t.seeded_enough = t.state === "completed" && enough;
+  }
+}
+
+/** Torrents somebody started with their limit reached: they seed until stopped by hand. */
+const seedOn = new Set<string>();
+
 function step() {
+  stepSeeding();
   stepChecks();
   shareOut();
   for (const t of torrents) {
@@ -229,7 +256,10 @@ export const mock: Api = {
   async resume(ids) {
     for (const t of ids.map(find)) {
       if (t.state === "paused" || t.state === "queued") Object.assign(t, { state: "downloading", download_speed: 2.3 * MIB, peers_connected: 14 });
-      if (t.state === "completed") Object.assign(t, { state: "seeding", upload_speed: 200 * 1024, peers_connected: 4 });
+      if (t.state === "completed") {
+        if (t.seeded_enough) seedOn.add(t.id);
+        Object.assign(t, { state: "seeding", upload_speed: 200 * 1024, peers_connected: 4 });
+      }
     }
   },
   async remove(ids) {
@@ -257,6 +287,12 @@ export const mock: Api = {
       if (t.state === "checking") throw "the files are being checked already";
       checks.set(t.id, { was: t.state, had: t.progress_bytes, speeds: [t.download_speed, t.upload_speed], started: Date.now() });
       Object.assign(t, { state: "checking", progress_bytes: 0, download_speed: 0, upload_speed: 0, eta_secs: null, pieces: [] });
+    }
+  },
+  async setSeeding(ids, rule) {
+    for (const t of ids.map(find)) {
+      t.seeding = structuredClone(rule);
+      seedOn.delete(t.id);
     }
   },
   async setInOrder(ids, inOrder) {

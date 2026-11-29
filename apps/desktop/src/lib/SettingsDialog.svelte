@@ -6,6 +6,7 @@
   import Icon from "./Icon.svelte";
   import SpeedScale from "./SpeedScale.svelte";
   import { slide } from "./slide";
+  import { typed } from "./format";
 
   let {
     onclose,
@@ -20,10 +21,11 @@
     mobile?: boolean;
   } = $props();
 
-  type Section = "general" | "speed" | "network";
+  type Section = "general" | "speed" | "seeding" | "network";
   const SECTIONS: { id: Section; label: string }[] = [
     { id: "general", label: "settings.general" },
     { id: "speed", label: "settings.speedTab" },
+    { id: "seeding", label: "settings.seeding" },
     { id: "network", label: "settings.network" },
   ];
   let section = $state<Section>("general");
@@ -35,6 +37,9 @@
   // An empty field is "by itself": as many peers as the engine sees fit, all torrents at once.
   let peers = $state("");
   let active = $state("");
+  // And an empty limit of seeding is no limit.
+  let seedRatio = $state("");
+  let seedMinutes = $state("");
 
   const count = (v: string, most: number) => {
     const n = Number.parseInt(v, 10);
@@ -48,6 +53,8 @@
       restartPending = view.restart_pending;
       peers = view.settings.peers_per_torrent ? String(view.settings.peers_per_torrent) : "";
       active = view.settings.active_downloads ? String(view.settings.active_downloads) : "";
+      seedRatio = view.settings.seed_ratio ? new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: 2 }).format(view.settings.seed_ratio) : "";
+      seedMinutes = view.settings.seed_minutes ? String(view.settings.seed_minutes) : "";
     })
     .catch((e) => (error = message(e)));
 
@@ -79,6 +86,8 @@
         ...s,
         listen_port: port,
         active_downloads: count(active, 99),
+        seed_ratio: typed(seedRatio),
+        seed_minutes: count(seedMinutes, 5_000_000),
         peers_per_torrent: count(peers, 10_000),
         proxy: s.proxy?.trim() ? s.proxy.trim() : null,
         video_player: s.video_player?.trim() ? s.video_player.trim() : null,
@@ -164,6 +173,20 @@
             <input id="set-active" class="field figures" inputmode="numeric" bind:value={active} placeholder={t("settings.activeAll")} />
           </div>
           <p class="note">{t("settings.activeHint")}</p>
+        {:else if section === "seeding"}
+          <h3>{t("settings.seedStop")}</h3>
+          <p class="note">{t("settings.seedNote")}</p>
+          <div class="row two">
+            <div>
+              <label for="set-seed-ratio">{t("settings.seedRatio")}</label>
+              <input id="set-seed-ratio" class="field figures" inputmode="decimal" bind:value={seedRatio} placeholder={t("seed.noLimit")} />
+            </div>
+            <div>
+              <label for="set-seed-minutes">{t("settings.seedMinutes")}</label>
+              <input id="set-seed-minutes" class="field figures" inputmode="numeric" bind:value={seedMinutes} placeholder={t("seed.noLimit")} />
+            </div>
+          </div>
+          <p class="note after">{t("settings.seedOwnNote")}</p>
         {:else}
           <p class="note lead">{restartPending ? t("settings.restartPending") : t("settings.restartNote")}</p>
           <div class="row two">

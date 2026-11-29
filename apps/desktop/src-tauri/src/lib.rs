@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_fs::{FilePath, FsExt};
-use torrent_engine::{AddOptions, AddOutcome, AddSource, Engine, Paths, Preview, Priority, Settings, Snapshot, TorrentDetails};
+use torrent_engine::{AddOptions, AddOutcome, AddSource, Engine, Paths, Preview, Priority, SeedRule, Settings, Snapshot, TorrentDetails};
 
 /// The engine, or why it did not start. The interface shows the reason instead of a list.
 struct Backend(Result<Arc<Engine>, String>);
@@ -204,6 +204,16 @@ async fn recheck(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
     failed
 }
 
+/// For how long torrents seed: by the settings, until stopped, or by limits of their own.
+#[tauri::command(async)]
+fn set_seeding(backend: State<'_, Backend>, ids: Vec<String>, rule: SeedRule) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.set_seeding(&id, rule).map_err(text)?;
+    }
+    Ok(())
+}
+
 #[tauri::command(async)]
 fn set_in_order(backend: State<'_, Backend>, ids: Vec<String>, in_order: bool) -> Cmd<()> {
     let engine = backend.engine()?;
@@ -339,6 +349,7 @@ pub fn run() {
             set_file_priority,
             recheck,
             set_in_order,
+            set_seeding,
             set_speed_limits,
             take_incoming,
             stream_url,
@@ -402,6 +413,7 @@ mod tests {
         assert_eq!(settings.active_downloads, None);
         // Nor any word on trackers at home: none is asked.
         assert!(!settings.local_trackers);
+        assert_eq!((settings.seed_ratio, settings.seed_minutes), (None, None));
         let queued: Settings = serde_json::from_str(r#"{"download_folder":"/d","active_downloads":3}"#).unwrap();
         assert_eq!(queued.active_downloads, Some(3));
 

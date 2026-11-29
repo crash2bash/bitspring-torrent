@@ -31,6 +31,11 @@ pub struct Settings {
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
+    /// A torrent that has everything stops seeding when it has given this many times its
+    /// size, or has seeded for this many minutes, whichever comes first; `None` for no
+    /// such limit. A torrent can have limits of its own, or none, in place of these.
+    pub seed_ratio: Option<f32>,
+    pub seed_minutes: Option<u32>,
     /// Connected peers per torrent; `None` for the engine's own limit.
     pub peers_per_torrent: Option<usize>,
     /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
@@ -54,6 +59,8 @@ impl Default for Settings {
             download_limit: None,
             upload_limit: None,
             active_downloads: None,
+            seed_ratio: None,
+            seed_minutes: None,
             peers_per_torrent: None,
             proxy: None,
             video_player: None,
