@@ -30,6 +30,8 @@
     onlimits,
     onpriority,
     onfilepriority,
+    oncheck,
+    oninorder,
   }: {
     details: TorrentDetails;
     /** The tab that is open; the list's menu opens the panel on the one it means. */
@@ -53,6 +55,10 @@
     onlimits: (download: number | null, upload: number | null) => void;
     onpriority: (priority: Priority) => void;
     onfilepriority: (file: number, priority: Priority) => void;
+    /** Read the files again and check them against the torrent's hashes. */
+    oncheck: () => void;
+    /** Download from each file's start to its end, or the rarest pieces first. */
+    oninorder: (inOrder: boolean) => void;
   } = $props();
 
 
@@ -68,6 +74,27 @@
     { id: "peers", label: t("details.peers"), count: details.peers.length },
     { id: "trackers", label: t("details.trackers"), count: details.trackers.length },
   ]);
+
+  /** Everything chosen for download is there. */
+  const whole = $derived(s.total_bytes > 0 && s.progress_bytes >= s.total_bytes);
+  /** What the last check of the files came to, in a sentence or two. */
+  const checkSaid = $derived.by(() => {
+    const c = s.check;
+    if (!c) return "";
+    const said: string[] = [];
+    if (c.lost_pieces > 0) {
+      const more = c.lost_files - c.lost_names.length;
+      const names = c.lost_names.join(", ") + (more > 0 ? t("check.andMore", { n: more }) : "");
+      said.push(t("check.lost", { pieces: c.lost_pieces, size: size(c.lost_bytes), names }));
+      // What became of them since: fetched again, being fetched, or waiting for a start.
+      said.push(t(whole ? "check.lostBack" : isRunning(s.state) ? "check.lostFetching" : "check.lostWaiting"));
+    } else {
+      said.push(t(c.good_pieces === c.total_pieces ? "check.whole" : "check.clean"));
+    }
+    if (c.found_pieces > 0) said.push(t("check.found", { size: size(c.found_bytes) }));
+    said.push(c.took_ms < 1000 ? t("check.readAtOnce", { size: size(c.checked_bytes) }) : t("check.read", { size: size(c.checked_bytes), time: eta(Math.round(c.took_ms / 1000)) }));
+    return said.join(" ");
+  });
 
   function toggleFile(index: number) {
     const chosen = details.files.filter((f) => (f.index === index ? !f.included : f.included)).map((f) => f.index);
@@ -147,6 +174,19 @@
           <dd class="figures">{details.total_pieces} × {size(details.piece_length)}</dd>
         </div>
         <div class="wide">
+          <dt>{t("check.title")}</dt>
+          <dd class="check">
+            <span class:lost={s.state !== "checking" && !whole && (s.check?.lost_pieces ?? 0) > 0}>
+              {#if s.state === "checking"}
+                {t("check.running", { percent: percent(s.progress_bytes, s.total_bytes) })}
+              {:else}
+                {checkSaid || t("check.never")}
+              {/if}
+            </span>
+            <button class="btn" onclick={oncheck} disabled={s.state === "checking"}><Icon name="scan" size={14} />{t("check.do")}</button>
+          </dd>
+        </div>
+        <div class="wide">
           <dt>{t("details.folder")}</dt>
           <dd class="selectable">{s.output_folder}</dd>
         </div>
@@ -186,6 +226,8 @@
           {#if s.state === "queued"}
             <p class="queued"><Icon name="line" size={16} />{t("queue.waiting")}</p>
           {/if}
+          <label class="in-order"><input type="checkbox" checked={s.in_order} onchange={(e) => oninorder(e.currentTarget.checked)} />{t("order.inOrder")}</label>
+          <p>{t("order.note")}</p>
         </div>
       </div>
     {:else if tab === "files"}
@@ -401,6 +443,35 @@
     color: var(--mist);
     font-size: var(--t-sm);
     max-width: 44ch;
+  }
+  .in-order {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 18px;
+  }
+  .standing .in-order + p {
+    margin-top: 6px;
+  }
+  .in-order input {
+    accent-color: var(--porcelain);
+    width: 16px;
+    height: 16px;
+    flex: none;
+  }
+  .check {
+    display: flex;
+    gap: 6px 16px;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .check span {
+    flex: 1 1 28ch;
+    max-width: 72ch;
+  }
+  .check .lost {
+    color: var(--alarm);
   }
   .standing .queued {
     display: flex;

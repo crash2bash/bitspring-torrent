@@ -37,8 +37,8 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   that do not do it; peers that connect to us are taken either way
 - Pause, resume, remove (with or without the files); choosing files after adding
 - A menu on a right click on a torrent, or on several chosen ones (a long press on a
-  phone): start and stop, priority, its limits and files, its folder, copying its magnet
-  link, name or info hash, removing
+  phone): start and stop, priority, downloading in order, checking its files, its limits
+  and files, its folder, copying its magnet link, name or info hash, removing
 - The list of torrents and their state survive a restart; files already on disk are checked
   and continued, not downloaded again
 - Speed limits over all torrents and for each torrent, set on a scale that shows the speed
@@ -51,6 +51,17 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - A queue: only so many torrents download at once, the rest wait their turn, the higher
   priorities first; a torrent can be started past the queue, and one that is played is
 - A priority for each file of a torrent: the higher are downloaded first
+- The pieces the fewest peers have are downloaded first, which is what gets a torrent few
+  are sharing finished before the one peer with its last piece leaves. A torrent can be
+  switched to downloading in order instead, from each file's start to its end, so that a
+  file can be opened before it is all there; a file that is being played gets the pieces
+  under the player first either way
+- Checking a torrent's files against its hashes again, when asked to: on several threads
+  (as fast as the disk and a few cores allow), going on from where it stopped if it is paused,
+  and ending with what it found, which other clients do not say: how many pieces that were
+  downloaded are damaged or gone, in which files, and what was on disk that was not known
+  of. The same is said when the engine finds on its own, at start, that the files do not
+  match what it remembered. What was lost is downloaded again
 - The port, peers per torrent
 - Every torrent drawn as its piece map: which parts of it are on disk
 - The list's columns are as wide as they are dragged to be (by the edge between two heads;
@@ -79,7 +90,8 @@ on Android.
   work underneath and does not appear in the crate's interface
 - `vendor/`: librqbit and three of its crates with what the published ones do not have:
   protocol encryption, speed limits and a file order that can be changed while a torrent
-  runs, holepunching, a UDP port forwarded on the router, trackers kept off the local
+  runs, the rarest pieces first, a check of the files that can be asked for and says what
+  it found, holepunching, a UDP port forwarded on the router, trackers kept off the local
   network (what was changed is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android

@@ -155,6 +155,13 @@ impl Peer {
         for counter in [&counters.session_stats, &counters.stats] {
             counter.incdec(&self.state, &new);
         }
+        // What a peer has counts for as long as the peer is live.
+        if let PeerState::Live(live) = &self.state {
+            counters.availability.left(&live.bitfield);
+        }
+        if let PeerState::Live(live) = &new {
+            counters.availability.joined(&live.bitfield);
+        }
         if let Some(addr) = self.outgoing_address {
             if matches!(&self.state, PeerState::Live(..)) {
                 counters.live_outgoing_peers.write().remove(&addr);

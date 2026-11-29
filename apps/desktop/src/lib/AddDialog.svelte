@@ -26,6 +26,8 @@
   let chosen = $state<Set<number>>(new Set());
   let folder = $state<string | null>(null);
   let startNow = $state(true);
+  /** From each file's start to its end, and not the rarest pieces first. */
+  let inOrder = $state(false);
   /** Files of the torrent's names that are in the folder already, and whether the person
       has said to go on over them. */
   let existing = $state<number[]>([]);
@@ -88,7 +90,7 @@
     try {
       const r = await api.add(
         { kind: "previewed", value: preview.id },
-        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow, over_existing: existing.length > 0 && overExisting },
+        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow, over_existing: existing.length > 0 && overExisting, in_order: inOrder },
       );
       onadded(r.id, r.already_present);
     } catch (e) {
@@ -220,6 +222,7 @@
           {/each}
         </ul>
         <label class="start"><input type="checkbox" bind:checked={startNow} />{t("add.startNow")}</label>
+        <label class="start"><input type="checkbox" bind:checked={inOrder} />{t("add.inOrder")}</label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
       </div>
       <footer>
@@ -421,5 +424,8 @@
   }
   .start {
     margin-top: 16px;
+  }
+  .start + .start {
+    margin-top: 8px;
   }
 </style>

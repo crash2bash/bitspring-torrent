@@ -37,6 +37,31 @@ export interface TorrentSummary {
   upload_share: number | null;
   /** How much of each stretch of the torrent is there, 0-255; empty when not known yet. */
   pieces: number[];
+  /** Downloaded from each file's start to its end; otherwise the rarest pieces come first. */
+  in_order: boolean;
+  /** What the last check of its files came to since the app started; null if there was none. */
+  check: CheckResult | null;
+}
+
+/** What a check of a torrent's files against its hashes found. */
+export interface CheckResult {
+  /** Somebody asked for it; otherwise the engine checked on its own. */
+  asked: boolean;
+  /** When it ended, seconds since 1970. */
+  finished_at: number;
+  took_ms: number;
+  checked_bytes: number;
+  total_pieces: number;
+  good_pieces: number;
+  /** Pieces that were downloaded and are damaged or gone; they are downloaded again. */
+  lost_pieces: number;
+  lost_bytes: number;
+  /** Pieces that are there and were not known to be. */
+  found_pieces: number;
+  found_bytes: number;
+  /** How many files lost something, and the first few of them by path. */
+  lost_files: number;
+  lost_names: string[];
 }
 
 export interface FileEntry {
@@ -110,6 +135,8 @@ export interface AddOptions {
   /** Files of the torrent's names that are in the folder already are to be continued,
       what differs in them written over. The engine refuses to add over them without it. */
   over_existing: boolean;
+  /** Download it from each file's start to its end. */
+  in_order: boolean;
 }
 
 export interface Settings {
@@ -164,6 +191,10 @@ export interface Api {
   setTorrentLimits(id: string, download: number | null, upload: number | null): Promise<void>;
   setPriority(ids: string[], priority: Priority): Promise<void>;
   setFilePriority(id: string, files: number[], priority: Priority): Promise<void>;
+  /** Reads the torrents' files again and checks every piece against the torrent's hashes. */
+  recheck(ids: string[]): Promise<void>;
+  /** Whether torrents are downloaded from each file's start to its end. */
+  setInOrder(ids: string[], inOrder: boolean): Promise<void>;
   /** The speed limits over all torrents, without the rest of the settings. */
   setSpeedLimits(download: number | null, upload: number | null): Promise<void>;
   /** Magnet links and .torrent files the system asked the app to open since the last call. */
@@ -194,6 +225,8 @@ const real: Api = {
   setTorrentLimits: (id, download, upload) => invoke("set_torrent_limits", { id, download, upload }),
   setPriority: (ids, priority) => invoke("set_priority", { ids, priority }),
   setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
+  recheck: (ids) => invoke("recheck", { ids }),
+  setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),

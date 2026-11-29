@@ -11,8 +11,9 @@ out of the workspace, so our own lints and test runs leave them alone.
 ## librqbit
 
 [librqbit](https://github.com/ikatson/rqbit) 9.1.0 as published on crates.io (Apache-2.0),
-with protocol encryption added, and with speed limits and the order of files made something
-that can be changed while a torrent runs. The published crate has no encryption, and on
+with protocol encryption added, with speed limits and the order of files made something
+that can be changed while a torrent runs, with the rarest pieces downloaded first, and with
+a check of the files that can be asked for. The published crate has no encryption, and on
 some trackers most peers accept nothing else: a torrent there finds peers and downloads
 nothing.
 
@@ -47,6 +48,35 @@ What differs from the published crate:
 - `src/torrent_state/live/mod.rs`, `update_my_extended_handshake`: the port we listen on is
   said in the handshake (`p`)
 - `src/tests/e2e_holepunch.rs` (new): two sessions introduced to each other by a third
+- `src/torrent_state/live/peers/availability.rs` (new), `src/piece_tracker.rs`: which piece
+  a peer is asked for next. The published crate gives the first one in the order of the
+  files, so a torrent is always downloaded from its beginning to its end. Now the piece
+  the fewest connected peers have goes first (the count is kept in `peers/mod.rs`,
+  `peer/mod.rs` and `on_have`, wherever a live peer's bitfield changes or the peer stops
+  being live), any of them when several are as rare, and in order only when asked to
+  (`ManagedTorrent::set_in_order`). The order of files is now tiers
+  (`ManagedTorrent::set_file_order` takes `Vec<Vec<usize>>`): nothing of a tier is asked
+  for while a peer has something of an earlier one, and within a tier the rarest piece goes
+  first whichever file it is in. Pieces a stream waits for still come before everything.
+  Tests are in `piece_tracker.rs` and `availability.rs`
+- `src/file_ops.rs`, `check_pieces` (in place of `initial_check`): the check of a torrent's
+  files against its hashes runs on up to four threads that take pieces one after another,
+  and stops at a pause with where it got to, instead of reading on one thread and starting
+  over after a pause
+- `src/torrent_state/initializing.rs`: `CheckReport`, what a check came to (the pieces that
+  were thought to be there and are not, the files they are in, the pieces found that were
+  not known of), kept as `ManagedTorrent::last_check`. A check that was paused goes on
+  from where it stopped. A check somebody asked for leaves what was remembered on disk
+  until it has ended, so that the program closing in the middle of it loses nothing
+- `src/torrent_state/mod.rs`, `begin_recheck`, and `src/session.rs`, `Session::recheck`: a
+  check that can be asked for, of a torrent in any state; the torrent then goes on as it
+  was. And in `start`: when a check ends, the torrent is started or left paused by what is
+  wanted then, not by what was wanted when the check began (a paused torrent started
+  during its check was left paused and said to be running)
+- `src/torrent_state/stats.rs`: `TorrentStatsState::Initializing` says whether the files
+  are being read right now (`running`)
+- `src/tests/e2e_recheck.rs` (new): a check asked for of files whole, damaged, cut short
+  and put back; of a paused torrent; paused and gone on with; of a torrent started during it
 
 Its tests, the published ones and the new ones:
 

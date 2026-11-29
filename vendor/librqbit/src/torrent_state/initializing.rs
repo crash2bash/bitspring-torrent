@@ -3,7 +3,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::Context;
@@ -17,13 +17,110 @@ use crate::{
     bitv::BitV,
     bitv_factory::BitVFactory,
     chunk_tracker::{ChunkTracker, compute_selected_pieces},
-    file_ops::FileOps,
-    type_aliases::{BF, FileStorage},
+    file_ops::{FileOps, PieceCheck},
+    type_aliases::{BF, BS, FileStorage},
 };
 
 const MAX_FASTRESUME_CHECKS: usize = 64;
 
-use super::{ManagedTorrentShared, TorrentMetadata, paused::TorrentStatePaused};
+use super::{
+    ManagedTorrentShared, TorrentMetadata, paused::TorrentStatePaused, streaming::TorrentStreams,
+};
+
+/// Ours (not rqbit's): what a check of every piece on disk against the torrent's hashes
+/// came to. rqbit checks and says nothing; what was thought to be there and is not is
+/// the thing a person who asked for the check wants to know.
+#[derive(Debug, Clone)]
+pub struct CheckReport {
+    /// A person asked for it ([`crate::Session::recheck`]). Otherwise it is the check a
+    /// torrent gets when it is added over files already there, after an error, or when
+    /// the pieces sampled at start did not match what was remembered of them.
+    pub asked: bool,
+    pub finished: SystemTime,
+    /// The time spent checking, without the time it stood paused.
+    pub took: Duration,
+    /// Bytes read and hashed: the whole torrent.
+    pub checked_bytes: u64,
+    pub total_pieces: u32,
+    /// Pieces that are there and whole.
+    pub good_pieces: u32,
+    /// Pieces that were thought to be there and are not: damaged, or gone with their
+    /// file. They are fetched again. Zero when nothing was known of the files before.
+    pub lost_pieces: u32,
+    pub lost_bytes: u64,
+    /// Pieces that are there and whole and were not known to be.
+    pub found_pieces: u32,
+    pub found_bytes: u64,
+    /// The files that lost something: each one's index and how many of its bytes are in
+    /// lost pieces.
+    pub lost_files: Vec<(usize, u64)>,
+}
+
+impl CheckReport {
+    fn new(
+        metadata: &TorrentMetadata,
+        before: Option<&BS>,
+        now: &BS,
+        asked: bool,
+        took: Duration,
+    ) -> Self {
+        let lengths = metadata.lengths();
+        let total_pieces = lengths.total_pieces();
+        let mut report = Self {
+            asked,
+            finished: SystemTime::now(),
+            took,
+            checked_bytes: lengths.total_length(),
+            total_pieces,
+            good_pieces: now
+                .get(..total_pieces as usize)
+                .map_or(0, |n| u32::try_from(n.count_ones()).unwrap_or(u32::MAX)),
+            lost_pieces: 0,
+            lost_bytes: 0,
+            found_pieces: 0,
+            found_bytes: 0,
+            lost_files: Vec::new(),
+        };
+        let Some(before) = before else {
+            return report;
+        };
+        let was = |piece: u32| before.get(piece as usize).is_some_and(|b| *b);
+        let is = |piece: u32| now.get(piece as usize).is_some_and(|b| *b);
+        for piece in lengths.iter_piece_infos() {
+            let id = piece.piece_index.get();
+            match (was(id), is(id)) {
+                (true, false) => {
+                    report.lost_pieces += 1;
+                    report.lost_bytes += piece.len as u64;
+                }
+                (false, true) => {
+                    report.found_pieces += 1;
+                    report.found_bytes += piece.len as u64;
+                }
+                _ => {}
+            }
+        }
+        if report.lost_pieces > 0 {
+            for (index, file) in metadata.file_infos.iter().enumerate() {
+                if file.attrs.padding {
+                    continue;
+                }
+                let lost: u64 = file
+                    .piece_range
+                    .clone()
+                    .filter(|&piece| was(piece) && !is(piece))
+                    .map(|piece| {
+                        lengths.size_of_piece_in_file(piece, file.offset_in_torrent, file.len)
+                    })
+                    .sum();
+                if lost > 0 {
+                    report.lost_files.push((index, lost));
+                }
+            }
+        }
+        report
+    }
+}
 
 pub struct TorrentStateInitializing {
     pub(crate) files: FileStorage,
@@ -34,6 +131,19 @@ pub struct TorrentStateInitializing {
     pause_requested: AtomicBool,
     check_running: AtomicBool,
     previously_errored: bool,
+
+    // Ours, from here on.
+    /// A person asked for this check.
+    asked: bool,
+    /// The pieces that were thought to be there when the check was asked for.
+    before: Option<BF>,
+    /// A check that was paused, to go on with when it is started again.
+    partial: parking_lot::Mutex<Option<PieceCheck>>,
+    /// The time spent checking so far, in milliseconds.
+    took_ms: AtomicU64,
+    /// Readers of the torrent's files that were open when the check began: they go on
+    /// reading when it is over.
+    streams: Arc<TorrentStreams>,
 }
 
 impl TorrentStateInitializing {
@@ -53,7 +163,27 @@ impl TorrentStateInitializing {
             pause_requested: AtomicBool::new(false),
             check_running: AtomicBool::new(false),
             previously_errored,
+            asked: false,
+            before: None,
+            partial: Default::default(),
+            took_ms: AtomicU64::new(0),
+            streams: Arc::new(Default::default()),
         }
+    }
+
+    /// The check a person asked for, of a torrent that was thought to have `before`:
+    /// every piece is read again, whatever was remembered of it.
+    pub(crate) fn asked_for(mut self, before: Option<BF>, streams: Arc<TorrentStreams>) -> Self {
+        self.asked = true;
+        self.before = before;
+        self.streams = streams;
+        self
+    }
+
+    /// Whether the files are being read right now (not waiting for their turn, and not
+    /// paused).
+    pub(crate) fn is_check_running(&self) -> bool {
+        self.check_running.load(Ordering::Relaxed)
     }
 
     pub fn get_checked_bytes(&self) -> u64 {
@@ -195,7 +325,13 @@ impl TorrentStateInitializing {
             .context("session is dead")?
             .bitv_factory
             .clone();
-        let have_pieces = if self.previously_errored {
+        let have_pieces = if self.asked {
+            // Every piece is read anew. What is remembered stays where it is kept until
+            // the check has something to put in its place: a check that is cut short by
+            // the program closing then leaves the torrent as it was, not as one of which
+            // nothing is known.
+            None
+        } else if self.previously_errored {
             if let Err(e) = bitv_factory.clear(id).await {
                 warn!(id=?self.shared.id, info_hash = ?self.shared.info_hash, error=?e, "error clearing bitfield");
             }
@@ -207,22 +343,66 @@ impl TorrentStateInitializing {
                 .context("error loading have_pieces")?
         };
 
+        // What was remembered, should the files turn out not to match it.
+        let remembered: Option<BF> = match &self.before {
+            Some(before) => Some(before.clone()),
+            None => have_pieces
+                .as_ref()
+                .map(|h| h.as_slice().to_bitvec().into_boxed_bitslice()),
+        };
+
         let have_pieces = self.validate_fastresume(&*bitv_factory, have_pieces).await;
 
         let have_pieces = match have_pieces {
             Some(h) => h,
             None => {
                 info!("Doing initial checksum validation, this might take a while...");
-                let have_pieces = self
+                // Where a paused check stopped, or the start.
+                let mut check = match self.partial.lock().take() {
+                    Some(partial) => partial,
+                    None => {
+                        self.checked_bytes.store(0, Ordering::Relaxed);
+                        PieceCheck::new(self.metadata.lengths())
+                    }
+                };
+                let started = Instant::now();
+                let complete = self
                     .shared
                     .spawner
                     .block_in_place_with_semaphore(|| {
                         FileOps::new(&self.metadata.info, &self.files, &self.metadata.file_infos)
-                            .initial_check(&self.checked_bytes, &self.pause_requested)
+                            .check_pieces(&mut check, &self.checked_bytes, &self.pause_requested)
                     })
-                    .await?;
+                    .await;
+                self.took_ms
+                    .fetch_add(
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        Ordering::Relaxed,
+                    );
+                if !complete? {
+                    *self.partial.lock() = Some(check);
+                    anyhow::bail!("initial check paused");
+                }
+                let report = CheckReport::new(
+                    &self.metadata,
+                    remembered.as_deref(),
+                    &check.have,
+                    self.asked,
+                    Duration::from_millis(self.took_ms.load(Ordering::Relaxed)),
+                );
+                if report.lost_pieces > 0 {
+                    warn!(
+                        id = ?self.shared.id,
+                        info_hash = ?self.shared.info_hash,
+                        "{} pieces ({}) that were downloaded are damaged or gone, in {} files",
+                        report.lost_pieces,
+                        SF::new(report.lost_bytes),
+                        report.lost_files.len()
+                    );
+                }
+                *self.shared.last_check.write() = Some(Arc::new(report));
                 bitv_factory
-                    .store_initial_check(id, have_pieces)
+                    .store_initial_check(id, check.have)
                     .await
                     .context("error storing initial check bitfield")?
             }
@@ -297,7 +477,7 @@ impl TorrentStateInitializing {
             metadata: self.metadata.clone(),
             files: self.files.take()?,
             chunk_tracker,
-            streams: Arc::new(Default::default()),
+            streams: self.streams.clone(),
         };
         Ok(paused)
     }

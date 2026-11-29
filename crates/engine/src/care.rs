@@ -43,6 +43,8 @@ pub(crate) struct Care {
     pub upload_limit: Option<u32>,
     /// The files whose priority is not the normal one.
     pub files: BTreeMap<usize, Priority>,
+    /// Downloaded from each file's start to its end, and not the rarest pieces first.
+    pub in_order: bool,
     /// Stopped by the queue and not by a person: it starts when its turn comes.
     pub waiting: bool,
     /// Started past the queue ("start now"): it runs whatever the queue says and takes

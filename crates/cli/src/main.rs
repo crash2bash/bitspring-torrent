@@ -1,15 +1,19 @@
 //! `bst`: the engine from a terminal, for testing it without the app.
 //!
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
-//!         [[--priority low|normal|high] [--own-limit KIB] MAGNET | URL | FILE.torrent]...
+//!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
+//!          MAGNET | URL | FILE.torrent]...
 //!
 //! Starts the engine, adds the torrents given, and prints the list every second until Ctrl-C.
 //! The address printed for a playable file can be opened in a player while it downloads.
 //! `--limit`, `--up-limit` and `--active` are the settings over all torrents (speeds in KiB/s,
-//! 0 for none; they are saved, as in the app); `--priority` and `--own-limit` are for the
-//! torrent that follows them.
+//! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
+//! `--check` are for the torrent that follows them. `--in-order` downloads it from each
+//! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--check` reads the files of a torrent that is in the list already and checks them
+//! against its hashes again; what that came to is printed when it is done.
 
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, TorrentState};
@@ -23,8 +27,8 @@ async fn main() -> anyhow::Result<()> {
 
     let mut state = std::env::temp_dir().join("bst-state");
     let mut downloads = std::env::temp_dir().join("bst-downloads");
-    let mut sources: Vec<(String, Priority, Option<u32>)> = Vec::new();
-    let (mut priority, mut own_limit) = (Priority::Normal, None);
+    let mut sources: Vec<(String, Priority, Option<u32>, bool, bool)> = Vec::new();
+    let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -38,6 +42,8 @@ async fn main() -> anyhow::Result<()> {
             "--up-limit" => up_limit = Some(kib(args.next(), "--up-limit")?),
             "--active" => active = Some(args.next().context("--active needs a number")?.parse::<usize>().context("--active needs a number")?),
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
+            "--in-order" => in_order = true,
+            "--check" => check = true,
             "--priority" => {
                 priority = match args.next().as_deref() {
                     Some("low") => Priority::Low,
@@ -48,11 +54,11 @@ async fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [[--priority low|normal|high] [--own-limit KIB] MAGNET | URL | FILE.torrent]..."
+                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     MAGNET | URL | FILE.torrent]..."
                 );
                 return Ok(());
             }
-            _ => sources.push((a, std::mem::take(&mut priority), own_limit.take())),
+            _ => sources.push((a, std::mem::take(&mut priority), own_limit.take(), std::mem::take(&mut in_order), std::mem::take(&mut check))),
         }
     }
 
@@ -72,7 +78,26 @@ async fn main() -> anyhow::Result<()> {
         engine.update_settings(settings)?;
     }
 
-    for (s, priority, own_limit) in sources {
+    for (s, priority, own_limit, in_order, check) in sources {
+        // One that is in the list is not looked for again: it is checked, or left as it is.
+        if let Some(id) = listed(&engine, &s) {
+            engine.set_priority(&id, priority)?;
+            engine.set_in_order(&id, in_order)?;
+            if check {
+                // The engine may be looking at the files itself, having just started.
+                while engine.snapshot().torrents.iter().any(|t| t.id == id && t.state == TorrentState::Checking) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                engine.recheck(&id).await?;
+                println!("checking the files of {id}");
+            } else {
+                println!("{id} is in the list already");
+            }
+            continue;
+        }
+        if check {
+            println!("--check: not in the list yet; its files are checked as it is added");
+        }
         let source = match std::fs::read(&s) {
             Ok(bytes) => AddSource::File(bytes),
             Err(_) => AddSource::Link(s),
@@ -90,7 +115,7 @@ async fn main() -> anyhow::Result<()> {
         if !preview.existing_files.is_empty() {
             println!("continuing {} file(s) already in {}", preview.existing_files.len(), preview.output_folder);
         }
-        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, ..Default::default() }).await?;
+        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, in_order, ..Default::default() }).await?;
         if added.already_present {
             println!("already in the list");
         }
@@ -106,6 +131,8 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    // The checks already told of, torrent by torrent, by when they ended.
+    let mut told: HashMap<String, u64> = HashMap::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {}
@@ -113,6 +140,34 @@ async fn main() -> anyhow::Result<()> {
         }
         let snap = engine.snapshot();
         for t in &snap.torrents {
+            if let Some(c) = &t.check
+                && told.insert(t.id.clone(), c.finished_at) != Some(c.finished_at)
+            {
+                let secs = c.took_ms as f64 / 1000.0;
+                let rate = (c.checked_bytes * 1000).checked_div(c.took_ms).unwrap_or(0);
+                println!(
+                    "checked {} in {secs:.1} s ({}/s): {} of {} pieces are there{}{}",
+                    size(c.checked_bytes),
+                    size(rate),
+                    c.good_pieces,
+                    c.total_pieces,
+                    if c.lost_pieces > 0 {
+                        format!(
+                            "; {} ({}) that were downloaded are damaged or gone, in {} file(s): {}{}",
+                            c.lost_pieces,
+                            size(c.lost_bytes),
+                            c.lost_files,
+                            c.lost_names.join(", "),
+                            if c.lost_files > c.lost_names.len() { ", ..." } else { "" }
+                        )
+                    } else if c.asked {
+                        "; nothing is damaged".to_owned()
+                    } else {
+                        String::new()
+                    },
+                    if c.found_pieces > 0 { format!("; {} ({}) were not known to be there", c.found_pieces, size(c.found_bytes)) } else { String::new() },
+                );
+            }
             let percent = if t.total_bytes > 0 { t.progress_bytes as f64 / t.total_bytes as f64 * 100.0 } else { 0.0 };
             let state = match t.state {
                 TorrentState::Checking => "checking",
@@ -130,12 +185,13 @@ async fn main() -> anyhow::Result<()> {
                 (None, None) => " ".repeat(18),
             };
             println!(
-                "{state:<11} {percent:5.1}%  ↓ {:>10}/s  {held}  ↑ {:>10}/s  peers {:>3}/{:<4} {:<6} {}{}",
+                "{state:<11} {percent:5.1}%  ↓ {:>10}/s  {held}  ↑ {:>10}/s  peers {:>3}/{:<4} {:<6} {}{}{}",
                 size(t.download_speed),
                 size(t.upload_speed),
                 t.peers_connected,
                 t.peers_seen,
                 format!("{:?}", t.priority).to_lowercase(),
+                if t.in_order { "in order  " } else { "" },
                 t.name,
                 t.error.as_deref().map(|e| format!("  ({e})")).unwrap_or_default(),
             );
@@ -148,6 +204,13 @@ async fn main() -> anyhow::Result<()> {
     println!("\nstopping...");
     engine.shutdown().await;
     Ok(())
+}
+
+/// The id of the torrent a source names, if it is in the list: a magnet link's or a bare
+/// info hash is read off it, a .torrent file's is not (it is looked at and then found).
+fn listed(engine: &Engine, source: &str) -> Option<String> {
+    let lower = source.to_ascii_lowercase();
+    engine.snapshot().torrents.into_iter().map(|t| t.id).find(|id| lower.contains(id.as_str()))
 }
 
 fn size(bytes: u64) -> String {

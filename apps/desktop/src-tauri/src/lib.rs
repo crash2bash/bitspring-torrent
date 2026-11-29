@@ -190,6 +190,29 @@ fn set_file_priority(backend: State<'_, Backend>, id: String, files: Vec<usize>,
     backend.engine()?.set_file_priority(&id, &files, priority).map_err(text)
 }
 
+/// Reads the torrents' files again and checks every piece against the torrents' hashes.
+/// One that cannot be checked (it is being checked already) does not keep the rest from it.
+#[tauri::command]
+async fn recheck(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
+    let engine = backend.engine()?;
+    let mut failed = Ok(());
+    for id in ids {
+        if let Err(e) = engine.recheck(&id).await {
+            failed = Err(text(format!("{e:#}")));
+        }
+    }
+    failed
+}
+
+#[tauri::command(async)]
+fn set_in_order(backend: State<'_, Backend>, ids: Vec<String>, in_order: bool) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.set_in_order(&id, in_order).map_err(text)?;
+    }
+    Ok(())
+}
+
 /// The speed limits over all torrents, from where they are set without the settings dialog.
 #[tauri::command(async)]
 fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: Option<u32>) -> Cmd<()> {
@@ -314,6 +337,8 @@ pub fn run() {
             set_torrent_limits,
             set_priority,
             set_file_priority,
+            recheck,
+            set_in_order,
             set_speed_limits,
             take_incoming,
             stream_url,
@@ -360,8 +385,11 @@ mod tests {
         assert_eq!((options.folder, options.only_files, options.paused), (None, Some(vec![0, 5]), true));
         // Writing over files that are there already is never the default: it is asked for.
         assert!(!options.over_existing);
+        assert!(!options.in_order);
         let over: AddOptions = serde_json::from_str(r#"{"folder":"/d","only_files":null,"paused":false,"over_existing":true}"#).unwrap();
         assert!(over.over_existing);
+        let in_order: AddOptions = serde_json::from_str(r#"{"folder":null,"only_files":null,"paused":false,"in_order":true}"#).unwrap();
+        assert!(in_order.in_order);
 
         // Settings as the settings dialog saves them, limits in bytes per second.
         let settings: Settings = serde_json::from_str(

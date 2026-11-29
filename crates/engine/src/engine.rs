@@ -46,6 +46,9 @@ const ROUND: Duration = Duration::from_secs(1);
 const DOWN: usize = 0;
 const UP: usize = 1;
 
+/// How many of the files that lost something to a check are told by name.
+const LOST_NAMES: usize = 5;
+
 /// Stretches in a list row's piece map, and in the details panel's.
 const ROW_MAP: usize = 64;
 const DETAILS_MAP: usize = 480;
@@ -95,6 +98,9 @@ pub struct Engine {
     order: Mutex<Order>,
     /// Something changed that order depends on: it is kept now, not when the second is up.
     disorder: Arc<Notify>,
+    /// Torrents whose files are being checked because somebody asked: the queue lets the
+    /// check be, whoever else is downloading.
+    rechecking: Mutex<HashSet<String>>,
     /// One round of keeping order at a time.
     keeping: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
@@ -146,6 +152,7 @@ impl Engine {
             book: Book::open(paths.state.join("torrents.json")),
             order: Mutex::default(),
             disorder: Arc::default(),
+            rechecking: Mutex::default(),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
         });
@@ -153,6 +160,7 @@ impl Engine {
         // The session knows its torrents' files and not the order we were asked to fetch them in.
         for t in engine.all() {
             let care = engine.book.get(&t.info_hash().as_string());
+            t.set_in_order(care.in_order);
             if !care.files.is_empty()
                 && let Err(e) = order_files(&t, &care)
             {
@@ -356,6 +364,9 @@ impl Engine {
             .await
             .context("adding the torrent")?;
         self.resolved.lock().unwrap().remove(&r.id);
+        if options.in_order && matches!(response, AddTorrentResponse::Added(..)) {
+            self.set_in_order(&r.id, true)?;
+        }
         // With only so many downloading at once, the newcomer may have to wait: said now,
         // before it has been seen to start and stop.
         self.keep_order().await;
@@ -445,13 +456,16 @@ impl Engine {
     // ---------------------------------------------------------------- acting on a torrent
 
     /// Stops a torrent until it is resumed. One that was waiting in the queue leaves it.
+    /// A check of its files stops with it, and goes on from there when it is resumed.
     pub async fn pause(&self, id: &str) -> anyhow::Result<()> {
         let t = self.torrent(id)?;
         self.book.change(id, |c| {
             c.waiting = false;
             c.out_of_turn = false;
         });
-        if !t.is_paused() {
+        // A paused torrent that is being checked is paused already, and the check is not.
+        let checking = matches!(t.stats().state, TorrentStatsState::Initializing { running: true, .. });
+        if !t.is_paused() || checking {
             self.session.pause(&t).await?;
         }
         // The place it leaves goes to the next in line.
@@ -501,8 +515,31 @@ impl Engine {
     pub async fn remove(&self, id: &str, delete_files: bool) -> anyhow::Result<()> {
         self.session.delete(torrent_id(id)?, delete_files).await?;
         self.book.forget(id);
+        self.rechecking.lock().unwrap().remove(id);
         self.order.lock().unwrap().shares.remove(id);
         self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// Reads every piece of the torrent's files again and checks it against the torrent's
+    /// hashes, whatever was remembered of them: for files that may have been damaged,
+    /// changed or put back behind the engine's back. The torrent then goes on as it was:
+    /// one that was running downloads what turned out damaged or gone, a stopped one
+    /// stays stopped. What the check came to is [`TorrentSummary::check`].
+    pub async fn recheck(&self, id: &str) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.session.recheck(&t).await.context("checking the files")?;
+        self.rechecking.lock().unwrap().insert(id.to_owned());
+        self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// Whether the torrent is downloaded from each file's start to its end, and not the
+    /// rarest pieces first (see [`TorrentSummary::in_order`]).
+    pub fn set_in_order(&self, id: &str, in_order: bool) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.book.change(id, |c| c.in_order = in_order);
+        t.set_in_order(in_order);
         Ok(())
     }
 
@@ -586,6 +623,17 @@ impl Engine {
             let stats = t.stats();
             let stopped = t.is_paused();
             let broken = matches!(stats.state, TorrentStatsState::Error);
+            // A check somebody asked for is not a download, and takes nobody's place: the
+            // queue looks at the torrent again when it is known what it has.
+            {
+                let mut rechecking = self.rechecking.lock().unwrap();
+                if rechecking.contains(&id) {
+                    if matches!(stats.state, TorrentStatsState::Initializing { .. }) {
+                        continue;
+                    }
+                    rechecking.remove(&id);
+                }
+            }
             if stats.finished || broken {
                 // Nothing left to wait for. One the queue had stopped goes on to seed.
                 if care.waiting || care.out_of_turn {
@@ -772,12 +820,38 @@ impl Engine {
     fn summarize(&self, t: &Arc<ManagedTorrent>, map: usize) -> TorrentSummary {
         let mut s = summarize(t);
         let care = self.book.get(&s.id);
-        // Held by the queue. (One held while its files were being checked is still "checking"
-        // to the session, which goes on with the check when the torrent's turn comes.)
-        let held = s.state == TorrentState::Paused || (s.state == TorrentState::Checking && t.is_paused());
-        if held && care.waiting {
+        // Held by the queue. (One held while its files were being checked is there too:
+        // the session goes on with the check when the torrent's turn comes.)
+        if s.state == TorrentState::Paused && care.waiting {
             s.state = TorrentState::Queued;
         }
+        s.in_order = care.in_order;
+        s.check = t.last_check().map(|report| {
+            let names = t
+                .with_metadata(|m| {
+                    report
+                        .lost_files
+                        .iter()
+                        .take(LOST_NAMES)
+                        .filter_map(|(file, _)| m.file_infos.get(*file).map(|f| slash_path(&f.relative_filename)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            CheckResult {
+                asked: report.asked,
+                finished_at: report.finished.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                took_ms: report.took.as_millis() as u64,
+                checked_bytes: report.checked_bytes,
+                total_pieces: report.total_pieces,
+                good_pieces: report.good_pieces,
+                lost_pieces: report.lost_pieces,
+                lost_bytes: report.lost_bytes,
+                found_pieces: report.found_pieces,
+                found_bytes: report.found_bytes,
+                lost_files: report.lost_files.len(),
+                lost_names: names,
+            }
+        });
         s.priority = care.priority;
         s.download_limit = care.download_limit;
         s.upload_limit = care.upload_limit;
@@ -841,6 +915,8 @@ fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
 fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
     let stats = t.stats();
     let state = match stats.state {
+        // A check that was stopped with its torrent: the torrent is stopped, and says so.
+        TorrentStatsState::Initializing { paused: true, running: false } => TorrentState::Paused,
         TorrentStatsState::Initializing { .. } => TorrentState::Checking,
         TorrentStatsState::Live if stats.finished => TorrentState::Seeding,
         TorrentStatsState::Live => TorrentState::Downloading,
@@ -879,17 +955,23 @@ fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
         download_share: None,
         upload_share: None,
         pieces: Vec::new(),
+        in_order: false,
+        check: None,
     }
 }
 
 /// Tells the session the order to fetch a torrent's files in: the higher priorities first,
-/// and by name among equals (which is the order the session uses when told nothing).
+/// each priority a tier of its own, so that nothing of a lower one is asked for while a
+/// peer has something of a higher one. Within a tier the files are by name, which is the
+/// order they come in when the torrent is downloaded in order.
 fn order_files(t: &Arc<ManagedTorrent>, care: &Care) -> anyhow::Result<()> {
     let mut files: Vec<(usize, PathBuf)> =
         t.with_metadata(|m| m.file_infos.iter().enumerate().map(|(i, f)| (i, f.relative_filename.clone())).collect())?;
     files.sort_by(|a, b| a.1.cmp(&b.1));
-    files.sort_by_key(|(i, _)| std::cmp::Reverse(care.files.get(i).copied().unwrap_or_default()));
-    t.set_file_order(files.into_iter().map(|(i, _)| i).collect())
+    let priority = |file: usize| care.files.get(&file).copied().unwrap_or_default();
+    let tiers = [Priority::High, Priority::Normal, Priority::Low]
+        .map(|tier| files.iter().map(|(i, _)| *i).filter(|&i| priority(i) == tier).collect::<Vec<usize>>());
+    t.set_file_order(tiers.into_iter().filter(|tier| !tier.is_empty()).collect())
 }
 
 /// The files of a torrent, by index, that exist in `folder` already.

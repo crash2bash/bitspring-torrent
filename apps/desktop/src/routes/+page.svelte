@@ -149,6 +149,7 @@
       engineError = message(e);
       return;
     }
+    tellOfChecks(snap.torrents);
     // Torrents removed since (here or by a finished "remove") drop out of the selection.
     if ([...selected].some((id) => !snap!.torrents.some((x) => x.id === id))) {
       selected = new Set([...selected].filter((id) => snap!.torrents.some((x) => x.id === id)));
@@ -168,6 +169,22 @@
   function closeDetails() {
     focus = null;
     details = null;
+  }
+
+  /** The checks already told of, torrent by torrent, by when they ended. */
+  const toldChecks = new Map<string, number>();
+
+  /** Says what a check of files came to when it ends: one that was asked for always, one
+   *  the engine made on its own when it found something damaged. */
+  function tellOfChecks(list: TorrentSummary[]) {
+    for (const x of list) {
+      const c = x.check;
+      if (!c || toldChecks.get(x.id) === c.finished_at) continue;
+      toldChecks.set(x.id, c.finished_at);
+      if (c.lost_pieces > 0) say(t("check.toastLost", { name: x.name, pieces: c.lost_pieces, size: size(c.lost_bytes) }));
+      else if (c.asked) say(t("check.toastClean", { name: x.name }));
+    }
+    for (const id of toldChecks.keys()) if (!list.some((x) => x.id === id)) toldChecks.delete(id);
   }
 
   function say(text: string) {
@@ -319,6 +336,13 @@
         ],
       },
       { title: t("priority.title"), items: [priority("high"), priority("normal"), priority("low")] },
+      {
+        items: [
+          { label: t("order.inOrder"), toggle: true, checked: these.every((y) => y.in_order), onpick: () => void run(() => api.setInOrder(ids, !these.every((y) => y.in_order))) },
+          // One that is being checked is not asked to start over.
+          { label: t("check.do"), icon: "scan", disabled: these.every((y) => y.state === "checking"), onpick: () => void run(() => api.recheck(ids.filter((id) => these.find((y) => y.id === id)?.state !== "checking"))) },
+        ],
+      },
     ];
     if (one) {
       const look: MenuGroup = { items: [{ label: t("menu.limit"), icon: "stop", onpick: () => openDetails(one.id, "speed") }, { label: t("details.files"), icon: "line", onpick: () => openDetails(one.id, "files") }] };
@@ -660,6 +684,8 @@
         onlimits={(download, upload) => run(() => api.setTorrentLimits(focus!, download, upload))}
         onpriority={(priority) => run(() => api.setPriority([focus!], priority))}
         onfilepriority={(file, priority) => run(() => api.setFilePriority(focus!, [file], priority))}
+        oncheck={() => run(() => api.recheck([focus!]))}
+        oninorder={(inOrder) => run(() => api.setInOrder([focus!], inOrder))}
       />
     </div>
   {/if}

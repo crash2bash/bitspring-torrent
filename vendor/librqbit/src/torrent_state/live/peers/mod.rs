@@ -10,10 +10,14 @@ use crate::{
     type_aliases::{BF, PeerHandle},
 };
 
-use self::stats::{AggregatePeerStats, AggregatePeerStatsAtomic};
+use self::{
+    availability::Availability,
+    stats::{AggregatePeerStats, AggregatePeerStatsAtomic},
+};
 
 use super::peer::{LivePeerState, Peer, PeerRx, PeerState, PeerTx};
 
+pub(crate) mod availability;
 pub mod stats;
 
 pub(crate) struct PeerStates {
@@ -23,6 +27,10 @@ pub(crate) struct PeerStates {
     pub live_outgoing_peers: RwLock<HashSet<PeerHandle>>,
     pub stats: AggregatePeerStatsAtomic,
     pub states: DashMap<PeerHandle, Peer>,
+
+    /// How many live peers have each piece: kept wherever a live peer's bitfield changes
+    /// or the peer stops being live. Shared with what chooses the next piece to ask for.
+    pub availability: Arc<Availability>,
 }
 
 impl Drop for PeerStates {
@@ -86,6 +94,9 @@ impl PeerStates {
     pub fn drop_peer(&self, handle: PeerHandle) -> Option<Peer> {
         let p = self.states.remove(&handle).map(|r| r.1)?;
         let s = p.get_state();
+        if let PeerState::Live(live) = s {
+            self.availability.left(&live.bitfield);
+        }
         self.stats.dec(s);
         self.session_stats.dec(s);
 
@@ -118,6 +129,8 @@ impl PeerStates {
         total_pieces: usize,
     ) -> Option<()> {
         self.with_live_mut(handle, "update_bitfield", |live| {
+            self.availability.left(&live.bitfield);
+            self.availability.joined(&bitfield);
             live.bitfield = bitfield;
             self.update_seeder_flag(live, total_pieces);
         })
@@ -203,6 +216,7 @@ mod tests {
             live_outgoing_peers: Default::default(),
             stats: Default::default(),
             states: Default::default(),
+            availability: Arc::new(Availability::new(TOTAL_PIECES)),
         }
     }
 

@@ -1,9 +1,9 @@
 use std::{
     marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use anyhow::{Context, bail};
+use anyhow::Context;
 use buffers::{ByteBuf, ByteBufOwned};
 use librqbit_core::{
     lengths::{ChunkInfo, ValidPieceIndex},
@@ -11,7 +11,7 @@ use librqbit_core::{
 };
 use peer_binary_protocol::{DoubleBufHelper, Piece};
 use sha1w::{ISha1, Sha1};
-use tracing::{debug, trace, warn};
+use tracing::{trace, warn};
 
 use crate::{
     file_info::FileInfo,
@@ -48,11 +48,34 @@ pub fn update_hash_from_file<Sha1: ISha1>(
     Ok(())
 }
 
+/// How many threads check a torrent's files. Past a few the disk is what is waited for.
+const MAX_CHECK_THREADS: usize = 4;
+/// What each of them reads at a time.
+const CHECK_READ_BUF: usize = 256 * 1024;
+
+/// A check of a torrent's pieces against its hashes, as far as it has got.
+pub(crate) struct PieceCheck {
+    /// The first piece not looked at yet.
+    pub next: u32,
+    /// The pieces looked at that are there and whole.
+    pub have: BF,
+}
+
+impl PieceCheck {
+    pub fn new(lengths: &librqbit_core::lengths::Lengths) -> Self {
+        Self {
+            next: 0,
+            have: BF::from_boxed_slice(vec![0u8; lengths.piece_bitfield_bytes()].into()),
+        }
+    }
+}
+
 pub(crate) struct FileOps<'a> {
     torrent: &'a ValidatedTorrentMetaV1Info<ByteBufOwned>,
     files: &'a dyn TorrentStorage,
     file_infos: &'a FileInfos,
-    phantom_data: PhantomData<Sha1>,
+    // (Of a function, so that what checks the files can be shared between threads.)
+    phantom_data: PhantomData<fn() -> Sha1>,
 }
 
 impl<'a> FileOps<'a> {
@@ -69,118 +92,101 @@ impl<'a> FileOps<'a> {
         }
     }
 
-    // Returns the bitvector with pieces we have.
-    pub fn initial_check(
+    /// Ours (in place of rqbit's `initial_check`, which read the torrent on one thread
+    /// and started over after a pause): checks the pieces from `check.next` on against
+    /// the torrent's hashes, marking in `check.have` those that are there and whole.
+    ///
+    /// Several threads take pieces one after another from the same place, so the disk is
+    /// read nearly in order and the hashing, which is what takes the time on a fast disk,
+    /// is shared between them. When a pause is asked for, each finishes the piece it has
+    /// and stops; `check` then says where to go on from, and the call returns `false`.
+    pub fn check_pieces(
         &self,
+        check: &mut PieceCheck,
         progress: &AtomicU64,
         pause_requested: &AtomicBool,
-    ) -> anyhow::Result<BF> {
-        let mut have_pieces =
-            BF::from_boxed_slice(vec![0u8; self.torrent.lengths().piece_bitfield_bytes()].into());
-        let mut piece_files = Vec::<usize>::new();
+    ) -> anyhow::Result<bool> {
+        let lengths = self.torrent.lengths();
+        let total = lengths.total_pieces();
+        let next = AtomicU32::new(check.next.min(total));
+        let threads = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, MAX_CHECK_THREADS);
 
-        #[derive(Debug)]
-        struct CurrentFile<'a> {
-            index: usize,
-            fi: &'a FileInfo,
-            processed_bytes: u64,
-            is_broken: bool,
-        }
-        impl CurrentFile<'_> {
-            fn remaining(&self) -> u64 {
-                self.fi.len - self.processed_bytes
+        let found: Vec<std::thread::Result<Vec<u32>>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut good = Vec::new();
+                        let mut buf = vec![0u8; CHECK_READ_BUF];
+                        // A piece taken is a piece finished: whatever is below `next` when
+                        // everybody has stopped has been looked at.
+                        while !pause_requested.load(Ordering::Relaxed) {
+                            let index = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(piece) = lengths.validate_piece_index(index) else {
+                                break;
+                            };
+                            if self.piece_is_whole(piece, &mut buf) {
+                                good.push(index);
+                            }
+                            progress
+                                .fetch_add(lengths.piece_length(piece) as u64, Ordering::Relaxed);
+                        }
+                        good
+                    })
+                })
+                .collect();
+            workers.into_iter().map(|w| w.join()).collect()
+        });
+
+        for good in found {
+            let good =
+                good.map_err(|_| anyhow::anyhow!("a thread checking the files panicked"))?;
+            for index in good {
+                check.have.set(index as usize, true);
             }
-            fn mark_processed_bytes(&mut self, bytes: u64) {
-                self.processed_bytes += bytes
-            }
         }
-        let mut file_iterator = self
+        check.next = next.load(Ordering::Relaxed).min(total);
+        Ok(check.next == total)
+    }
+
+    /// Whether the piece on disk is the torrent's. A piece that cannot be read (its file
+    /// is not there, or is shorter than it should be) is not, and says so quietly: on a
+    /// torrent half downloaded that is most of them.
+    fn piece_is_whole(&self, piece: ValidPieceIndex, buf: &mut [u8]) -> bool {
+        let lengths = self.torrent.lengths();
+        let mut offset = lengths.piece_offset(piece);
+        let mut left = lengths.piece_length(piece) as u64;
+        let mut hash = Sha1::new();
+        // The file the piece starts in: the first that ends after the piece's first byte.
+        let first = self
             .file_infos
-            .iter()
-            .enumerate()
-            .map(|(idx, fi)| CurrentFile {
-                index: idx,
-                fi,
-                processed_bytes: 0,
-                is_broken: false,
-            });
-
-        let mut current_file = file_iterator.next().context("empty input file list")?;
-
-        let mut read_buffer = vec![0u8; 65536];
-
-        for piece_info in self.torrent.lengths().iter_piece_infos() {
-            if pause_requested.load(Ordering::Relaxed) {
-                bail!("initial check paused");
+            .partition_point(|f| f.offset_in_torrent + f.len <= offset);
+        for (id, file) in self.file_infos.iter().enumerate().skip(first) {
+            if left == 0 {
+                break;
             }
-
-            piece_files.clear();
-            let mut computed_hash = Sha1::new();
-            let mut piece_remaining = piece_info.len as usize;
-            let mut some_files_broken = false;
-            progress.fetch_add(piece_info.len as u64, Ordering::Relaxed);
-
-            while piece_remaining > 0 {
-                let mut to_read_in_file: usize =
-                    std::cmp::min(current_file.remaining(), piece_remaining as u64).try_into()?;
-
-                // Keep changing the current file to next until we find a file that has greater than 0 length.
-                while to_read_in_file == 0 {
-                    current_file = file_iterator.next().context("broken torrent metadata")?;
-
-                    to_read_in_file =
-                        std::cmp::min(current_file.remaining(), piece_remaining as u64)
-                            .try_into()?;
-                }
-
-                piece_files.push(current_file.index);
-
-                let pos = current_file.processed_bytes;
-                piece_remaining -= to_read_in_file;
-                current_file.mark_processed_bytes(to_read_in_file as u64);
-
-                if current_file.is_broken {
-                    // no need to read.
-                    continue;
-                }
-
-                if let Err(err) = update_hash_from_file(
-                    current_file.index,
-                    current_file.fi,
-                    pos,
-                    self.files,
-                    &mut computed_hash,
-                    &mut read_buffer,
-                    to_read_in_file,
-                ) {
-                    debug!(
-                        "error reading from file {} ({:?}) at {}: {:#}",
-                        current_file.index, current_file.fi.relative_filename, pos, &err
-                    );
-                    current_file.is_broken = true;
-                    some_files_broken = true;
-                }
-            }
-
-            if some_files_broken {
-                trace!(
-                    "piece {} had errors, marking as needed",
-                    piece_info.piece_index
-                );
+            let at = offset.saturating_sub(file.offset_in_torrent);
+            let in_file = file.len.saturating_sub(at).min(left);
+            if in_file == 0 {
                 continue;
             }
-
-            if self
+            // (No more than a piece, which a `usize` holds.)
+            let Ok(to_read) = usize::try_from(in_file) else {
+                return false;
+            };
+            if update_hash_from_file(id, file, at, self.files, &mut hash, buf, to_read).is_err() {
+                return false;
+            }
+            offset += in_file;
+            left -= in_file;
+        }
+        left == 0
+            && self
                 .torrent
                 .info()
-                .compare_hash(piece_info.piece_index.get(), computed_hash.finish())
-                .context("bug: either torrent info broken or we have a bug - piece index invalid")?
-            {
-                have_pieces.set(piece_info.piece_index.get() as usize, true);
-            }
-        }
-
-        Ok(have_pieces)
+                .compare_hash(piece.get(), hash.finish())
+                == Some(true)
     }
 
     pub fn check_piece(&self, piece_index: ValidPieceIndex) -> anyhow::Result<bool> {

@@ -51,6 +51,10 @@ pub enum TorrentStatsState {
         // avoid confusion with the `paused` state once flattened into the JSON.
         #[serde(rename = "initializing_paused")]
         paused: bool,
+        /// Ours: the files are being read right now. A paused torrent is checked too when
+        /// a check of it is asked for, and a check that was paused is not running.
+        #[serde(rename = "initializing_running")]
+        running: bool,
     },
     Live,
     Paused,
@@ -161,7 +165,7 @@ mod tests {
     #[test]
     fn state_flattens_to_string_with_optional_paused() {
         let init =
-            serde_json::to_value(sample(TorrentStatsState::Initializing { paused: true })).unwrap();
+            serde_json::to_value(sample(TorrentStatsState::Initializing { paused: true, running: false })).unwrap();
         assert_eq!(init["state"], "initializing");
         assert_eq!(init["initializing_paused"], true);
 

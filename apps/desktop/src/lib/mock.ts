@@ -39,6 +39,8 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
     download_share: null,
     upload_share: null,
     pieces: state === "checking" ? [] : done >= 1 ? Array(64).fill(255) : scattered(64, done),
+    in_order: false,
+    check: null,
     ...extra,
   };
 }
@@ -102,6 +104,7 @@ let settings: Settings = {
 };
 
 function step() {
+  stepChecks();
   shareOut();
   for (const t of torrents) {
     if (t.state !== "downloading") continue;
@@ -110,6 +113,46 @@ function step() {
     t.pieces = scattered(64, done);
     t.eta_secs = Math.round((t.total_bytes - t.progress_bytes) / t.download_speed);
     if (done >= 1) Object.assign(t, { state: "seeding", download_speed: 0, eta_secs: null, pieces: Array(64).fill(255) });
+  }
+}
+
+/** Checks of files that are running: what each torrent was doing before, and how far it had got. */
+const checks = new Map<string, { was: TorrentSummary["state"]; had: number; speeds: [number, number]; started: number }>();
+
+/** A check reads a few hundred megabytes a step and then says what it found: on every
+    third one, a couple of damaged pieces. */
+let checksDone = 0;
+function stepChecks() {
+  for (const [id, c] of checks) {
+    const t = torrents.find((x) => x.id === id);
+    if (!t) {
+      checks.delete(id);
+      continue;
+    }
+    t.progress_bytes = Math.min(t.total_bytes, t.progress_bytes + 900 * MIB);
+    if (t.progress_bytes < t.total_bytes) continue;
+    checks.delete(id);
+    const damaged = ++checksDone % 3 === 0 ? 2 : 0;
+    const pieces = Math.round(t.total_bytes / (2 * MIB));
+    const lost = damaged * 2 * MIB;
+    const had = Math.max(0, c.had - lost);
+    t.check = {
+      asked: true,
+      finished_at: Math.round(Date.now() / 1000),
+      took_ms: Date.now() - c.started,
+      checked_bytes: t.total_bytes,
+      total_pieces: pieces,
+      good_pieces: Math.round(had / (2 * MIB)),
+      lost_pieces: damaged,
+      lost_bytes: lost,
+      found_pieces: 0,
+      found_bytes: 0,
+      lost_files: damaged ? 1 : 0,
+      lost_names: damaged ? [`${t.name}.mkv`] : [],
+    };
+    // It goes on as it was; one that was whole and is not any more has something to fetch.
+    const state = damaged && c.was === "seeding" ? "downloading" : damaged && c.was === "completed" ? "paused" : c.was;
+    Object.assign(t, { state, progress_bytes: had, download_speed: state === "downloading" ? Math.max(c.speeds[0], MIB) : 0, upload_speed: c.speeds[1], pieces: had >= t.total_bytes ? Array(64).fill(255) : scattered(64, had / t.total_bytes) });
   }
 }
 
@@ -208,6 +251,16 @@ export const mock: Api = {
     const of = filePriorities.get(id) ?? new Map<number, Priority>();
     for (const f of list) of.set(f, priority);
     filePriorities.set(id, of);
+  },
+  async recheck(ids) {
+    for (const t of ids.map(find)) {
+      if (t.state === "checking") throw "the files are being checked already";
+      checks.set(t.id, { was: t.state, had: t.progress_bytes, speeds: [t.download_speed, t.upload_speed], started: Date.now() });
+      Object.assign(t, { state: "checking", progress_bytes: 0, download_speed: 0, upload_speed: 0, eta_secs: null, pieces: [] });
+    }
+  },
+  async setInOrder(ids, inOrder) {
+    for (const t of ids.map(find)) t.in_order = inOrder;
   },
   async setSpeedLimits(download, upload) {
     settings = { ...settings, download_limit: download, upload_limit: upload };

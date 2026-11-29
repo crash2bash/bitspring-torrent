@@ -8,9 +8,19 @@
 //! - QUEUED (available to download)
 //! - IN_FLIGHT (currently being downloaded)
 //! - NOT_NEEDED (not selected for download)
+//!
+//! Ours (not rqbit's): which queued piece a peer is given. rqbit gives the first one in
+//! the order of the files, which downloads a torrent from its beginning to its end. Here
+//! that is one of two ways ([`PieceTracker::set_in_order`]); the other, and the one a
+//! torrent starts with, is the piece the fewest connected peers have (see
+//! `torrent_state/live/peers/availability.rs` for why). Files still come in the order
+//! they were given, by tiers: nothing of a lower tier is asked for while the peer has
+//! something of a higher one, and within a tier the rarest piece goes first whichever of
+//! its files it is in. Pieces a stream is waiting for come before either.
 
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -21,6 +31,7 @@ use peer_binary_protocol::Piece;
 use crate::{
     chunk_tracker::{ChunkMarkingResult, ChunkTracker},
     file_info::FileInfo,
+    torrent_state::live::peers::availability::Availability,
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
 
@@ -79,6 +90,14 @@ where
 pub struct PieceTracker {
     chunks: ChunkTracker,
     inflight: HashMap<ValidPieceIndex, InflightPiece>,
+
+    /// How many connected peers have each piece, when somebody keeps count; without it
+    /// pieces can only be given in order.
+    availability: Option<Arc<Availability>>,
+    /// Pieces are given in the order of the files, whatever their rarity.
+    in_order: bool,
+    /// Where each tier of files ends in the order of files. Empty: all files are one tier.
+    tier_ends: Vec<usize>,
 }
 
 impl PieceTracker {
@@ -89,7 +108,27 @@ impl PieceTracker {
         Self {
             chunks,
             inflight: HashMap::new(),
+            availability: None,
+            in_order: false,
+            tier_ends: Vec::new(),
         }
+    }
+
+    /// Gives the rarest pieces first, by this count of who has what.
+    pub(crate) fn rarest_first(mut self, availability: Arc<Availability>) -> Self {
+        self.availability = Some(availability);
+        self
+    }
+
+    /// Whether to give pieces in the order of the files instead, as a file that is being
+    /// watched while it downloads wants them.
+    pub(crate) fn set_in_order(&mut self, in_order: bool) {
+        self.in_order = in_order;
+    }
+
+    /// Where each tier of files ends in the order of files (`AcquireRequest::file_priorities`).
+    pub(crate) fn set_tiers(&mut self, ends: Vec<usize>) {
+        self.tier_ends = ends;
     }
 
     /// Read-only access to the underlying ChunkTracker.
@@ -142,17 +181,17 @@ impl PieceTracker {
             }
         }
 
-        // Then check naturally ordered queued pieces
+        // Then the queued pieces, the rarest first or in the order of the files.
         // Note: iter_queued_pieces only returns pieces in queue_pieces (not in-flight)
-        let queued: Vec<_> = self
-            .chunks
-            .iter_queued_pieces(req.file_priorities, req.file_infos)
-            .collect();
-
-        for piece in queued {
-            if (req.peer_has_piece)(piece) {
-                return self.reserve_piece(piece, req.peer);
-            }
+        let piece = match &self.availability {
+            Some(availability) if !self.in_order => self.rarest(&req, availability),
+            _ => self
+                .chunks
+                .iter_queued_pieces(req.file_priorities, req.file_infos)
+                .find(|piece| (req.peer_has_piece)(*piece)),
+        };
+        if let Some(piece) = piece {
+            return self.reserve_piece(piece, req.peer);
         }
 
         // 3. Try steal with 3x threshold (moderately slow peer)
@@ -161,6 +200,62 @@ impl PieceTracker {
         }
 
         AcquireResult::NoneAvailable
+    }
+
+    /// The queued piece of the highest tier of files the peer has anything of that the
+    /// fewest connected peers have. Among equally rare ones it is any of them, so that
+    /// peers of one swarm do not all go for the same piece.
+    fn rarest<I, P, S>(
+        &self,
+        req: &AcquireRequest<I, P, S>,
+        availability: &Availability,
+    ) -> Option<ValidPieceIndex>
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        use rand::RngExt;
+
+        let files = req.file_priorities.as_slice();
+        let one_tier = [files.len()];
+        let ends: &[usize] = if self.tier_ends.last() == Some(&files.len()) {
+            &self.tier_ends
+        } else {
+            &one_tier
+        };
+        let mut rng = rand::rng();
+        let mut start = 0;
+        for &end in ends {
+            let tier = files.get(start..end)?;
+            start = end;
+            let mut rarest: Option<(u16, ValidPieceIndex)> = None;
+            let mut as_rare = 0u32;
+            for piece in self.chunks.iter_queued_pieces(tier, req.file_infos) {
+                if !(req.peer_has_piece)(piece) {
+                    continue;
+                }
+                let have_it = availability.of(piece.get_usize());
+                match rarest {
+                    Some((fewest, _)) if have_it > fewest => {}
+                    // One of several as rare, each as likely as the others.
+                    Some((fewest, _)) if have_it == fewest => {
+                        as_rare += 1;
+                        if rng.random_range(0..as_rare) == 0 {
+                            rarest = Some((have_it, piece));
+                        }
+                    }
+                    _ => {
+                        rarest = Some((have_it, piece));
+                        as_rare = 1;
+                    }
+                }
+            }
+            if let Some((_, piece)) = rarest {
+                return Some(piece);
+            }
+        }
+        None
     }
 
     /// Reserve a piece: remove from queue, add to inflight.
@@ -800,5 +895,172 @@ mod tests {
             }
             _ => panic!("Expected Stolen, got {:?}", result),
         }
+    }
+
+    // === Ours: the rarest piece first ===
+
+    const PIECE: u32 = 16384;
+
+    /// A torrent of several files, each of so many whole pieces, nothing downloaded.
+    fn make_files(pieces_per_file: &[u32]) -> (ChunkTracker, FileInfos) {
+        let total: u32 = pieces_per_file.iter().sum();
+        let lengths = Lengths::new(u64::from(PIECE) * u64::from(total), PIECE).unwrap();
+        let bytes = lengths.piece_bitfield_bytes();
+        let have = BF::from_boxed_slice(vec![0u8; bytes].into_boxed_slice());
+        let mut selected = BF::from_boxed_slice(vec![0u8; bytes].into_boxed_slice());
+        selected[..total as usize].fill(true);
+        let mut first = 0;
+        let file_infos: FileInfos = pieces_per_file
+            .iter()
+            .enumerate()
+            .map(|(i, &pieces)| {
+                let info = crate::file_info::FileInfo {
+                    relative_filename: format!("{i}.dat").into(),
+                    offset_in_torrent: u64::from(PIECE) * u64::from(first),
+                    len: u64::from(PIECE) * u64::from(pieces),
+                    piece_range: first..first + pieces,
+                    attrs: Default::default(),
+                };
+                first += pieces;
+                info
+            })
+            .collect();
+        let chunks = ChunkTracker::new(have.into_dyn(), selected, lengths, &file_infos).unwrap();
+        (chunks, file_infos)
+    }
+
+    /// How many peers have each piece, piece by piece.
+    fn counted(have: &[u16]) -> Arc<Availability> {
+        let availability = Availability::new(have.len());
+        for (piece, &peers) in have.iter().enumerate() {
+            for _ in 0..peers {
+                availability.gained(piece);
+            }
+        }
+        Arc::new(availability)
+    }
+
+    /// The pieces a peer that has `has` is given, one after another, until there are none.
+    fn given(
+        tracker: &mut PieceTracker,
+        file_infos: &FileInfos,
+        order: &FilePriorities,
+        has: impl Fn(u32) -> bool,
+    ) -> Vec<u32> {
+        let mut pieces = Vec::new();
+        loop {
+            let result = tracker.acquire_piece(AcquireRequest {
+                peer: peer(1),
+                peer_avg_time: None,
+                priority_pieces: std::iter::empty(),
+                file_priorities: order,
+                file_infos,
+                peer_has_piece: |p| has(p.get()),
+                can_steal: |_| true,
+            });
+            match result {
+                AcquireResult::Reserved(piece) => pieces.push(piece.get()),
+                AcquireResult::NoneAvailable => return pieces,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_rarest_piece_first() {
+        let (chunks, file_infos) = make_files(&[6]);
+        let order = make_default_file_priorities(&file_infos);
+        let mut tracker =
+            PieceTracker::new(chunks).rarest_first(counted(&[5, 3, 9, 1, 3, 2]));
+        // By how few have them; the two that three peers have, in either order.
+        let got = given(&mut tracker, &file_infos, &order, |_| true);
+        assert_eq!([got[0], got[1]], [3, 5]);
+        assert!(got[2..4] == [1, 4] || got[2..4] == [4, 1], "{got:?}");
+        assert_eq!(got[4..], [0, 2]);
+    }
+
+    #[test]
+    fn the_rarest_piece_of_those_the_peer_has() {
+        let (chunks, file_infos) = make_files(&[6]);
+        let order = make_default_file_priorities(&file_infos);
+        let mut tracker =
+            PieceTracker::new(chunks).rarest_first(counted(&[5, 3, 9, 1, 3, 2]));
+        // The peer has none of the rare ones: it is not kept waiting for them.
+        assert_eq!(given(&mut tracker, &file_infos, &order, |p| p == 0 || p == 2), [0, 2]);
+        // What is left goes to whoever has it, the rarest first again.
+        assert_eq!(given(&mut tracker, &file_infos, &order, |p| p != 3)[0], 5);
+    }
+
+    #[test]
+    fn equally_rare_pieces_in_no_order() {
+        // A swarm of seeds: every piece is as rare as the next. Peers that all asked for
+        // the same one first would be a swarm that downloads in order after all.
+        let first: HashSet<u32> = (0..64)
+            .map(|_| {
+                let (chunks, file_infos) = make_files(&[32]);
+                let order = make_default_file_priorities(&file_infos);
+                let mut tracker = PieceTracker::new(chunks).rarest_first(counted(&[4; 32]));
+                given(&mut tracker, &file_infos, &order, |_| true)[0]
+            })
+            .collect();
+        assert!(first.len() > 8, "{first:?}");
+    }
+
+    #[test]
+    fn a_tier_of_files_before_the_next() {
+        // Three files of two pieces each. The last file is wanted first; the other two
+        // are one tier. The rarest pieces of all are in the first file.
+        let (chunks, file_infos) = make_files(&[2, 2, 2]);
+        let order: FilePriorities = vec![2, 0, 1];
+        let mut tracker =
+            PieceTracker::new(chunks).rarest_first(counted(&[1, 1, 4, 2, 9, 8]));
+        tracker.set_tiers(vec![1, 3]);
+        let got = given(&mut tracker, &file_infos, &order, |_| true);
+        // The wanted file, its rarer piece first; then the rest by rarity, across files.
+        assert_eq!(got[..2], [5, 4]);
+        assert!(got[2..4] == [0, 1] || got[2..4] == [1, 0], "{got:?}");
+        assert_eq!(got[4..], [3, 2]);
+    }
+
+    #[test]
+    fn a_peer_with_nothing_of_the_first_tier() {
+        let (chunks, file_infos) = make_files(&[2, 2]);
+        let order: FilePriorities = vec![1, 0];
+        let mut tracker = PieceTracker::new(chunks).rarest_first(counted(&[3, 2, 1, 1]));
+        tracker.set_tiers(vec![1, 2]);
+        // It has only the second tier's file: it is asked for that, not left idle.
+        assert_eq!(given(&mut tracker, &file_infos, &order, |p| p < 2), [1, 0]);
+    }
+
+    #[test]
+    fn in_order_whatever_the_rarity() {
+        let (chunks, file_infos) = make_files(&[4, 3]);
+        let order: FilePriorities = vec![1, 0];
+        let mut tracker =
+            PieceTracker::new(chunks).rarest_first(counted(&[1, 9, 9, 9, 9, 9, 9]));
+        tracker.set_tiers(vec![1, 2]);
+        tracker.set_in_order(true);
+        // File by file as listed; of each its first piece, its last, then the middle.
+        assert_eq!(
+            given(&mut tracker, &file_infos, &order, |_| true),
+            [4, 6, 5, 0, 3, 1, 2]
+        );
+        // And back: the rarest of what is left.
+        let (chunks, file_infos) = make_files(&[4]);
+        let order = make_default_file_priorities(&file_infos);
+        let mut tracker = PieceTracker::new(chunks).rarest_first(counted(&[9, 9, 1, 9]));
+        tracker.set_in_order(true);
+        tracker.set_in_order(false);
+        assert_eq!(given(&mut tracker, &file_infos, &order, |_| true)[0], 2);
+    }
+
+    #[test]
+    fn tiers_that_do_not_fit_the_files() {
+        // Ends that are not the order's: all files are one tier, and nothing is skipped.
+        let (chunks, file_infos) = make_files(&[2, 2]);
+        let order = make_default_file_priorities(&file_infos);
+        let mut tracker = PieceTracker::new(chunks).rarest_first(counted(&[4, 3, 2, 1]));
+        tracker.set_tiers(vec![1, 7]);
+        assert_eq!(given(&mut tracker, &file_infos, &order, |_| true), [3, 2, 1, 0]);
     }
 }

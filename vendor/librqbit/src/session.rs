@@ -1414,6 +1414,8 @@ impl Session {
                 client_name_and_version: self.client_name_and_version.clone(),
                 ratelimits: Arc::new(Limits::new(opts.ratelimits)),
                 file_order: Default::default(),
+                in_order: Default::default(),
+                last_check: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1658,6 +1660,22 @@ impl Session {
         handle.pause()?;
         self.try_update_persistence_metadata(handle).await;
         Ok(())
+    }
+
+    /// Ours: checks every piece of the torrent on disk against its hashes again, whatever
+    /// is remembered of them, and then goes on as it was: a torrent that was running
+    /// fetches what turned out damaged or gone, a paused one stays paused knowing what it
+    /// lacks. What the check came to is [`ManagedTorrent::last_check`]. Pausing the
+    /// torrent pauses the check; starting it goes on from where the check stopped.
+    pub async fn recheck(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
+        handle.begin_recheck()?;
+        let paused = handle.is_paused();
+        let peer_rx = if paused {
+            None
+        } else {
+            self.make_peer_rx_managed_torrent(handle, true)
+        };
+        handle.start(peer_rx, paused)
     }
 
     pub async fn unpause(self: &Arc<Self>, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {

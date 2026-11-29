@@ -62,6 +62,41 @@ pub struct TorrentSummary {
     /// each is downloaded, 0-255. Empty while that is not known yet (the files are being
     /// checked); the interface then draws plain progress.
     pub pieces: Vec<u8>,
+    /// Downloaded from each file's start to its end, so that a file can be opened before
+    /// it is all there. Otherwise the pieces the fewest peers have come first, which is
+    /// what gets a torrent few are sharing finished, and what a swarm lives by.
+    pub in_order: bool,
+    /// What the last check of its files came to, in this run of the engine; `None` if
+    /// they have not been checked in it.
+    pub check: Option<CheckResult>,
+}
+
+/// What a check of a torrent's files against its hashes found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckResult {
+    /// A person asked for it ([`crate::Engine::recheck`]); otherwise the engine checked on
+    /// its own: the torrent was added over files already there, or what it sampled of the
+    /// files at start did not match what it remembered of them.
+    pub asked: bool,
+    /// When it ended, in seconds since 1970.
+    pub finished_at: u64,
+    /// The time spent reading the files, without the time the check stood paused.
+    pub took_ms: u64,
+    /// Bytes read: the whole torrent, chosen for download or not.
+    pub checked_bytes: u64,
+    pub total_pieces: u32,
+    /// Pieces that are there and whole.
+    pub good_pieces: u32,
+    /// Pieces that were downloaded and are damaged, or gone with their file. They are
+    /// downloaded again when the torrent runs.
+    pub lost_pieces: u32,
+    pub lost_bytes: u64,
+    /// Pieces that are there and whole and were not known to be (a file put back by hand).
+    pub found_pieces: u32,
+    pub found_bytes: u64,
+    /// How many files lost something, and the first few of them by path.
+    pub lost_files: usize,
+    pub lost_names: Vec<String>,
 }
 
 /// A file inside a torrent.
@@ -187,6 +222,9 @@ pub struct AddOptions {
     /// only share a name with the torrent's.
     #[serde(default)]
     pub over_existing: bool,
+    /// Download it from each file's start to its end (see [`TorrentSummary::in_order`]).
+    #[serde(default)]
+    pub in_order: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

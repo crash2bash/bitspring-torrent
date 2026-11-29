@@ -9,6 +9,8 @@
     cells?: number;
     /** One of several choices, and whether it is the one in force. */
     checked?: boolean;
+    /** `checked` is of this item alone, on or off, and not one choice among its neighbours. */
+    toggle?: boolean;
     disabled?: boolean;
     /** Takes something away for good. */
     danger?: boolean;
@@ -112,7 +114,7 @@
     <div role="group" aria-labelledby={group.title ? `menu-group-${g}` : undefined}>
       {#each group.items as item (item.label)}
         <button
-          role={item.checked == null ? "menuitem" : "menuitemradio"}
+          role={item.checked == null ? "menuitem" : item.toggle ? "menuitemcheckbox" : "menuitemradio"}
           aria-checked={item.checked}
           tabindex="-1"
           disabled={item.disabled}

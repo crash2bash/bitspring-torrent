@@ -108,7 +108,7 @@ use self::{
             snapshot::{PeerStatsFilter, PeerStatsSnapshot},
         },
     },
-    peers::PeerStates,
+    peers::{PeerStates, availability::Availability},
     stats::{atomic::AtomicStats, snapshot::StatsSnapshot},
 };
 
@@ -118,6 +118,17 @@ use super::{
     streaming::TorrentStreams,
     utils::{TimedExistence, timeit},
 };
+
+/// Tiers of files as one order of files, and where each tier ends in it.
+fn flatten_tiers(tiers: &[Vec<usize>]) -> (FilePriorities, Vec<usize>) {
+    let mut order = Vec::new();
+    let mut ends = Vec::with_capacity(tiers.len());
+    for tier in tiers {
+        order.extend_from_slice(tier);
+        ends.push(order.len());
+    }
+    (order, ends)
+}
 
 fn make_piece_bitfield(lengths: &Lengths) -> BF {
     BF::from_boxed_slice(vec![0; lengths.piece_bitfield_bytes()].into_boxed_slice())
@@ -247,11 +258,14 @@ impl TorrentStateLive {
         let have_bytes = paused.chunk_tracker.get_hns().have_bytes;
         let lengths = *paused.chunk_tracker.get_lengths();
 
-        let file_priorities = match paused.shared.file_order.read().clone() {
+        let file_count = paused.metadata.file_infos.len();
+        let (file_priorities, tier_ends) = match paused.shared.file_order.read().as_deref() {
             // The order that was asked for (it was checked against the files when it was set).
-            Some(order) if order.len() == paused.metadata.file_infos.len() => order,
+            Some(tiers) if tiers.iter().map(Vec::len).sum::<usize>() == file_count => {
+                flatten_tiers(tiers)
+            }
             _ => {
-                let mut pri = (0..paused.metadata.file_infos.len()).collect::<Vec<usize>>();
+                let mut pri = (0..file_count).collect::<Vec<usize>>();
                 // sort by filename, cause many torrents have random sort order.
                 pri.sort_unstable_by_key(|id| {
                     paused
@@ -260,9 +274,16 @@ impl TorrentStateLive {
                         .get(*id)
                         .map(|fi| fi.relative_filename.as_path())
                 });
-                pri
+                (pri, Vec::new())
             }
         };
+
+        // Who has which piece, counted as peers say so; the rarest are asked for first.
+        let availability = Arc::new(Availability::new(lengths.total_pieces() as usize));
+        let mut pieces =
+            PieceTracker::new(paused.chunk_tracker).rarest_first(availability.clone());
+        pieces.set_tiers(tier_ends);
+        pieces.set_in_order(paused.shared.in_order.load(Ordering::Relaxed));
 
         let (have_broadcast_tx, _) = tokio::sync::broadcast::channel(128);
 
@@ -280,9 +301,10 @@ impl TorrentStateLive {
                 stats: Default::default(),
                 states: Default::default(),
                 live_outgoing_peers: Default::default(),
+                availability: availability.clone(),
             },
             _locked: RwLock::new(TorrentStateLocked {
-                pieces: Some(PieceTracker::new(paused.chunk_tracker)),
+                pieces: Some(pieces),
                 file_priorities,
                 fatal_errors_tx: Some(fatal_errors_tx),
                 unflushed_bitv_bytes: 0,
@@ -705,10 +727,23 @@ impl TorrentStateLive {
         FileOps::new(&self.metadata.info, &*self.files, &self.metadata.file_infos)
     }
 
-    pub(crate) fn set_file_order(&self, order: FilePriorities) {
-        self.lock_write("set_file_order").file_priorities = order;
+    pub(crate) fn set_file_order(&self, tiers: &[Vec<usize>]) {
+        let (order, tier_ends) = flatten_tiers(tiers);
+        {
+            let mut g = self.lock_write("set_file_order");
+            g.file_priorities = order;
+            if let Some(pieces) = g.pieces.as_mut() {
+                pieces.set_tiers(tier_ends);
+            }
+        }
         // Peers with nothing to ask for look again.
         self.new_pieces_notify.notify_waiters();
+    }
+
+    pub(crate) fn set_in_order(&self, in_order: bool) {
+        if let Some(pieces) = self.lock_write("set_in_order").pieces.as_mut() {
+            pieces.set_in_order(in_order);
+        }
     }
 
     pub(crate) fn lock_read(
@@ -1603,7 +1638,13 @@ impl PeerHandler {
                     live.bitfield = make_piece_bitfield(&self.state.lengths);
                 }
                 match live.bitfield.get_mut(have as usize) {
-                    Some(mut v) => *v = true,
+                    Some(mut v) => {
+                        // Told twice, it has it once.
+                        if !*v {
+                            self.state.peers.availability.gained(have as usize);
+                        }
+                        *v = true
+                    }
                     None => {
                         warn!(
                             id = self.state.shared.id,

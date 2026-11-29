@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Weak;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -48,6 +48,7 @@ use crate::torrent_state::stats::LiveStats;
 use crate::type_aliases::FileInfos;
 use crate::type_aliases::PeerStream;
 
+pub use initializing::CheckReport;
 use initializing::TorrentStateInitializing;
 
 use self::paused::TorrentStatePaused;
@@ -199,7 +200,14 @@ pub struct ManagedTorrentShared {
     pub ratelimits: Arc<crate::limits::Limits>,
 
     /// The order files are downloaded in, when one has been set; by name otherwise.
-    pub(crate) file_order: RwLock<Option<Vec<usize>>>,
+    /// In tiers: a tier's files before any of the next one's.
+    pub(crate) file_order: RwLock<Option<Vec<Vec<usize>>>>,
+
+    /// Pieces are downloaded in the order of the files, not the rarest first.
+    pub(crate) in_order: AtomicBool,
+
+    /// What the last check of the files against the torrent's hashes came to.
+    pub(crate) last_check: RwLock<Option<Arc<CheckReport>>>,
 }
 
 impl ManagedTorrentShared {
@@ -259,25 +267,53 @@ impl ManagedTorrent {
         self.locked.read().only_files.clone()
     }
 
-    /// Sets the order files are downloaded in: every file's index, once, the first to
-    /// download first. It holds from the next piece asked for, and through pauses.
-    pub fn set_file_order(&self, order: Vec<usize>) -> anyhow::Result<()> {
+    /// Sets the order files are downloaded in, as tiers: every file's index once, in one
+    /// tier or another. Nothing of a tier is asked for while a peer has something of an
+    /// earlier one. Within a tier the rarest pieces come first whichever file they are in;
+    /// with pieces downloaded in order ([`ManagedTorrent::set_in_order`]) the files of a
+    /// tier come as they are listed. It holds from the next piece asked for, and through
+    /// pauses.
+    pub fn set_file_order(&self, tiers: Vec<Vec<usize>>) -> anyhow::Result<()> {
         let files = self.with_metadata(|m| m.file_infos.len())?;
         let mut seen = vec![false; files];
-        for &f in &order {
+        for &f in tiers.iter().flatten() {
             match seen.get_mut(f) {
                 Some(s) if !*s => *s = true,
                 _ => bail!("file {f} is not in the torrent, or is in the order twice"),
             }
         }
-        if order.len() != files {
-            bail!("the order names {} of the torrent's {files} files", order.len());
+        let named = tiers.iter().map(Vec::len).sum::<usize>();
+        if named != files {
+            bail!("the order names {named} of the torrent's {files} files");
         }
-        *self.shared.file_order.write() = Some(order.clone());
         if let Some(live) = self.live() {
-            live.set_file_order(order);
+            live.set_file_order(&tiers);
         }
+        *self.shared.file_order.write() = Some(tiers);
         Ok(())
+    }
+
+    /// Whether pieces are downloaded in the order of the files, from each file's start to
+    /// its end, instead of the rarest first. In order, a file can be opened before it is
+    /// all there; it is the worse way for the swarm, and for a torrent few are sharing,
+    /// where the pieces only one peer has should be fetched before that peer leaves. (A
+    /// file that is being read through [`ManagedTorrent::stream`] gets the pieces under
+    /// the reader first either way.) It holds from the next piece asked for, and through
+    /// pauses.
+    pub fn set_in_order(&self, in_order: bool) {
+        self.shared.in_order.store(in_order, Ordering::Relaxed);
+        if let Some(live) = self.live() {
+            live.set_in_order(in_order);
+        }
+    }
+
+    pub fn is_in_order(&self) -> bool {
+        self.shared.in_order.load(Ordering::Relaxed)
+    }
+
+    /// What the last check of the files against the torrent's hashes found, in this run.
+    pub fn last_check(&self) -> Option<Arc<CheckReport>> {
+        self.shared.last_check.read().clone()
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {
@@ -419,6 +455,18 @@ impl ManagedTorrent {
 
                                     g.state = ManagedTorrentState::Paused(paused);
                                     t.state_change_notify.notify_waiters();
+                                    // Ours: what is wanted now, which need not be what
+                                    // was wanted when the check began. A paused torrent
+                                    // can be checked, and started while the check runs;
+                                    // rqbit would leave it paused and said to be running.
+                                    let start_paused = g.paused;
+                                    let peer_rx = match (start_paused, peer_rx) {
+                                        (true, _) => None,
+                                        (false, Some(rx)) => Some(rx),
+                                        (false, None) => {
+                                            session.make_peer_rx_managed_torrent(&t, true)
+                                        }
+                                    };
                                     _start(&t, peer_rx, start_paused, session, Some(g), token)
                                 }
                                 Err(err) => {
@@ -526,6 +574,81 @@ impl ManagedTorrent {
         }
     }
 
+    /// Ours: puts the torrent back to checking its files, every piece of them, whatever
+    /// was remembered of them. What it was doing stops; [`ManagedTorrent::start`] then
+    /// runs the check and goes on from what it finds. Use [`crate::Session::recheck`].
+    pub(crate) fn begin_recheck(&self) -> anyhow::Result<()> {
+        let metadata = self
+            .metadata
+            .load_full()
+            .context("torrent is not resolved")?;
+        let mut g = self.locked.write();
+        let checking = match g.state.take() {
+            ManagedTorrentState::Initializing(init) => {
+                g.state = ManagedTorrentState::Initializing(init);
+                bail!("the files are being checked already");
+            }
+            ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
+            ManagedTorrentState::Error(e) => {
+                // Nothing is known of what it had: its files are opened anew.
+                match self
+                    .shared
+                    .storage_factory
+                    .create_and_init(self.shared(), &metadata)
+                {
+                    Ok(files) => TorrentStateInitializing::new(
+                        self.shared.clone(),
+                        metadata,
+                        g.only_files.clone(),
+                        files,
+                        true,
+                    )
+                    .asked_for(None, Arc::new(Default::default())),
+                    Err(opening) => {
+                        g.state = ManagedTorrentState::Error(e);
+                        return Err(opening.context("opening the torrent's files"));
+                    }
+                }
+            }
+            state => {
+                let paused = match state {
+                    ManagedTorrentState::Live(live) => match live.pause() {
+                        Ok(paused) => paused,
+                        Err(e) => {
+                            g.state = ManagedTorrentState::Live(live);
+                            return Err(e);
+                        }
+                    },
+                    state => state.assert_paused(),
+                };
+                let TorrentStatePaused {
+                    files,
+                    chunk_tracker,
+                    streams,
+                    ..
+                } = paused;
+                let before = chunk_tracker
+                    .get_have_pieces()
+                    .as_slice()
+                    .to_bitvec()
+                    .into_boxed_bitslice();
+                // What was remembered is let go of before it is cleared for the new check.
+                drop(chunk_tracker);
+                TorrentStateInitializing::new(
+                    self.shared.clone(),
+                    metadata,
+                    g.only_files.clone(),
+                    files,
+                    true,
+                )
+                .asked_for(Some(before), streams)
+            }
+        };
+        g.state = ManagedTorrentState::Initializing(Arc::new(checking));
+        self.state_change_notify.notify_waiters();
+        Ok(())
+    }
+
     /// Get stats.
     pub fn stats(&self) -> TorrentStats {
         use stats::TorrentStatsState as S;
@@ -549,7 +672,10 @@ impl ManagedTorrent {
             let g = self.locked.read();
             match &g.state {
                 ManagedTorrentState::Initializing(i) => {
-                    resp.state = S::Initializing { paused: g.paused };
+                    resp.state = S::Initializing {
+                        paused: g.paused,
+                        running: i.is_check_running(),
+                    };
                     resp.progress_bytes = i.checked_bytes.load(Ordering::Relaxed);
                 }
                 ManagedTorrentState::Paused(p) => {

@@ -57,14 +57,14 @@ async fn a_torrent_from_magnet_link_to_removal() {
     let poster = preview.files.iter().find(|f| f.path == "poster.jpg").unwrap().index;
     assert!(preview.existing_files.is_empty(), "nothing of it is in the default folder");
     assert_eq!(engine.existing_files(&preview.id, folder.as_deref()).unwrap(), vec![poster]);
-    let options = AddOptions { folder: folder.clone(), only_files: Some(vec![subtitles]), paused: true, over_existing: false };
+    let options = AddOptions { folder: folder.clone(), only_files: Some(vec![subtitles]), paused: true, over_existing: false, in_order: false };
     let refused = engine.add(AddSource::Previewed(preview.id.clone()), options).await.unwrap_err();
     assert!(format!("{refused:#}").contains("already in"), "{refused:#}");
     assert_eq!(std::fs::read(&somebodys).unwrap(), b"somebody's own picture");
     assert!(engine.snapshot().torrents.is_empty(), "a refusal adds nothing");
     std::fs::remove_file(&somebodys).unwrap();
 
-    let options = AddOptions { folder, only_files: Some(vec![subtitles]), paused: true, over_existing: false };
+    let options = AddOptions { folder, only_files: Some(vec![subtitles]), paused: true, over_existing: false, in_order: false };
     let added = engine.add(AddSource::Previewed(preview.id.clone()), options).await.unwrap();
     assert_eq!((added.id.as_str(), added.already_present), (SINTEL_ID, false));
     // It checks the folder for files of an earlier download first, then waits to be started.
