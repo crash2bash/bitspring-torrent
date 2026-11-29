@@ -219,8 +219,7 @@ impl Api {
                         name: mgr.name(),
                         output_folder: mgr
                             .shared()
-                            .options
-                            .output_folder
+                            .output_folder()
                             .to_string_lossy()
                             .into_owned(),
                         total_pieces,
@@ -245,8 +244,7 @@ impl Api {
         let only_files = handle.only_files();
         let output_folder = handle
             .shared()
-            .options
-            .output_folder
+            .output_folder()
             .to_string_lossy()
             .into_owned()
             .to_string();
@@ -394,8 +392,7 @@ impl Api {
                     handle.only_files().as_deref(),
                     handle
                         .shared()
-                        .options
-                        .output_folder
+                        .output_folder()
                         .to_string_lossy()
                         .into_owned(),
                 )
@@ -406,8 +403,7 @@ impl Api {
                     seen_peers: None,
                     output_folder: handle
                         .shared()
-                        .options
-                        .output_folder
+                        .output_folder()
                         .to_string_lossy()
                         .into_owned(),
                 }
@@ -442,8 +438,7 @@ impl Api {
                     handle.only_files().as_deref(),
                     handle
                         .shared()
-                        .options
-                        .output_folder
+                        .output_folder()
                         .to_string_lossy()
                         .into_owned(),
                 )
@@ -454,8 +449,7 @@ impl Api {
                     seen_peers: None,
                     output_folder: handle
                         .shared()
-                        .options
-                        .output_folder
+                        .output_folder()
                         .to_string_lossy()
                         .into_owned(),
                 }

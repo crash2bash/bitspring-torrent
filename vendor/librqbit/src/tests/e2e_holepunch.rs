@@ -118,8 +118,15 @@ async fn two_peers_are_introduced_by_a_third() {
     let count = |s: &crate::torrent_state::live::holepunch::HolepunchStats| {
         [&s.asked, &s.told, &s.connected, &s.relayed].map(|n| n.load(Ordering::Relaxed))
     };
-    assert_eq!(count(r.holepunch_stats()), [0, 0, 0, 1], "the relay introduced them, once");
-    assert_eq!(count(a.holepunch_stats())[..2], [1, 1], "a asked, and was told to connect");
-    assert_eq!(count(b.holepunch_stats())[..2], [0, 1], "b was told to connect");
+    // (Not "once", and not a alone: b hears of a from the relay as well, and when its own
+    // attempt at a fails before the hole is there, it asks to be introduced too. The
+    // relay introduces them each time it is asked.)
+    let [asked, told, connected, relayed] = count(r.holepunch_stats());
+    assert_eq!([asked, told, connected], [0, 0, 0], "the relay only introduces");
+    let [a_asked, a_told, ..] = count(a.holepunch_stats());
+    let [b_asked, b_told, ..] = count(b.holepunch_stats());
+    assert!(a_asked >= 1, "a asked");
+    assert!(a_told >= 1 && b_told >= 1, "both were told to connect ({a_told}, {b_told})");
+    assert_eq!(relayed, a_asked + b_asked, "the relay introduced them as many times as it was asked");
     assert!(count(a.holepunch_stats())[2] + count(b.holepunch_stats())[2] >= 1, "nobody counted the connection");
 }

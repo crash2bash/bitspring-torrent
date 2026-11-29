@@ -1447,6 +1447,8 @@ impl Session {
                 file_order: Default::default(),
                 in_order: Default::default(),
                 last_check: Default::default(),
+                moved_to: Default::default(),
+                moving: Default::default(),
             });
 
             let initializing = Arc::new(TorrentStateInitializing::new(
@@ -1574,13 +1576,13 @@ impl Session {
             (Ok(storage), true) => {
                 debug!("will delete files");
                 remove_files_and_dirs(&metadata.file_infos, &storage);
-                if removed.shared().options.output_folder != self.output_folder
+                if removed.shared().output_folder() != self.output_folder
                     && let Err(e) = storage.remove_directory_if_empty(Path::new(""))
                 {
                     warn!(
                         ?id,
                         "error removing {:?}: {e:#}",
-                        removed.shared().options.output_folder
+                        removed.shared().output_folder()
                     )
                 }
             }
@@ -1680,6 +1682,48 @@ impl Session {
         {
             warn!(storage=?p, error=?e, "error updating metadata")
         }
+    }
+
+    /// Ours. Moves a torrent's files to another folder (`to`: where the files' own paths
+    /// begin, as the output folder is). A running torrent is stopped for the move and
+    /// started after it; one whose files are being checked is not moved. `remove_root`:
+    /// the folder they are in now is the torrent's own, to be removed if left empty.
+    /// `progress` says how far the move has got, and can call it off. Nothing is read
+    /// or checked again, and no file is lost if the move fails (see `move_files.rs`).
+    pub async fn move_files(
+        self: &Arc<Self>,
+        handle: &ManagedTorrentHandle,
+        to: PathBuf,
+        remove_root: bool,
+        progress: Arc<crate::move_files::MoveProgress>,
+    ) -> anyhow::Result<crate::move_files::MoveReport> {
+        let was_running = handle.with_state(|s| matches!(s, ManagedTorrentState::Live(_)));
+        if was_running {
+            handle.pause().context("stopping the torrent to move its files")?;
+        }
+        let moved = tokio::task::spawn_blocking({
+            let handle = handle.clone();
+            move || handle.move_files(&to, remove_root, &progress)
+        })
+        .await
+        .context("moving the files")
+        .and_then(|moved| moved);
+        let moved = match moved {
+            Ok((mut report, leftovers)) => {
+                // Where the files are is written down before what is left of them at
+                // the old place is cleared away.
+                self.try_update_persistence_metadata(handle).await;
+                report.left_behind = tokio::task::spawn_blocking(move || leftovers.clear())
+                    .await
+                    .unwrap_or_default();
+                Ok(report)
+            }
+            Err(e) => Err(e),
+        };
+        if was_running && let Err(e) = self.unpause(handle).await {
+            warn!(id = handle.id(), "could not start the torrent after moving its files: {e:#}");
+        }
+        moved
     }
 
     /// Ours. Adds trackers to a torrent; says how many were not there yet. They are

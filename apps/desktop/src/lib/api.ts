@@ -7,7 +7,29 @@ import { mock } from "./mock";
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-export type TorrentState = "checking" | "downloading" | "seeding" | "queued" | "paused" | "completed" | "error";
+/** `moving`: its files are being moved to another folder, and it goes on as it was after. */
+export type TorrentState = "checking" | "downloading" | "seeding" | "queued" | "paused" | "completed" | "moving" | "error";
+
+/** How far a move of a torrent's files has got, in bytes of the files as they are on disk. */
+export interface MoveView {
+  moved_bytes: number;
+  total_bytes: number;
+}
+
+/** What a move of a torrent's files came to. */
+export interface MoveOutcome {
+  /** The folder the files are in now. */
+  folder: string;
+  moved_files: number;
+  moved_bytes: number;
+  /** The folder is on another disk: the files were copied there. */
+  copied: boolean;
+  /** Files found in the new folder in place of the torrent's own, which were not where it
+   *  had them; they are being checked. */
+  found_files: number;
+  /** Copied files whose originals could not be removed from the old place. */
+  left_behind: number;
+}
 
 /** Of a torrent among torrents, and of a file among a torrent's files. */
 export type Priority = "low" | "normal" | "high";
@@ -51,6 +73,8 @@ export interface TorrentSummary {
   in_order: boolean;
   /** What the last check of its files came to since the app started; null if there was none. */
   check: CheckResult | null;
+  /** How far the move of its files has got, while its state is `moving`. */
+  moving: MoveView | null;
 }
 
 /** For how long a torrent that has everything goes on giving it to others. */
@@ -234,6 +258,11 @@ export interface Api {
   setFilePriority(id: string, files: number[], priority: Priority): Promise<void>;
   /** Reads the torrents' files again and checks every piece against the torrent's hashes. */
   recheck(ids: string[]): Promise<void>;
+  /** Moves a torrent's files into another folder (a torrent of several files keeps its own
+   *  folder inside it). Resolves when the move is done; rejects, with nothing moved, when it
+   *  fails or is called off. */
+  moveFiles(id: string, folder: string): Promise<MoveOutcome>;
+  cancelMove(id: string): Promise<void>;
   /** Adds trackers to a torrent, as typed (an address to a line); resolves to how many were new. */
   addTrackers(id: string, trackers: string[]): Promise<number>;
   removeTrackers(id: string, trackers: string[]): Promise<number>;
@@ -275,6 +304,8 @@ const real: Api = {
   setPriority: (ids, priority) => invoke("set_priority", { ids, priority }),
   setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
   recheck: (ids) => invoke("recheck", { ids }),
+  moveFiles: (id, folder) => invoke("move_files", { id, folder }),
+  cancelMove: (id) => invoke("cancel_move", { id }),
   addTrackers: (id, trackers) => invoke("add_trackers", { id, trackers }),
   removeTrackers: (id, trackers) => invoke("remove_trackers", { id, trackers }),
   announce: (ids, tracker) => invoke("announce", { ids, tracker: tracker ?? null }),

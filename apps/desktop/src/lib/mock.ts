@@ -46,6 +46,7 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
     pieces: state === "checking" ? [] : done >= 1 ? Array(64).fill(255) : scattered(64, done),
     in_order: false,
     check: null,
+    moving: null,
     ...extra,
   };
 }
@@ -182,6 +183,9 @@ function trackersNow(t: TorrentSummary): TrackerEntry[] {
     return { ...row, next_in_secs: Math.max(0, Math.ceil((next_at - now) / 1000)) };
   });
 }
+
+// The moves of files that were called off and have not stopped yet.
+const movesOff = new Set<string>();
 
 const checks = new Map<string, { was: TorrentSummary["state"]; had: number; speeds: [number, number]; started: number }>();
 
@@ -321,6 +325,30 @@ export const mock: Api = {
     const of = filePriorities.get(id) ?? new Map<number, Priority>();
     for (const f of list) of.set(f, priority);
     filePriorities.set(id, of);
+  },
+  async moveFiles(id, folder) {
+    const t = find(id);
+    if (t.state === "checking") throw "moving the files: the files are being checked";
+    if (t.state === "moving") throw "its files are being moved already";
+    const to = `${folder.replace(/\/$/, "")}/${t.name}`;
+    if (to === t.output_folder) return { folder: to, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 };
+    // As to another disk: a few seconds of copying, which can be called off.
+    const was = { state: t.state, speeds: [t.download_speed, t.upload_speed] };
+    const total = t.progress_bytes;
+    Object.assign(t, { state: "moving", download_speed: 0, upload_speed: 0, eta_secs: null, moving: { moved_bytes: 0, total_bytes: total } });
+    movesOff.delete(id);
+    for (let step = 1; step <= 20; step++) {
+      await new Promise((r) => setTimeout(r, 200));
+      if (movesOff.has(id)) break;
+      t.moving = { moved_bytes: Math.round((total * step) / 20), total_bytes: total };
+    }
+    Object.assign(t, { state: was.state, download_speed: was.speeds[0], upload_speed: was.speeds[1], moving: null });
+    if (movesOff.delete(id)) throw `moving the files to ${to}: the move was called off`;
+    t.output_folder = to;
+    return { folder: to, moved_files: 5, moved_bytes: total, copied: true, found_files: 0, left_behind: 0 };
+  },
+  async cancelMove(id) {
+    if (find(id).state === "moving") movesOff.add(id);
   },
   async addTrackers(id, typed) {
     const list = trackersOf(find(id).id);

@@ -36,6 +36,8 @@
     ontrackersadd,
     ontrackerremove,
     onannounce,
+    onmove,
+    oncancelmove,
   }: {
     details: TorrentDetails;
     /** The tab that is open; the list's menu opens the panel on the one it means. */
@@ -70,6 +72,10 @@
     ontrackerremove: (url: string) => void;
     /** Ask the trackers for peers now: the one named, or all. */
     onannounce: (url?: string) => void;
+    /** Choose another folder and move the files there; absent where no folder can be chosen. */
+    onmove?: () => void;
+    /** Call off the move that is under way. */
+    oncancelmove: () => void;
   } = $props();
 
 
@@ -190,12 +196,13 @@
         <button class="icon-btn" onclick={onpause} aria-label={t("action.pause")} title={t("action.pause")}><Icon name="pause" /></button>
       {:else}
         {@const start = s.state === "queued" ? t("action.startNow") : t("action.resume")}
-        <button class="icon-btn" onclick={onresume} aria-label={start} title={start}><Icon name="down" /></button>
+        <!-- While its files are being moved a torrent is neither started nor removed. -->
+        <button class="icon-btn" onclick={onresume} disabled={s.state === "moving"} aria-label={start} title={start}><Icon name="down" /></button>
       {/if}
       {#if canReveal}
         <button class="icon-btn" onclick={onreveal} aria-label={t("action.reveal")} title={t("action.reveal")}><Icon name="folder" /></button>
       {/if}
-      <button class="icon-btn" onclick={onremove} aria-label={t("action.remove")} title={t("action.remove")}><Icon name="trash" /></button>
+      <button class="icon-btn" onclick={onremove} disabled={s.state === "moving"} aria-label={t("action.remove")} title={t("action.remove")}><Icon name="trash" /></button>
       <button class="icon-btn close" onclick={onclose} aria-label={t("common.close")} title={t("common.close")}><Icon name="close" /></button>
     </div>
   </header>
@@ -261,7 +268,19 @@
         </div>
         <div class="wide">
           <dt>{t("details.folder")}</dt>
-          <dd class="selectable">{s.output_folder}</dd>
+          <dd class="check">
+            <span class="selectable">
+              {s.output_folder}
+              {#if s.moving}
+                <small class="moving figures">{t("move.running", { percent: percent(s.moving.moved_bytes, s.moving.total_bytes), moved: size(s.moving.moved_bytes), total: size(s.moving.total_bytes) })}</small>
+              {/if}
+            </span>
+            {#if s.state === "moving"}
+              <button class="btn" onclick={oncancelmove}>{t("common.cancel")}</button>
+            {:else if onmove}
+              <button class="btn" onclick={onmove} disabled={s.state === "checking"}><Icon name="folder" size={14} />{t("move.do")}</button>
+            {/if}
+          </dd>
         </div>
         <div class="wide">
           <dt>{t("details.hash")}</dt>
@@ -642,6 +661,14 @@
   .check span {
     flex: 1 1 28ch;
     max-width: 72ch;
+  }
+  .check .moving {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--t-sm);
+    color: var(--brass);
+    user-select: none;
+    -webkit-user-select: none;
   }
   .check .lost {
     color: var(--alarm);

@@ -135,6 +135,9 @@ pub struct Engine {
     /// Torrents whose files are being checked because somebody asked: the queue lets the
     /// check be, whoever else is downloading.
     rechecking: Mutex<HashSet<String>>,
+    /// The torrents whose files are being moved, each with how far that has got. They
+    /// are stopped for it, and nothing starts, stops, checks or removes them meanwhile.
+    moving: Mutex<HashMap<String, Arc<librqbit::MoveProgress>>>,
     /// One round of keeping order at a time.
     keeping: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
@@ -188,6 +191,7 @@ impl Engine {
             disorder: Arc::default(),
             counts: Mutex::new(Counts { of: HashMap::new(), looked: Instant::now(), saved: Instant::now() }),
             rechecking: Mutex::default(),
+            moving: Mutex::default(),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
         });
@@ -228,6 +232,11 @@ impl Engine {
     pub async fn shutdown(&self) {
         // First, so nothing is started or stopped by the queue on the way out.
         self.stopped.store(true, Ordering::Relaxed);
+        // A move under way is called off: what was moved is put back, and files that
+        // were being copied are where they were.
+        for progress in self.moving.lock().unwrap().values() {
+            progress.cancel();
+        }
         let _round = self.keeping.lock().await;
         self.count(true);
         self.session.stop().await;
@@ -496,6 +505,7 @@ impl Engine {
     /// A check of its files stops with it, and goes on from there when it is resumed.
     pub async fn pause(&self, id: &str) -> anyhow::Result<()> {
         let t = self.torrent(id)?;
+        self.not_moving(id)?;
         self.book.change(id, |c| {
             c.waiting = false;
             c.out_of_turn = false;
@@ -525,6 +535,7 @@ impl Engine {
 
     async fn set_going(&self, id: &str, now: bool) -> anyhow::Result<()> {
         let t = self.torrent(id)?;
+        self.not_moving(id)?;
         let stats = t.stats();
         let broken = matches!(stats.state, TorrentStatsState::Error);
         let queued = self.settings().active_downloads.is_some();
@@ -560,6 +571,7 @@ impl Engine {
 
     /// Takes the torrent off the list; with `delete_files`, off the disk too.
     pub async fn remove(&self, id: &str, delete_files: bool) -> anyhow::Result<()> {
+        self.not_moving(id)?;
         self.session.delete(torrent_id(id)?, delete_files).await?;
         self.book.forget(id);
         self.counts.lock().unwrap().of.remove(id);
@@ -579,6 +591,75 @@ impl Engine {
         self.session.recheck(&t).await.context("checking the files")?;
         self.rechecking.lock().unwrap().insert(id.to_owned());
         self.disorder.notify_one();
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- moving the files
+
+    /// Moves a torrent's files into another folder, where the torrent goes on from where
+    /// it was: nothing is downloaded or checked again. `folder` is the folder to save
+    /// into, as when a torrent is added: a torrent of several files keeps its own folder
+    /// inside it. A running torrent is stopped for the move and started after it.
+    ///
+    /// On the same disk that is at once; to another disk the files are copied, which
+    /// takes as long as they are big ([`TorrentSummary::moving`] says how far it is, and
+    /// [`Engine::cancel_move`] calls it off). No file is lost if it fails or is called
+    /// off: the torrent stays where it was. No file in the new folder is written over:
+    /// if one of the torrent's names is there, nothing is moved, unless the torrent's own
+    /// file is not where it was, in which case the one found is taken for it and the
+    /// torrent's files are checked.
+    pub async fn move_files(&self, id: &str, folder: &str) -> anyhow::Result<MoveOutcome> {
+        let t = self.torrent(id)?;
+        let base = PathBuf::from(folder);
+        anyhow::ensure!(base.is_absolute(), "not a folder: {folder}");
+        let from = t.output_folder();
+        // A torrent of several files is in a folder of its own, which goes with it.
+        let own = t.with_metadata(|m| m.file_infos.len() > 1).unwrap_or(false);
+        let to = match from.file_name() {
+            Some(name) if own => base.join(name),
+            _ => base,
+        };
+        if to == from {
+            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 });
+        }
+        let progress = Arc::new(librqbit::MoveProgress::default());
+        {
+            let mut moving = self.moving.lock().unwrap();
+            anyhow::ensure!(!moving.contains_key(id), "its files are being moved already");
+            moving.insert(id.to_owned(), progress.clone());
+        }
+        let moved = self.session.move_files(&t, to.clone(), own, progress).await;
+        self.moving.lock().unwrap().remove(id);
+        self.disorder.notify_one();
+        let report = moved.with_context(|| format!("moving the files to {}", to.display()))?;
+        tracing::info!("{id}: {} file(s), {} bytes moved to {}", report.moved_files, report.moved_bytes, to.display());
+        if report.found_files > 0 {
+            // Files nobody has looked at: what is in them is found out now.
+            if let Err(e) = self.recheck(id).await {
+                tracing::warn!("checking {id} after its files were found in {}: {e:#}", to.display());
+            }
+        }
+        Ok(MoveOutcome {
+            folder: to.to_string_lossy().into_owned(),
+            moved_files: report.moved_files,
+            moved_bytes: report.moved_bytes,
+            copied: report.copied,
+            found_files: report.found_files,
+            left_behind: report.left_behind.len(),
+        })
+    }
+
+    /// Calls off the move of a torrent's files, if one is under way: what was moved is
+    /// put back, and [`Engine::move_files`] ends with an error saying so.
+    pub fn cancel_move(&self, id: &str) {
+        if let Some(progress) = self.moving.lock().unwrap().get(id) {
+            progress.cancel();
+        }
+    }
+
+    /// An error if the torrent's files are being moved: it is left alone until they are there.
+    fn not_moving(&self, id: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(!self.moving.lock().unwrap().contains_key(id), "its files are being moved");
         Ok(())
     }
 
@@ -644,6 +725,7 @@ impl Engine {
     /// Chooses which files to download. Files already there stay.
     pub async fn set_files(&self, id: &str, files: Vec<usize>) -> anyhow::Result<()> {
         let t = self.torrent(id)?;
+        self.not_moving(id)?;
         self.session.update_only_files(&t, &files.into_iter().collect::<HashSet<_>>()).await
     }
 
@@ -793,6 +875,10 @@ impl Engine {
             let stats = t.stats();
             let stopped = t.is_paused();
             let broken = matches!(stats.state, TorrentStatsState::Error);
+            // Stopped for a move of its files: it is started again when they are there.
+            if self.moving.lock().unwrap().contains_key(&id) {
+                continue;
+            }
             // A check somebody asked for is not a download, and takes nobody's place: the
             // queue looks at the torrent again when it is known what it has.
             {
@@ -998,6 +1084,14 @@ impl Engine {
         if s.state == TorrentState::Paused && care.waiting {
             s.state = TorrentState::Queued;
         }
+        // Stopped for a move of its files, whatever it was doing before.
+        if let Some(progress) = self.moving.lock().unwrap().get(&s.id) {
+            s.state = TorrentState::Moving;
+            s.moving = Some(MoveView {
+                moved_bytes: progress.moved_bytes.load(Ordering::Relaxed),
+                total_bytes: progress.total_bytes.load(Ordering::Relaxed),
+            });
+        }
         s.in_order = care.in_order;
         (s.uploaded_bytes, s.seeded_secs) = self.counted(&s.id);
         s.seeding = care.seeding;
@@ -1139,6 +1233,7 @@ fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
         pieces: Vec::new(),
         in_order: false,
         check: None,
+        moving: None,
     }
 }
 

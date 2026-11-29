@@ -94,6 +94,20 @@ What differs from the published crate:
   torrent has finished when it does, not when each is next due
 - `src/tests/e2e_trackers.rs` (new): a torrent that finds nobody is given a tracker while
   it runs, finds the seeder through it and downloads; what the tracker is told of both
+- `src/move_files.rs` (new): moving a torrent's files from one folder to another. Renamed
+  where that can be done (the same disk), with the renames undone if one fails; copied
+  otherwise, holes kept as holes, and the originals removed only when every copy is
+  whole and the new folder has been saved. Nothing in the new folder is written over.
+  `MoveProgress` says how far it has got and calls it off. Its tests are in the same file
+- `src/torrent_state/mod.rs`: the folder a torrent's files are in is read through
+  `ManagedTorrentShared::output_folder()` everywhere (it was a field fixed when the
+  torrent was added; `moved_to` holds where the files went). `ManagedTorrent::move_files`
+  closes the files of a stopped torrent, moves them, and opens them where they are; a
+  torrent whose files are being moved is neither started nor checked
+- `src/session.rs`, `Session::move_files`: stops a running torrent for the move, saves
+  the new folder, clears away what is left at the old one, and starts the torrent again
+- `src/tests/e2e_move.rs` (new): a running torrent moved and still seeding with nothing
+  checked again; a stopped one; a folder with a file of its name in it; after a restart
 
 Its tests, the published ones and the new ones:
 

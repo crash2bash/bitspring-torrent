@@ -61,6 +61,7 @@ mod ip_ranges;
 pub mod limits;
 mod listen;
 mod merge_streams;
+mod move_files;
 mod mse;
 mod peer_connection;
 mod peer_info_reader;
@@ -92,6 +93,8 @@ pub use dht;
 pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 // Ours: what counts as this machine or the local network, for those who ask trackers.
 pub use tracker_comms::{is_local as is_local_address, is_local_host};
+// Ours: moving a torrent's files (`Session::move_files`).
+pub use move_files::{MoveProgress, MoveReport};
 // Ours: a torrent's trackers as they stand (`ManagedTorrent::trackers`).
 pub use tracker_comms::{TrackerRow, TrackerState};
 pub use listen::{ListenerMode, ListenerOptions};

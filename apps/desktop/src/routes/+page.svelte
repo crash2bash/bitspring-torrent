@@ -129,7 +129,7 @@
     }
   }
 
-  const STATE_ICON = { downloading: "down", seeding: "up", queued: "line", paused: "pause", completed: "check", checking: "scan", error: "alert" } as const;
+  const STATE_ICON = { downloading: "down", seeding: "up", queued: "line", paused: "pause", completed: "check", checking: "scan", moving: "folder", error: "alert" } as const;
 
   /** A torrent's own limits, as its mark in the list says them. */
   function ownLimits(x: TorrentSummary): string {
@@ -285,6 +285,32 @@
     return links.join("\n");
   }
 
+  /** Asks for a folder and moves the torrents' files into it, one torrent after another.
+   *  A move to another disk takes its time: the rows say how far each is meanwhile. */
+  async function moveFiles(ids: string[]) {
+    if (!inTauri || ids.length === 0) return;
+    const first = torrents.find((x) => x.id === ids[0]);
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const folder = await open({ directory: true, title: t("move.choose"), defaultPath: first?.output_folder });
+    if (typeof folder !== "string") return;
+    for (const id of ids) {
+      const name = torrents.find((x) => x.id === id)?.name ?? id;
+      // The row says "moving" as soon as the move has begun.
+      const shown = setTimeout(() => void refresh(), 250);
+      try {
+        const m = await api.moveFiles(id, folder);
+        if (m.found_files > 0) say(t("move.found", { name, folder: m.folder }));
+        else if (m.left_behind > 0) say(plural("move.leftBehind", m.left_behind).replaceAll("{name}", name));
+        else if (m.moved_files > 0) say(t("move.done", { name, folder: m.folder }));
+        else say(t("move.already", { name }));
+      } catch (e) {
+        say(t("move.failed", { name, why: message(e) }));
+      }
+      clearTimeout(shown);
+      await refresh();
+    }
+  }
+
   /** Asks the torrents' trackers for peers now (or the one tracker), and says what will come of it. */
   async function announce(ids: string[], tracker?: string) {
     try {
@@ -375,6 +401,11 @@
       const look: MenuGroup = { items: [{ label: t("menu.limit"), icon: "stop", onpick: () => openDetails(one.id, "speed") }, { label: t("details.files"), icon: "line", onpick: () => openDetails(one.id, "files") }] };
       if (inTauri && !mobile) look.items.push({ label: t("action.reveal"), icon: "folder", onpick: () => void reveal(one.id) });
       groups.push(look);
+    }
+    // Where a folder can be chosen. One whose files are being checked or moved is not moved.
+    if (inTauri && !mobile) {
+      const movable = ids.filter((id) => !["checking", "moving"].includes(these.find((y) => y.id === id)?.state ?? ""));
+      groups.push({ items: [{ label: t("move.do"), icon: "folder", disabled: movable.length === 0, onpick: () => void moveFiles(movable) }] });
     }
     groups.push({
       items: [
@@ -717,6 +748,8 @@
         ontrackersadd={(typed) => addTrackers(focus!, typed)}
         ontrackerremove={(url) => run(() => api.removeTrackers(focus!, [url]))}
         onannounce={(url) => announce([focus!], url)}
+        onmove={inTauri && !mobile ? () => moveFiles([focus!]) : undefined}
+        oncancelmove={() => run(() => api.cancelMove(focus!))}
       />
     </div>
   {/if}

@@ -211,9 +211,21 @@ pub struct ManagedTorrentShared {
 
     /// What the last check of the files against the torrent's hashes came to.
     pub(crate) last_check: RwLock<Option<Arc<CheckReport>>>,
+
+    /// Ours: where the files are, once they have been moved from where the torrent was
+    /// added (`options.output_folder`, which is fixed). Read through `output_folder()`.
+    pub(crate) moved_to: RwLock<Option<PathBuf>>,
+    /// The files are being moved: they are closed, and the torrent can be neither
+    /// started nor checked until they are open again.
+    pub(crate) moving: AtomicBool,
 }
 
 impl ManagedTorrentShared {
+    /// Ours. The folder the torrent's files are in.
+    pub fn output_folder(&self) -> PathBuf {
+        self.moved_to.read().clone().unwrap_or_else(|| self.options.output_folder.clone())
+    }
+
     pub(crate) fn client_name_and_version(&self) -> &str {
         &self.client_name_and_version
     }
@@ -249,8 +261,80 @@ impl ManagedTorrent {
     }
 
     /// The resolved on-disk folder this torrent's files are written under.
-    pub fn output_folder(&self) -> &Path {
-        &self.shared.options.output_folder
+    pub fn output_folder(&self) -> PathBuf {
+        self.shared.output_folder()
+    }
+
+    /// Ours. Moves the torrent's files to another folder, where the torrent then goes on
+    /// from where it was: nothing is read or checked again. The torrent must be stopped
+    /// (a session stops and starts it: `Session::move_files`). See `move_files.rs` for
+    /// what is promised of the files. Reads and writes for as long as it takes: not for
+    /// a thread that has other things to do.
+    pub(crate) fn move_files(
+        &self,
+        to: &Path,
+        remove_root: bool,
+        progress: &crate::move_files::MoveProgress,
+    ) -> anyhow::Result<(crate::move_files::MoveReport, crate::move_files::Leftovers)> {
+        let metadata = self.metadata.load_full().context("torrent is not resolved")?;
+        let from = self.shared.output_folder();
+        let files: Vec<PathBuf> = metadata
+            .file_infos
+            .iter()
+            .filter(|f| !f.attrs.padding)
+            .map(|f| f.relative_filename.clone())
+            .collect();
+        {
+            let mut g = self.locked.write();
+            match &g.state {
+                ManagedTorrentState::Paused(_) | ManagedTorrentState::Error(_) => {}
+                ManagedTorrentState::Live(_) => bail!("the torrent is running"),
+                ManagedTorrentState::Initializing(_) => bail!("the files are being checked"),
+                ManagedTorrentState::None => bail!("bug: torrent is in empty state"),
+            }
+            if self.shared.moving.swap(true, Ordering::SeqCst) {
+                bail!("the files are being moved already");
+            }
+            // The files are closed for the time of the move: an open file cannot be
+            // moved everywhere (not on Windows).
+            if let ManagedTorrentState::Paused(paused) = &mut g.state {
+                match paused.files.take() {
+                    Ok(open) => drop(open),
+                    Err(e) => {
+                        self.shared.moving.store(false, Ordering::SeqCst);
+                        return Err(e).context("closing the files");
+                    }
+                }
+            }
+        }
+
+        let moved = crate::move_files::move_files(&from, to, &files, remove_root, progress);
+        if moved.is_ok() {
+            *self.shared.moved_to.write() = Some(to.to_owned());
+        }
+
+        // Opened again where they are now: the new place, or the old one if nothing moved.
+        let opened = {
+            let mut g = self.locked.write();
+            let opened = match &mut g.state {
+                ManagedTorrentState::Paused(paused) => self
+                    .shared
+                    .storage_factory
+                    .create_and_init(self.shared(), &metadata)
+                    .map(|files| paused.files = files),
+                _ => Ok(()),
+            };
+            self.shared.moving.store(false, Ordering::SeqCst);
+            opened
+        };
+        let moved = moved?;
+        opened.context("the files could not be opened where they are now")?;
+        Ok(moved)
+    }
+
+    /// Ours. The torrent's files are being moved.
+    pub fn is_moving(&self) -> bool {
+        self.shared.moving.load(Ordering::SeqCst)
     }
 
     pub fn with_metadata<R>(
@@ -417,6 +501,10 @@ impl ManagedTorrent {
         peer_rx: Option<PeerStream>,
         start_paused: bool,
     ) -> anyhow::Result<()> {
+        // Ours.
+        if self.is_moving() {
+            bail!("the torrent's files are being moved");
+        }
         fn _start<'a>(
             t: &'a Arc<ManagedTorrent>,
             peer_rx: Option<PeerStream>,
@@ -597,6 +685,9 @@ impl ManagedTorrent {
             .metadata
             .load_full()
             .context("torrent is not resolved")?;
+        if self.is_moving() {
+            bail!("the torrent's files are being moved");
+        }
         let mut g = self.locked.write();
         let checking = match g.state.take() {
             ManagedTorrentState::Initializing(init) => {

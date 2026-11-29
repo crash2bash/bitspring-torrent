@@ -20,7 +20,33 @@ pub enum TorrentState {
     Paused,
     /// Stopped by the user with everything downloaded.
     Completed,
+    /// Its files are being moved to another folder; it goes on as it was when they are there.
+    Moving,
     Error,
+}
+
+/// How far a move of a torrent's files has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MoveView {
+    pub moved_bytes: u64,
+    /// The sizes of the files there are to move, as they are on disk.
+    pub total_bytes: u64,
+}
+
+/// What a move of a torrent's files came to ([`crate::Engine::move_files`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MoveOutcome {
+    /// The folder the files are in now.
+    pub folder: String,
+    pub moved_files: usize,
+    pub moved_bytes: u64,
+    /// The folder is on another disk: the files were copied there.
+    pub copied: bool,
+    /// Files that were not where the torrent had them and were found in the new folder
+    /// (moved there by hand before). They are the torrent's now, and are being checked.
+    pub found_files: usize,
+    /// Copied files whose originals could not be removed and are still at the old place.
+    pub left_behind: usize,
 }
 
 /// One row of the torrent list.
@@ -81,6 +107,8 @@ pub struct TorrentSummary {
     /// What the last check of its files came to, in this run of the engine; `None` if
     /// they have not been checked in it.
     pub check: Option<CheckResult>,
+    /// How far the move of its files has got, while `state` is [`TorrentState::Moving`].
+    pub moving: Option<MoveView>,
 }
 
 /// What a check of a torrent's files against its hashes found.
