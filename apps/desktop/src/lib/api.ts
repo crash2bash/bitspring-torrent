@@ -18,14 +18,17 @@ export interface MoveView {
 
 /** What a move of a torrent's files came to. */
 export interface MoveOutcome {
-  /** The folder the files are in now. */
+  /** The folder the files were to go to. */
   folder: string;
+  /** The torrent is there now. It is not when it was there already, and when files were
+   *  found there that nobody said to take (`found_files`): nothing was done then. */
+  moved: boolean;
   moved_files: number;
   moved_bytes: number;
   /** The folder is on another disk: the files were copied there. */
   copied: boolean;
-  /** Files found in the new folder in place of the torrent's own, which were not where it
-   *  had them; they are being checked. */
+  /** Files of the torrent's names found in the new folder, its own not being where it had
+   *  them. Taken when that was asked for: they are being checked then. */
   found_files: number;
   /** Copied files whose originals could not be removed from the old place. */
   left_behind: number;
@@ -152,7 +155,11 @@ export interface TorrentDetails {
   peers: PeerEntry[];
   total_pieces: number;
   piece_length: number;
+  /** The whole torrent from its first byte to its last (the summary's map is of the files
+      chosen for download only). */
   pieces: number[];
+  /** Which of those stretches hold something of the chosen files; empty when all do. */
+  pieces_chosen: boolean[];
   play_file: number | null;
 }
 
@@ -261,7 +268,7 @@ export interface Api {
   /** Moves a torrent's files into another folder (a torrent of several files keeps its own
    *  folder inside it). Resolves when the move is done; rejects, with nothing moved, when it
    *  fails or is called off. */
-  moveFiles(id: string, folder: string): Promise<MoveOutcome>;
+  moveFiles(id: string, folder: string, takeFound?: boolean): Promise<MoveOutcome>;
   cancelMove(id: string): Promise<void>;
   /** Adds trackers to a torrent, as typed (an address to a line); resolves to how many were new. */
   addTrackers(id: string, trackers: string[]): Promise<number>;
@@ -304,7 +311,7 @@ const real: Api = {
   setPriority: (ids, priority) => invoke("set_priority", { ids, priority }),
   setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
   recheck: (ids) => invoke("recheck", { ids }),
-  moveFiles: (id, folder) => invoke("move_files", { id, folder }),
+  moveFiles: (id, folder, takeFound = false) => invoke("move_files", { id, folder, takeFound }),
   cancelMove: (id) => invoke("cancel_move", { id }),
   addTrackers: (id, trackers) => invoke("add_trackers", { id, trackers }),
   removeTrackers: (id, trackers) => invoke("remove_trackers", { id, trackers }),

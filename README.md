@@ -65,7 +65,9 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   the files are copied, as they are (a half-downloaded file does not grow to its full
   size on the way), with how far it has got shown and a way to call it off. Nothing is
   lost if the move fails or is called off, and no file that is in the new folder already
-  is written over
+  is written over. Files of the torrent's names found there, with its own gone from
+  where they were (moved by hand, or somebody's that only share a name), are taken as
+  its own only when that is said, and checked then
 - A priority for each file of a torrent: the higher are downloaded first
 - The pieces the fewest peers have are downloaded first, which is what gets a torrent few
   are sharing finished before the one peer with its last piece leaves. A torrent can be
@@ -79,7 +81,9 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   of. The same is said when the engine finds on its own, at start, that the files do not
   match what it remembered. What was lost is downloaded again
 - The port, peers per torrent
-- Every torrent drawn as its piece map: which parts of it are on disk
+- Every torrent drawn as its piece map: which parts of it are on disk. In the list that
+  is a map of the files chosen for download, full when all of them are there; a torrent's
+  panel has the map of the whole torrent, with what was not chosen drawn as a thin line
 - The list's columns are as wide as they are dragged to be (by the edge between two heads;
   a double click puts a column back), and stay so after a restart
 - A stream of any file over HTTP on this machine, with range requests: a player opens the
@@ -135,7 +139,8 @@ cargo run -p torrent-cli -- --limit 2000 --priority high "magnet:..." --priority
 The second line is the limits at work: 2000 KiB/s over both torrents, divided four parts to
 one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--trackers`
 prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
-`--move-to DIR` moves a torrent's files.
+`--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
+`--map` prints the piece maps.
 
 ## For players
 

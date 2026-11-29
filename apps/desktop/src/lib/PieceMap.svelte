@@ -7,6 +7,7 @@
 
   let {
     pieces,
+    chosen = [],
     fraction,
     tone = "have",
     rows = 1,
@@ -14,6 +15,9 @@
   }: {
     /** Fill of each stretch, 0-255. Empty when not known: `fraction` is drawn instead. */
     pieces: number[];
+    /** Which stretches hold something of the files chosen for download; empty when all do.
+        One that does not, with nothing in it, is drawn as a thin line: not waited for. */
+    chosen?: boolean[];
     /** Overall progress, 0-1. */
     fraction: number;
     tone?: Tone;
@@ -23,33 +27,40 @@
   } = $props();
 
   /** One line of the map as a gradient with hard stops; equal neighbours share a stop. */
-  function gradient(cells: number[]): string {
-    if (cells.length === 0) return "none";
+  function gradient(colours: string[]): string {
     const stops: string[] = [];
     let from = 0;
-    for (let i = 1; i <= cells.length; i++) {
-      if (i < cells.length && cells[i] === cells[from]) continue;
-      const a = ((from / cells.length) * 100).toFixed(2);
-      const b = ((i / cells.length) * 100).toFixed(2);
-      // A partly filled stretch is dimmer, never invisible: 30 % is the faintest lit cell.
-      const lit = cells[from] === 0 ? 0 : 30 + Math.round((cells[from] / 255) * 70);
-      stops.push(`color-mix(in srgb, var(--lit) ${lit}%, var(--unlit)) ${a}% ${b}%`);
+    for (let i = 1; i <= colours.length; i++) {
+      if (i < colours.length && colours[i] === colours[from]) continue;
+      const a = ((from / colours.length) * 100).toFixed(2);
+      const b = ((i / colours.length) * 100).toFixed(2);
+      stops.push(`${colours[from]} ${a}% ${b}%`);
       from = i;
     }
     return `linear-gradient(to right, ${stops.join(", ")})`;
   }
 
+  // A partly filled stretch is dimmer, never invisible: 30 % is the faintest lit cell.
+  const colour = (fill: number) => `color-mix(in srgb, var(--lit) ${fill === 0 ? 0 : 30 + Math.round((fill / 255) * 70)}%, var(--unlit))`;
+
   const lines = $derived.by(() => {
     // Not known yet (files being checked): plain progress, in the same cells.
     const cells = pieces.length > 0 ? pieces : Array.from({ length: 64 }, (_, i) => (i < Math.round(fraction * 64) ? 255 : 0));
+    const left = (i: number) => chosen.length === cells.length && !chosen[i] && cells[i] === 0;
     const per = Math.ceil(cells.length / rows);
-    return Array.from({ length: rows }, (_, r) => gradient(cells.slice(r * per, (r + 1) * per))).filter((g) => g !== "none");
+    return Array.from({ length: Math.ceil(cells.length / per) || 0 }, (_, r) => {
+      const at = Array.from({ length: Math.min(per, cells.length - r * per) }, (_, i) => r * per + i);
+      return {
+        cells: gradient(at.map((i) => (left(i) ? "transparent" : colour(cells[i])))),
+        left: at.some(left) ? gradient(at.map((i) => (left(i) ? "var(--left)" : "transparent"))) : "none",
+      };
+    });
   });
 </script>
 
 <div class="map {tone}" class:large={rows > 1} role="progressbar" aria-label={label} aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.floor(fraction * 100)}>
   {#each lines as line}
-    <div class="line" style:background-image={line}></div>
+    <div class="line" style:background-image="{line.left}, {line.cells}"></div>
   {/each}
 </div>
 
@@ -57,6 +68,8 @@
   .map {
     --lit: var(--brass);
     --unlit: color-mix(in srgb, var(--porcelain) 11%, transparent);
+    /* What was not chosen for download: a line where its cells would be. */
+    --left: color-mix(in srgb, var(--porcelain) 24%, transparent);
     --cell: 5px;
     --gap: 1px;
     display: grid;
@@ -79,6 +92,11 @@
   .line {
     height: 8px;
     border-radius: 1px;
+    background-repeat: no-repeat;
+    background-position: center;
+    background-size:
+      100% 2px,
+      100% 100%;
     /* The cells: the gradient shows through a comb, so they stay the same width however
        wide the map is drawn. */
     mask-image: repeating-linear-gradient(to right, #000 0 var(--cell), transparent var(--cell) calc(var(--cell) + var(--gap)));

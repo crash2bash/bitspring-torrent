@@ -220,8 +220,8 @@
       {#if s.error}
         <p class="error"><Icon name="alert" size={18} />{s.error}</p>
       {/if}
-      <PieceMap pieces={details.pieces} {fraction} tone={tone(s.state)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
-      <p class="map-note">{t("map.note")}</p>
+      <PieceMap pieces={details.pieces} chosen={details.pieces_chosen} {fraction} tone={tone(s.state)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
+      <p class="map-note">{t("map.note")}{#if details.pieces_chosen.includes(false)} {t("map.notChosen")}{/if}</p>
       <dl>
         <div>
           <dt>{t("col.status")}</dt>

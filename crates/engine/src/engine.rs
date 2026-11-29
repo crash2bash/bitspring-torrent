@@ -331,7 +331,8 @@ impl Engine {
 
         Ok(TorrentDetails {
             play_file: media::pick_playable_file(&files),
-            pieces: self.piece_map(&torrent, summary.state, DETAILS_MAP),
+            pieces: self.piece_map(&torrent, summary.state, DETAILS_MAP, true),
+            pieces_chosen: chosen_pieces(&torrent).map(|chosen| chosen_stretches(&chosen, DETAILS_MAP)).unwrap_or_default(),
             summary,
             files,
             trackers,
@@ -608,7 +609,7 @@ impl Engine {
     /// if one of the torrent's names is there, nothing is moved, unless the torrent's own
     /// file is not where it was, in which case the one found is taken for it and the
     /// torrent's files are checked.
-    pub async fn move_files(&self, id: &str, folder: &str) -> anyhow::Result<MoveOutcome> {
+    pub async fn move_files(&self, id: &str, folder: &str, take_found: bool) -> anyhow::Result<MoveOutcome> {
         let t = self.torrent(id)?;
         let base = PathBuf::from(folder);
         anyhow::ensure!(base.is_absolute(), "not a folder: {folder}");
@@ -620,7 +621,7 @@ impl Engine {
             _ => base,
         };
         if to == from {
-            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 });
+            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 });
         }
         let progress = Arc::new(librqbit::MoveProgress::default());
         {
@@ -628,9 +629,15 @@ impl Engine {
             anyhow::ensure!(!moving.contains_key(id), "its files are being moved already");
             moving.insert(id.to_owned(), progress.clone());
         }
-        let moved = self.session.move_files(&t, to.clone(), own, progress).await;
+        let moved = self.session.move_files(&t, to.clone(), own, take_found, progress).await;
         self.moving.lock().unwrap().remove(id);
         self.disorder.notify_one();
+        // Files of its names are there, and whose they are is not ours to say.
+        if let Err(e) = &moved
+            && let Some(&librqbit::FoundFiles(found_files)) = e.downcast_ref()
+        {
+            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files, left_behind: 0 });
+        }
         let report = moved.with_context(|| format!("moving the files to {}", to.display()))?;
         tracing::info!("{id}: {} file(s), {} bytes moved to {}", report.moved_files, report.moved_bytes, to.display());
         if report.found_files > 0 {
@@ -641,6 +648,7 @@ impl Engine {
         }
         Ok(MoveOutcome {
             folder: to.to_string_lossy().into_owned(),
+            moved: true,
             moved_files: report.moved_files,
             moved_bytes: report.moved_bytes,
             copied: report.copied,
@@ -1060,18 +1068,28 @@ impl Engine {
         self.session.get(torrent_id(id)?).context("no such torrent")
     }
 
-    /// Which parts of the torrent are downloaded, in `stretches` equal steps from its start
-    /// to its end.
-    fn piece_map(&self, t: &Arc<ManagedTorrent>, state: TorrentState, stretches: usize) -> Vec<u8> {
+    /// How much of a torrent is on disk, in `stretches` equal steps: of the whole torrent
+    /// from its first byte to its last (`whole`), or of the files chosen for download,
+    /// from the first of them to the last.
+    fn piece_map(&self, t: &Arc<ManagedTorrent>, state: TorrentState, stretches: usize, whole: bool) -> Vec<u8> {
         match state {
-            // Everything asked for is there. With all files chosen that is the whole map, and
-            // it is the common case, so it costs nothing; a partial choice falls through.
-            TorrentState::Seeding | TorrentState::Completed if t.only_files().is_none() => vec![255; stretches],
+            // Everything asked for is there, which is the common case: it costs nothing.
+            // Of the whole torrent that is everything only with every file chosen.
+            TorrentState::Seeding | TorrentState::Completed if !whole || t.only_files().is_none() => vec![255; stretches],
             TorrentState::Checking => Vec::new(),
             _ => self
                 .api
                 .api_dump_haves(TorrentIdOrHash::Hash(t.info_hash()))
-                .map(|(have, pieces)| stretch_fill(have.as_raw_slice(), pieces as usize, stretches))
+                .map(|(have, pieces)| {
+                    let have = have.as_raw_slice();
+                    match chosen_pieces(t).filter(|_| !whole) {
+                        Some(chosen) => {
+                            let asked: Vec<usize> = (0..pieces as usize).filter(|&i| chosen.get(i).copied().unwrap_or(true)).collect();
+                            stretch_fill(asked.len(), stretches, |i| has_piece(have, asked[i]))
+                        }
+                        None => stretch_fill(pieces as usize, stretches, |i| has_piece(have, i)),
+                    }
+                })
                 .unwrap_or_default(),
         }
     }
@@ -1129,17 +1147,21 @@ impl Engine {
         let share = self.order.lock().unwrap().shares.get(&s.id).copied().unwrap_or_default();
         s.download_share = share[DOWN];
         s.upload_share = share[UP];
-        s.pieces = self.piece_map(t, s.state, map);
+        // A row's map is of what was asked for: with one file of two chosen and there, it is full.
+        s.pieces = self.piece_map(t, s.state, map, false);
         s
     }
 }
 
 /// `have` is one bit per piece, the first piece in the highest bit of the first byte.
-/// Returns, for each of `stretches` equal runs of pieces, the share of them present (0-255).
-/// A torrent with fewer pieces than stretches gets one stretch per piece.
-fn stretch_fill(have: &[u8], pieces: usize, stretches: usize) -> Vec<u8> {
+fn has_piece(have: &[u8], piece: usize) -> bool {
+    have.get(piece / 8).is_some_and(|b| b & (0x80 >> (piece % 8)) != 0)
+}
+
+/// Returns, for each of `stretches` equal runs of `pieces` pieces, the share of them
+/// present (0-255). Fewer pieces than stretches get one stretch per piece.
+fn stretch_fill(pieces: usize, stretches: usize, has: impl Fn(usize) -> bool) -> Vec<u8> {
     let stretches = stretches.min(pieces);
-    let has = |i: usize| have.get(i / 8).is_some_and(|b| b & (0x80 >> (i % 8)) != 0);
     (0..stretches)
         .map(|s| {
             let (from, to) = (s * pieces / stretches, (s + 1) * pieces / stretches);
@@ -1152,6 +1174,33 @@ fn stretch_fill(have: &[u8], pieces: usize, stretches: usize) -> Vec<u8> {
             }
         })
         .collect()
+}
+
+/// Which pieces of a torrent hold something of the files chosen for download; `None`
+/// when all of its files are, or it has no description yet.
+fn chosen_pieces(t: &Arc<ManagedTorrent>) -> Option<Vec<bool>> {
+    let only = t.only_files()?;
+    t.with_metadata(|m| pieces_of(m.lengths().total_pieces() as usize, only.iter().filter_map(|&f| m.file_infos.get(f)).map(|f| f.piece_range.start as usize..f.piece_range.end as usize)))
+        .ok()
+}
+
+/// The pieces, of so many, that are in one of the ranges.
+fn pieces_of(pieces: usize, ranges: impl Iterator<Item = std::ops::Range<usize>>) -> Vec<bool> {
+    let mut chosen = vec![false; pieces];
+    for range in ranges {
+        for c in chosen.iter_mut().take(range.end).skip(range.start) {
+            *c = true;
+        }
+    }
+    chosen
+}
+
+/// The stretches of a map of the whole torrent (see [`stretch_fill`]) that hold something
+/// of the files chosen for download. The rest is nobody's to wait for.
+fn chosen_stretches(chosen: &[bool], stretches: usize) -> Vec<bool> {
+    let pieces = chosen.len();
+    let stretches = stretches.min(pieces);
+    (0..stretches).map(|s| chosen[s * pieces / stretches..(s + 1) * pieces / stretches].iter().any(|&c| c)).collect()
 }
 
 fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
@@ -1352,15 +1401,34 @@ mod tests {
 
     #[test]
     fn piece_maps() {
+        let fill = |have: &[u8], pieces, stretches| stretch_fill(pieces, stretches, |i| has_piece(have, i));
         // 16 pieces: the first 8 present, then one of the next 4, then none.
         let have = [0b1111_1111, 0b0100_0000];
-        assert_eq!(stretch_fill(&have, 16, 4), vec![255, 255, 63, 0]);
+        assert_eq!(fill(&have, 16, 4), vec![255, 255, 63, 0]);
         // One present piece of many still shows; one missing of many is not "full".
-        assert_eq!(stretch_fill(&[0b1000_0000, 0, 0, 0], 32, 1), vec![7]);
-        assert_eq!(stretch_fill(&[0xff, 0xff, 0xff, 0xfe], 32, 1), vec![247]);
+        assert_eq!(fill(&[0b1000_0000, 0, 0, 0], 32, 1), vec![7]);
+        assert_eq!(fill(&[0xff, 0xff, 0xff, 0xfe], 32, 1), vec![247]);
         // Fewer pieces than stretches: one stretch per piece.
-        assert_eq!(stretch_fill(&[0b1010_0000], 3, 64), vec![255, 0, 255]);
-        assert!(stretch_fill(&[], 0, 64).is_empty());
+        assert_eq!(fill(&[0b1010_0000], 3, 64), vec![255, 0, 255]);
+        assert!(fill(&[], 0, 64).is_empty());
+    }
+
+    #[test]
+    fn a_map_of_what_is_chosen() {
+        // 16 pieces, two files: pieces 0 to 9 and 9 to 15 (they share piece 9). The
+        // first is chosen and all there; of the second nothing is.
+        let chosen = pieces_of(16, std::iter::once(0..10));
+        assert_eq!(chosen.iter().filter(|&&c| c).count(), 10);
+        let have = [0b1111_1111, 0b1100_0000];
+        let asked: Vec<usize> = (0..16).filter(|&i| chosen[i]).collect();
+        // Of what was asked for, everything is there: the row's map is full.
+        assert_eq!(stretch_fill(asked.len(), 4, |i| has_piece(&have, asked[i])), vec![255; 4]);
+        // Of the whole torrent it is not, and the map says which part nobody asked for.
+        assert_eq!(stretch_fill(16, 4, |i| has_piece(&have, i)), vec![255, 255, 127, 0]);
+        assert_eq!(chosen_stretches(&chosen, 4), vec![true, true, true, false]);
+        // A file chosen in the middle, and one past the end of the torrent.
+        assert_eq!(pieces_of(6, [2..4, 5..9].into_iter()), vec![false, false, true, true, false, true]);
+        assert!(chosen_stretches(&[], 64).is_empty());
     }
 
     #[test]

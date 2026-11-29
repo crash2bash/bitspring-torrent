@@ -274,6 +274,7 @@ impl ManagedTorrent {
         &self,
         to: &Path,
         remove_root: bool,
+        take_found: bool,
         progress: &crate::move_files::MoveProgress,
     ) -> anyhow::Result<(crate::move_files::MoveReport, crate::move_files::Leftovers)> {
         let metadata = self.metadata.load_full().context("torrent is not resolved")?;
@@ -284,6 +285,14 @@ impl ManagedTorrent {
             .filter(|f| !f.attrs.padding)
             .map(|f| f.relative_filename.clone())
             .collect();
+        // Before the files are closed: opening them again where they were would make
+        // anew the ones that are not there, and those are the ones this is about.
+        if !take_found {
+            let found = crate::move_files::found_files(&from, to, &files);
+            if found > 0 {
+                return Err(crate::move_files::FoundFiles(found).into());
+            }
+        }
         {
             let mut g = self.locked.write();
             match &g.state {
@@ -308,7 +317,7 @@ impl ManagedTorrent {
             }
         }
 
-        let moved = crate::move_files::move_files(&from, to, &files, remove_root, progress);
+        let moved = crate::move_files::move_files(&from, to, &files, remove_root, take_found, progress);
         if moved.is_ok() {
             *self.shared.moved_to.write() = Some(to.to_owned());
         }

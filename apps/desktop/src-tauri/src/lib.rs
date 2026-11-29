@@ -208,8 +208,8 @@ async fn recheck(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
 /// the move is done, which to another disk is as long as the files are big; how far it is
 /// is in the torrent's row meanwhile (`moving`).
 #[tauri::command]
-async fn move_files(backend: State<'_, Backend>, id: String, folder: String) -> Cmd<torrent_engine::MoveOutcome> {
-    backend.engine()?.move_files(&id, &folder).await.map_err(|e| text(format!("{e:#}")))
+async fn move_files(backend: State<'_, Backend>, id: String, folder: String, take_found: bool) -> Cmd<torrent_engine::MoveOutcome> {
+    backend.engine()?.move_files(&id, &folder, take_found).await.map_err(|e| text(format!("{e:#}")))
 }
 
 /// Calls off a move of a torrent's files that is under way.
@@ -430,9 +430,9 @@ mod tests {
         assert_eq!(serde_json::to_value(torrent_engine::TorrentState::Moving).unwrap(), "moving");
         let view = torrent_engine::MoveView { moved_bytes: 3, total_bytes: 9 };
         assert_eq!(serde_json::to_value(view).unwrap(), serde_json::json!({"moved_bytes": 3, "total_bytes": 9}));
-        let outcome = torrent_engine::MoveOutcome { folder: "/there/Name".into(), moved_files: 2, moved_bytes: 9, copied: true, found_files: 0, left_behind: 1 };
+        let outcome = torrent_engine::MoveOutcome { folder: "/there/Name".into(), moved: true, moved_files: 2, moved_bytes: 9, copied: true, found_files: 0, left_behind: 1 };
         let json = serde_json::to_value(&outcome).unwrap();
-        assert_eq!(json["folder"], "/there/Name");
+        assert_eq!((json["folder"].as_str(), json["moved"].as_bool()), (Some("/there/Name"), Some(true)));
         assert_eq!((json["copied"].as_bool(), json["left_behind"].as_u64()), (Some(true), Some(1)));
     }
 

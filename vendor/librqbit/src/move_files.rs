@@ -9,9 +9,11 @@
 //! first, all of them, and the ones they were copied from are removed only when every
 //! copy is there: a disk that fills up, or a person who thinks better of it, leaves the
 //! torrent where it was with nothing missing. A file that is already where it would go
-//! is never written over: if the one to move is there too, nothing is moved at all; if
-//! it is not (the files were moved by hand before), the one found is taken as the
-//! torrent's, and the caller is told so, to check it.
+//! is never written over: if the one to move is there too, nothing is moved at all. If
+//! it is not, the one found may be the torrent's, moved by hand before, or somebody's
+//! own file of that name, which a download would write over: nothing is moved then
+//! either ([`FoundFiles`]) unless the caller says such files are to be taken, and then
+//! the caller is told how many were, to check them.
 
 use std::{
     fs::File,
@@ -58,6 +60,19 @@ pub struct MoveReport {
     pub left_behind: Vec<PathBuf>,
 }
 
+/// Why nothing was moved: this many files of the torrent's names are at the new place,
+/// and not where the torrent had them. Whether they are its own is for a person to say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FoundFiles(pub usize);
+
+impl std::fmt::Display for FoundFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} file(s) of the torrent's names are there already, and not where the torrent had them; nothing was moved", self.0)
+    }
+}
+
+impl std::error::Error for FoundFiles {}
+
 /// A copy in the making has this added to its name, and gets its own name when it is whole.
 const UNFINISHED: &str = ".moving";
 const COPY_BUF: usize = 1024 * 1024;
@@ -94,17 +109,30 @@ impl Leftovers {
     }
 }
 
+/// How many of the files are at the new place and not at the old: the ones a move takes
+/// as the torrent's only when told to. Asked before anything is touched, so that a move
+/// that stops at them leaves the torrent's files as they were, open or not.
+pub(crate) fn found_files(from: &Path, to: &Path, files: &[PathBuf]) -> usize {
+    files
+        .iter()
+        .filter(|file| from.join(file).symlink_metadata().is_err() && to.join(file).symlink_metadata().is_ok())
+        .count()
+}
+
 /// Moves the files (paths under `from`, the same under `to`). `remove_root`: `from` is the
 /// torrent's own folder, to be removed if nothing is left in it; the folders inside it
-/// that are left empty are removed either way.
+/// that are left empty are removed either way. `take_found`: files found at the new
+/// place where the torrent's own are missing are taken as the torrent's; without it
+/// they stop the move ([`FoundFiles`]).
 pub(crate) fn move_files(
     from: &Path,
     to: &Path,
     files: &[PathBuf],
     remove_root: bool,
+    take_found: bool,
     progress: &MoveProgress,
 ) -> anyhow::Result<(MoveReport, Leftovers)> {
-    move_files_by(from, to, files, remove_root, progress, |a, b| std::fs::rename(a, b))
+    move_files_by(from, to, files, remove_root, take_found, progress, |a, b| std::fs::rename(a, b))
 }
 
 /// [`move_files`] with the renaming given: a test has no second disk to rename across.
@@ -113,6 +141,7 @@ fn move_files_by(
     to: &Path,
     files: &[PathBuf],
     remove_root: bool,
+    take_found: bool,
     progress: &MoveProgress,
     rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
 ) -> anyhow::Result<(MoveReport, Leftovers)> {
@@ -137,6 +166,9 @@ fn move_files_by(
             // Not downloaded yet, and not made yet either: it will be, at the new place.
             (Err(_), false) => {}
         }
+    }
+    if report.found_files > 0 && !take_found {
+        return Err(FoundFiles(report.found_files).into());
     }
     progress.total_bytes.store(to_move.iter().map(|(_, _, len)| len).sum(), Ordering::Relaxed);
     progress.moved_bytes.store(0, Ordering::Relaxed);
@@ -282,7 +314,7 @@ mod tests {
 
     /// Both steps of a move, as a session makes them.
     fn moved(from: &Path, to: &Path, files: &[PathBuf], remove_root: bool, progress: &MoveProgress) -> anyhow::Result<MoveReport> {
-        let (mut report, leftovers) = move_files(from, to, files, remove_root, progress)?;
+        let (mut report, leftovers) = move_files(from, to, files, remove_root, true, progress)?;
         report.left_behind = leftovers.clear();
         Ok(report)
     }
@@ -354,7 +386,7 @@ mod tests {
         let files = paths(&["big.bin", "sub/small.bin", "empty.bin"]);
         let progress = MoveProgress::default();
 
-        let (mut report, leftovers) = move_files_by(&from, &to, &files, true, &progress, other_disk(&from)).unwrap();
+        let (mut report, leftovers) = move_files_by(&from, &to, &files, true, false, &progress, other_disk(&from)).unwrap();
         // The copies are whole, and the originals are there until they are cleared away.
         assert_eq!(std::fs::read(to.join("sub/small.bin")).unwrap(), b"small");
         assert!(from.join("big.bin").exists() && from.join("sub/small.bin").exists());
@@ -397,6 +429,12 @@ mod tests {
         write(&to.join("a.bin"), b"moved by hand");
         write(&to.join("sub/b.bin"), b"this one too");
         write(&from.join("c.bin"), b"left behind");
+        // Whose they are nobody has said: nothing is moved, and it is said how many there are.
+        let files = paths(&["a.bin", "sub/b.bin", "c.bin"]);
+        let err = move_files(&from, &to, &files, true, false, &MoveProgress::default()).unwrap_err();
+        assert_eq!(err.downcast_ref::<FoundFiles>(), Some(&FoundFiles(2)));
+        assert!(from.join("c.bin").exists() && !to.join("c.bin").exists());
+        // Said to be the torrent's: taken, and the rest moved to them.
         let report = moved(&from, &to, &paths(&["a.bin", "sub/b.bin", "c.bin"]), true, &MoveProgress::default()).unwrap();
         assert_eq!((report.found_files, report.moved_files), (2, 1));
         assert_eq!(std::fs::read(to.join("a.bin")).unwrap(), b"moved by hand");
@@ -424,7 +462,7 @@ mod tests {
         // Copies: the same, and the originals were never touched.
         let (from, to) = (dir.path().join("old"), dir.path().join("far"));
         write(&to.join("blocked"), b"a file, not a folder");
-        move_files_by(&from, &to, &files, true, &MoveProgress::default(), other_disk(&from)).unwrap_err();
+        move_files_by(&from, &to, &files, true, false, &MoveProgress::default(), other_disk(&from)).unwrap_err();
         assert_eq!(std::fs::read(from.join("sub/b.bin")).unwrap(), b"b");
         assert!(!to.join("a.bin").exists() && !to.join("sub").exists());
         assert!(to.join("blocked").exists(), "what was there before stays");
@@ -439,7 +477,7 @@ mod tests {
         let files = paths(&["a.bin", "b.bin"]);
         let progress = MoveProgress::default();
         // Called off when the first megabyte has gone over.
-        let err = move_files_by(&from, &to, &files, true, &progress, |a, b| {
+        let err = move_files_by(&from, &to, &files, true, false, &progress, |a, b| {
             if a.starts_with(&from) != b.starts_with(&from) {
                 progress.cancel();
                 Err(std::io::ErrorKind::CrossesDevices.into())

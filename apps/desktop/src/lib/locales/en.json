@@ -66,6 +66,7 @@
 
   "map.label": "Downloaded: {percent}",
   "map.note": "The torrent from its first byte to its last. Lit cells are on disk.",
+  "map.notChosen": "The thin line is files not chosen for download.",
 
   "details.overview": "Overview",
   "details.files": "Files",
@@ -202,6 +203,10 @@
   "move.done": "“{name}” is now in {folder}",
   "move.already": "“{name}” is in that folder already.",
   "move.found": "The files of “{name}” were in {folder} already; they are being checked.",
+  "move.foundTitle": "Files with these names are there already",
+  "move.foundAsk.one": "{folder} already has {n} file with a name from “{name}”, and the torrent's own is not where it was. Take it as the torrent's? It will be checked, and whatever in it does not match the torrent will be downloaded over it.",
+  "move.foundAsk.other": "{folder} already has {n} files with names from “{name}”, and the torrent's own are not where they were. Take them as the torrent's? They will be checked, and whatever in them does not match the torrent will be downloaded over them.",
+  "move.foundTake": "Take and check",
   "move.leftBehind.one": "“{name}” is moved, but {n} file could not be removed from the old folder.",
   "move.leftBehind.other": "“{name}” is moved, but {n} files could not be removed from the old folder.",
   "move.failed": "“{name}” was not moved: {why}",

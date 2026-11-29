@@ -1688,6 +1688,9 @@ impl Session {
     /// begin, as the output folder is). A running torrent is stopped for the move and
     /// started after it; one whose files are being checked is not moved. `remove_root`:
     /// the folder they are in now is the torrent's own, to be removed if left empty.
+    /// `take_found`: files of the torrent's names that are in the new folder, where its
+    /// own are not where it had them, are taken as its own (to be checked by the
+    /// caller); without it they stop the move with [`crate::FoundFiles`].
     /// `progress` says how far the move has got, and can call it off. Nothing is read
     /// or checked again, and no file is lost if the move fails (see `move_files.rs`).
     pub async fn move_files(
@@ -1695,6 +1698,7 @@ impl Session {
         handle: &ManagedTorrentHandle,
         to: PathBuf,
         remove_root: bool,
+        take_found: bool,
         progress: Arc<crate::move_files::MoveProgress>,
     ) -> anyhow::Result<crate::move_files::MoveReport> {
         let was_running = handle.with_state(|s| matches!(s, ManagedTorrentState::Live(_)));
@@ -1703,7 +1707,7 @@ impl Session {
         }
         let moved = tokio::task::spawn_blocking({
             let handle = handle.clone();
-            move || handle.move_files(&to, remove_root, &progress)
+            move || handle.move_files(&to, remove_root, take_found, &progress)
         })
         .await
         .context("moving the files")

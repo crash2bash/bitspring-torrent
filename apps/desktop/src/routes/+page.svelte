@@ -290,7 +290,7 @@
   async function moveFiles(ids: string[]) {
     if (!inTauri || ids.length === 0) return;
     const first = torrents.find((x) => x.id === ids[0]);
-    const { open } = await import("@tauri-apps/plugin-dialog");
+    const { open, ask } = await import("@tauri-apps/plugin-dialog");
     const folder = await open({ directory: true, title: t("move.choose"), defaultPath: first?.output_folder });
     if (typeof folder !== "string") return;
     for (const id of ids) {
@@ -298,16 +298,28 @@
       // The row says "moving" as soon as the move has begun.
       const shown = setTimeout(() => void refresh(), 250);
       try {
-        const m = await api.moveFiles(id, folder);
+        let m = await api.moveFiles(id, folder);
+        // Files of its names are there, and its own are not where it had them. They may
+        // be its own, moved by hand, or somebody's that a download would write over:
+        // which, only a person knows.
+        let taken = true;
+        if (!m.moved && m.found_files > 0) {
+          const said = plural("move.foundAsk", m.found_files).replaceAll("{name}", name).replaceAll("{folder}", m.folder);
+          taken = await ask(said, { title: t("move.foundTitle"), kind: "warning", okLabel: t("move.foundTake"), cancelLabel: t("common.cancel") });
+          if (taken) m = await api.moveFiles(id, folder, true);
+        }
+        // Told to leave them: nothing was done, and there is nothing to say.
+        if (!taken) continue;
         if (m.found_files > 0) say(t("move.found", { name, folder: m.folder }));
         else if (m.left_behind > 0) say(plural("move.leftBehind", m.left_behind).replaceAll("{name}", name));
         else if (m.moved_files > 0) say(t("move.done", { name, folder: m.folder }));
         else say(t("move.already", { name }));
       } catch (e) {
         say(t("move.failed", { name, why: message(e) }));
+      } finally {
+        clearTimeout(shown);
+        await refresh();
       }
-      clearTimeout(shown);
-      await refresh();
     }
   }
 

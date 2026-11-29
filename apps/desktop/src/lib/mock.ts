@@ -51,6 +51,9 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
   };
 }
 
+/** The torrent of which only some files were chosen for download. */
+const partly = (t: TorrentSummary) => t.name.startsWith("Big Buck Bunny");
+
 let torrents: TorrentSummary[] = [
   torrent(1, "Sintel (2010) 4K", "downloading", 5.2 * GIB, 0.42, { download_speed: 6.9 * MIB, upload_speed: 310 * 1024, eta_secs: 452, peers_connected: 38, peers_seen: 612, uploaded_bytes: 0.3 * GIB, priority: "high" }),
   torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB, seeded_secs: 5 * 3600 + 720 }),
@@ -274,7 +277,9 @@ export const mock: Api = {
             })),
       total_pieces: 2480,
       piece_length: 2 * MIB,
-      pieces: t.state === "checking" ? [] : done >= 1 ? Array(480).fill(255) : scattered(480, done),
+      // One torrent has a part nobody asked for: its row is full, the map here is not.
+      pieces: t.state === "checking" ? [] : partly(t) ? Array.from({ length: 480 }, (_, i) => (i < 300 ? 255 : 0)) : done >= 1 ? Array(480).fill(255) : scattered(480, done),
+      pieces_chosen: partly(t) ? Array.from({ length: 480 }, (_, i) => i < 300) : [],
       play_file: 0,
     };
   },
@@ -331,7 +336,7 @@ export const mock: Api = {
     if (t.state === "checking") throw "moving the files: the files are being checked";
     if (t.state === "moving") throw "its files are being moved already";
     const to = `${folder.replace(/\/$/, "")}/${t.name}`;
-    if (to === t.output_folder) return { folder: to, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 };
+    if (to === t.output_folder) return { folder: to, moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 };
     // As to another disk: a few seconds of copying, which can be called off.
     const was = { state: t.state, speeds: [t.download_speed, t.upload_speed] };
     const total = t.progress_bytes;
@@ -345,7 +350,7 @@ export const mock: Api = {
     Object.assign(t, { state: was.state, download_speed: was.speeds[0], upload_speed: was.speeds[1], moving: null });
     if (movesOff.delete(id)) throw `moving the files to ${to}: the move was called off`;
     t.output_folder = to;
-    return { folder: to, moved_files: 5, moved_bytes: total, copied: true, found_files: 0, left_behind: 0 };
+    return { folder: to, moved: true, moved_files: 5, moved_bytes: total, copied: true, found_files: 0, left_behind: 0 };
   },
   async cancelMove(id) {
     if (find(id).state === "moving") movesOff.add(id);

@@ -97,8 +97,11 @@ What differs from the published crate:
 - `src/move_files.rs` (new): moving a torrent's files from one folder to another. Renamed
   where that can be done (the same disk), with the renames undone if one fails; copied
   otherwise, holes kept as holes, and the originals removed only when every copy is
-  whole and the new folder has been saved. Nothing in the new folder is written over.
-  `MoveProgress` says how far it has got and calls it off. Its tests are in the same file
+  whole and the new folder has been saved. Nothing in the new folder is written over;
+  files found there where the torrent's own are missing stop the move (`FoundFiles`)
+  unless the caller says to take them, which is asked before the torrent's files are
+  closed. `MoveProgress` says how far it has got and calls it off. Its tests are in the
+  same file
 - `src/torrent_state/mod.rs`: the folder a torrent's files are in is read through
   `ManagedTorrentShared::output_folder()` everywhere (it was a field fixed when the
   torrent was added; `moved_to` holds where the files went). `ManagedTorrent::move_files`
@@ -107,7 +110,8 @@ What differs from the published crate:
 - `src/session.rs`, `Session::move_files`: stops a running torrent for the move, saves
   the new folder, clears away what is left at the old one, and starts the torrent again
 - `src/tests/e2e_move.rs` (new): a running torrent moved and still seeding with nothing
-  checked again; a stopped one; a folder with a file of its name in it; after a restart
+  checked again; a stopped one; a folder with a file of its name in it; a file moved
+  by hand, refused and then taken; after a restart
 
 Its tests, the published ones and the new ones:
 

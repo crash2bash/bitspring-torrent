@@ -36,14 +36,19 @@ pub struct MoveView {
 /// What a move of a torrent's files came to ([`crate::Engine::move_files`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MoveOutcome {
-    /// The folder the files are in now.
+    /// The folder the files were to go to.
     pub folder: String,
+    /// The torrent is there now. It is not when it was there already, and when files
+    /// were found there that nobody said to take (`found_files`): nothing was done then.
+    pub moved: bool,
     pub moved_files: usize,
     pub moved_bytes: u64,
     /// The folder is on another disk: the files were copied there.
     pub copied: bool,
-    /// Files that were not where the torrent had them and were found in the new folder
-    /// (moved there by hand before). They are the torrent's now, and are being checked.
+    /// Files of the torrent's names found in the new folder, where its own were not
+    /// where it had them: moved there by hand before, or somebody's own that only share
+    /// a name. Taken when that was asked for, they are the torrent's now and are being
+    /// checked, and what in them is not the torrent's will be downloaded over.
     pub found_files: usize,
     /// Copied files whose originals could not be removed and are still at the old place.
     pub left_behind: usize,
@@ -96,9 +101,10 @@ pub struct TorrentSummary {
     /// while nothing is divided (no limit, or it is the only one moving).
     pub download_share: Option<u64>,
     pub upload_share: Option<u64>,
-    /// The torrent from its first byte to its last, cut into equal stretches: how much of
-    /// each is downloaded, 0-255. Empty while that is not known yet (the files are being
-    /// checked); the interface then draws plain progress.
+    /// The files chosen for download, from the first of them to the last, cut into equal
+    /// stretches: how much of each is downloaded, 0-255. With everything asked for there
+    /// it is full, whatever else the torrent has. Empty while that is not known yet (the
+    /// files are being checked); the interface then draws plain progress.
     pub pieces: Vec<u8>,
     /// Downloaded from each file's start to its end, so that a file can be opened before
     /// it is all there. Otherwise the pieces the fewest peers have come first, which is
@@ -228,8 +234,12 @@ pub struct TorrentDetails {
     pub peers: Vec<PeerEntry>,
     pub total_pieces: u32,
     pub piece_length: u32,
-    /// The same map as `summary.pieces`, finer.
+    /// The whole torrent from its first byte to its last, in finer stretches than
+    /// `summary.pieces`: how much of each is on disk, 0-255.
     pub pieces: Vec<u8>,
+    /// Which of those stretches hold something of the files chosen for download; empty
+    /// when every file is chosen. The rest is not waited for.
+    pub pieces_chosen: Vec<bool>,
     /// The file "play" opens for the torrent as a whole: the first video (else the first sound
     /// file) among those chosen for download, in reading order; `None` when there is none.
     /// See [`crate::media::pick_playable_file`].

@@ -66,7 +66,7 @@ async fn a_torrent_goes_on_where_its_files_were_moved_to() -> anyhow::Result<()>
 
     // Running: stopped for the move, moved, and running again, with nothing read anew.
     let p = progress();
-    let report = s.move_files(&handle, first.clone(), false, p.clone()).await?;
+    let report = s.move_files(&handle, first.clone(), false, false, p.clone()).await?;
     assert_eq!((report.moved_files, report.moved_bytes, report.found_files), (3, 3 * FILE as u64, 0));
     assert_eq!(p.moved_bytes.load(std::sync::atomic::Ordering::Relaxed), 3 * FILE as u64);
     assert_eq!(handle.output_folder(), first);
@@ -86,7 +86,7 @@ async fn a_torrent_goes_on_where_its_files_were_moved_to() -> anyhow::Result<()>
 
     // Stopped: moved, and still stopped. The folder it was in was its own: it is removed.
     s.pause(&handle).await?;
-    let report = s.move_files(&handle, second.clone(), true, progress()).await?;
+    let report = s.move_files(&handle, second.clone(), true, false, progress()).await?;
     assert_eq!(report.moved_files, 3);
     assert!(handle.is_paused());
     assert!(!first.exists() && second.join("2.data").exists());
@@ -95,7 +95,7 @@ async fn a_torrent_goes_on_where_its_files_were_moved_to() -> anyhow::Result<()>
     let taken = elsewhere.path().join("taken");
     std::fs::create_dir_all(&taken)?;
     std::fs::write(taken.join("1.data"), b"somebody's")?;
-    let err = s.move_files(&handle, taken.clone(), true, progress()).await.unwrap_err();
+    let err = s.move_files(&handle, taken.clone(), true, false, progress()).await.unwrap_err();
     assert!(format!("{err:#}").contains("is there already"), "{err:#}");
     assert_eq!(handle.output_folder(), second);
     assert!(second.join("0.data").exists() && !taken.join("0.data").exists());
@@ -104,10 +104,32 @@ async fn a_torrent_goes_on_where_its_files_were_moved_to() -> anyhow::Result<()>
     assert!(matches!(handle.stats().state, TorrentStatsState::Live));
     assert!(handle.stats().finished);
 
+    // A file of its is moved by hand, and the torrent then moved to where that file is.
+    // Whose the file there is nobody has said: nothing is moved, nothing is made anew
+    // at the old place, and the error says how many such files there are.
+    s.pause(&handle).await?;
+    let by_hand = elsewhere.path().join("by hand");
+    std::fs::create_dir_all(&by_hand)?;
+    std::fs::rename(second.join("1.data"), by_hand.join("1.data"))?;
+    let err = s.move_files(&handle, by_hand.clone(), true, false, progress()).await.unwrap_err();
+    assert_eq!(err.downcast_ref::<crate::FoundFiles>(), Some(&crate::FoundFiles(1)), "{err:#}");
+    assert_eq!(handle.output_folder(), second);
+    assert!(!second.join("1.data").exists() && !by_hand.join("0.data").exists());
+    // Said to be the torrent's: it is taken, the others are moved to it, and checked it
+    // is found to be what the torrent has there.
+    let report = s.move_files(&handle, by_hand.clone(), true, true, progress()).await?;
+    assert_eq!((report.found_files, report.moved_files), (1, 2));
+    assert_eq!(handle.output_folder(), by_hand);
+    s.recheck(&handle).await?;
+    timeout(Duration::from_secs(20), handle.wait_until_initialized()).await??;
+    let report = handle.last_check().unwrap();
+    assert_eq!((report.good_pieces, report.lost_pieces), (report.total_pieces, 0));
+    s.unpause(&handle).await?;
+
     // While its files are being checked a torrent is not moved.
     s.recheck(&handle).await?;
     if matches!(handle.stats().state, TorrentStatsState::Initializing { .. }) {
-        let err = s.move_files(&handle, first.clone(), true, progress()).await;
+        let err = s.move_files(&handle, first.clone(), true, false, progress()).await;
         // (The check of so little may have ended in between; then the move went through.)
         if let Err(err) = err {
             assert!(format!("{err:#}").contains("being checked"), "{err:#}");

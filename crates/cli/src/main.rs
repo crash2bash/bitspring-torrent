@@ -3,7 +3,8 @@
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
 //!         [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
-//!          [--tracker URL]... [--move-to DIR] MAGNET | URL | FILE.torrent]...
+//!          [--files N,N,...] [--tracker URL]... [--move-to DIR [--take-found]]
+//!          MAGNET | URL | FILE.torrent]... [--map]
 //!
 //! Starts the engine, adds the torrents given, and prints the list every second until Ctrl-C.
 //! The address printed for a playable file can be opened in a player while it downloads.
@@ -19,7 +20,13 @@
 //! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
 //! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
 //! `--move-to DIR` moves the files of the torrent that follows into another folder, where it
-//! goes on as it was; what that came to is printed when it is done.
+//! goes on as it was; what that came to is printed when it is done. Files of its names
+//! that are in that folder already, where its own are not where it had them, stop the move
+//! unless `--take-found` says they are its own.
+//! `--files 0,2` chooses the files to download, by their numbers in the list printed for
+//! the torrent, for one being added or one in the list. `--map` prints each torrent's piece
+//! maps when they change: of what is chosen (the list's), and of the whole torrent (the
+//! details'), where `·` is what nobody asked for.
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -35,6 +42,8 @@ struct Source {
     check: bool,
     trackers: Vec<String>,
     move_to: Option<String>,
+    take_found: bool,
+    files: Option<Vec<usize>>,
 }
 
 #[tokio::main]
@@ -50,6 +59,9 @@ async fn main() -> anyhow::Result<()> {
     let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
     let mut trackers: Vec<String> = Vec::new();
     let mut move_to: Option<String> = None;
+    let mut take_found = false;
+    let mut files: Option<Vec<usize>> = None;
+    let mut show_map = false;
     let (mut show_trackers, mut announce_after) = (false, None);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
@@ -71,6 +83,12 @@ async fn main() -> anyhow::Result<()> {
             "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
             "--move-to" => move_to = Some(args.next().context("--move-to needs a folder")?),
+            "--take-found" => take_found = true,
+            "--map" => show_map = true,
+            "--files" => {
+                let list = args.next().context("--files needs numbers, as 0,2")?;
+                files = Some(list.split(',').map(|n| n.trim().parse()).collect::<Result<_, _>>().context("--files needs numbers, as 0,2")?);
+            }
             "--in-order" => in_order = true,
             "--check" => check = true,
             "--priority" => {
@@ -83,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     [--tracker URL]... [--move-to DIR] MAGNET | URL | FILE.torrent]..."
+                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     [--tracker URL]... [--move-to DIR [--take-found]] MAGNET | URL | FILE.torrent]..."
                 );
                 return Ok(());
             }
@@ -95,6 +113,8 @@ async fn main() -> anyhow::Result<()> {
                 check: std::mem::take(&mut check),
                 trackers: std::mem::take(&mut trackers),
                 move_to: move_to.take(),
+                take_found: std::mem::take(&mut take_found),
+                files: files.take(),
             }),
         }
     }
@@ -121,16 +141,19 @@ async fn main() -> anyhow::Result<()> {
         engine.update_settings(settings)?;
     }
 
-    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to } in sources {
+    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
             engine.set_in_order(&id, in_order)?;
+            if let Some(files) = files {
+                engine.set_files(&id, files).await?;
+            }
             if !trackers.is_empty() {
                 println!("{} tracker(s) added to {id}", engine.add_trackers(&id, &trackers).await?);
             }
             if let Some(folder) = &move_to {
-                move_files(&engine, &id, folder).await;
+                move_files(&engine, &id, folder, take_found).await;
             }
             if check {
                 // The engine may be looking at the files itself, having just started.
@@ -164,7 +187,7 @@ async fn main() -> anyhow::Result<()> {
         if !preview.existing_files.is_empty() {
             println!("continuing {} file(s) already in {}", preview.existing_files.len(), preview.output_folder);
         }
-        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, in_order, ..Default::default() }).await?;
+        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, in_order, only_files: files, ..Default::default() }).await?;
         if added.already_present {
             println!("already in the list");
         }
@@ -173,7 +196,7 @@ async fn main() -> anyhow::Result<()> {
             println!("{} tracker(s) added", engine.add_trackers(&added.id, &trackers).await?);
         }
         if let Some(folder) = &move_to {
-            move_files(&engine, &added.id, folder).await;
+            move_files(&engine, &added.id, folder, take_found).await;
         }
         if own_limit.is_some() {
             engine.set_torrent_limits(&added.id, own_limit, None)?;
@@ -190,6 +213,8 @@ async fn main() -> anyhow::Result<()> {
     let mut told: HashMap<String, u64> = HashMap::new();
     // The trackers as they were last printed, torrent by torrent.
     let mut trackers_told: HashMap<String, Vec<TrackerEntry>> = HashMap::new();
+    // The maps as they were last printed.
+    let mut maps_told: HashMap<String, (String, String)> = HashMap::new();
     let started = std::time::Instant::now();
     loop {
         tokio::select! {
@@ -213,6 +238,14 @@ async fn main() -> anyhow::Result<()> {
                         println!("  {}", tracker_line(r));
                     }
                     trackers_told.insert(t.id.clone(), details.trackers);
+                }
+            }
+            if show_map && let Ok(details) = engine.details(&t.id) {
+                let chosen = map_line(&t.pieces, &[], 1);
+                let whole = map_line(&details.pieces, &details.pieces_chosen, 5);
+                if maps_told.get(&t.id).is_none_or(|(a, b)| *a != chosen || *b != whole) {
+                    println!("chosen {chosen}\nwhole  {whole}");
+                    maps_told.insert(t.id.clone(), (chosen, whole));
                 }
             }
             if let Some(c) = &t.check
@@ -293,14 +326,19 @@ fn listed(engine: &Engine, source: &str) -> Option<String> {
 }
 
 /// Moves a torrent's files and says what came of it; a move that fails is said, not fatal.
-async fn move_files(engine: &Engine, id: &str, folder: &str) {
+async fn move_files(engine: &Engine, id: &str, folder: &str, take_found: bool) {
     let folder = std::path::absolute(folder).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| folder.to_owned());
     // The engine may be looking at the files itself, having just started.
     while engine.snapshot().torrents.iter().any(|t| t.id == id && t.state == TorrentState::Checking) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let started = std::time::Instant::now();
-    match engine.move_files(id, &folder).await {
+    match engine.move_files(id, &folder, take_found).await {
+        Ok(m) if !m.moved && m.found_files > 0 => println!(
+            "not moved: {} file(s) of its names are in {} already, and not where it had them; --take-found takes them as its own (they are checked, and what does not match is downloaded over)",
+            m.found_files, m.folder
+        ),
+        Ok(m) if !m.moved => println!("its files are in {} already", m.folder),
         Ok(m) => println!(
             "moved {} file(s), {}, to {} in {:.1} s{}{}{}",
             m.moved_files,
@@ -313,6 +351,24 @@ async fn move_files(engine: &Engine, id: &str, folder: &str) {
         ),
         Err(e) => println!("not moved: {e:#}"),
     }
+}
+
+/// A piece map on one line, `by` stretches to a character: all there, some, none, and a
+/// dot where nothing is there and nobody asked for it.
+fn map_line(pieces: &[u8], chosen: &[bool], by: usize) -> String {
+    let asked = |i: usize| chosen.len() != pieces.len() || chosen[i];
+    (0..pieces.len())
+        .step_by(by)
+        .map(|from| {
+            let run = from..(from + by).min(pieces.len());
+            match () {
+                _ if run.clone().all(|i| pieces[i] == 255) => '█',
+                _ if run.clone().any(|i| pieces[i] > 0) => '▒',
+                _ if run.clone().all(|i| !asked(i)) => '·',
+                _ => '░',
+            }
+        })
+        .collect()
 }
 
 fn tracker_line(r: &TrackerEntry) -> String {
