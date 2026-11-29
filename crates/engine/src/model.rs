@@ -148,12 +148,55 @@ pub struct PeerEntry {
     pub uploaded_bytes: u64,
 }
 
+/// Where a tracker stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrackerStatus {
+    /// Not being asked: the torrent is not running.
+    Idle,
+    /// To be asked, and not asked yet.
+    Waiting,
+    /// A request is on its way.
+    Asking,
+    /// Its last answer was a good one.
+    Working,
+    /// The last request failed; `message` says how.
+    Failed,
+    /// Never asked: it is on this machine or the local network (see
+    /// [`crate::Settings::local_trackers`]).
+    Refused,
+    /// Never asked: not a kind of tracker this engine speaks to (a WebTorrent one, say).
+    Unsupported,
+}
+
+/// A tracker of one torrent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrackerEntry {
+    pub url: String,
+    pub status: TrackerStatus,
+    /// What the tracker said besides peers, or what went wrong, in its own or the
+    /// engine's words (English).
+    pub message: Option<String>,
+    /// How many peers its last answer had.
+    pub peers: Option<u32>,
+    /// How many peers it knows of with the whole torrent, and without.
+    pub seeders: Option<u32>,
+    pub leechers: Option<u32>,
+    /// When it last answered or failed to, in seconds since 1970.
+    pub last_at: Option<u64>,
+    /// In how many seconds it is asked again; 0: any moment now.
+    pub next_in_secs: Option<u64>,
+}
+
 /// Everything about one torrent, for the details panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct TorrentDetails {
     pub summary: TorrentSummary,
     pub files: Vec<FileEntry>,
-    pub trackers: Vec<String>,
+    /// In the order the torrent names them, those added by hand after.
+    pub trackers: Vec<TrackerEntry>,
+    /// A private torrent: its peers come from its trackers and from nowhere else.
+    pub private: bool,
     pub peers: Vec<PeerEntry>,
     pub total_pieces: u32,
     pub piece_length: u32,

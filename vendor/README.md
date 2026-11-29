@@ -77,6 +77,23 @@ What differs from the published crate:
   are being read right now (`running`)
 - `src/tests/e2e_recheck.rs` (new): a check asked for of files whole, damaged, cut short
   and put back; of a paused torrent; paused and gone on with; of a torrent started during it
+- `src/torrent_state/mod.rs`: `ManagedTorrentShared::trackers` is a board (see
+  librqbit-tracker-comms below) where it was a set of addresses fixed when the torrent
+  was added. `ManagedTorrent::trackers` gives each tracker's state and
+  `ManagedTorrent::announce` asks them now; `Session::add_trackers` and
+  `Session::remove_trackers` change the list of a torrent in any state and save it
+- `src/session.rs`, `make_peer_rx`: every torrent has the stream of its trackers' peers,
+  with or without trackers, since they can be added while it lives. All the trackers of a
+  private torrent are asked (the published crate asked one, whichever came first out of
+  a set). `PeerRxTorrentInfo` holds the session weakly: held strongly from a stream the
+  session's own torrent owns, a session let go of never ended
+- `src/session.rs`, `AddTorrentOptions::only_trackers`, and `src/session_persistence/`: a
+  torrent is put back with the trackers it was saved with, in their order, and not with
+  those of its .torrent file plus the saved ones
+- `src/torrent_state/live/mod.rs`, `on_piece_completed`: the trackers are told that the
+  torrent has finished when it does, not when each is next due
+- `src/tests/e2e_trackers.rs` (new): a torrent that finds nobody is given a tracker while
+  it runs, finds the seeder through it and downloads; what the tracker is told of both
 
 Its tests, the published ones and the new ones:
 
@@ -115,7 +132,27 @@ outside. (Its two examples were left out.)
 
 Asks trackers for peers. Added: no tracker on this machine or the local network is asked,
 unless that is asked for. A torrent names its trackers, so one "at" 127.0.0.1 or
-192.168.1.1 is a stranger's way to what only this machine can reach.
+192.168.1.1 is a stranger's way to what only this machine can reach. And: what is known
+of each tracker is kept and can be read, the list can be changed and the trackers asked
+by hand while they are being asked, and they are told what a tracker is owed word of.
+
+- `src/board.rs` (new): `Board`, a torrent's trackers in their order, each with its state
+  (`TrackerRow`: answered or failed and how, the peers, seeds and leeches of its last
+  answer, when it is asked next). `add`, `remove`, `announce` (by hand: not sooner than
+  the tracker's own shortest interval, or a minute after it was last asked) and
+  `announce_now` (the torrent finished). The moment each tracker is due is the board's,
+  and whoever asks it waits on the board. Its tests are in the same file
+- `src/tracker_comms.rs`: `TrackerComms::start` takes a board in place of a set of
+  addresses and always gives a stream. The published crate's two loops (HTTP and UDP,
+  each with its own way of trying again) are one, `ask_tracker`, which writes on the
+  board. What is told is right now: "started" with the first request answered,
+  "completed" once, when the torrent became whole while it ran (over UDP the published
+  crate said "completed" with every request of a torrent that had everything, and over
+  HTTP never), "stopped" when the stream is dropped, to the trackers that had answered.
+  While the size of a torrent is not known (a magnet link being resolved) 16 KiB is said
+  to be left and not nothing, which is the word of a seed. A request is given 30
+  seconds, a failed tracker is asked again after 10 seconds and then twice as long each
+  time up to 10 minutes, and what went wrong is kept without the request's address
 
 - `src/reach.rs` (new): which addresses are local (`is_local`, `is_local_host`), and
   `internet_only`, which makes an HTTP client that looks names up without the local
@@ -123,8 +160,8 @@ unless that is asked for. A torrent names its trackers, so one "at" 127.0.0.1 or
   the address the request goes to, when it goes: a name looked up beforehand may point
   elsewhere by then. Its tests are in the same file
 - `src/tracker_comms.rs`: `TrackerComms::start` takes `local_trackers`; without it,
-  trackers local by their look are not started, and the address a UDP tracker's name
-  points to is checked each time it is looked up
+  trackers local by their look are not asked (the board says so of each), and the
+  address a UDP tracker's name points to is checked each time it is looked up
 - in `librqbit`, `src/session.rs`: `SessionOptions::local_trackers`, and an HTTP client for
   trackers apart from the one that fetches what the person asked for by its address
 
@@ -134,3 +171,5 @@ are local by their look are refused.
 ```
 cargo test --manifest-path vendor/librqbit-tracker-comms/Cargo.toml --target-dir target/tracker-comms
 ```
+
+(The `backon` dependency went with the loops that used it.)

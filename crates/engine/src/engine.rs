@@ -297,8 +297,8 @@ impl Engine {
             })
             .unwrap_or_default();
 
-        let mut trackers: Vec<String> = torrent.shared().trackers.iter().map(|u| u.to_string()).collect();
-        trackers.sort();
+        let trackers = torrent.trackers().into_iter().map(tracker_entry).collect();
+        let private = torrent.with_metadata(|m| m.info.info().private).unwrap_or(false);
 
         // Peers are known only while the torrent is running.
         let mut peers: Vec<PeerEntry> = self
@@ -326,6 +326,7 @@ impl Engine {
             summary,
             files,
             trackers,
+            private,
             peers,
             total_pieces,
             piece_length,
@@ -579,6 +580,34 @@ impl Engine {
         self.rechecking.lock().unwrap().insert(id.to_owned());
         self.disorder.notify_one();
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- trackers
+
+    /// Adds trackers to a torrent, each an address on a line of its own or in a list; says
+    /// how many were not among its trackers yet. A running torrent asks them at once, and
+    /// they stay with the torrent over restarts.
+    pub async fn add_trackers(&self, id: &str, trackers: &[String]) -> anyhow::Result<usize> {
+        let t = self.torrent(id)?;
+        let urls = tracker_urls(trackers)?;
+        Ok(self.session.add_trackers(&t, urls).await)
+    }
+
+    /// Takes trackers off a torrent; says how many were among them.
+    pub async fn remove_trackers(&self, id: &str, trackers: &[String]) -> anyhow::Result<usize> {
+        let t = self.torrent(id)?;
+        let urls = tracker_urls(trackers)?;
+        Ok(self.session.remove_trackers(&t, &urls).await)
+    }
+
+    /// Asks a torrent's trackers for peers now, all of them or the one named; says how
+    /// many will be asked. Each is asked as soon as it allows: a tracker names the
+    /// shortest time between two requests, and one that did not is given a minute. A
+    /// torrent that is not running asks nobody.
+    pub fn announce(&self, id: &str, tracker: Option<&str>) -> anyhow::Result<usize> {
+        let t = self.torrent(id)?;
+        let only = tracker.map(|u| u.trim().parse::<url::Url>().with_context(|| format!("not an address: {u}"))).transpose()?;
+        Ok(t.announce(only.as_ref()))
     }
 
     /// For how long the torrent seeds once it has everything: by the settings, until it is
@@ -1136,6 +1165,45 @@ fn torrent_id(id: &str) -> anyhow::Result<TorrentIdOrHash> {
     Ok(TorrentIdOrHash::Hash(Id20::from_str(id).ok().context("not a torrent id")?))
 }
 
+/// The addresses in what a person typed or pasted: one to a line, blank lines between
+/// them or not (as tracker lists are passed around).
+fn tracker_urls(typed: &[String]) -> anyhow::Result<Vec<url::Url>> {
+    typed
+        .iter()
+        .flat_map(|t| t.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let url: url::Url = line.parse().ok().with_context(|| format!("not an address: {line}"))?;
+            anyhow::ensure!(url.has_host(), "not an address: {line}");
+            Ok(url)
+        })
+        .collect()
+}
+
+fn tracker_entry(row: librqbit::TrackerRow) -> TrackerEntry {
+    use librqbit::TrackerState as S;
+    TrackerEntry {
+        url: row.url.to_string(),
+        status: match row.state {
+            S::Idle => TrackerStatus::Idle,
+            S::Waiting => TrackerStatus::Waiting,
+            S::Asking => TrackerStatus::Asking,
+            S::Working => TrackerStatus::Working,
+            S::Failed => TrackerStatus::Failed,
+            S::Refused => TrackerStatus::Refused,
+            S::Unsupported => TrackerStatus::Unsupported,
+        },
+        message: row.message,
+        peers: row.peers,
+        seeders: row.seeders,
+        leechers: row.leechers,
+        last_at: row.last.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()),
+        // Rounded up: "in 0 s" is for a tracker that is due.
+        next_in_secs: row.next_in.map(|d| d.as_secs() + u64::from(d.subsec_nanos() > 0)),
+    }
+}
+
 /// A path inside a torrent with `/` between folders, whatever the OS writes.
 fn slash_path(p: &Path) -> String {
     p.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
@@ -1157,6 +1225,18 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trackers_as_they_are_typed() {
+        let typed = ["udp://tracker.example:6969/announce\n\n  https://tracker.example/announce?key=1  \n".to_owned(), "http://[::1]:8080/a".to_owned()];
+        let urls: Vec<String> = tracker_urls(&typed).unwrap().iter().map(|u| u.to_string()).collect();
+        assert_eq!(urls, ["udp://tracker.example:6969/announce", "https://tracker.example/announce?key=1", "http://[::1]:8080/a"]);
+        assert!(tracker_urls(&[]).unwrap().is_empty());
+        for not in ["tracker.example:6969", "just words", "mailto:someone@example.org"] {
+            let err = tracker_urls(&[not.to_owned()]).unwrap_err();
+            assert!(err.to_string().contains(not), "{err}");
+        }
+    }
 
     #[test]
     fn what_is_given_adds_up_over_starts() {

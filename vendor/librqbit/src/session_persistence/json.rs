@@ -139,6 +139,7 @@ impl JsonSessionPersistenceStore {
             trackers: torrent
                 .shared()
                 .trackers
+                .urls()
                 .iter()
                 .map(|u| u.to_string())
                 .collect(),

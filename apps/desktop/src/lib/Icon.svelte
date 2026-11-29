@@ -18,6 +18,8 @@
     back: "M12 4.5L6.5 10l5.5 5.5",
     chevron: "M5.5 8l4.5 4.5L14.5 8",
     scan: "M10 3.5a6.5 6.5 0 1 0 6.5 6.5M10 6.5V10l2.5 1.5",
+    // Once more, round again: asking anew.
+    again: "M15.5 10a5.5 5.5 0 1 1-1.9-4.2M16 3.5v3.3h-3.3",
     // Waiting in line: the ones ahead, and its own place below them.
     line: "M5 5.5h10M5 10h10M5 14.5h4.5",
     // A speed held at a stop.

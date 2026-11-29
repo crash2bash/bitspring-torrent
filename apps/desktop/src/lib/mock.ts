@@ -1,7 +1,7 @@
 // A stand-in backend for working on the interface in a browser (vite dev outside the app).
 // A handful of torrents in every state, moving a little each second.
 
-import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary } from "./api";
+import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry } from "./api";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -144,6 +144,45 @@ function step() {
 }
 
 /** Checks of files that are running: what each torrent was doing before, and how far it had got. */
+// Each torrent's trackers, made up when first looked at; `next_at` is when one is asked again.
+type MockTracker = Omit<TrackerEntry, "next_in_secs"> & { next_at: number };
+const trackerLists = new Map<string, MockTracker[]>();
+const running = (t: TorrentSummary) => t.state === "downloading" || t.state === "seeding";
+
+function trackersOf(id: string): MockTracker[] {
+  let list = trackerLists.get(id);
+  if (!list) {
+    const now = Date.now();
+    const ago = (secs: number) => Math.round(now / 1000) - secs;
+    list = [
+      { url: "udp://tracker.opentrackr.org:1337/announce", status: "working", message: null, peers: 200, seeders: 298, leechers: 107, last_at: ago(412), next_at: now + 3291_000 },
+      { url: "udp://explodie.org:6969/announce", status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(95), next_at: now + 2005_000 },
+      { url: "https://tracker.example.org/announce?passkey=4f2a", status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, last_at: ago(31), next_at: now + 49_000 },
+      { url: "wss://tracker.btorrent.xyz/", status: "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+      { url: "http://192.168.1.1/announce", status: "refused", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+    ];
+    trackerLists.set(id, list);
+  }
+  return list;
+}
+
+/** The trackers as the engine would give them now: asked when due, idle while the torrent is stopped. */
+function trackersNow(t: TorrentSummary): TrackerEntry[] {
+  const now = Date.now();
+  return trackersOf(t.id).map((r) => {
+    const never = r.status === "refused" || r.status === "unsupported";
+    if (!never && running(t) && now >= r.next_at) {
+      // Asked: the one that failed fails again, the others answer.
+      const failed = r.url.includes("example.org");
+      Object.assign(r, failed ? { status: "failed" } : { status: "working", peers: r.peers ?? 34, seeders: r.seeders ?? 12, leechers: r.leechers ?? 5 }, { last_at: Math.round(now / 1000), next_at: now + (failed ? 80_000 : 1800_000) });
+    }
+    const { next_at, ...row } = r;
+    if (never) return { ...row, next_in_secs: null };
+    if (!running(t)) return { ...row, status: "idle", next_in_secs: null };
+    return { ...row, next_in_secs: Math.max(0, Math.ceil((next_at - now) / 1000)) };
+  });
+}
+
 const checks = new Map<string, { was: TorrentSummary["state"]; had: number; speeds: [number, number]; started: number }>();
 
 /** A check reads a few hundred megabytes a step and then says what it found: on every
@@ -217,7 +256,8 @@ export const mock: Api = {
     return {
       summary: structuredClone(t),
       files: files(t.name, t.total_bytes).map((f) => ({ ...f, priority: filePriorities.get(id)?.get(f.index) ?? "normal" })),
-      trackers: ["udp://tracker.opentrackr.org:1337/announce", "udp://explodie.org:6969/announce", "https://tracker.example.org/announce"],
+      trackers: trackersNow(t),
+      private: false,
       peers:
         t.peers_connected === 0
           ? []
@@ -281,6 +321,37 @@ export const mock: Api = {
     const of = filePriorities.get(id) ?? new Map<number, Priority>();
     for (const f of list) of.set(f, priority);
     filePriorities.set(id, of);
+  },
+  async addTrackers(id, typed) {
+    const list = trackersOf(find(id).id);
+    let added = 0;
+    for (const line of typed.flatMap((x) => x.split("\n")).map((x) => x.trim()).filter(Boolean)) {
+      if (!/^[a-z]+:\/\/[^/]+/i.test(line)) throw `not an address: ${line}`;
+      if (list.some((r) => r.url === line)) continue;
+      const known = /^(https?|udp):/.test(line);
+      list.push({ url: line, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: Date.now() + 1500 });
+      added++;
+    }
+    return added;
+  },
+  async removeTrackers(id, urls) {
+    const list = trackersOf(find(id).id);
+    const before = list.length;
+    trackerLists.set(id, list.filter((r) => !urls.includes(r.url)));
+    return before - trackerLists.get(id)!.length;
+  },
+  async announce(ids, tracker) {
+    let asked = 0;
+    for (const t of ids.map(find)) {
+      if (!running(t)) continue;
+      for (const r of trackersOf(t.id)) {
+        if ((tracker && r.url !== tracker) || r.status === "refused" || r.status === "unsupported") continue;
+        // Not sooner than a minute after it was last asked.
+        r.next_at = Math.min(r.next_at, Math.max(Date.now(), (r.last_at ?? 0) * 1000 + 60_000));
+        asked++;
+      }
+    }
+    return asked;
   },
   async recheck(ids) {
     for (const t of ids.map(find)) {

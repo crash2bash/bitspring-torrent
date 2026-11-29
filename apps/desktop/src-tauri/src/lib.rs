@@ -204,6 +204,29 @@ async fn recheck(backend: State<'_, Backend>, ids: Vec<String>) -> Cmd<()> {
     failed
 }
 
+/// Adds trackers to a torrent, as typed: an address to a line. Says how many were new.
+#[tauri::command]
+async fn add_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<String>) -> Cmd<usize> {
+    backend.engine()?.add_trackers(&id, &trackers).await.map_err(text)
+}
+
+#[tauri::command]
+async fn remove_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<String>) -> Cmd<usize> {
+    backend.engine()?.remove_trackers(&id, &trackers).await.map_err(text)
+}
+
+/// Asks the torrents' trackers for peers now, or the one tracker named. Says how many
+/// trackers will be asked: none of a torrent that is not running.
+#[tauri::command(async)]
+fn announce(backend: State<'_, Backend>, ids: Vec<String>, tracker: Option<String>) -> Cmd<usize> {
+    let engine = backend.engine()?;
+    let mut asked = 0;
+    for id in ids {
+        asked += engine.announce(&id, tracker.as_deref()).map_err(text)?;
+    }
+    Ok(asked)
+}
+
 /// For how long torrents seed: by the settings, until stopped, or by limits of their own.
 #[tauri::command(async)]
 fn set_seeding(backend: State<'_, Backend>, ids: Vec<String>, rule: SeedRule) -> Cmd<()> {
@@ -348,6 +371,9 @@ pub fn run() {
             set_priority,
             set_file_priority,
             recheck,
+            add_trackers,
+            remove_trackers,
+            announce,
             set_in_order,
             set_seeding,
             set_speed_limits,
@@ -379,6 +405,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A tracker as src/lib/api.ts reads it (`TrackerEntry`).
+    #[test]
+    fn a_tracker_as_the_interface_reads_it() {
+        let row = torrent_engine::TrackerEntry {
+            url: "wss://tracker.example/".into(),
+            status: torrent_engine::TrackerStatus::Unsupported,
+            message: None,
+            peers: Some(3),
+            seeders: None,
+            leechers: None,
+            last_at: None,
+            next_in_secs: Some(0),
+        };
+        let json = serde_json::to_value(&row).unwrap();
+        assert_eq!(json["status"], "unsupported");
+        assert_eq!(json["peers"], 3);
+        assert_eq!(json["next_in_secs"], 0);
+        assert!(json["seeders"].is_null() && json["message"].is_null());
+    }
 
     /// The shapes src/lib/api.ts sends: a mismatch here fails at run time, in the add dialog.
     #[test]

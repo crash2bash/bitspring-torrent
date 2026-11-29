@@ -182,7 +182,10 @@ pub struct ManagedTorrentShared {
     pub id: TorrentId,
     pub info_hash: Id20,
     pub(crate) spawner: BlockingSpawner,
-    pub trackers: HashSet<url::Url>,
+    /// Ours: the torrent's trackers, with what is known of each. They can be added to
+    /// and taken from, and asked now (the published crate had a set of addresses here,
+    /// fixed when the torrent was added).
+    pub trackers: Arc<tracker_comms::Board>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -314,6 +317,18 @@ impl ManagedTorrent {
     /// What the last check of the files against the torrent's hashes found, in this run.
     pub fn last_check(&self) -> Option<Arc<CheckReport>> {
         self.shared.last_check.read().clone()
+    }
+
+    /// Ours. The torrent's trackers as they stand: which answered and with what, which
+    /// did not and why, and when each is asked next.
+    pub fn trackers(&self) -> Vec<tracker_comms::TrackerRow> {
+        self.shared.trackers.rows()
+    }
+
+    /// Ours. Asks the torrent's trackers (or the one) now, as soon as each allows;
+    /// says how many will be asked. None, when the torrent is not running.
+    pub fn announce(&self, only: Option<&url::Url>) -> usize {
+        self.shared.trackers.announce(only)
     }
 
     pub fn with_state<R>(&self, f: impl FnOnce(&ManagedTorrentState) -> R) -> R {

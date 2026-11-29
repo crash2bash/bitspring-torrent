@@ -97,10 +97,34 @@ export interface PeerEntry {
   uploaded_bytes: number;
 }
 
+/** Where a tracker stands: not asked while the torrent is stopped (`idle`), about to be
+ *  asked, being asked, answered, failed; or never asked, being on this machine or the local
+ *  network (`refused`) or not a kind the engine speaks to (`unsupported`). */
+export type TrackerStatus = "idle" | "waiting" | "asking" | "working" | "failed" | "refused" | "unsupported";
+
+export interface TrackerEntry {
+  url: string;
+  status: TrackerStatus;
+  /** What the tracker said besides peers, or what went wrong (English, as it came). */
+  message: string | null;
+  /** How many peers its last answer had. */
+  peers: number | null;
+  /** How many peers it knows of with the whole torrent, and without. */
+  seeders: number | null;
+  leechers: number | null;
+  /** When it last answered or failed to, seconds since 1970. */
+  last_at: number | null;
+  /** In how many seconds it is asked again. */
+  next_in_secs: number | null;
+}
+
 export interface TorrentDetails {
   summary: TorrentSummary;
   files: FileEntry[];
-  trackers: string[];
+  /** In the order the torrent names them, those added by hand after. */
+  trackers: TrackerEntry[];
+  /** A private torrent: its peers come from its trackers and from nowhere else. */
+  private: boolean;
   peers: PeerEntry[];
   total_pieces: number;
   piece_length: number;
@@ -210,6 +234,12 @@ export interface Api {
   setFilePriority(id: string, files: number[], priority: Priority): Promise<void>;
   /** Reads the torrents' files again and checks every piece against the torrent's hashes. */
   recheck(ids: string[]): Promise<void>;
+  /** Adds trackers to a torrent, as typed (an address to a line); resolves to how many were new. */
+  addTrackers(id: string, trackers: string[]): Promise<number>;
+  removeTrackers(id: string, trackers: string[]): Promise<number>;
+  /** Asks the torrents' trackers for peers now, or the one named. Resolves to how many will
+   *  be asked: none of a torrent that is not running. */
+  announce(ids: string[], tracker?: string): Promise<number>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
   /** For how long torrents seed once they have everything. */
@@ -245,6 +275,9 @@ const real: Api = {
   setPriority: (ids, priority) => invoke("set_priority", { ids, priority }),
   setFilePriority: (id, files, priority) => invoke("set_file_priority", { id, files, priority }),
   recheck: (ids) => invoke("recheck", { ids }),
+  addTrackers: (id, trackers) => invoke("add_trackers", { id, trackers }),
+  removeTrackers: (id, trackers) => invoke("remove_trackers", { id, trackers }),
+  announce: (ids, tracker) => invoke("announce", { ids, tracker: tracker ?? null }),
   setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),

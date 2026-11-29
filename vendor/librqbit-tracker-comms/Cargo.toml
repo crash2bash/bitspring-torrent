@@ -36,9 +36,6 @@ version = "1"
 [dependencies.async-stream]
 version = "0.3"
 
-[dependencies.backon]
-version = "1.5"
-
 [dependencies.bencode]
 version = "9.1.0"
 default-features = false
@@ -103,4 +100,4 @@ version = "2"
 # Ours: the tests of reach.rs.
 [dev-dependencies.tokio]
 version = "1"
-features = ["macros", "rt", "net", "io-util", "time"]
+features = ["macros", "rt", "net", "io-util", "time", "sync", "test-util"]

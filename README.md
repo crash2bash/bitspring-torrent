@@ -54,6 +54,12 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   run, not from each start anew. Seeding stops by itself at a ratio or after a time, set
   for all torrents and, where wanted, for one (its own limits, or none); a torrent started
   again after it stopped at its limit seeds until it is stopped by hand
+- A torrent's trackers, each with where it stands: whether it answered, how many peers it
+  gave and how many seeds and leeches it knows of, when it is asked next, and what went
+  wrong with one that failed, in its own words. Trackers can be added to a torrent and
+  taken off it while it runs, and asked by hand, which each honours as soon as it allows
+  (a tracker says how often it will be asked at most). They are told when a torrent
+  finishes, at once, and when it stops, so that they stop giving its address to others
 - A priority for each file of a torrent: the higher are downloaded first
 - The pieces the fewest peers have are downloaded first, which is what gets a torrent few
   are sharing finished before the one peer with its last piece leaves. A torrent can be
@@ -81,11 +87,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
-BitTorrent v2, web seeds, a queue that passes over torrents nobody is seeding, a list of
-a torrent's trackers with their state, moving a torrent's files, categories and tags, RSS,
-search, a second set of speed limits and a schedule for it, creating torrents, an IP
-filter in the interface, a remote (web) interface, a switch to make the app the default
-for magnet links, a background service on Android.
+BitTorrent v2, web seeds, a queue that passes over torrents nobody is seeding, tracker
+tiers (every tracker of a torrent is asked), moving a torrent's files, categories and
+tags, RSS, search, a second set of speed limits and a schedule for it, creating torrents,
+an IP filter in the interface, a remote (web) interface, a switch to make the app the
+default for magnet links, a background service on Android.
 
 ## Layout
 
@@ -96,7 +102,8 @@ for magnet links, a background service on Android.
   protocol encryption, speed limits and a file order that can be changed while a torrent
   runs, the rarest pieces first, a check of the files that can be asked for and says what
   it found, holepunching, a UDP port forwarded on the router, trackers kept off the local
-  network (what was changed is in `vendor/README.md`)
+  network, and each tracker's state, with a list that can be changed while a torrent runs
+  (what was changed is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
 
@@ -121,7 +128,8 @@ cargo run -p torrent-cli -- --limit 2000 --priority high "magnet:..." --priority
 ```
 
 The second line is the limits at work: 2000 KiB/s over both torrents, divided four parts to
-one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit.
+one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--trackers`
+prints each torrent's trackers as they answer or fail, `--tracker URL` adds one.
 
 ## For players
 

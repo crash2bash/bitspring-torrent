@@ -1,9 +1,9 @@
 //! `bst`: the engine from a terminal, for testing it without the app.
 //!
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
-//!         [--seed-ratio R] [--seed-minutes M]
+//!         [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
-//!          MAGNET | URL | FILE.torrent]...
+//!          [--tracker URL]... MAGNET | URL | FILE.torrent]...
 //!
 //! Starts the engine, adds the torrents given, and prints the list every second until Ctrl-C.
 //! The address printed for a playable file can be opened in a player while it downloads.
@@ -15,11 +15,24 @@
 //! having given so many times its size, or seeded for so long (0 for no such limit; saved).
 //! `--check` reads the files of a torrent that is in the list already and checks them
 //! against its hashes again; what that came to is printed when it is done.
+//! `--trackers` prints each torrent's trackers whenever something about one changes (it
+//! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
+//! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, TorrentState};
+use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, TorrentState, TrackerEntry, TrackerStatus};
+
+/// A torrent to add or to find in the list, with what was asked for it.
+struct Source {
+    what: String,
+    priority: Priority,
+    own_limit: Option<u32>,
+    in_order: bool,
+    check: bool,
+    trackers: Vec<String>,
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -30,8 +43,10 @@ async fn main() -> anyhow::Result<()> {
 
     let mut state = std::env::temp_dir().join("bst-state");
     let mut downloads = std::env::temp_dir().join("bst-downloads");
-    let mut sources: Vec<(String, Priority, Option<u32>, bool, bool)> = Vec::new();
+    let mut sources: Vec<Source> = Vec::new();
     let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
+    let mut trackers: Vec<String> = Vec::new();
+    let (mut show_trackers, mut announce_after) = (false, None);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
@@ -48,6 +63,9 @@ async fn main() -> anyhow::Result<()> {
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
+            "--trackers" => show_trackers = true,
+            "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
+            "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
             "--in-order" => in_order = true,
             "--check" => check = true,
             "--priority" => {
@@ -60,11 +78,18 @@ async fn main() -> anyhow::Result<()> {
             }
             "-h" | "--help" => {
                 println!(
-                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [--seed-ratio R] [--seed-minutes M]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     MAGNET | URL | FILE.torrent]..."
+                    "bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]\n    [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]\n    [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]\n     [--tracker URL]... MAGNET | URL | FILE.torrent]..."
                 );
                 return Ok(());
             }
-            _ => sources.push((a, std::mem::take(&mut priority), own_limit.take(), std::mem::take(&mut in_order), std::mem::take(&mut check))),
+            _ => sources.push(Source {
+                what: a,
+                priority: std::mem::take(&mut priority),
+                own_limit: own_limit.take(),
+                in_order: std::mem::take(&mut in_order),
+                check: std::mem::take(&mut check),
+                trackers: std::mem::take(&mut trackers),
+            }),
         }
     }
 
@@ -90,11 +115,14 @@ async fn main() -> anyhow::Result<()> {
         engine.update_settings(settings)?;
     }
 
-    for (s, priority, own_limit, in_order, check) in sources {
+    for Source { what: s, priority, own_limit, in_order, check, trackers } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
             engine.set_in_order(&id, in_order)?;
+            if !trackers.is_empty() {
+                println!("{} tracker(s) added to {id}", engine.add_trackers(&id, &trackers).await?);
+            }
             if check {
                 // The engine may be looking at the files itself, having just started.
                 while engine.snapshot().torrents.iter().any(|t| t.id == id && t.state == TorrentState::Checking) {
@@ -132,6 +160,9 @@ async fn main() -> anyhow::Result<()> {
             println!("already in the list");
         }
         engine.set_priority(&added.id, priority)?;
+        if !trackers.is_empty() {
+            println!("{} tracker(s) added", engine.add_trackers(&added.id, &trackers).await?);
+        }
         if own_limit.is_some() {
             engine.set_torrent_limits(&added.id, own_limit, None)?;
         }
@@ -145,13 +176,33 @@ async fn main() -> anyhow::Result<()> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     // The checks already told of, torrent by torrent, by when they ended.
     let mut told: HashMap<String, u64> = HashMap::new();
+    // The trackers as they were last printed, torrent by torrent.
+    let mut trackers_told: HashMap<String, Vec<TrackerEntry>> = HashMap::new();
+    let started = std::time::Instant::now();
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = tokio::signal::ctrl_c() => break,
         }
         let snap = engine.snapshot();
+        if announce_after.is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs)) {
+            announce_after = None;
+            for t in &snap.torrents {
+                println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None)?, t.name);
+            }
+        }
         for t in &snap.torrents {
+            if show_trackers && let Ok(details) = engine.details(&t.id) {
+                // When each is asked next changes every second; that is printed, not waited for.
+                let still = |rows: &[TrackerEntry]| rows.iter().cloned().map(|r| TrackerEntry { next_in_secs: None, ..r }).collect::<Vec<_>>();
+                if trackers_told.get(&t.id).is_none_or(|was| still(was) != still(&details.trackers)) {
+                    println!("trackers of {}{}:", t.name, if details.private { " (a private torrent)" } else { "" });
+                    for r in &details.trackers {
+                        println!("  {}", tracker_line(r));
+                    }
+                    trackers_told.insert(t.id.clone(), details.trackers);
+                }
+            }
             if let Some(c) = &t.check
                 && told.insert(t.id.clone(), c.finished_at) != Some(c.finished_at)
             {
@@ -226,6 +277,28 @@ async fn main() -> anyhow::Result<()> {
 fn listed(engine: &Engine, source: &str) -> Option<String> {
     let lower = source.to_ascii_lowercase();
     engine.snapshot().torrents.into_iter().map(|t| t.id).find(|id| lower.contains(id.as_str()))
+}
+
+fn tracker_line(r: &TrackerEntry) -> String {
+    let status = match r.status {
+        TrackerStatus::Idle => "not asked",
+        TrackerStatus::Waiting => "to be asked",
+        TrackerStatus::Asking => "asking",
+        TrackerStatus::Working => "working",
+        TrackerStatus::Failed => "failed",
+        TrackerStatus::Refused => "refused",
+        TrackerStatus::Unsupported => "unsupported",
+    };
+    let count = |n: Option<u32>| n.map_or("-".to_owned(), |n| n.to_string());
+    format!(
+        "{status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  next {:>6}  {}{}",
+        count(r.peers),
+        count(r.seeders),
+        count(r.leechers),
+        r.next_in_secs.map_or("-".to_owned(), |s| format!("{s} s")),
+        r.url,
+        r.message.as_deref().map(|m| format!("  ({m})")).unwrap_or_default(),
+    )
 }
 
 fn size(bytes: u64) -> String {

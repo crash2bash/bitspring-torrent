@@ -278,11 +278,36 @@
     const links = await Promise.all(
       ids.map(async (id) => {
         const d = await api.details(id);
-        const trackers = d.trackers.map((u) => `&tr=${encodeURIComponent(u)}`).join("");
+        const trackers = d.trackers.map((r) => `&tr=${encodeURIComponent(r.url)}`).join("");
         return `magnet:?xt=urn:btih:${id}&dn=${encodeURIComponent(d.summary.name)}${trackers}`;
       }),
     );
     return links.join("\n");
+  }
+
+  /** Asks the torrents' trackers for peers now (or the one tracker), and says what will come of it. */
+  async function announce(ids: string[], tracker?: string) {
+    try {
+      const asked = await api.announce(ids, tracker);
+      say(asked > 0 ? plural("trackers.asked", asked) : t("trackers.askedNone"));
+    } catch (e) {
+      say(message(e));
+    }
+    await refresh();
+  }
+
+  /** Adds the trackers typed to a torrent; whether that went well. */
+  async function addTrackers(id: string, typed: string): Promise<boolean> {
+    let ok = true;
+    try {
+      const added = await api.addTrackers(id, [typed]);
+      say(added > 0 ? plural("trackers.added", added) : t("trackers.addedNone"));
+    } catch (e) {
+      say(message(e));
+      ok = false;
+    }
+    await refresh();
+    return ok;
   }
 
   /** Opens the details panel on a torrent, on the tab meant. */
@@ -341,6 +366,8 @@
           { label: t("order.inOrder"), toggle: true, checked: these.every((y) => y.in_order), onpick: () => void run(() => api.setInOrder(ids, !these.every((y) => y.in_order))) },
           // One that is being checked is not asked to start over.
           { label: t("check.do"), icon: "scan", disabled: these.every((y) => y.state === "checking"), onpick: () => void run(() => api.recheck(ids.filter((id) => these.find((y) => y.id === id)?.state !== "checking"))) },
+          // Trackers are asked while a torrent runs.
+          { label: t("trackers.askAll"), icon: "again", disabled: these.every((y) => !isRunning(y.state)), onpick: () => void announce(ids) },
         ],
       },
     ];
@@ -687,6 +714,9 @@
         oncheck={() => run(() => api.recheck([focus!]))}
         oninorder={(inOrder) => run(() => api.setInOrder([focus!], inOrder))}
         onseeding={(rule) => run(() => api.setSeeding([focus!], rule))}
+        ontrackersadd={(typed) => addTrackers(focus!, typed)}
+        ontrackerremove={(url) => run(() => api.removeTrackers(focus!, [url]))}
+        onannounce={(url) => announce([focus!], url)}
       />
     </div>
   {/if}

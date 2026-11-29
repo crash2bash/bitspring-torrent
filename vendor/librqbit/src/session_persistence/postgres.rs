@@ -113,6 +113,7 @@ impl SessionPersistenceStore for PostgresSessionStorage {
                 torrent
                     .shared()
                     .trackers
+                    .urls()
                     .iter()
                     .map(|t| t.to_string())
                     .collect::<Vec<_>>(),

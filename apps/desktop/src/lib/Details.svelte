@@ -4,7 +4,7 @@
 
 <script lang="ts">
   // Everything about one torrent: where its data is, its files, who it is talking to.
-  import type { Priority, SeedRule, SessionSummary, TorrentDetails } from "./api";
+  import type { Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry } from "./api";
   import { eta, percent, rate, ratio, size, speed, times, typed } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
@@ -33,6 +33,9 @@
     oncheck,
     oninorder,
     onseeding,
+    ontrackersadd,
+    ontrackerremove,
+    onannounce,
   }: {
     details: TorrentDetails;
     /** The tab that is open; the list's menu opens the panel on the one it means. */
@@ -62,6 +65,11 @@
     oninorder: (inOrder: boolean) => void;
     /** For how long it seeds once it has everything. */
     onseeding: (rule: SeedRule) => void;
+    /** Add the trackers typed, an address to a line; resolves to whether that went well. */
+    ontrackersadd: (typed: string) => Promise<boolean>;
+    ontrackerremove: (url: string) => void;
+    /** Ask the trackers for peers now: the one named, or all. */
+    onannounce: (url?: string) => void;
   } = $props();
 
 
@@ -121,6 +129,39 @@
     said.push(c.took_ms < 1000 ? t("check.readAtOnce", { size: size(c.checked_bytes) }) : t("check.read", { size: size(c.checked_bytes), time: eta(Math.round(c.took_ms / 1000)) }));
     return said.join(" ");
   });
+
+  // Trackers being typed in, and the one about to be taken off (asked twice: an address
+  // with a key in it is not something to lose to a slip of the hand).
+  let adding = $state(false);
+  let typedTrackers = $state("");
+  let removing = $state("");
+  let trackersOf = "";
+  $effect(() => {
+    // Another torrent: nothing half done is carried over to it.
+    if (s.id === trackersOf) return;
+    trackersOf = s.id;
+    adding = false;
+    typedTrackers = "";
+    removing = "";
+  });
+  async function addTrackers(e: SubmitEvent) {
+    e.preventDefault();
+    if (!typedTrackers.trim()) return;
+    if (await ontrackersadd(typedTrackers)) {
+      adding = false;
+      typedTrackers = "";
+    }
+  }
+  /** A tracker is asked only while the torrent runs, and never one that is not asked at all. */
+  const asks = (r: TrackerEntry) => isRunning(s.state) && (r.status === "waiting" || r.status === "working" || r.status === "failed");
+  /** What there is to say of a tracker under its address: why it is not asked, what went
+   *  wrong, or what it said itself. */
+  function said(r: TrackerEntry): string {
+    if (r.status === "refused") return t("trackers.refusedWhy");
+    if (r.status === "unsupported") return t("trackers.unsupportedWhy");
+    return r.status === "failed" || r.status === "working" || r.status === "asking" ? (r.message ?? "") : "";
+  }
+  const count = (n: number | null) => (n == null ? "–" : new Intl.NumberFormat().format(n));
 
   function toggleFile(index: number) {
     const chosen = details.files.filter((f) => (f.index === index ? !f.included : f.included)).map((f) => f.index);
@@ -325,14 +366,56 @@
           <p class="empty">{plural("peers.more", s.peers_connected - details.peers.length)}</p>
         {/if}
       {/if}
-    {:else if details.trackers.length === 0}
-      <p class="empty">{t("trackers.none")}</p>
     {:else}
-      <ul class="trackers">
-        {#each details.trackers as url}
-          <li class="selectable">{url}</li>
-        {/each}
-      </ul>
+      <div class="tracker-bar">
+        <button class="btn" onclick={() => (adding = !adding)} aria-expanded={adding}><Icon name="plus" size={14} />{t("trackers.add")}</button>
+        <button class="btn" onclick={() => onannounce()} disabled={!details.trackers.some(asks)}><Icon name="again" size={14} />{t("trackers.askAll")}</button>
+        {#if details.private}<span class="dim">{t("trackers.private")}</span>{/if}
+      </div>
+      {#if adding}
+        <form class="tracker-add" onsubmit={addTrackers}>
+          <!-- svelte-ignore a11y_autofocus -->
+          <textarea class="field" rows="3" bind:value={typedTrackers} aria-label={t("trackers.addLabel")} placeholder={t("trackers.addLabel")} spellcheck="false" autocapitalize="off" autofocus></textarea>
+          <div>
+            <button class="btn primary" type="submit" disabled={!typedTrackers.trim()}>{t("trackers.addDo")}</button>
+            <button class="btn" type="button" onclick={() => (adding = false)}>{t("common.cancel")}</button>
+          </div>
+        </form>
+      {/if}
+      {#if details.trackers.length === 0}
+        <p class="empty">{t(details.private ? "trackers.nonePrivate" : "trackers.none")}</p>
+      {:else}
+        <table class="trackers">
+          <thead>
+            <tr>
+              <th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num">{t("trackers.next")}</th><th></th>
+            </tr>
+          </thead>
+          <tbody>
+            {#each details.trackers as r (r.url)}
+              <tr class={r.status}>
+                <td class="address">
+                  <span class="selectable">{r.url}</span>
+                  {#if said(r)}<small>{said(r)}</small>{/if}
+                </td>
+                <td class="status"><i></i>{t(`trackers.is.${r.status}`)}</td>
+                <td class="num figures">{count(r.peers)}</td>
+                <td class="num figures">{count(r.seeders)}</td>
+                <td class="num figures">{count(r.leechers)}</td>
+                <td class="num figures">{r.next_in_secs == null || !asks(r) ? "–" : r.next_in_secs === 0 ? t("trackers.now") : eta(r.next_in_secs)}</td>
+                <td class="row-actions">
+                  {#if removing === r.url}
+                    <button class="btn danger" onclick={() => ((removing = ""), ontrackerremove(r.url))} onblur={() => (removing = "")}>{t("trackers.removeDo")}</button>
+                  {:else}
+                    <button class="icon-btn" onclick={() => onannounce(r.url)} disabled={!asks(r)} aria-label={t("trackers.askOne", { url: r.url })} title={t("trackers.ask")}><Icon name="again" size={16} /></button>
+                    <button class="icon-btn" onclick={() => (removing = r.url)} aria-label={t("trackers.removeOne", { url: r.url })} title={t("trackers.remove")}><Icon name="close" size={16} /></button>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
     {/if}
   </div>
 </section>
@@ -574,8 +657,7 @@
     margin-top: 2px;
   }
 
-  .files,
-  .trackers {
+  .files {
     list-style: none;
     margin: 0;
     padding: 0;
@@ -626,10 +708,91 @@
     text-align: left;
     unicode-bidi: plaintext;
   }
-  .trackers li {
-    padding: 7px 0;
-    border-bottom: 1px solid var(--hairline);
+  .tracker-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 10px;
+    margin-bottom: 14px;
+  }
+  .tracker-bar span {
+    margin-inline-start: auto;
+    font-size: var(--t-sm);
+  }
+  .tracker-add {
+    display: grid;
+    gap: 8px;
+    margin-bottom: 16px;
+  }
+  .tracker-add textarea {
+    resize: vertical;
+    min-height: 68px;
+    font-family: var(--font-figures);
+  }
+  .tracker-add div {
+    display: flex;
+    gap: 8px;
+  }
+  /* The address takes what the figures leave, and is the one cell that wraps. */
+  .trackers .address {
+    width: 100%;
+    white-space: normal;
     overflow-wrap: anywhere;
+  }
+  .trackers .address small {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--t-xs);
+    color: var(--mist-dim);
+  }
+  .trackers tr.failed .address small {
+    color: var(--alarm);
+  }
+  .trackers .status i {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    margin-inline-end: 7px;
+    border-radius: 50%;
+    background: var(--mist-dim);
+  }
+  .trackers tr.working .status i {
+    background: var(--patina);
+  }
+  .trackers tr.failed .status i {
+    background: var(--alarm);
+  }
+  .trackers tr.asking .status i,
+  .trackers tr.waiting .status i {
+    background: var(--brass);
+  }
+  .trackers tr:is(.idle, .refused, .unsupported) :is(.address span, .status) {
+    color: var(--mist);
+  }
+  .trackers .row-actions {
+    padding-inline-end: 0;
+    text-align: end;
+  }
+  .trackers .row-actions .icon-btn {
+    width: 28px;
+    height: 28px;
+  }
+  .trackers .row-actions .btn {
+    min-height: 28px;
+    padding-block: 3px;
+  }
+  .trackers td {
+    vertical-align: top;
+  }
+  .trackers th {
+    white-space: nowrap;
+  }
+  /* Figures side by side: room between one column's end and the next one's. */
+  .trackers :is(th, td).num {
+    padding-inline-start: 12px;
+  }
+  .trackers td:not(.address, .row-actions) {
+    padding-top: 9px;
   }
 
   table {

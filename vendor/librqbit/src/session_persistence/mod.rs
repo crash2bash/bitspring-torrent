@@ -2,7 +2,7 @@ pub mod json;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
-use std::{collections::HashSet, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -26,7 +26,8 @@ pub struct SerializedTorrent {
     info_hash: Id20,
     #[serde(skip)]
     torrent_bytes: Bytes,
-    trackers: HashSet<String>,
+    // Ours: a list and not a set, to keep the order the torrent names them in.
+    trackers: Vec<String>,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -42,7 +43,7 @@ impl SerializedTorrent {
         } else {
             let magnet = Magnet::from_id20(
                 self.info_hash,
-                self.trackers.into_iter().collect(),
+                self.trackers.clone(),
                 self.only_files.clone(),
             )
             .to_string();
@@ -59,6 +60,8 @@ impl SerializedTorrent {
             ),
             only_files: self.only_files,
             overwrite: true,
+            // Ours: the list as it was saved, which is not always the torrent file's.
+            only_trackers: Some(self.trackers),
             ..Default::default()
         };
 

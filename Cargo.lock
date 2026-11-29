@@ -2892,7 +2892,6 @@ version = "9.1.0"
 dependencies = [
  "anyhow",
  "async-stream",
- "backon",
  "byteorder",
  "futures",
  "itertools",
@@ -5818,6 +5817,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]

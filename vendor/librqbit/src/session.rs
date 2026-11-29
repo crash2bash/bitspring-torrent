@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{TrackerComms, UdpTrackerClient};
+use tracker_comms::{Board as TrackerBoard, TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -302,6 +302,11 @@ pub struct AddTorrentOptions {
 
     // Custom trackers
     pub trackers: Option<Vec<String>>,
+
+    /// Ours: the trackers to ask, in place of those the torrent or the link names. A
+    /// torrent that is being put back as it was saved comes with these: its list is one
+    /// that may have been added to and taken from.
+    pub only_trackers: Option<Vec<String>>,
 }
 
 pub struct ListOnlyResponse {
@@ -1157,8 +1162,10 @@ impl Session {
 
                     InternalAddResult {
                         info_hash,
-                        trackers: magnet
-                            .trackers
+                        trackers: opts
+                            .only_trackers
+                            .clone()
+                            .unwrap_or(magnet.trackers)
                             .into_iter()
                             .filter_map(|t| url::Url::parse(&t).ok())
                             .collect(),
@@ -1198,6 +1205,9 @@ impl Session {
                         .collect::<Vec<_>>();
                     if let Some(custom_trackers) = opts.trackers.clone() {
                         trackers.extend(custom_trackers);
+                    }
+                    if let Some(only) = opts.only_trackers.clone() {
+                        trackers = only;
                     }
 
                     InternalAddResult {
@@ -1279,10 +1289,22 @@ impl Session {
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
+        // Ours: the torrent's trackers and what is known of each, for as long as the
+        // torrent is in the list (tracker_comms, board.rs). The trackers of the session
+        // go on it too, except for a private torrent, which is asked of its own alone.
+        // (A put-back torrent's list is as it was saved, with those already in it.)
+        let board = Arc::new(TrackerBoard::new(trackers.iter().cloned().chain(
+            (!private && opts.only_trackers.is_none())
+                .then(|| self.trackers.iter().cloned())
+                .into_iter()
+                .flatten(),
+        )));
+        let trackers = board.urls();
+
         let make_peer_rx = || {
             self.make_peer_rx(
                 info_hash,
-                trackers.clone(),
+                board.clone(),
                 !opts.paused && !opts.list_only,
                 opts.force_tracker_interval,
                 opts.initial_peers.clone().unwrap_or_default(),
@@ -1302,6 +1324,15 @@ impl Session {
                     (metadata, peer_rx)
                 }
                 None => {
+                    // Ours: said here, now that a stream of trackers' peers is there
+                    // even when no tracker is.
+                    if self.dht.is_none()
+                        && self.lsd.is_none()
+                        && opts.initial_peers.as_ref().is_none_or(|p| p.is_empty())
+                        && (self.disable_trackers || !board.has_any_to_ask(self.local_trackers))
+                    {
+                        bail!("no known way to resolve peers (no DHT, no trackers, no initial_peers)");
+                    }
                     let peer_rx = make_peer_rx().context(
                         "no known way to resolve peers (no DHT, no trackers, no initial_peers)",
                     )?;
@@ -1392,7 +1423,7 @@ impl Session {
                 id,
                 span,
                 info_hash,
-                trackers: trackers.into_iter().collect(),
+                trackers: board,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1570,7 +1601,7 @@ impl Session {
         let is_private = t.with_metadata(|m| m.info.info().private).unwrap_or(false);
         self.make_peer_rx(
             t.info_hash(),
-            t.shared().trackers.iter().cloned().collect(),
+            t.shared().trackers.clone(),
             announce,
             t.shared().options.force_tracker_interval,
             t.shared().options.initial_peers.clone(),
@@ -1582,7 +1613,7 @@ impl Session {
     fn make_peer_rx(
         self: &Arc<Self>,
         info_hash: Id20,
-        mut trackers: Vec<url::Url>,
+        trackers: Arc<TrackerBoard>,
         announce: bool,
         force_tracker_interval: Option<Duration>,
         initial_peers: Vec<SocketAddr>,
@@ -1604,35 +1635,30 @@ impl Session {
             })
         };
 
-        if self.disable_trackers {
-            trackers.clear();
-        }
-
-        if is_private && trackers.len() > 1 {
-            warn!(
-                ?info_hash,
-                "private trackers are not fully implemented, so using only the first tracker"
-            );
-            trackers.truncate(1);
-        } else if !self.disable_trackers {
-            trackers.extend(self.trackers.iter().cloned());
-        }
-
-        let tracker_rx_stats = PeerRxTorrentInfo {
-            info_hash,
-            session: self.clone(),
+        // Ours. The published crate asked one tracker of a private torrent, whichever
+        // came first out of a set: all of its trackers are asked now, as they are for
+        // any other torrent (they are the ones its maker named, and nothing else is on
+        // the board). And the stream is there whether or not there are trackers: they
+        // can be added while it lives.
+        let tracker_rx = if self.disable_trackers {
+            None
+        } else {
+            let tracker_rx_stats = PeerRxTorrentInfo {
+                info_hash,
+                session: Arc::downgrade(self),
+            };
+            Some(TrackerComms::start(
+                info_hash,
+                self.peer_id,
+                trackers,
+                Box::new(tracker_rx_stats),
+                force_tracker_interval,
+                self.announce_port().unwrap_or(4240),
+                self.tracker_client.clone(),
+                self.udp_tracker_client.clone(),
+                self.local_trackers,
+            ))
         };
-        let tracker_rx = TrackerComms::start(
-            info_hash,
-            self.peer_id,
-            trackers.into_iter().collect(),
-            Box::new(tracker_rx_stats),
-            force_tracker_interval,
-            self.announce_port().unwrap_or(4240),
-            self.tracker_client.clone(),
-            self.udp_tracker_client.clone(),
-            self.local_trackers,
-        );
 
         let initial_peers_rx = if initial_peers.is_empty() {
             None
@@ -1654,6 +1680,25 @@ impl Session {
         {
             warn!(storage=?p, error=?e, "error updating metadata")
         }
+    }
+
+    /// Ours. Adds trackers to a torrent; says how many were not there yet. They are
+    /// asked at once if the torrent is running, and are saved with it.
+    pub async fn add_trackers(&self, handle: &ManagedTorrentHandle, trackers: Vec<url::Url>) -> usize {
+        let added = handle.shared().trackers.add(trackers);
+        if added > 0 {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        added
+    }
+
+    /// Ours. Takes trackers off a torrent; says how many were there.
+    pub async fn remove_trackers(&self, handle: &ManagedTorrentHandle, trackers: &[url::Url]) -> usize {
+        let removed = handle.shared().trackers.remove(trackers);
+        if removed > 0 {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        removed
     }
 
     pub async fn pause(&self, handle: &ManagedTorrentHandle) -> anyhow::Result<()> {
@@ -1836,12 +1881,18 @@ fn remove_files_and_dirs(infos: &FileInfos, files: &dyn TorrentStorage) {
 // Ad adapter for converting stats into the format that tracker_comms accepts.
 struct PeerRxTorrentInfo {
     info_hash: Id20,
-    session: Arc<Session>,
+    // Ours: not a session held. The stream this is part of is the torrent's, and the
+    // torrent is the session's: held from here, a session that was let go of would
+    // never end. (It did not, with trackers; now every torrent has the stream.)
+    session: std::sync::Weak<Session>,
 }
 
 impl tracker_comms::TorrentStatsProvider for PeerRxTorrentInfo {
     fn get(&self) -> tracker_comms::TrackerCommsStats {
-        let mt = self.session.with_torrents(|torrents| {
+        let Some(session) = self.session.upgrade() else {
+            return Default::default();
+        };
+        let mt = session.with_torrents(|torrents| {
             for (_, mt) in torrents {
                 if mt.info_hash() == self.info_hash {
                     return Some(mt.clone());
