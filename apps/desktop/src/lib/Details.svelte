@@ -14,7 +14,7 @@
   import PieceMap from "./PieceMap.svelte";
   import Combo from "./Combo.svelte";
   import PrioritySwitch, { CELLS } from "./PrioritySwitch.svelte";
-  import { runsCode } from "./runs-code";
+  import { mayOpen } from "./may-open";
   import SpeedScale from "./SpeedScale.svelte";
   import { isRunning, tone } from "./state";
   import { slide } from "./slide";
@@ -260,11 +260,11 @@
       groups.push({ items });
     }
 
-    // A file is opened once it is all there; a folder once anything of it is. Never one
-    // that would run something: a torrent's files are a stranger's (runs-code.ts).
+    // A file is opened once it is all there; a folder once anything of it is. Only what is
+    // looked at, listened to or read: a torrent's files are a stranger's (may-open.ts).
     if (canReveal) {
       const there = file ? file.length > 0 && file.progress_bytes >= file.length : files.some((f) => f.progress_bytes > 0);
-      const runs = runsCode(path);
+      const runs = !mayOpen(path, !file);
       groups.push({
         items: [
           { label: t(file ? "files.open" : "files.openFolder"), detail: runs ? t("files.runs") : undefined, disabled: !there || runs, onpick: () => onplace(path, "open") },

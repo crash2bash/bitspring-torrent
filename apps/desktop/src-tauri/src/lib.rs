@@ -3,7 +3,7 @@
 mod incoming;
 #[cfg(desktop)]
 mod player;
-mod runs_code;
+mod may_open;
 mod speed;
 
 use std::sync::Arc;
@@ -440,8 +440,8 @@ fn place_of(backend: State<'_, Backend>, id: String, path: String) -> Cmd<String
 
 /// Opens a file or a folder of a torrent with what the system opens it with. Only the
 /// torrent's own files and folders can be named, which the page cannot get around, only
-/// once they are on disk, and never one that would run something (runs_code.rs): that is
-/// for whoever looks at it in its folder.
+/// once they are on disk, and only what is looked at, listened to or read (may_open.rs):
+/// anything else is for whoever knows what it is to open from its folder.
 #[tauri::command(async)]
 fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: String) -> Cmd<()> {
     use tauri_plugin_opener::OpenerExt;
@@ -449,10 +449,13 @@ fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: Str
     if !place.exists() {
         return Err("it is not on disk yet".to_owned());
     }
-    if runs_code::runs_code(&place) {
-        return Err("it is a program or a script, which is not opened from here: show it in its folder".to_owned());
-    }
-    app.opener().open_path(place.to_string_lossy(), None::<&str>).map_err(text)
+    let to_open = path
+        .split('/')
+        .all(may_open::plain)
+        .then(|| may_open::to_open(&place))
+        .flatten()
+        .ok_or("it is not of a kind that is opened from here (it may be a program): show it in its folder")?;
+    app.opener().open_path(to_open.to_string_lossy(), None::<&str>).map_err(text)
 }
 
 /// Shows a file or a folder of a torrent in the file manager, picked out in its folder;
