@@ -24,6 +24,11 @@
 //! `--trackers` prints each torrent's trackers whenever something about one changes (it
 //! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
 //! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
+//! `--create PATH` makes a torrent of a file or a folder, with the `--tracker`s and
+//! `--web-seed`s given before it (a `--tier` between trackers begins the next tier), and
+//! with `--piece KIB`, `--private`, `--comment TEXT`, `--source TEXT`; `--out FILE` is where
+//! the .torrent file is written, and `--seed` adds the torrent to the list to seed from
+//! where its files are. With nothing else to do, bst ends when the torrent is made.
 //! `--category NAME` puts the torrent that follows in a category and `--tag NAME` puts a
 //! tag on it; both are printed after its name.
 //! `--web-seed URL` adds a web seed (a server that has the torrent's files) to the torrent
@@ -41,7 +46,7 @@
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, Span, TorrentState, TrackerEntry, TrackerStatus};
+use torrent_engine::{AddOptions, AddSource, Engine, NewTorrent, Paths, Priority, Span, TorrentState, TrackerEntry, TrackerStatus};
 
 /// A torrent to add or to find in the list, with what was asked for it.
 struct Source {
@@ -77,6 +82,9 @@ async fn main() -> anyhow::Result<()> {
     let mut show_map = false;
     let mut web_seeds: Vec<String> = Vec::new();
     let mut show_web_seeds = false;
+    // Torrents to make, and what was said of the one to come.
+    let mut creates: Vec<NewTorrent> = Vec::new();
+    let mut new = NewTorrent::default();
     let mut category: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let (mut show_trackers, mut announce_after) = (false, None);
@@ -114,6 +122,18 @@ async fn main() -> anyhow::Result<()> {
             "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
             "--web-seed" => web_seeds.push(args.next().context("--web-seed needs an address")?),
             "--web-seeds" => show_web_seeds = true,
+            "--piece" => new.piece_length = Some(kib(args.next(), "--piece")?),
+            "--private" => new.private = true,
+            "--comment" => new.comment = Some(args.next().context("--comment needs a text")?),
+            "--source" => new.source = Some(args.next().context("--source needs a word")?),
+            "--out" => new.save_to = Some(std::path::absolute(args.next().context("--out needs a file")?)?.to_string_lossy().into_owned()),
+            "--seed" => new.seed = true,
+            // An empty line between trackers begins the next tier.
+            "--tier" => trackers.push(String::new()),
+            "--create" => {
+                let path = std::path::absolute(args.next().context("--create needs a file or a folder")?)?;
+                creates.push(NewTorrent { path: path.to_string_lossy().into_owned(), trackers: std::mem::take(&mut trackers), web_seeds: std::mem::take(&mut web_seeds), ..std::mem::take(&mut new) });
+            }
             "--category" => category = Some(args.next().context("--category needs a name")?),
             "--tag" => tags.push(args.next().context("--tag needs a name")?),
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
@@ -192,6 +212,40 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
+    }
+
+    let only_making = !creates.is_empty() && sources.is_empty() && creates.iter().all(|c| !c.seed);
+    for new in creates {
+        let measured = engine.measure_source(&new.path)?;
+        println!("making a torrent of {} ({}, {} file(s))", measured.name, size(measured.total_bytes), measured.files);
+        let started = std::time::Instant::now();
+        let making = engine.create_torrent(new);
+        tokio::pin!(making);
+        let made = loop {
+            tokio::select! {
+                made = &mut making => break made?,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                    if let Some(p) = engine.creating() {
+                        println!("  hashed {} of {}", size(p.hashed_bytes), size(p.total_bytes));
+                    }
+                }
+            }
+        };
+        let secs = started.elapsed().as_secs_f64();
+        println!(
+            "made {} in {secs:.1} s ({}/s): {} piece(s) of {}{}{}",
+            made.id,
+            size((made.total_bytes as f64 / secs.max(0.001)) as u64),
+            made.pieces,
+            size(made.piece_length.into()),
+            made.saved_to.as_deref().map(|f| format!(", written to {f}")).unwrap_or_default(),
+            if made.seeding { ", seeding" } else { "" },
+        );
+        println!("{}", made.magnet);
+    }
+    if only_making {
+        engine.shutdown().await;
+        return Ok(());
     }
 
     for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {

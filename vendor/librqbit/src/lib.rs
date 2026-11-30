@@ -61,6 +61,7 @@ mod ip_ranges;
 pub mod limits;
 mod listen;
 mod merge_streams;
+mod make_torrent;
 mod move_files;
 mod web_seeds;
 mod mse;
@@ -95,6 +96,7 @@ pub use librqbit_core::spawn_utils::spawn as librqbit_spawn;
 // Ours: what counts as this machine or the local network, for those who ask trackers.
 pub use tracker_comms::{is_local as is_local_address, is_local_host};
 // Ours: moving a torrent's files (`Session::move_files`).
+pub use make_torrent::{MadeTorrent, MakeProgress, MakeTorrentOptions, Measured, make_torrent, measure as measure_for_torrent, piece_length_for};
 pub use move_files::{FoundFiles, MoveProgress, MoveReport};
 pub use web_seeds::{WebSeedRow, WebSeedState};
 // Ours: a torrent's trackers as they stand (`ManagedTorrent::trackers`).

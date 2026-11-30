@@ -37,6 +37,50 @@ export interface MoveOutcome {
 /** Of a torrent among torrents, and of a file among a torrent's files. */
 export type Priority = "low" | "normal" | "high";
 
+/** A torrent to be made of a file or a folder. */
+export interface NewTorrent {
+  path: string;
+  /** Bytes in a piece, a power of two; null for one that suits the size. */
+  piece_length: number | null;
+  private: boolean;
+  /** As typed, an address to a line; an empty line begins the next tier. */
+  trackers: string[];
+  web_seeds: string[];
+  comment: string | null;
+  /** A word some private trackers want in the torrent. */
+  source: string | null;
+  /** Where to write the .torrent file; null to write none. */
+  save_to: string | null;
+  /** Add it to the list and seed it from where the files are. */
+  seed: boolean;
+}
+
+export interface CreatedTorrent {
+  id: string;
+  name: string;
+  total_bytes: number;
+  piece_length: number;
+  pieces: number;
+  files: number;
+  magnet: string;
+  saved_to: string | null;
+  seeding: boolean;
+}
+
+/** What there is to make a torrent of, before any of it is read. */
+export interface SourceMeasure {
+  name: string;
+  total_bytes: number;
+  files: number;
+  /** The piece length it would be given by itself. */
+  piece_length: number;
+}
+
+export interface CreateProgress {
+  hashed_bytes: number;
+  total_bytes: number;
+}
+
 /** A category torrents are put in: one for a torrent at the most. */
 export interface Category {
   name: string;
@@ -344,6 +388,13 @@ export interface Api {
   announce(ids: string[], tracker?: string): Promise<number>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
+  /** What there is to make a torrent of at a path: a file or a folder. */
+  measureSource(path: string): Promise<SourceMeasure>;
+  /** Makes a torrent: every byte of the files is read, which takes as long as that does. */
+  createTorrent(torrent: NewTorrent): Promise<CreatedTorrent>;
+  /** How far the torrent that is being made has got; null when none is. */
+  creating(): Promise<CreateProgress | null>;
+  cancelCreate(): Promise<void>;
   /** Puts torrents in a category (made if there is none of the name), or in none. */
   setCategory(ids: string[], category: string | null): Promise<void>;
   /** Puts tags on torrents and takes tags off them. */
@@ -401,6 +452,10 @@ const real: Api = {
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   setAltLimits: (second) => invoke("set_alt_limits", { second }),
+  measureSource: (path) => invoke("measure_source", { path }),
+  createTorrent: (torrent) => invoke("create_torrent", { new: torrent }),
+  creating: () => invoke("creating"),
+  cancelCreate: () => invoke("cancel_create"),
   setCategory: (ids, category) => invoke("set_category", { ids, category }),
   setTags: (ids, add, remove) => invoke("set_tags", { ids, add, remove }),
   saveCategory: (name, folder) => invoke("save_category", { name, folder }),

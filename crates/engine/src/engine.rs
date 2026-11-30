@@ -141,6 +141,9 @@ pub struct Engine {
     /// The torrents whose files are being moved, each with how far that has got. They
     /// are stopped for it, and nothing starts, stops, checks or removes them meanwhile.
     moving: Mutex<HashMap<String, Arc<librqbit::MoveProgress>>>,
+    /// The torrent that is being made of somebody's files, if one is: how far, and the
+    /// way to call it off. One at a time.
+    making: Mutex<Option<Arc<librqbit::MakeProgress>>>,
     /// The clock that switches the sets of speed limits, as it was last looked at, and when.
     clock: Mutex<(Followed, Instant)>,
     /// One round of keeping order at a time.
@@ -201,6 +204,7 @@ impl Engine {
             counts: Mutex::new(Counts { of: HashMap::new(), looked: Instant::now(), saved: Instant::now() }),
             rechecking: Mutex::default(),
             moving: Mutex::default(),
+            making: Mutex::default(),
             clock: Mutex::new((clock, Instant::now())),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -809,6 +813,106 @@ impl Engine {
         });
         self.share_out();
         Ok(())
+    }
+
+    // ---------------------------------------------------------------- making torrents
+
+    /// What there is to make a torrent of at a path, a file or a folder, without reading it.
+    pub fn measure_source(&self, path: &str) -> anyhow::Result<SourceMeasure> {
+        let m = librqbit::measure_for_torrent(&source_path(path)?)?;
+        Ok(SourceMeasure { name: m.name, total_bytes: m.total_bytes, files: m.files, piece_length: m.piece_length })
+    }
+
+    /// Makes a torrent of a file or a folder: reads and hashes every byte of it (on
+    /// several threads; [`Engine::creating`] says how far that has got), writes the
+    /// .torrent file where asked, and, asked to, adds the torrent to the list to seed
+    /// from where the files are. The files in a folder go in the order of their names,
+    /// so the same folder makes the same torrent anywhere.
+    pub async fn create_torrent(&self, new: NewTorrent) -> anyhow::Result<CreatedTorrent> {
+        let path = source_path(&new.path)?;
+        let trackers = tracker_tiers(&new.trackers)?;
+        let web_seeds = tracker_urls(&new.web_seeds)?;
+        if let Some(other) = web_seeds.iter().find(|u| !matches!(u.scheme(), "http" | "https")) {
+            bail!("a web seed is an http or https address: {other}");
+        }
+        if new.private && trackers.is_empty() {
+            bail!("a private torrent needs a tracker: its peers come from nowhere else");
+        }
+        let save_to = new.save_to.as_deref().map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+        if let Some(file) = &save_to {
+            anyhow::ensure!(file.is_absolute(), "not a place for a file: {}", file.display());
+        }
+        let options = librqbit::MakeTorrentOptions {
+            piece_length: new.piece_length,
+            private: new.private,
+            trackers: trackers.clone(),
+            web_seeds: web_seeds.iter().map(|u| u.to_string()).collect(),
+            comment: new.comment,
+            source: new.source,
+            created_by: Some(format!("BitSpring Torrent {}", env!("CARGO_PKG_VERSION"))),
+            creation_date: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
+        };
+        let progress = Arc::new(librqbit::MakeProgress::default());
+        {
+            let mut making = self.making.lock().unwrap();
+            anyhow::ensure!(making.is_none(), "a torrent is being made already");
+            *making = Some(progress.clone());
+        }
+        let made = tokio::task::spawn_blocking({
+            let path = path.clone();
+            move || librqbit::make_torrent(&path, &options, &progress)
+        })
+        .await;
+        *self.making.lock().unwrap() = None;
+        let made = made.context("making the torrent")??;
+        let id = made.info_hash.as_string();
+        tracing::info!("made {id}: {}, {} piece(s) of {} bytes", made.name, made.pieces, made.piece_length);
+
+        if let Some(file) = &save_to {
+            // Written beside and renamed over, as everything that is kept.
+            let tmp = file.with_extension("torrent.tmp");
+            std::fs::write(&tmp, &made.bytes).and_then(|()| std::fs::rename(&tmp, file)).with_context(|| format!("writing {}", file.display()))?;
+        }
+        let seeding = if new.seed {
+            // The files are where they were read: the folder of a torrent of several is
+            // the folder it was made of, which has its name.
+            let folder = path.parent().context("the files are in no folder")?.to_string_lossy().into_owned();
+            self.add(AddSource::File(made.bytes.clone()), AddOptions { folder: Some(folder), over_existing: true, ..Default::default() }).await.is_ok() || self.torrent(&id).is_ok()
+        } else {
+            false
+        };
+
+        let part = |text: &str| url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>();
+        let mut magnet = format!("magnet:?xt=urn:btih:{id}&dn={}", part(&made.name));
+        for tracker in trackers.iter().flatten() {
+            magnet.push_str(&format!("&tr={}", part(tracker)));
+        }
+        for seed in &web_seeds {
+            magnet.push_str(&format!("&ws={}", part(seed.as_str())));
+        }
+        Ok(CreatedTorrent {
+            id,
+            name: made.name,
+            total_bytes: made.total_bytes,
+            piece_length: made.piece_length,
+            pieces: made.pieces,
+            files: made.files,
+            magnet,
+            saved_to: save_to.map(|f| f.to_string_lossy().into_owned()),
+            seeding,
+        })
+    }
+
+    /// How far the torrent that is being made has got, if one is.
+    pub fn creating(&self) -> Option<CreateProgress> {
+        self.making.lock().unwrap().as_ref().map(|p| CreateProgress { hashed_bytes: p.hashed_bytes.load(Ordering::Relaxed), total_bytes: p.total_bytes.load(Ordering::Relaxed) })
+    }
+
+    /// Calls off the making of a torrent, if one is being made: nothing is written.
+    pub fn cancel_create(&self) {
+        if let Some(progress) = self.making.lock().unwrap().as_ref() {
+            progress.cancel();
+        }
     }
 
     // ---------------------------------------------------------------- categories and tags
@@ -1536,6 +1640,33 @@ fn tracker_urls(typed: &[String]) -> anyhow::Result<Vec<url::Url>> {
         .collect()
 }
 
+/// The file or folder a torrent is made of, as it was given.
+fn source_path(path: &str) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from(path.trim());
+    anyhow::ensure!(path.is_absolute(), "not a file or a folder: {}", path.display());
+    Ok(path)
+}
+
+/// Trackers as they are typed for a new torrent, an address to a line: an empty line
+/// begins the next tier.
+fn tracker_tiers(typed: &[String]) -> anyhow::Result<Vec<Vec<String>>> {
+    let mut tiers: Vec<Vec<String>> = vec![Vec::new()];
+    // (Cut at line ends by hand: an entry with nothing in it is an empty line too.)
+    for line in typed.iter().flat_map(|t| t.split('\n')).map(str::trim) {
+        if line.is_empty() {
+            if tiers.last().is_some_and(|tier| !tier.is_empty()) {
+                tiers.push(Vec::new());
+            }
+            continue;
+        }
+        let url: url::Url = line.parse().ok().with_context(|| format!("not an address: {line}"))?;
+        anyhow::ensure!(url.has_host(), "not an address: {line}");
+        tiers.last_mut().expect("there is always a tier").push(line.to_owned());
+    }
+    tiers.retain(|tier| !tier.is_empty());
+    Ok(tiers)
+}
+
 /// The name of a category or a tag, as it is kept: without the space around it, and one
 /// that can be shown on a line.
 fn label(name: &str) -> anyhow::Result<String> {
@@ -1606,6 +1737,18 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trackers_of_a_new_torrent() {
+        let typed = ["https://one.example/announce\n udp://two.example:6969 \n\n\nhttps://spare.example/a".to_owned(), "".to_owned(), "udp://last.example:1".to_owned()];
+        assert_eq!(
+            tracker_tiers(&typed).unwrap(),
+            [vec!["https://one.example/announce".to_owned(), "udp://two.example:6969".to_owned()], vec!["https://spare.example/a".to_owned()], vec!["udp://last.example:1".to_owned()]]
+        );
+        assert!(tracker_tiers(&[]).unwrap().is_empty());
+        assert!(tracker_tiers(&["not an address".to_owned()]).is_err());
+        assert!(source_path("relative/file").is_err());
+    }
 
     #[test]
     fn names_of_categories_and_tags() {

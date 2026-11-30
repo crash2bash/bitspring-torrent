@@ -11,11 +11,14 @@
   let {
     initial,
     categories = [],
+    oncreate,
     onclose,
     onadded,
   }: {
     /** The categories there are to put the torrent in. */
     categories?: Category[];
+    /** Asked for the other dialog: a torrent made of one's own files. */
+    oncreate?: () => void;
     /** A source the dialog was opened with (a dropped file, a pasted link): looked at right away. */
     initial: Source | null;
     onclose: () => void;
@@ -196,6 +199,10 @@
           <button type="button" class="btn" onclick={chooseFile} disabled={looking}><Icon name="folder" size={16} />{t("add.chooseFile")}</button>
           <span class="hint">{t("add.dropHint")}</span>
         </div>
+        {#if oncreate}
+          <!-- The other way round: a torrent of one's own files. -->
+          <button type="button" class="link" onclick={oncreate} disabled={looking}>{t("create.open")}</button>
+        {/if}
         {#if looking}
           <p class="looking" role="status"><span class="pulse"></span>{t("add.looking")}</p>
         {/if}
@@ -341,6 +348,18 @@
   .category .label {
     color: var(--mist);
     font-size: var(--t-sm);
+  }
+  .link {
+    justify-self: start;
+    margin-top: 10px;
+    padding: 0;
+    color: var(--mist);
+    font-size: var(--t-sm);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .link:hover {
+    color: var(--porcelain);
   }
   .where {
     display: flex;

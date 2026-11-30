@@ -43,6 +43,12 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   and continued, not downloaded again
 - Speed limits over all torrents and for each torrent, set on a scale that shows the speed
   it is limiting, and applied at once; the ones over all torrents also from the status bar
+- Making a torrent of a file or a folder: with trackers in tiers, web seeds, a comment,
+  the private flag and the source word private trackers ask for, a piece size that
+  follows the size or is chosen. The files are hashed on several threads, with how far
+  that has got shown and a way to call it off, and go into the torrent in the order of
+  their names, so the same folder is the same torrent wherever it is made. It can be
+  seeded at once from where the files are
 - Categories and tags. A torrent is in one category at the most and has as many tags
   as are wanted; the list is narrowed to a category or a tag from the side panel, beside
   the states. A category can have a folder of its own, where a torrent added in it is
@@ -119,7 +125,7 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
 BitTorrent v2, a queue that passes over torrents nobody is seeding, tracker
-tiers (every tracker of a torrent is asked), RSS, search, creating torrents,
+tiers (every tracker of a torrent is asked), RSS, search,
 an IP filter in the interface, a remote (web) interface, a switch to make the app the
 default for magnet links, a background service on Android.
 
@@ -163,7 +169,8 @@ one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--tr
 prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
 `--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
 `--map` prints the piece maps, `--web-seed URL` adds a web seed, `--web-seeds` prints them,
-`--category NAME` and `--tag NAME` put a torrent in a category and a tag on it. `--alt-limit KIB` is the second set of limits, `--alt on`
+`--category NAME` and `--tag NAME` put a torrent in a category and a tag on it.
+`--out FILE.torrent --create PATH` makes a torrent of a file or a folder (`--seed` to seed it). `--alt-limit KIB` is the second set of limits, `--alt on`
 switches to it, `--alt-at 23:00-07:00` has the clock do that.
 
 ## For players

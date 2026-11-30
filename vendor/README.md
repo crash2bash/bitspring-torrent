@@ -120,6 +120,12 @@ What differs from the published crate:
 - `src/tests/e2e_web_seeds.rs` (new): a torrent downloaded whole from a web server with
   no peer; a server that gives other bytes, one without the files, one that does not
   give parts of a file, one on the local network; the list over a restart
+- `src/make_torrent.rs` (new): making a .torrent file of a file or a folder, beside
+  rqbit's `create_torrent`, which stays for its own tests: the files in the order of
+  their names, the pieces hashed on several threads, a piece length that follows the
+  size, tiers of trackers, web seeds, a comment, the private flag, a source, with how
+  far it has got and a way to call it off. Written out by hand, the published types
+  having no place for half of it. Its tests are in the same file
 - `src/move_files.rs` (new): moving a torrent's files from one folder to another. Renamed
   where that can be done (the same disk), with the renames undone if one fails; copied
   otherwise, holes kept as holes, and the originals removed only when every copy is

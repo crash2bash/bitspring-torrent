@@ -1,7 +1,7 @@
 // A stand-in backend for working on the interface in a browser (vite dev outside the app).
 // A handful of torrents in every state, moving a little each second.
 
-import type { Api, Category, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
+import type { Api, Category, CreateProgress, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
 import { holds, minuteOfWeekNow, nextSwitch } from "./schedule";
 
 const MIB = 1024 * 1024;
@@ -98,6 +98,11 @@ function shareOut() {
     }
   }
 }
+
+/** The torrent that is being made, and whether that was called off. */
+let making: CreateProgress | null = null;
+let madeOff = false;
+const torrent_ = torrent;
 
 /** The categories, one of them with a folder of its own. */
 let categories: Category[] = [
@@ -473,6 +478,35 @@ export const mock: Api = {
       t.seeding = structuredClone(rule);
       seedOn.delete(t.id);
     }
+  },
+  async measureSource(path) {
+    if (!path.startsWith("/")) throw `not a file or a folder: ${path}`;
+    const total = 3.6 * GIB;
+    return { name: path.replace(/\/$/, "").split("/").pop() ?? path, total_bytes: total, files: 14, piece_length: 2 * MIB };
+  },
+  async createTorrent(torrent) {
+    if (torrent.private && !torrent.trackers.join("").trim()) throw "a private torrent needs a tracker: its peers come from nowhere else";
+    const m = await this.measureSource(torrent.path);
+    madeOff = false;
+    for (let step = 1; step <= 20; step++) {
+      making = { hashed_bytes: Math.round((m.total_bytes * step) / 20), total_bytes: m.total_bytes };
+      await new Promise((r) => setTimeout(r, 150));
+      if (madeOff) {
+        making = null;
+        throw "making the torrent: making the torrent was called off";
+      }
+    }
+    making = null;
+    const length = torrent.piece_length ?? m.piece_length;
+    const id = "c".repeat(40);
+    if (torrent.seed && !torrents.some((t) => t.id === id)) torrents.push({ ...torrent_(90, m.name, "seeding", m.total_bytes, 1), id, output_folder: torrent.path });
+    return { id, name: m.name, total_bytes: m.total_bytes, piece_length: length, pieces: Math.ceil(m.total_bytes / length), files: m.files, magnet: `magnet:?xt=urn:btih:${id}`, saved_to: torrent.save_to, seeding: torrent.seed };
+  },
+  async creating() {
+    return making;
+  },
+  async cancelCreate() {
+    madeOff = true;
   },
   async setCategory(ids, category) {
     const name = category?.trim() || null;

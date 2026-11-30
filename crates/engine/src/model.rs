@@ -54,6 +54,63 @@ pub struct MoveOutcome {
     pub left_behind: usize,
 }
 
+/// A torrent to be made of a file or a folder ([`crate::Engine::create_torrent`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct NewTorrent {
+    /// The file or the folder. The torrent has its name.
+    pub path: String,
+    /// Bytes in a piece, a power of two; `None` for one that suits the size.
+    pub piece_length: Option<u32>,
+    /// Peers come from its trackers and from nowhere else.
+    pub private: bool,
+    /// The trackers as they are typed, an address to a line; an empty line begins the
+    /// next tier.
+    pub trackers: Vec<String>,
+    /// Servers that have the files, an http(s) address to a line.
+    pub web_seeds: Vec<String>,
+    pub comment: Option<String>,
+    /// A word some private trackers want in the torrent, which makes it theirs alone.
+    pub source: Option<String>,
+    /// Where to write the .torrent file; `None` to write none.
+    pub save_to: Option<String>,
+    /// Add it to the list and seed it from where the files are.
+    pub seed: bool,
+}
+
+/// A torrent that was made.
+#[derive(Debug, Clone, Serialize)]
+pub struct CreatedTorrent {
+    pub id: String,
+    pub name: String,
+    pub total_bytes: u64,
+    pub piece_length: u32,
+    pub pieces: u32,
+    pub files: usize,
+    /// A link to it, with its trackers and web seeds.
+    pub magnet: String,
+    pub saved_to: Option<String>,
+    /// It is in the list now (or was there already), seeding from where its files are.
+    pub seeding: bool,
+}
+
+/// What there is to make a torrent of, before any of it is read.
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceMeasure {
+    pub name: String,
+    pub total_bytes: u64,
+    pub files: usize,
+    /// The piece length it would be given by itself.
+    pub piece_length: u32,
+}
+
+/// How far the making of a torrent has got: its files are read and hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CreateProgress {
+    pub hashed_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// A category torrents are put in: one for a torrent at the most.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Category {

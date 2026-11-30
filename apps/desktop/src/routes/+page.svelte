@@ -7,6 +7,7 @@
   import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
   import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
   import AddDialog from "$lib/AddDialog.svelte";
+  import CreateDialog from "$lib/CreateDialog.svelte";
   import ContextMenu, { type MenuGroup, type MenuItem } from "$lib/ContextMenu.svelte";
   import Details, { type Tab } from "$lib/Details.svelte";
   import Icon from "$lib/Icon.svelte";
@@ -44,6 +45,7 @@
     addQueue = [...addQueue, ...sources.map((source) => ({ id: nextAddId++, source }))];
   }
   let settingsOpen = $state(false);
+  let createOpen = $state(false);
   /** The limits for all torrents, set from the status bar without opening the settings. */
   let limitsOpen = $state(false);
   let removing = $state<string[] | null>(null);
@@ -113,7 +115,7 @@
       ],
     };
   }
-  const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || removing != null || menu != null);
+  const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || createOpen || removing != null || menu != null);
 
   /** `sized`: the column whose width the grip at this head's start changes. */
   const COLUMNS: { key: SortKey; label: string; numeric?: boolean; sized?: Sized }[] = [
@@ -538,6 +540,7 @@
         {
           items: [
             { label: t("action.add"), icon: "plus", onpick: () => queueAdd(null) },
+            { label: t("create.open"), onpick: () => (createOpen = true) },
             { label: t("menu.selectAll"), disabled: visible.length === 0, onpick: () => (selected = new Set(visible.map((y) => y.id))) },
           ],
         },
@@ -970,8 +973,19 @@
   <!-- One dialog per torrent in the line, made anew for each: what is typed and chosen in
        one does not carry over to the next. -->
   {#key addQueue[0].id}
-    <AddDialog {categories} initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
+    <AddDialog {categories} oncreate={() => ((addQueue = []), (createOpen = true))} initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
   {/key}
+{/if}
+
+{#if createOpen}
+  <CreateDialog
+    onclose={() => (createOpen = false)}
+    oncreated={(made) => {
+      createOpen = false;
+      say(plural(made.seeding ? "create.doneSeeding" : "create.done", made.pieces).replaceAll("{name}", made.name));
+      void refresh().then(() => made.seeding && (selected = new Set([made.id])));
+    }}
+  />
 {/if}
 
 {#if settingsOpen}

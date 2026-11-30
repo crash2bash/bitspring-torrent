@@ -278,6 +278,30 @@ fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: 
     backend.engine()?.set_speed_limits(download, upload).map_err(text)
 }
 
+/// What there is to make a torrent of at a path: its name, size and number of files.
+#[tauri::command(async)]
+fn measure_source(backend: State<'_, Backend>, path: String) -> Cmd<torrent_engine::SourceMeasure> {
+    backend.engine()?.measure_source(&path).map_err(|e| text(format!("{e:#}")))
+}
+
+/// Makes a torrent of a file or a folder. Takes as long as reading it does.
+#[tauri::command]
+async fn create_torrent(backend: State<'_, Backend>, new: torrent_engine::NewTorrent) -> Cmd<torrent_engine::CreatedTorrent> {
+    backend.engine()?.create_torrent(new).await.map_err(|e| text(format!("{e:#}")))
+}
+
+/// How far the torrent that is being made has got; `null` when none is.
+#[tauri::command(async)]
+fn creating(backend: State<'_, Backend>) -> Cmd<Option<torrent_engine::CreateProgress>> {
+    Ok(backend.engine()?.creating())
+}
+
+#[tauri::command(async)]
+fn cancel_create(backend: State<'_, Backend>) -> Cmd<()> {
+    backend.engine()?.cancel_create();
+    Ok(())
+}
+
 /// Puts torrents in a category (made if there is none of the name), or in none.
 #[tauri::command(async)]
 fn set_category(backend: State<'_, Backend>, ids: Vec<String>, category: Option<String>) -> Cmd<()> {
@@ -443,6 +467,10 @@ pub fn run() {
             set_seeding,
             set_speed_limits,
             set_alt_limits,
+            measure_source,
+            create_torrent,
+            creating,
+            cancel_create,
             set_category,
             set_tags,
             save_category,
