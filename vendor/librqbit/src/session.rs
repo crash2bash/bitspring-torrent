@@ -124,6 +124,9 @@ pub struct Session {
     local_trackers: bool,
     // Ours: what of each torrent's tiers of trackers is asked (board.rs).
     tracker_tiers: parking_lot::Mutex<TrackerTiers>,
+    // Ours: the addresses we are reached at, so that we do not connect to ourselves
+    // (own_addresses.rs).
+    pub(crate) own_addresses: Arc<crate::own_addresses::OwnAddresses>,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -871,6 +874,13 @@ impl Session {
                 tracker_client,
                 local_trackers: opts.local_trackers,
                 tracker_tiers: parking_lot::Mutex::new(opts.tracker_tiers),
+                own_addresses: Arc::new(crate::own_addresses::OwnAddresses::new(
+                    listen_result
+                        .as_ref()
+                        .map(|l| l.addr.port())
+                        .into_iter()
+                        .chain(listen_result.as_ref().and_then(|l| l.announce_port)),
+                )),
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -931,7 +941,11 @@ impl Session {
                     session.spawn(
                         debug_span!(parent: session.rs(), "upnp_forward", port = announce_port),
                         "upnp_forward",
-                        Self::task_upnp_port_forwarder(announce_port, bind_device),
+                        Self::task_upnp_port_forwarder(
+                            announce_port,
+                            bind_device,
+                            session.own_addresses.clone(),
+                        ),
                     );
                 }
             }
@@ -1009,7 +1023,7 @@ impl Session {
 
         // The peer may start in the open or with an encrypted exchange; after this the
         // connection reads the same either way.
-        let (mut reader, writer) = tokio::time::timeout(
+        let (mut reader, mut writer) = tokio::time::timeout(
             rwtimeout,
             crate::mse::accept(reader, writer, || {
                 self.db
@@ -1032,6 +1046,13 @@ impl Session {
         trace!("received handshake from {addr}: {:?}", h);
 
         if h.peer_id == self.peer_id {
+            // Ours: the side that connected is told who it reached, by our handshake, so
+            // that it knows the address it used is ours and stops using it. Closed without
+            // a word, as rqbit did, it took the address for a peer gone and kept trying.
+            use tokio::io::AsyncWriteExt;
+            let mut buf = [0u8; 68];
+            let len = Handshake::new(h.info_hash, self.peer_id).serialize_unchecked_len(&mut buf);
+            let _ = tokio::time::timeout(rwtimeout, writer.write_all(&buf[..len])).await;
             bail!("seems like we are connecting to ourselves, ignoring");
         }
 
@@ -1111,8 +1132,11 @@ impl Session {
     async fn task_upnp_port_forwarder(
         port: u16,
         bind_device: Option<BindDevice>,
+        own: Arc<crate::own_addresses::OwnAddresses>,
     ) -> anyhow::Result<()> {
-        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?;
+        // Ours: the router's outside address is one of ours.
+        let pf = librqbit_upnp::UpnpPortForwarder::new(vec![port], None, bind_device)?
+            .on_external_ip(move |ip| own.router_says(ip));
         pf.run_forever().await
     }
 
@@ -1722,6 +1746,10 @@ impl Session {
                 self.tracker_client.clone(),
                 self.udp_tracker_client.clone(),
                 self.local_trackers,
+                Some({
+                    let own = self.own_addresses.clone();
+                    Arc::new(move |ip| own.tracker_says(ip))
+                }),
             ))
         };
 
@@ -1913,6 +1941,23 @@ impl Session {
 
     pub fn listen_addr(&self) -> Option<SocketAddr> {
         self.listen_addr
+    }
+
+    /// Ours: the addresses we are seen at from outside, as far as is known; IPv4 first,
+    /// the best attested first.
+    pub fn own_addresses(&self) -> Vec<crate::OwnAddress> {
+        self.own_addresses.known()
+    }
+
+    /// Ours: how many peers were not connected to as they were ourselves.
+    pub fn peers_passed_over_as_own(&self) -> u64 {
+        self.own_addresses.passed_over()
+    }
+
+    /// Ours: whether the router, asked over UPnP, lately answered with no outside address:
+    /// it is behind another NAT, a provider's as a rule.
+    pub fn router_hides_its_address(&self) -> bool {
+        self.own_addresses.router_hides_its_address()
     }
 
     pub fn announce_port(&self) -> Option<u16> {

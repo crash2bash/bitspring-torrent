@@ -8,6 +8,7 @@ use serde_derive::Deserialize;
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
@@ -139,6 +140,62 @@ async fn forward_port(
         debug!(%local_ip, port, protocol, "successfully port forwarded");
     }
     Ok(())
+}
+
+/// Ours: the address the router has on its outside, as it says (GetExternalIPAddress).
+/// Behind a provider's NAT that is an address of the provider's network, not the one the
+/// internet sees; and miniupnpd, which most routers run, does not say such an address at
+/// all: it answers with none, which is `None` here. (Added for BitSpring Torrent.)
+async fn external_ip(control_url: Url) -> anyhow::Result<Option<IpAddr>> {
+    let request_body = format!(
+        r#"
+        <s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"
+            s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/">
+            <s:Body>
+                <u:GetExternalIPAddress xmlns:u="{SERVICE_TYPE_WAN_IP_CONNECTION}">
+                </u:GetExternalIPAddress>
+            </s:Body>
+        </s:Envelope>
+    "#
+    );
+    let response = reqwest::Client::new()
+        .post(control_url)
+        .header("Content-Type", "text/xml")
+        .header(
+            "SOAPAction",
+            format!("\"{SERVICE_TYPE_WAN_IP_CONNECTION}#GetExternalIPAddress\""),
+        )
+        .body(request_body)
+        .send()
+        .await
+        .context("error sending")?;
+    let status = response.status();
+    let text = response.text().await.context("error reading response text")?;
+    trace!(status = %status, text, "GetExternalIPAddress response");
+    if !status.is_success() {
+        bail!("the router did not say its address: {status}");
+    }
+    parse_external_ip(&text).context("no answer to the question in the router's answer")
+}
+
+/// The address in an answer to GetExternalIPAddress: `Some(None)` when the router answers
+/// with none (or with 0.0.0.0, not connected yet), `None` when the answer is not one.
+/// Routers write the envelope each in their own way (prefixes, spaces, an element closed
+/// as it opens), so only the one element is looked for.
+fn parse_external_ip(text: &str) -> Option<Option<IpAddr>> {
+    let start = text.find("NewExternalIPAddress")?;
+    let rest = &text[start..];
+    let tag = &rest[..rest.find('>')?];
+    if tag.ends_with('/') {
+        return Some(None);
+    }
+    let rest = &rest[tag.len() + 1..];
+    let said = rest[..rest.find('<')?].trim();
+    if said.is_empty() {
+        return Some(None);
+    }
+    let ip: IpAddr = said.parse().ok()?;
+    Some((!ip.is_unspecified()).then_some(ip))
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
@@ -392,6 +449,9 @@ pub struct UpnpPortForwarder {
     ports: Vec<u16>,
     opts: UpnpPortForwarderOptions,
     bind_device: Option<BindDevice>,
+    // Ours: told the router's outside address whenever it is asked for it (None: the
+    // router answered with none).
+    on_external_ip: Option<Arc<dyn Fn(Option<IpAddr>) + Send + Sync>>,
 }
 
 impl UpnpPortForwarder {
@@ -407,7 +467,33 @@ impl UpnpPortForwarder {
             ports,
             opts: opts.unwrap_or_default(),
             bind_device,
+            on_external_ip: None,
         })
+    }
+
+    /// Ours: the router is asked for its outside address too, every few minutes, and `f`
+    /// is told it, or `None` when the router answers with none.
+    pub fn on_external_ip(mut self, f: impl Fn(Option<IpAddr>) + Send + Sync + 'static) -> Self {
+        self.on_external_ip = Some(Arc::new(f));
+        self
+    }
+
+    async fn watch_external_ip(&self, control_url: Url) {
+        let Some(f) = self.on_external_ip.clone() else {
+            return;
+        };
+        let mut interval = tokio::time::interval(Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            interval.tick().await;
+            match external_ip(control_url.clone()).await {
+                Ok(ip) => {
+                    debug!(?ip, "the router's outside address");
+                    f(ip)
+                }
+                Err(e) => debug!("could not learn the router's outside address: {e:#}"),
+            }
+        }
     }
 
     async fn parse_endpoint(
@@ -467,11 +553,11 @@ impl UpnpPortForwarder {
     }
 
     async fn manage_service(&self, control_url: Url, local_ip: IpAddr) -> anyhow::Result<()> {
-        futures::future::join_all(self.ports.iter().cloned().map(|port| {
+        let ports = futures::future::join_all(self.ports.iter().cloned().map(|port| {
             self.manage_port(control_url.clone(), local_ip, port)
                 .instrument(debug_span!("manage_port", port = port))
-        }))
-        .await;
+        }));
+        futures::future::join(ports, self.watch_external_ip(control_url.clone())).await;
         Ok(())
     }
 
@@ -534,6 +620,30 @@ impl UpnpPortForwarder {
 #[cfg(test)]
 mod tests {
     use quick_xml::de::from_str;
+
+    #[test]
+    fn the_routers_outside_address_in_its_answer() {
+        let answer = r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>
+<u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1">
+<NewExternalIPAddress> 100.72.14.9 </NewExternalIPAddress>
+</u:GetExternalIPAddressResponse></s:Body></s:Envelope>"#;
+        assert_eq!(
+            super::parse_external_ip(answer),
+            Some(Some("100.72.14.9".parse().unwrap()))
+        );
+        let prefixed = "<m:NewExternalIPAddress>2001:db8::1</m:NewExternalIPAddress>";
+        assert_eq!(super::parse_external_ip(prefixed), Some(Some("2001:db8::1".parse().unwrap())));
+        let unconnected = "<NewExternalIPAddress>0.0.0.0</NewExternalIPAddress>";
+        assert_eq!(super::parse_external_ip(unconnected), Some(None));
+        // What miniupnpd says when its outside address is a provider's (a TP-Link Archer
+        // BE550, 2026).
+        let hidden = r#"<u:GetExternalIPAddressResponse xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"><NewExternalIPAddress></NewExternalIPAddress></u:GetExternalIPAddressResponse>"#;
+        assert_eq!(super::parse_external_ip(hidden), Some(None));
+        assert_eq!(super::parse_external_ip("<NewExternalIPAddress/>"), Some(None));
+        assert_eq!(super::parse_external_ip("<NewExternalIPAddress>router</NewExternalIPAddress>"), None);
+        assert_eq!(super::parse_external_ip("<s:Fault>501</s:Fault>"), None);
+    }
 
     use crate::{Device, DeviceList, RootDesc, Service, ServiceList};
 

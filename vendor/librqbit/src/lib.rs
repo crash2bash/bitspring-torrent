@@ -63,6 +63,7 @@ mod listen;
 mod merge_streams;
 mod make_torrent;
 mod move_files;
+mod own_addresses;
 mod web_seeds;
 mod mse;
 mod peer_connection;
@@ -99,6 +100,7 @@ pub use tracker_comms::{is_local as is_local_address, is_local_host};
 pub use make_torrent::{MadeTorrent, MakeProgress, MakeTorrentOptions, Measured, make_torrent, measure as measure_for_torrent, piece_length_for};
 pub use move_files::{FoundFiles, MoveProgress, MoveReport};
 pub use web_seeds::{WebSeedRow, WebSeedState};
+pub use own_addresses::OwnAddress;
 // Ours: a torrent's trackers as they stand (`ManagedTorrent::trackers`).
 pub use tracker_comms::{Tiers as TrackerTiers, TrackerRow, TrackerState};
 pub use listen::{ListenerMode, ListenerOptions};

@@ -713,6 +713,19 @@ impl Engine {
             now - u64::from(second) + u64::from(minutes) * 60
         });
         let feeds_unread = self.feeds.lock().unwrap().feeds.iter().flat_map(|f| &f.items).filter(|i| !i.read).count();
+        let own_addresses: Vec<OwnAddress> = self
+            .session
+            .own_addresses()
+            .into_iter()
+            .map(|a| OwnAddress {
+                ip: a.ip.to_string(),
+                router: a.router,
+                tracker: a.tracker,
+                peers: a.peers,
+                itself: a.itself,
+                inner: librqbit::is_local_address(a.ip),
+            })
+            .collect();
         Snapshot {
             feeds_unread,
             categories: settings.categories.clone(),
@@ -732,6 +745,10 @@ impl Engine {
                 other_upload_limit: if settings.alt_limits { settings.upload_limit } else { settings.alt_upload_limit },
                 alt_switch_at,
                 active_downloads: settings.active_downloads,
+                own_addresses: own_addresses.clone(),
+                peers_passed_over: self.session.peers_passed_over_as_own(),
+                provider_nat: self.session.router_hides_its_address()
+                    || own_addresses.iter().any(|a| a.router && a.inner),
             },
         }
     }

@@ -2695,6 +2695,7 @@ dependencies = [
  "librqbit-utp",
  "memmap2",
  "mime_guess",
+ "network-interface",
  "nix",
  "parking_lot 0.12.5",
  "rand 0.10.4",

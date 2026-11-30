@@ -685,6 +685,13 @@ impl TorrentStateLive {
                 continue;
             }
 
+            // Ours: not ourselves (own_addresses.rs).
+            if session.own_addresses.pass_over(addr) {
+                debug!(?addr, "not connecting to ourselves");
+                state.peers.mark_peer_not_needed(addr);
+                continue;
+            }
+
             if session.blocklist.has(addr.ip()) {
                 session
                     .stats
@@ -1241,6 +1248,12 @@ impl PeerConnectionHandler for &'_ PeerHandler {
     }
 
     fn on_extended_handshake(&self, hs: &ExtendedHandshake<ByteBuf>) -> anyhow::Result<()> {
+        // Ours: the address the peer sees us at (own_addresses.rs).
+        if let Some(yourip) = hs.yourip.as_ref()
+            && let Some(session) = self.state.shared.session.upgrade()
+        {
+            session.own_addresses.peer_says(yourip.0, self.addr.ip());
+        }
         if let Some(client_name) = hs.v.as_ref().and_then(format_peer_client_name) {
             self.state
                 .peers
@@ -1431,7 +1444,7 @@ impl PeerHandler {
             }
         };
 
-        let _error = match error {
+        let error = match error {
             Some(e) => e,
             None => {
                 trace!("peer died without errors, not re-queueing");
@@ -1439,6 +1452,16 @@ impl PeerHandler {
                 return Ok(());
             }
         };
+
+        // Ours: the address turned out to be our own. It is not tried again, and no
+        // torrent connects to it from now on.
+        if matches!(error, Error::ConnectingToOurselves) {
+            if let Some(session) = self.state.shared.session.upgrade() {
+                session.own_addresses.answered_by_ourselves(handle);
+            }
+            pe.value_mut().set_state(PeerState::NotNeeded, peers);
+            return Ok(());
+        }
 
         self.counters.errors.fetch_add(1, Ordering::Relaxed);
 

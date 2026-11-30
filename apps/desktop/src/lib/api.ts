@@ -347,6 +347,29 @@ export interface SessionSummary {
   alt_switch_at: number | null;
   /** How many torrents may download at once; null for all of them. */
   active_downloads: number | null;
+  /** The addresses we are seen at from outside, IPv4 first, the best attested first.
+      Peers at them (at our port) are not connected to: they are us. */
+  own_addresses: OwnAddress[];
+  /** How many peers were not connected to as they were ourselves. */
+  peers_passed_over: number;
+  /** The router is behind another NAT, a provider's as a rule: nobody on the internet can
+      connect to us, whatever port it forwards. */
+  provider_nat: boolean;
+}
+
+/** One of the addresses we are seen at, and what says so. */
+export interface OwnAddress {
+  ip: string;
+  /** The router says it is its outside address. */
+  router: boolean;
+  /** A tracker saw us at it. */
+  tracker: boolean;
+  /** How many peers said they saw us at it. */
+  peers: number;
+  /** A connection to it reached this app itself. */
+  itself: boolean;
+  /** Of a provider's network or another router's, not of the internet. */
+  inner: boolean;
 }
 
 export interface Snapshot {

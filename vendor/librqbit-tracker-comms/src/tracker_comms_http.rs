@@ -153,11 +153,26 @@ pub struct TrackerResponse<'a> {
     pub peers: Peers<'a, SocketAddrV4>,
     #[serde(default, borrow)]
     pub peers6: Peers<'a, SocketAddrV6>,
+    /// Ours: the address the tracker saw the request come from (BEP 24), 4 or 16 bytes.
+    #[serde(rename = "external ip", default, borrow)]
+    pub external_ip: Option<ByteBuf<'a>>,
 }
 
 impl TrackerResponse<'_> {
     pub fn iter_peers(&self) -> impl Iterator<Item = SocketAddr> {
         self.peers.iter().chain(self.peers6.iter())
+    }
+
+    /// Ours: the address the tracker saw us at, when it says so in a form that is one.
+    pub fn external_ip(&self) -> Option<std::net::IpAddr> {
+        let b: &[u8] = self.external_ip.as_ref()?.as_ref();
+        let ip = match b.len() {
+            4 => std::net::IpAddr::from(<[u8; 4]>::try_from(b).ok()?),
+            16 => std::net::IpAddr::from(<[u8; 16]>::try_from(b).ok()?),
+            _ => return None,
+        };
+        let ip = ip.to_canonical();
+        (!ip.is_unspecified()).then_some(ip)
     }
 }
 
@@ -245,6 +260,32 @@ mod tests {
             ]
         );
         dbg!(response);
+    }
+
+    #[test]
+    fn the_address_a_tracker_saw_us_at() {
+        let v4 = b"d11:external ip4:\x5d\xb8\xd8\x228:intervali1800e5:peers0:e";
+        let response = bencode::from_bytes::<TrackerResponse>(v4).unwrap();
+        assert_eq!(response.external_ip(), Some("93.184.216.34".parse().unwrap()));
+
+        let mut v6 = b"d11:external ip16:".to_vec();
+        v6.extend_from_slice(&"2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        v6.extend_from_slice(b"8:intervali1800e5:peers0:e");
+        let response = bencode::from_bytes::<TrackerResponse>(&v6).unwrap();
+        assert_eq!(response.external_ip(), Some("2001:db8::7".parse().unwrap()));
+
+        // An IPv4 address written the IPv6 way is the IPv4 one.
+        let mut mapped = b"d11:external ip16:".to_vec();
+        mapped.extend_from_slice(&"::ffff:93.184.216.34".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        mapped.extend_from_slice(b"8:intervali1800e5:peers0:e");
+        let response = bencode::from_bytes::<TrackerResponse>(&mapped).unwrap();
+        assert_eq!(response.external_ip(), Some("93.184.216.34".parse().unwrap()));
+
+        // Neither absent nor of another length is an address.
+        let none = b"d8:intervali1800e5:peers0:e";
+        assert_eq!(bencode::from_bytes::<TrackerResponse>(none).unwrap().external_ip(), None);
+        let odd = b"d11:external ip3:abc8:intervali1800e5:peers0:e";
+        assert_eq!(bencode::from_bytes::<TrackerResponse>(odd).unwrap().external_ip(), None);
     }
 
     #[test]

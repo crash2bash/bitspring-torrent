@@ -229,6 +229,10 @@ features = ["uio"]
 version = "8"
 optional = true
 
+[dependencies.network-interface]
+# Ours: this machine's addresses, so that it does not connect to itself (own_addresses.rs).
+version = "2"
+
 [dependencies.parking_lot]
 version = "0.12"
 

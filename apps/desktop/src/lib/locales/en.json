@@ -251,6 +251,15 @@
   "status.dht.other": "DHT: {n} nodes",
   "status.port": "Port {port}",
   "status.noPort": "Not accepting connections",
+  "status.ip": "IP {ip}",
+  "status.providerNat": "behind provider NAT",
+  "status.ipTitle": "The addresses you are seen at from outside. A peer at one of them on your port is you, and the app does not connect to it.",
+  "status.ipRouter": "the router",
+  "status.ipTracker": "a tracker",
+  "status.ipItself": "a connection that reached this app itself",
+  "status.ipInner": "an address of the provider's network, not of the internet",
+  "status.passedOver": "Peers passed over as being you: {n}",
+  "status.providerNatHint": "The router gets its address from the provider's network (or another router's), not from the internet. Nobody outside can connect to you, whatever port is forwarded; your own connections work as usual.",
 
   "engine.failed": "The torrent engine did not start",
 

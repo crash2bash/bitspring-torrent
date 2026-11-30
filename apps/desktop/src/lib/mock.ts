@@ -449,6 +449,12 @@ export const mock: Api = {
         other_upload_limit: settings.alt_limits ? settings.upload_limit : settings.alt_upload_limit,
         alt_switch_at: switchAt(),
         active_downloads: settings.active_downloads,
+        own_addresses: [
+          { ip: "31.146.76.65", router: false, tracker: true, peers: 14, itself: false, inner: false },
+          { ip: "2a02:2149:8a3c:5e00::1f", router: false, tracker: false, peers: 3, itself: false, inner: false },
+        ],
+        peers_passed_over: 2,
+        provider_nat: true,
       },
     };
   },

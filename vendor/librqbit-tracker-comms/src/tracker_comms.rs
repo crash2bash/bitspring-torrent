@@ -43,7 +43,12 @@ pub struct TrackerComms {
     udp_client: UdpTrackerClient,
     /// Which of the board's runs this is.
     run: u64,
+    /// Ours: told the address a tracker saw us at, when one says it (BEP 24).
+    seen_at: Option<SeenAt>,
 }
+
+/// Ours: what is told the address a tracker saw the request come from.
+pub type SeenAt = std::sync::Arc<dyn Fn(std::net::IpAddr) + Send + Sync>;
 
 // Ours. What a tracker is told has happened, besides the numbers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -199,6 +204,7 @@ impl TrackerComms {
         // Whether trackers on this machine or the local network are asked too (see
         // reach.rs). The HTTP client has its own half of this: `reach::internet_only`.
         local_trackers: bool,
+        seen_at: Option<SeenAt>,
     ) -> BoxStream<'static, SocketAddr> {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<SocketAddr>(16);
 
@@ -218,6 +224,7 @@ impl TrackerComms {
                 board,
                 udp_client,
                 run,
+                seen_at,
             });
             let _end = End(comms.clone());
             let mut askers = FuturesUnordered::new();
@@ -419,6 +426,9 @@ impl TrackerComms {
             })?
             .0;
 
+        if let (Some(ip), Some(f)) = (response.external_ip(), &self.seen_at) {
+            f(ip);
+        }
         let peers: Vec<SocketAddr> = response.iter_peers().collect();
         let answer = Answer {
             interval: Duration::from_secs(response.interval),
@@ -549,6 +559,10 @@ mod tests {
     }
 
     async fn start(board: &Arc<Board>, stats: Box<dyn TorrentStatsProvider>, local: bool) -> BoxStream<'static, SocketAddr> {
+        start_seen(board, stats, local, None).await
+    }
+
+    async fn start_seen(board: &Arc<Board>, stats: Box<dyn TorrentStatsProvider>, local: bool, seen_at: Option<SeenAt>) -> BoxStream<'static, SocketAddr> {
         let udp = UdpTrackerClient::new(Default::default(), None).await.unwrap();
         TrackerComms::start(
             Id20::default(),
@@ -560,6 +574,7 @@ mod tests {
             reqwest::Client::new(),
             udp,
             local,
+            seen_at,
         )
     }
 
@@ -636,7 +651,7 @@ mod tests {
                     asked.push(byte[0]);
                 }
                 let asked = String::from_utf8_lossy(&asked).lines().next().unwrap_or_default().to_owned();
-                let mut body = b"d8:completei3e10:incompletei4e8:intervali1800e15:warning message4:slow5:peers6:".to_vec();
+                let mut body = b"d8:completei3e11:external ip4:\x5d\xb8\xd8\x2210:incompletei4e8:intervali1800e15:warning message4:slow5:peers6:".to_vec();
                 body.extend([10, 0, 0, 7, 0x1a, 0xe1]);
                 body.push(b'e');
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
@@ -654,7 +669,12 @@ mod tests {
         let (url, mut asked) = tracker().await;
         let board = Arc::new(Board::default());
         let at = Arc::new(AtomicU8::new(0));
-        let mut stream = start(&board, Box::new(Torrent(at.clone())), true).await;
+        let seen = Arc::new(parking_lot::Mutex::new(None));
+        let seen_at: SeenAt = {
+            let seen = seen.clone();
+            Arc::new(move |ip| *seen.lock() = Some(ip))
+        };
+        let mut stream = start_seen(&board, Box::new(Torrent(at.clone())), true, Some(seen_at)).await;
         let (peers_tx, mut peers) = tokio::sync::mpsc::unbounded_channel();
         let listening = tokio::spawn(async move {
             while let Some(peer) = stream.next().await {
@@ -674,6 +694,8 @@ mod tests {
         assert_eq!(row.message.as_deref(), Some("slow"));
         assert!(row.last.is_some());
         assert!(row.next_in.unwrap() > Duration::from_secs(1700));
+        // The address it saw the request come from is passed on (BEP 24).
+        assert_eq!(*seen.lock(), Some("93.184.216.34".parse().unwrap()));
 
         // Its files checked, the torrent turns out not to be whole; nothing to tell of.
         at.store(1, Ordering::Relaxed);

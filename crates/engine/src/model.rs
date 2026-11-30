@@ -402,6 +402,34 @@ pub struct SessionSummary {
     pub alt_switch_at: Option<u64>,
     /// How many torrents may download at once; `None` for all of them.
     pub active_downloads: Option<usize>,
+    /// The addresses we are seen at from outside, as far as is known: IPv4 first, the
+    /// best attested first. Peers at them (at our port) are not connected to: they are us.
+    pub own_addresses: Vec<OwnAddress>,
+    /// How many peers were not connected to as they were ourselves.
+    pub peers_passed_over: u64,
+    /// The router is behind another NAT, a provider's as a rule: its outside address is
+    /// not of the internet, or it will not say it (as miniupnpd does with such an
+    /// address). Nobody on the internet can connect to us then, whatever port the router
+    /// forwards; our own connections out work as ever.
+    pub provider_nat: bool,
+}
+
+/// One of the addresses we are seen at, and what says so.
+#[derive(Debug, Clone, Serialize)]
+pub struct OwnAddress {
+    pub ip: String,
+    /// The router says it is its outside address (UPnP).
+    pub router: bool,
+    /// A tracker saw us at it.
+    pub tracker: bool,
+    /// How many peers said they saw us at it.
+    pub peers: usize,
+    /// A connection to it reached this app itself.
+    pub itself: bool,
+    /// An address of a provider's network or of another router, not of the internet. A
+    /// router with such an outside address is behind another NAT: nobody on the internet
+    /// can connect to us through it, whatever port it forwards.
+    pub inner: bool,
 }
 
 /// The list and the session at one moment: what the interface redraws from every second.

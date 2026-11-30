@@ -36,6 +36,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   NAT is every peer and oneself: a peer connected to both introduces the two, and they
   connect to each other over uTP at the same moment. The app asks to be introduced,
   connects when told to, and introduces its own peers to each other
+- The app does not connect to itself. Trackers and the DHT give our own address back
+  among a torrent's peers; it is known for ours from the machine's network, the router,
+  trackers and peers that say where they see us, and any connection that reaches the
+  app itself. Where the world sees us is shown in the status bar, and so is a router
+  behind a provider's NAT, where no forwarded port lets anybody connect to us
 - Protocol encryption: tried first with every peer, with a connection in the open for those
   that do not do it; peers that connect to us are taken either way
 - Pause, resume, remove (with or without the files); choosing files after adding
@@ -160,7 +165,8 @@ default for magnet links, a background service on Android.
   runs, the rarest pieces first, a check of the files that can be asked for and says what
   it found, holepunching, a UDP port forwarded on the router, trackers kept off the local
   network, each tracker's state, with a list that can be changed while a torrent runs,
-  a torrent's files moved to another folder, web seeds, and an endgame (what was changed
+  tiers of trackers, a torrent's files moved to another folder, web seeds, an endgame,
+  and no connections to itself (what was changed
   is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
@@ -194,7 +200,8 @@ them begins the next; `--every-tracker on` and `--every-tier off` are the two sw
 `--category NAME` and `--tag NAME` put a torrent in a category and a tag on it.
 `--out FILE.torrent --create PATH` makes a torrent of a file or a folder (`--seed` to seed it).
 `--watch DIR` has a folder watched for torrents to add. `--feed URL` adds a feed, and `--rule WORDS` a rule that downloads from feeds. `--alt-limit KIB` is the second set of limits, `--alt on`
-switches to it, `--alt-at 23:00-07:00` has the clock do that.
+switches to it, `--alt-at 23:00-07:00` has the clock do that. Where the world sees us is
+printed whenever that changes.
 
 ## For players
 

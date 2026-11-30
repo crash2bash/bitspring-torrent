@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
+  import { api, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type SessionSummary, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
   import { switchTime } from "$lib/schedule";
@@ -316,6 +316,23 @@
   function ownLimits(x: TorrentSummary): string {
     const parts = [x.download_limit ? `↓ ${rate(x.download_limit)}` : "", x.upload_limit ? `↑ ${rate(x.upload_limit)}` : ""];
     return parts.filter(Boolean).join("  ");
+  }
+
+  /** What the status bar says of our own addresses when pointed at: each, and what says
+      it is ours; how many peers were passed over as us. */
+  function ownTitle(s: SessionSummary): string {
+    const lines = [t("status.ipTitle"), ""];
+    for (const a of s.own_addresses) {
+      const by = [
+        a.itself && t("status.ipItself"),
+        a.tracker && t("status.ipTracker"),
+        a.router && t("status.ipRouter"),
+        a.peers > 0 && plural("status.peers", a.peers),
+      ].filter(Boolean);
+      lines.push(`${a.ip}: ${by.join(", ")}${a.inner ? ` (${t("status.ipInner")})` : ""}`);
+    }
+    if (s.peers_passed_over > 0) lines.push("", t("status.passedOver", { n: s.peers_passed_over }));
+    return lines.join("\n");
   }
 
   /** The limits of one of the two sets, as its place on the switch between them says them. */
@@ -1125,6 +1142,10 @@
       {#if queued > 0}<span>{t("status.queued", { n: queued })}</span>{/if}
       {#if snap.session.dht_nodes != null}<span class="wide-only">{plural("status.dht", snap.session.dht_nodes)}</span>{/if}
       <span class="wide-only">{snap.session.listen_port ? t("status.port", { port: snap.session.listen_port }) : t("status.noPort")}</span>
+      <!-- Where the world sees us: the first address of the internet known (IPv4 if any). -->
+      {@const outside = snap.session.own_addresses.find((a) => !a.inner)}
+      {#if outside}<span class="wide-only own" title={ownTitle(snap.session)}>{t("status.ip", { ip: outside.ip })}</span>{/if}
+      {#if snap.session.provider_nat}<span class="wide-only nat" title={t("status.providerNatHint")}><span class="long">{t("status.providerNat")}</span><span class="short" aria-hidden="true">NAT</span></span>{/if}
     {/if}
   </footer>
 </div>
@@ -1761,6 +1782,26 @@
   }
   .speeds .of {
     color: var(--mist);
+  }
+  .status .own {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  /* Not an error, and nothing to fix here: what holds for incoming connections. Where the
+     bar is short of room, the one word, the rest in the hint. */
+  .status .nat {
+    color: var(--brass);
+  }
+  .status .nat .short {
+    display: none;
+  }
+  @media (max-width: 1150px) {
+    .status .nat .long {
+      display: none;
+    }
+    .status .nat .short {
+      display: inline;
+    }
   }
   .quick-away {
     position: fixed;

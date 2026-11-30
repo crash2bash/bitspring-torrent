@@ -153,6 +153,26 @@ What differs from the published crate:
   checked again; a stopped one; a folder with a file of its name in it; a file moved
   by hand, refused and then taken; after a restart
 
+Not connecting to ourselves. rqbit told only by a handshake that came back with our own
+peer id, and the side connected to closed without its handshake, so the side that
+connected took the address for a peer gone and kept trying it:
+
+- `src/own_addresses.rs` (new): `OwnAddresses`, what is known of our addresses: the
+  machine's network interfaces, the router's outside address (UPnP), what trackers (BEP
+  24) and peers (`yourip`, believed when two agree) say they see us at, and addresses
+  whose connection was answered as us. A peer is ours at one of those addresses and our
+  port, or at an address that answered as us, at any port. What is not heard again in an
+  hour is forgotten. Its tests are in the same file
+- `src/session.rs`: a connection that reaches us from ourselves is answered with our
+  handshake before it is closed, so the side that connected learns whom it reached; the
+  router and trackers are told where to say our address; `Session::own_addresses`,
+  `peers_passed_over_as_own`, `router_hides_its_address`
+- `src/torrent_state/live/mod.rs`: a peer at one of our addresses is not connected to;
+  one that turns out to be us is not tried again, and its address is ours for every
+  torrent; what a peer says it sees us at is passed on
+- `src/tests/e2e_own_addresses.rs` (new): a session given itself as a peer, at its own
+  port and behind a port that leads to it
+
 Feeds of torrents (RSS):
 
 - `src/session.rs`, `Session::http_client`: the client for what a person asks for by its
@@ -189,7 +209,14 @@ cargo test --manifest-path vendor/librqbit-peer-protocol/Cargo.toml --target-dir
 
 Asks the router to forward a port. Changed: `forward_port` in `src/lib.rs` is called for UDP
 as well as TCP. The published crate forwarded TCP alone, which leaves uTP unreachable from
-outside. (Its two examples were left out.)
+outside. Added: the router is asked for its outside address every five minutes
+(`UpnpPortForwarder::on_external_ip`, GetExternalIPAddress). miniupnpd, on most routers,
+answers with none when that address is not of the internet (a provider's NAT), and that
+is passed on as `None`. Its test is in the same file. (Its two examples were left out.)
+
+```
+cargo test --manifest-path vendor/librqbit-upnp/Cargo.toml --target-dir target/upnp
+```
 
 ## librqbit-tracker-comms
 
@@ -235,6 +262,8 @@ tier it was in.
   address a UDP tracker's name points to is checked each time it is looked up
 - in `librqbit`, `src/session.rs`: `SessionOptions::local_trackers`, and an HTTP client for
   trackers apart from the one that fetches what the person asked for by its address
+- `src/tracker_comms_http.rs`, `src/tracker_comms.rs`: the address an HTTP tracker says it
+  saw us at (`external ip`, BEP 24) is read and passed to `TrackerComms::start`'s `seen_at`
 
 Through a proxy the proxy looks names up, so only addresses written out and names that
 are local by their look are refused.

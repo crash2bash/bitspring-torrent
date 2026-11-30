@@ -55,6 +55,9 @@
 //! the torrent, for one being added or one in the list. `--map` prints each torrent's piece
 //! maps when they change: of what is chosen (the list's), and of the whole torrent (the
 //! details'), where `·` is what nobody asked for.
+//! The addresses the world sees us at (from the router, trackers, peers, or a connection
+//! that reached us ourselves) are printed whenever they change, with how many peers were
+//! not connected to as they were us.
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -413,6 +416,8 @@ async fn main() -> anyhow::Result<()> {
     let mut web_seeds_told: HashMap<String, Vec<torrent_engine::WebSeedEntry>> = HashMap::new();
     // The maps as they were last printed.
     let mut maps_told: HashMap<String, (String, String)> = HashMap::new();
+    // Our own addresses as they were last printed, and how many peers were passed over.
+    let mut own_told = (String::new(), 0u64, false);
     let started = std::time::Instant::now();
     loop {
         tokio::select! {
@@ -456,6 +461,15 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         let s = &snap.session;
+        let own = own_line(&s.own_addresses);
+        if !own.is_empty() && (own.as_str(), s.peers_passed_over, s.provider_nat) != (own_told.0.as_str(), own_told.1, own_told.2) {
+            println!(
+                "seen from outside at {own}; {} peer(s) passed over as ourselves{}",
+                s.peers_passed_over,
+                if s.provider_nat { "; the router is behind another NAT (a provider's): nobody can connect to us from outside" } else { "" },
+            );
+            own_told = (own, s.peers_passed_over, s.provider_nat);
+        }
         if (s.alt_limits || s.alt_switch_at.is_some() || set_told.is_some()) && set_told != Some(s.alt_limits) {
             set_told = Some(s.alt_limits);
             let limit = |l: Option<u32>| l.map_or("no limit".to_owned(), |l| format!("{}/s", size(l.into())));
@@ -634,6 +648,30 @@ fn map_line(pieces: &[u8], chosen: &[bool], by: usize) -> String {
             }
         })
         .collect()
+}
+
+/// Our own addresses, each with what says it is ours.
+fn own_line(own: &[torrent_engine::OwnAddress]) -> String {
+    own.iter()
+        .map(|a| {
+            let mut by = Vec::new();
+            if a.itself {
+                by.push("ourselves".to_owned());
+            }
+            if a.tracker {
+                by.push("a tracker".to_owned());
+            }
+            if a.router {
+                by.push("the router".to_owned());
+            }
+            if a.peers > 0 {
+                by.push(format!("{} peer(s)", a.peers));
+            }
+            let inner = if a.inner { ", not of the internet" } else { "" };
+            format!("{} ({}{inner})", a.ip, by.join(", "))
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn tracker_line(r: &TrackerEntry) -> String {
