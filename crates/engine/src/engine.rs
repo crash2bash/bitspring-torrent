@@ -1820,6 +1820,20 @@ impl Engine {
         Ok(self.streams.as_ref().map(|s| s.url(id, file, name.rsplit('/').next().unwrap_or(&name))))
     }
 
+    /// Where a file or a folder of a torrent is on disk, named by its path as the details
+    /// give it (`/` between folders; empty for the torrent's own folder). Nothing that is
+    /// not one of the torrent's files, or a folder of them, can be named this way: what the
+    /// interface opens or shows goes through here.
+    pub fn place_of(&self, id: &str, path: &str) -> anyhow::Result<PathBuf> {
+        let t = self.torrent(id)?;
+        let folder = t.output_folder().to_owned();
+        if path.is_empty() {
+            return Ok(folder);
+        }
+        t.with_metadata(|m| place_in(&folder, m.file_infos.iter().map(|f| slash_path(&f.relative_filename)), path))?
+            .with_context(|| format!("no such file or folder in the torrent: {path}"))
+    }
+
     // ---------------------------------------------------------------- settings
 
     pub fn settings(&self) -> Settings {
@@ -2260,6 +2274,14 @@ fn tracker_entry(row: librqbit::TrackerRow) -> TrackerEntry {
 }
 
 /// A path inside a torrent with `/` between folders, whatever the OS writes.
+/// Where `path` is under `folder`, if it is one of `files` (paths with `/` between
+/// folders) or a folder of them.
+fn place_in(folder: &Path, mut files: impl Iterator<Item = String>, path: &str) -> Option<PathBuf> {
+    files
+        .any(|file| file == path || file.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))
+        .then(|| path.split('/').fold(folder.to_owned(), |p, part| p.join(part)))
+}
+
 fn slash_path(p: &Path) -> String {
     p.iter().map(|c| c.to_string_lossy()).collect::<Vec<_>>().join("/")
 }
@@ -2295,6 +2317,22 @@ mod tests {
         assert_eq!(found, ["B.TORRENT", "a.torrent", "links.magnet"]);
         assert!(watched_files(&dir.join("nowhere")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_torrents_own_files_and_folders_have_a_place() {
+        let folder = Path::new("/downloads/Sintel");
+        let files = || ["Sintel.mp4", "subs/Sintel_en.srt", "subs/more/Sintel_de.srt"].map(str::to_owned).into_iter();
+        assert_eq!(place_in(folder, files(), "Sintel.mp4"), Some(folder.join("Sintel.mp4")));
+        assert_eq!(place_in(folder, files(), "subs"), Some(folder.join("subs")));
+        assert_eq!(place_in(folder, files(), "subs/more"), Some(folder.join("subs").join("more")));
+        assert_eq!(place_in(folder, files(), "subs/more/Sintel_de.srt"), Some(folder.join("subs").join("more").join("Sintel_de.srt")));
+        // Half a name is not a folder; nor is anything else.
+        assert_eq!(place_in(folder, files(), "sub"), None);
+        assert_eq!(place_in(folder, files(), "Sintel"), None);
+        assert_eq!(place_in(folder, files(), "../Sintel.mp4"), None);
+        assert_eq!(place_in(folder, files(), "subs/../../etc"), None);
+        assert_eq!(place_in(folder, files(), "/etc/passwd"), None);
     }
 
     #[test]

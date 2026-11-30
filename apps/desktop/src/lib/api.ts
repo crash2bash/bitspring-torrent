@@ -569,6 +569,14 @@ export interface Api {
   /** Magnet links and .torrent files the system asked the app to open since the last call. */
   takeIncoming(): Promise<Source[]>;
   streamUrl(id: string, file: number): Promise<string>;
+  /** Where a file or a folder of a torrent is on disk: `path` as the details give it, empty
+      for the torrent's own folder. */
+  placeOf(id: string, path: string): Promise<string>;
+  /** Opens a file or a folder of a torrent with what the system opens it with. */
+  openPlace(id: string, path: string): Promise<void>;
+  /** Shows a file or a folder of a torrent in the file manager, picked out in its folder
+      (the nearest folder of it that is on disk, when it is not yet). */
+  revealPlace(id: string, path: string): Promise<void>;
   /** Starts the video player on this file. Rejects when there is no player to start. */
   play(id: string, file: number): Promise<void>;
   getSettings(): Promise<SettingsView>;
@@ -631,6 +639,9 @@ const real: Api = {
   forgetFolders: (folder) => invoke("forget_folders", { folder }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),
+  placeOf: (id, path) => invoke("place_of", { id, path }),
+  openPlace: (id, path) => invoke("open_place", { id, path }),
+  revealPlace: (id, path) => invoke("reveal_place", { id, path }),
   play: (id, file) => invoke("play", { id, file }),
   getSettings: () => invoke("get_settings"),
   updateSettings: (settings) => invoke("update_settings", { settings }),

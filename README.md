@@ -14,7 +14,10 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   with the files to download and the folder to save into. The files are shown as a tree of
   their folders, chosen a folder at a time if need be, and can be looked for by name; the
   folders torrents were saved into of late are offered beside "Change". The same tree is
-  in a torrent's details, where a folder's files can be given a priority together
+  in a torrent's details, where a folder's files can be given a priority together. A
+  right click on a file there (a long press on a phone) opens a menu: watch it or copy
+  its stream address, open it or show it in its folder, download it or not, its priority,
+  its name or its whole path copied; on a folder, the same for all its files
 - A torrent is not added over files of its names that are already in the folder until that
   is asked for: they are continued, which is right for a download left half done and the
   end of anything else that only shares a name

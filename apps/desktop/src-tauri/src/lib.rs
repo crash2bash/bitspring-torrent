@@ -430,6 +430,41 @@ fn stream_url(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<Strin
         .ok_or_else(|| "the stream endpoint is not running".to_owned())
 }
 
+/// Where a file or a folder of a torrent is on disk: `path` as the details give it, empty
+/// for the torrent's own folder.
+#[tauri::command(async)]
+fn place_of(backend: State<'_, Backend>, id: String, path: String) -> Cmd<String> {
+    Ok(backend.engine()?.place_of(&id, &path).map_err(text)?.to_string_lossy().into_owned())
+}
+
+/// Opens a file or a folder of a torrent with what the system opens it with. Only the
+/// torrent's own files and folders can be named, which the page cannot get around, and
+/// only once they are on disk.
+#[tauri::command(async)]
+fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: String) -> Cmd<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let place = backend.engine()?.place_of(&id, &path).map_err(text)?;
+    if !place.exists() {
+        return Err("it is not on disk yet".to_owned());
+    }
+    app.opener().open_path(place.to_string_lossy(), None::<&str>).map_err(text)
+}
+
+/// Shows a file or a folder of a torrent in the file manager, picked out in its folder;
+/// one not on disk yet, the nearest folder of it that is.
+#[tauri::command(async)]
+fn reveal_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: String) -> Cmd<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let engine = backend.engine()?;
+    let folder = engine.place_of(&id, "").map_err(text)?;
+    let mut place = engine.place_of(&id, &path).map_err(text)?;
+    while !place.exists() && place != folder && place.pop() {}
+    if !place.exists() {
+        return Err("nothing of it is on disk yet".to_owned());
+    }
+    app.opener().reveal_item_in_dir(&place).map_err(text)
+}
+
 /// Starts the video player on a file of a torrent, to watch it while it downloads.
 #[tauri::command]
 async fn play(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<()> {
@@ -576,6 +611,9 @@ pub fn run() {
             forget_folders,
             take_incoming,
             stream_url,
+            place_of,
+            open_place,
+            reveal_place,
             play,
             get_settings,
             update_settings,

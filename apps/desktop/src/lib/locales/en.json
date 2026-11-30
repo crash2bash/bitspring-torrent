@@ -70,6 +70,11 @@
 
   "details.overview": "Overview",
   "details.files": "Files",
+  "files.open": "Open",
+  "files.openFolder": "Open folder",
+  "files.download": "Download",
+  "files.copyName": "Copy name",
+  "files.copyPath": "Copy path",
   "details.peers": "Peers",
   "details.trackers": "Trackers",
   "details.left": "{time} left",

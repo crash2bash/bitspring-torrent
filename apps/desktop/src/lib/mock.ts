@@ -107,6 +107,8 @@ function discography(): FileEntry[] {
 
 /** The priorities files were given, torrent by torrent. */
 const filePriorities = new Map<string, Map<number, Priority>>();
+/** The files chosen for download, torrent by torrent, once that has been changed. */
+const fileChoices = new Map<string, Set<number>>();
 
 const WEIGHT: Record<Priority, number> = { low: 1, normal: 2, high: 4 };
 
@@ -463,7 +465,7 @@ export const mock: Api = {
     const done = t.progress_bytes / t.total_bytes;
     return {
       summary: structuredClone(t),
-      files: files(t.name, t.total_bytes).map((f) => ({ ...f, priority: filePriorities.get(id)?.get(f.index) ?? "normal" })),
+      files: files(t.name, t.total_bytes).map((f) => ({ ...f, priority: filePriorities.get(id)?.get(f.index) ?? "normal", included: fileChoices.get(id)?.has(f.index) ?? f.included })),
       trackers: trackersNow(t),
       web_seeds: webSeedsOf(t),
       private: false,
@@ -524,7 +526,9 @@ export const mock: Api = {
   async remove(ids) {
     torrents = torrents.filter((t) => !ids.includes(t.id));
   },
-  async setFiles() {},
+  async setFiles(id, chosen) {
+    fileChoices.set(id, new Set(chosen));
+  },
   async startNow(ids) {
     await this.resume(ids);
   },
@@ -805,6 +809,16 @@ export const mock: Api = {
   },
   async streamUrl(id, file) {
     return `http://127.0.0.1:62698/468a8a470fc2207a/${id}/${file}/film.mkv`;
+  },
+  async placeOf(id, path) {
+    const t = find(id);
+    return [t.output_folder, path].filter(Boolean).join("/");
+  },
+  async openPlace() {
+    throw "Opening files is up to the system, which a browser does not have.";
+  },
+  async revealPlace() {
+    throw "Showing files is up to the system, which a browser does not have.";
   },
   async play() {
     throw "BitSpring Video was not found. Choose the player in the settings.";

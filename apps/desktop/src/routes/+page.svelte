@@ -1105,6 +1105,9 @@
         onresume={() => resume([focus!])}
         onremove={() => (removing = [focus!])}
         onreveal={() => reveal()}
+        onplace={(path, how) => run(() => (how === "open" ? api.openPlace(focus!, path) : api.revealPlace(focus!, path)))}
+        oncopy={(what) => void copy(typeof what === "string" ? what : api.placeOf(focus!, what.path))}
+        onmenu={(e, label, groups) => (menu = { ...menuAt(e), label, groups })}
         onplay={mobile ? undefined : (file) => play(focus!, file)}
         onstream={(file) => stream(focus!, file)}
         onfiles={(files) => run(() => api.setFiles(focus!, files))}

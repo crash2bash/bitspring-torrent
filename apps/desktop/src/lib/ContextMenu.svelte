@@ -31,7 +31,7 @@
   // What can be done with the thing under the pointer, where the pointer is: the menu a right
   // click opens (a long press, on a phone). The web view's own menu, which this stands in for,
   // offers to reload the page.
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
 
   let {
     x,
@@ -64,8 +64,10 @@
       top: up ? y - r.height : Math.max(edge, Math.min(y, window.innerHeight - r.height - edge)),
       up,
     };
-    // The keys are in the menu from the start; no item is lit until one is moved to.
-    menu!.focus();
+    // The keys are in the menu from the start; no item is lit until one is moved to. Not
+    // before it is drawn: hidden until placed, it would not take the focus, and the keys
+    // would go to whatever had it.
+    void tick().then(() => menu?.focus());
   });
 
   function onkeydown(e: KeyboardEvent) {

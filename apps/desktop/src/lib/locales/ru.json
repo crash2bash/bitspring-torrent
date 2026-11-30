@@ -72,6 +72,11 @@
 
   "details.overview": "Обзор",
   "details.files": "Файлы",
+  "files.open": "Открыть",
+  "files.openFolder": "Открыть папку",
+  "files.download": "Скачивать",
+  "files.copyName": "Копировать имя",
+  "files.copyPath": "Копировать путь",
   "details.peers": "Пиры",
   "details.trackers": "Трекеры",
   "details.left": "осталось {time}",

@@ -5,14 +5,15 @@
 <script lang="ts">
   // Everything about one torrent: where its data is, its files, who it is talking to.
   import type { FileEntry, Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry, Category } from "./api";
-  import { buildTree, matching } from "./filetree";
+  import { buildTree, matching, type Row } from "./filetree";
+  import type { MenuGroup, MenuItem } from "./ContextMenu.svelte";
   import FileTree from "./FileTree.svelte";
   import { eta, percent, rate, ratio, size, speed, times, typed } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
   import PieceMap from "./PieceMap.svelte";
   import Combo from "./Combo.svelte";
-  import PrioritySwitch from "./PrioritySwitch.svelte";
+  import PrioritySwitch, { CELLS } from "./PrioritySwitch.svelte";
   import SpeedScale from "./SpeedScale.svelte";
   import { isRunning, tone } from "./state";
   import { slide } from "./slide";
@@ -27,6 +28,9 @@
     onresume,
     onremove,
     onreveal,
+    onplace,
+    oncopy,
+    onmenu,
     onplay,
     onstream,
     onfiles,
@@ -60,6 +64,14 @@
     onresume: () => void;
     onremove: () => void;
     onreveal: () => void;
+    /** Open a file or a folder of the torrent (`path` as its files have it) with what the
+     *  system opens it with, or show it in the file manager; where `canReveal`. */
+    onplace: (path: string, how: "open" | "reveal") => void;
+    /** Put this text on the clipboard; the full path of a file or folder (`path`) when it
+     *  is not text. */
+    oncopy: (what: string | { path: string }) => void;
+    /** Open this menu where it was asked for. */
+    onmenu: (e: MouseEvent, label: string, groups: MenuGroup[]) => void;
     /** Watch this video in the player while it downloads; absent where no player can be started. */
     onplay?: (file: number) => void;
     /** Hand out the address a player opens to play this file. It need not be downloaded yet,
@@ -228,6 +240,59 @@
     const chosen = details.files.filter((f) => (these.has(f.index) ? on : f.included)).map((f) => f.index);
     // A torrent with no files chosen is a torrent to remove, not a selection.
     if (chosen.length > 0) onfiles(chosen);
+  }
+
+  /** What a right click on a row of the files offers: for a file, or for all of a folder's. */
+  function fileMenu(e: MouseEvent, row: Row<FileEntry>, files: FileEntry[]) {
+    e.preventDefault();
+    e.stopPropagation();
+    const file = row.kind === "file" ? row.file : null;
+    const path = row.kind === "file" ? row.file.path : row.folder.path;
+    const name = row.kind === "file" ? row.name : row.folder.name;
+    const groups: MenuGroup[] = [];
+
+    // A file that can be played: chosen, and of a kind a player takes.
+    if (file?.kind && file.included) {
+      const items: MenuItem[] = [];
+      if (onplay && file.kind === "video") items.push({ label: t("action.watch"), icon: "play", onpick: () => onplay(file.index) });
+      items.push({ label: t("action.stream"), icon: "copy", onpick: () => onstream(file.index) });
+      groups.push({ items });
+    }
+
+    // A file is opened once it is all there; a folder once anything of it is.
+    if (canReveal) {
+      const there = file ? file.length > 0 && file.progress_bytes >= file.length : files.some((f) => f.progress_bytes > 0);
+      groups.push({
+        items: [
+          { label: t(file ? "files.open" : "files.openFolder"), disabled: !there, onpick: () => onplace(path, "open") },
+          { label: t("action.reveal"), icon: "folder", onpick: () => onplace(path, "reveal") },
+        ],
+      });
+    }
+
+    // Leaving out every file of the torrent would be removing it: not from here.
+    const on = files.every((f) => f.included);
+    const these = new Set(files.map((f) => f.index));
+    const nothingLeft = on && details.files.every((f) => these.has(f.index) || !f.included);
+    groups.push({ items: [{ label: t("files.download"), toggle: true, checked: on, disabled: nothingLeft, onpick: () => chooseFiles(files, !on) }] });
+
+    const left = waiting(files);
+    const level = (p: Priority): MenuItem => ({
+      label: t(`priority.${p}`),
+      cells: CELLS[p],
+      checked: left.length > 0 && left.every((f) => f.priority === p),
+      disabled: left.length === 0,
+      onpick: () => onfilepriority(left.map((f) => f.index), p),
+    });
+    groups.push({ title: t("priority.title"), items: [level("high"), level("normal"), level("low")] });
+
+    groups.push({
+      items: [
+        { label: t("files.copyName"), icon: "copy", onpick: () => oncopy(name) },
+        { label: t("files.copyPath"), onpick: () => oncopy({ path }) },
+      ],
+    });
+    onmenu(e, name, groups);
   }
 
   /** The files whose priority still matters: chosen, and not all there. */
@@ -426,7 +491,7 @@
         <input class="field find" type="search" bind:value={find} placeholder={t("tree.find")} aria-label={t("tree.find")} spellcheck="false" />
       {/if}
       <div class="files">
-        <FileTree {tree} {matches} key={s.id} label={t("details.files")} chosen={(f) => f.included} onchoose={chooseFiles}>
+        <FileTree {tree} {matches} key={s.id} label={t("details.files")} chosen={(f) => f.included} onchoose={chooseFiles} onmenu={fileMenu}>
           {#snippet after(row)}
             {#if row.kind === "file"}
               {@const f = row.file}

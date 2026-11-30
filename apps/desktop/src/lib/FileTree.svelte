@@ -2,7 +2,8 @@
   // A torrent's files in their folders, a row each, with a box to choose each one, or a
   // whole folder at once. The arrow opens a folder; ⌥ with it opens or closes everything
   // inside too. What else a row shows (sizes, progress, priority) is the caller's: the
-  // cells it draws go at the row's end, in `cells` columns.
+  // cells it draws go at the row's end, in `cells` columns; and so is the menu a right
+  // click (a long press) opens on a row, if there is one.
   import type { Snippet } from "svelte";
   import { untrack } from "svelte";
   import { chosenOf, foldersUnder, openAtFirst, rowsOf, type Folder, type Leaf, type Row } from "./filetree";
@@ -18,6 +19,7 @@
     cells,
     after,
     label,
+    onmenu,
   }: {
     tree: Folder<F>;
     /** The files found by what was typed to look for; null when nothing is looked for. */
@@ -33,6 +35,9 @@
     after: Snippet<[Row<F>]>;
     /** What the list is of, for those who cannot see it. */
     label: string;
+    /** A menu asked for on a row: a file, or a folder with the files it stands for (those
+        found, while looking). */
+    onmenu?: (e: MouseEvent, row: Row<F>, files: F[]) => void;
   } = $props();
 
   // Worked out again for other files only: a torrent's details come anew every second, and
@@ -61,7 +66,11 @@
 
 <ul class="tree" aria-label={label} style:--cells={cells ?? null}>
   {#each rows as row (rowKey(row))}
-    <li class:folder={row.kind === "folder"} class:off={row.kind === "file" && !chosen(row.file)}>
+    <li
+      class:folder={row.kind === "folder"}
+      class:off={row.kind === "file" && !chosen(row.file)}
+      oncontextmenu={onmenu ? (e) => onmenu(e, row, row.kind === "folder" ? inside(row.folder) : [row.file]) : undefined}
+    >
       <div class="lead" style:--depth={row.depth}>
         {#if row.kind === "folder"}
           {@const state = chosenOf(inside(row.folder), chosen)}
