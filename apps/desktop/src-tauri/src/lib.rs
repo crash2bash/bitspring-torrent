@@ -3,6 +3,7 @@
 mod incoming;
 #[cfg(desktop)]
 mod player;
+mod runs_code;
 mod speed;
 
 use std::sync::Arc;
@@ -438,14 +439,18 @@ fn place_of(backend: State<'_, Backend>, id: String, path: String) -> Cmd<String
 }
 
 /// Opens a file or a folder of a torrent with what the system opens it with. Only the
-/// torrent's own files and folders can be named, which the page cannot get around, and
-/// only once they are on disk.
+/// torrent's own files and folders can be named, which the page cannot get around, only
+/// once they are on disk, and never one that would run something (runs_code.rs): that is
+/// for whoever looks at it in its folder.
 #[tauri::command(async)]
 fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: String) -> Cmd<()> {
     use tauri_plugin_opener::OpenerExt;
     let place = backend.engine()?.place_of(&id, &path).map_err(text)?;
     if !place.exists() {
         return Err("it is not on disk yet".to_owned());
+    }
+    if runs_code::runs_code(&place) {
+        return Err("it is a program or a script, which is not opened from here: show it in its folder".to_owned());
     }
     app.opener().open_path(place.to_string_lossy(), None::<&str>).map_err(text)
 }

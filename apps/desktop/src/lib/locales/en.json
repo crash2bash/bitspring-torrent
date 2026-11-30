@@ -72,6 +72,7 @@
   "details.files": "Files",
   "files.open": "Open",
   "files.openFolder": "Open folder",
+  "files.runs": "A program: open it yourself, from its folder",
   "files.download": "Download",
   "files.copyName": "Copy name",
   "files.copyPath": "Copy path",

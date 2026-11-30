@@ -14,6 +14,7 @@
   import PieceMap from "./PieceMap.svelte";
   import Combo from "./Combo.svelte";
   import PrioritySwitch, { CELLS } from "./PrioritySwitch.svelte";
+  import { runsCode } from "./runs-code";
   import SpeedScale from "./SpeedScale.svelte";
   import { isRunning, tone } from "./state";
   import { slide } from "./slide";
@@ -259,12 +260,14 @@
       groups.push({ items });
     }
 
-    // A file is opened once it is all there; a folder once anything of it is.
+    // A file is opened once it is all there; a folder once anything of it is. Never one
+    // that would run something: a torrent's files are a stranger's (runs-code.ts).
     if (canReveal) {
       const there = file ? file.length > 0 && file.progress_bytes >= file.length : files.some((f) => f.progress_bytes > 0);
+      const runs = runsCode(path);
       groups.push({
         items: [
-          { label: t(file ? "files.open" : "files.openFolder"), disabled: !there, onpick: () => onplace(path, "open") },
+          { label: t(file ? "files.open" : "files.openFolder"), detail: runs ? t("files.runs") : undefined, disabled: !there || runs, onpick: () => onplace(path, "open") },
           { label: t("action.reveal"), icon: "folder", onpick: () => onplace(path, "reveal") },
         ],
       });
