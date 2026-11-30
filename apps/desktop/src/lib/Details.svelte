@@ -4,7 +4,9 @@
 
 <script lang="ts">
   // Everything about one torrent: where its data is, its files, who it is talking to.
-  import type { Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry, Category } from "./api";
+  import type { FileEntry, Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry, Category } from "./api";
+  import { buildTree, matching } from "./filetree";
+  import FileTree from "./FileTree.svelte";
   import { eta, percent, rate, ratio, size, speed, times, typed } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
@@ -66,7 +68,7 @@
     /** The torrent's own speed limits, bytes per second; null for none. */
     onlimits: (download: number | null, upload: number | null) => void;
     onpriority: (priority: Priority) => void;
-    onfilepriority: (file: number, priority: Priority) => void;
+    onfilepriority: (files: number[], priority: Priority) => void;
     /** Read the files again and check them against the torrent's hashes. */
     oncheck: () => void;
     /** Download from each file's start to its end, or the rarest pieces first. */
@@ -204,10 +206,33 @@
   }
   const count = (n: number | null) => (n == null ? "–" : new Intl.NumberFormat().format(n));
 
-  function toggleFile(index: number) {
-    const chosen = details.files.filter((f) => (f.index === index ? !f.included : f.included)).map((f) => f.index);
+  /** The files in their folders, and those that have what was typed to look for. */
+  const tree = $derived(buildTree(details.files));
+  let find = $state("");
+  const matches = $derived(matching(tree, find));
+
+  /** Chooses these files for download, or leaves them out. */
+  function chooseFiles(files: FileEntry[], on: boolean) {
+    const these = new Set(files.map((f) => f.index));
+    const chosen = details.files.filter((f) => (these.has(f.index) ? on : f.included)).map((f) => f.index);
     // A torrent with no files chosen is a torrent to remove, not a selection.
     if (chosen.length > 0) onfiles(chosen);
+  }
+
+  /** The files whose priority still matters: chosen, and not all there. */
+  const waiting = (files: FileEntry[]) => files.filter((f) => f.included && f.progress_bytes < f.length);
+  /** The priority they all have, or null when they differ. */
+  function common(files: FileEntry[]): Priority | null {
+    const first = files[0]?.priority ?? null;
+    return files.every((f) => f.priority === first) ? first : null;
+  }
+  /** How much of a folder is there, of what was chosen of it (of all of it, none being). */
+  function folderDone(files: FileEntry[]): string {
+    const counted = files.some((f) => f.included) ? files.filter((f) => f.included) : files;
+    return percent(
+      counted.reduce((a, f) => a + f.progress_bytes, 0),
+      counted.reduce((a, f) => a + f.length, 0),
+    );
   }
 
   /** What stands over the torrent's own limit, said under its scale. */
@@ -386,31 +411,44 @@
         </fieldset>
       </div>
     {:else if tab === "files"}
-      <ul class="files">
-        {#each details.files as f (f.index)}
-          <li class:off={!f.included}>
-            <label>
-              <input type="checkbox" checked={f.included} onchange={() => toggleFile(f.index)} />
-              <span class="path" title={f.path}>{f.path}</span>
-            </label>
-            <span class="order">
-              {#if f.included && f.progress_bytes < f.length}
-                <PrioritySwitch bare value={f.priority} label={t("priority.ofFile", { name: f.path })} onchange={(p) => onfilepriority(f.index, p)} />
-              {/if}
-            </span>
-            <span class="figures dim">{percent(f.progress_bytes, f.length)}</span>
-            <span class="figures">{size(f.length)}</span>
-            <span class="file-actions">
-              {#if f.kind && f.included}
-                {#if onplay && f.kind === "video"}
-                  <button class="icon-btn" onclick={() => onplay(f.index)} aria-label={t("action.watchFile", { name: f.path })} title={t("action.watch")}><Icon name="play" size={14} /></button>
+      {#if details.files.length >= 20}
+        <input class="field find" type="search" bind:value={find} placeholder={t("tree.find")} aria-label={t("tree.find")} spellcheck="false" />
+      {/if}
+      <div class="files">
+        <FileTree {tree} {matches} key={s.id} label={t("details.files")} chosen={(f) => f.included} onchoose={chooseFiles}>
+          {#snippet after(row)}
+            {#if row.kind === "file"}
+              {@const f = row.file}
+              <span class="order">
+                {#if f.included && f.progress_bytes < f.length}
+                  <PrioritySwitch bare value={f.priority} label={t("priority.ofFile", { name: f.path })} onchange={(p) => onfilepriority([f.index], p)} />
                 {/if}
-                <button class="icon-btn" onclick={() => onstream(f.index)} aria-label={t("action.streamFile", { name: f.path })} title={t("action.stream")}><Icon name="copy" size={16} /></button>
-              {/if}
-            </span>
-          </li>
-        {/each}
-      </ul>
+              </span>
+              <span class="figures dim">{percent(f.progress_bytes, f.length)}</span>
+              <span class="figures">{size(f.length)}</span>
+              <span class="file-actions">
+                {#if f.kind && f.included}
+                  {#if onplay && f.kind === "video"}
+                    <button class="icon-btn" onclick={() => onplay(f.index)} aria-label={t("action.watchFile", { name: f.path })} title={t("action.watch")}><Icon name="play" size={14} /></button>
+                  {/if}
+                  <button class="icon-btn" onclick={() => onstream(f.index)} aria-label={t("action.streamFile", { name: f.path })} title={t("action.stream")}><Icon name="copy" size={16} /></button>
+                {/if}
+              </span>
+            {:else}
+              {@const left = waiting(row.folder.all)}
+              <span class="order">
+                {#if left.length > 0}
+                  <PrioritySwitch bare value={common(left)} label={t("priority.ofFile", { name: row.folder.path })} onchange={(p) => onfilepriority(left.map((f) => f.index), p)} />
+                {/if}
+              </span>
+              <span class="figures dim">{folderDone(row.folder.all)}</span>
+              <span class="figures">{size(row.folder.length)}</span>
+              <span></span>
+            {/if}
+          {/snippet}
+        </FileTree>
+        {#if matches && matches.size === 0}<p class="nothing">{t("tree.nothing")}</p>{/if}
+      </div>
     {:else if tab === "peers"}
       <!-- Web seeds: servers the files come from besides the peers, and above them. -->
       <div class="tracker-bar">
@@ -799,22 +837,21 @@
     margin-top: 2px;
   }
 
+  /* The cells at the end of a file's row: its priority, how much is there, its size, and
+     what can be done with it. */
   .files {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+    --cells: 104px 52px 84px 68px;
   }
-  .files li {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 104px 52px 84px 68px;
-    align-items: center;
-    gap: 10px;
-    min-height: 36px;
-    border-bottom: 1px solid var(--hairline);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 36px;
+  .files > .nothing {
+    margin: 12px 0 0;
+    color: var(--mist);
   }
-  .files li > span {
+  .find {
+    width: min(100%, 300px);
+    margin-bottom: 8px;
+    padding-block: 5px;
+  }
+  .files .figures {
     text-align: end;
   }
   .files .order {
@@ -824,31 +861,6 @@
   .file-actions {
     display: flex;
     justify-content: flex-end;
-  }
-  .files li.off .path {
-    color: var(--mist-dim);
-  }
-  .files label {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    cursor: pointer;
-  }
-  .files input {
-    accent-color: var(--porcelain);
-    width: 16px;
-    height: 16px;
-    flex: none;
-  }
-  .path {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    /* The file's name is at the end of its path: cut the folders, not the name. */
-    direction: rtl;
-    text-align: left;
-    unicode-bidi: plaintext;
   }
   .tracker-bar {
     display: flex;
@@ -992,10 +1004,21 @@
       overflow-x: auto;
       scrollbar-width: none;
     }
-    .files li {
-      grid-template-columns: minmax(0, 1fr) auto 76px auto;
+    /* Too narrow for a name and a priority side by side: the priority goes under the
+       name, and the row keeps the name, the size and what can be done. */
+    .files {
+      --cells: 76px auto;
     }
-    .files li .dim {
+    .files .dim {
+      display: none;
+    }
+    .files .order {
+      grid-row: 2;
+      grid-column: 1 / -1;
+      justify-content: flex-start;
+      margin: -6px 0 6px 48px;
+    }
+    .files .order:empty {
       display: none;
     }
     table th:nth-child(3),

@@ -11,7 +11,10 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 
 - Adding a torrent from a magnet link, the address of a .torrent file, an info hash, or a
   .torrent file (chosen, or dropped on the window); a look at what is in it before it is added,
-  with the files to download and the folder to save into
+  with the files to download and the folder to save into. The files are shown as a tree of
+  their folders, chosen a folder at a time if need be, and can be looked for by name; the
+  folders torrents were saved into of late are offered beside "Change". The same tree is
+  in a torrent's details, where a folder's files can be given a priority together
 - A torrent is not added over files of its names that are already in the folder until that
   is asked for: they are continued, which is right for a download left half done and the
   end of anything else that only shares a name

@@ -510,6 +510,7 @@ impl Engine {
     pub async fn add(&self, source: AddSource, options: AddOptions) -> anyhow::Result<AddOutcome> {
         let r = self.resolve(source).await?;
         let category = options.category.as_deref().map(label).transpose()?;
+        let chosen_folder = options.folder.as_deref().map(PathBuf::from);
         let base = options.folder.map(PathBuf::from).unwrap_or_else(|| {
             let settings = self.settings.read().unwrap();
             // A category with a folder of its own is where its torrents go.
@@ -551,6 +552,9 @@ impl Engine {
             self.set_in_order(&r.id, true)?;
         }
         if matches!(response, AddTorrentResponse::Added(..)) {
+            if let Some(chosen) = &chosen_folder {
+                self.remember_folder(chosen);
+            }
             let ids = [r.id.clone()];
             if category.is_some() {
                 self.set_category(&ids, category.as_deref())?;
@@ -567,6 +571,27 @@ impl Engine {
             AddTorrentResponse::AlreadyManaged(..) => Ok(AddOutcome { id: r.id.clone(), already_present: true }),
             AddTorrentResponse::ListOnly(_) => bail!("the torrent was listed instead of added"),
         }
+    }
+
+    /// Puts a folder somebody chose to save into at the top of those offered next time.
+    /// Not being able to write that down is no reason to fail what was done.
+    fn remember_folder(&self, folder: &Path) {
+        let mut settings = self.settings();
+        if settings.remember_folder(folder)
+            && let Err(e) = self.apply_settings(settings)
+        {
+            tracing::warn!("remembering {}: {e:#}", folder.display());
+        }
+    }
+
+    /// Takes a folder off those saved into of late, or all of them (`None`).
+    pub fn forget_folders(&self, folder: Option<&str>) -> anyhow::Result<()> {
+        let mut settings = self.settings();
+        match folder {
+            Some(folder) => settings.recent_folders.retain(|f| f != Path::new(folder)),
+            None => settings.recent_folders.clear(),
+        }
+        self.apply_settings(settings).map(|_| ())
     }
 
     /// The torrent's description, from a .torrent file or, for a magnet link, from the network.
@@ -786,6 +811,7 @@ impl Engine {
         }
         let report = moved.with_context(|| format!("moving the files to {}", to.display()))?;
         tracing::info!("{id}: {} file(s), {} bytes moved to {}", report.moved_files, report.moved_bytes, to.display());
+        self.remember_folder(Path::new(folder));
         if report.found_files > 0 {
             // Files nobody has looked at: what is in them is found out now.
             if let Err(e) = self.recheck(id).await {
@@ -1445,6 +1471,8 @@ impl Engine {
             let now = self.settings.read().unwrap();
             // Nor are the categories: they are made and changed where they are used.
             new.categories = now.categories.clone();
+            // Nor the folders saved into of late, which are kept as torrents are added.
+            new.recent_folders = now.recent_folders.clone();
             new.alt_limits = now.alt_limits;
             if new.alt_schedule.on && new.alt_schedule != now.alt_schedule {
                 let says = new.alt_schedule.holds(schedule::now().0);

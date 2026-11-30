@@ -4,6 +4,9 @@
 
   export interface MenuItem {
     label: string;
+    /** A second line under it, small: a folder's whole path under its name. Cut at its
+        start when it does not fit, the end being what tells one from another. */
+    detail?: string;
     icon?: ComponentProps<typeof Icon>["name"];
     /** One to three cells of the piece map in place of an icon: the mark of a priority. */
     cells?: number;
@@ -112,7 +115,7 @@
     {#if g > 0}<hr />{/if}
     {#if group.title}<div class="title" id="menu-group-{g}">{group.title}</div>{/if}
     <div role="group" aria-labelledby={group.title ? `menu-group-${g}` : undefined}>
-      {#each group.items as item (item.label)}
+      {#each group.items as item (item.label + (item.detail ?? ""))}
         <button
           role={item.checked == null ? "menuitem" : item.toggle ? "menuitemcheckbox" : "menuitemradio"}
           aria-checked={item.checked}
@@ -129,7 +132,11 @@
               <Icon name={item.icon} size={16} />
             {/if}
           </span>
-          <span class="label">{item.label}</span>
+          {#if item.detail}
+            <span class="label two" title={item.detail}>{item.label}<small><bdi dir="ltr">{item.detail}</bdi></small></span>
+          {:else}
+            <span class="label">{item.label}</span>
+          {/if}
           {#if item.checked}<span class="tick"><Icon name="check" size={14} /></span>{/if}
         </button>
       {/each}
@@ -237,6 +244,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .two {
+    display: grid;
+  }
+  .two small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--mist);
+    font-size: var(--t-xs);
+    white-space: nowrap;
+    /* Laid out from the right, so what does not fit is the path's start; the path itself
+       reads left to right inside. */
+    direction: rtl;
+    text-align: left;
   }
   .tick {
     display: grid;

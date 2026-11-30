@@ -76,6 +76,35 @@ const files = (name: string, total: number): FileEntry[] => [
   { index: 4, path: `Extras/Soundtrack.flac`, length: Math.round(total * 0.01), progress_bytes: 0, included: true, priority: "normal", kind: "audio" },
 ];
 
+/** A discography: albums in folders of their own, one in two discs, with what goes with
+    the tracks. Enough files that a flat list of them is no use. */
+function discography(): FileEntry[] {
+  const albums: [string, number, number][] = [
+    ["[2001] Breaking Benjamin [EP]", 5, 0],
+    ["[2002] Saturate", 12, 0],
+    ["[2004] We Are Not Alone", 11, 0],
+    ["[2006] Phobia", 13, 0],
+    ["[2009] Dear Agony", 12, 0],
+    ["[2011] Shallow Bay - The Best Of", 14, 2],
+    ["[2015] Dark Before Dawn", 13, 0],
+    ["[2018] Ember", 13, 0],
+    ["[2019] Aurora", 13, 0],
+  ];
+  const out: FileEntry[] = [];
+  const add = (path: string, length: number, kind: FileEntry["kind"]) => out.push({ index: out.length, path, length, progress_bytes: 0, included: true, priority: "normal", kind });
+  for (const [album, tracks, discs] of albums) {
+    for (let disc = 0; disc < Math.max(1, discs); disc++) {
+      const folder = discs ? `${album}/CD${disc + 1}` : album;
+      for (let n = 1; n <= tracks; n++) add(`${folder}/${String(n).padStart(2, "0")} - Track ${n}.flac`, (20 + ((n * 7) % 13)) * MIB, "audio");
+      add(`${folder}/${album.slice(7)}.cue`, 900, null);
+      add(`${folder}/${album.slice(7)}.log`, 2_300, null);
+    }
+    add(`${album}/Cover.jpg`, 31_000, null);
+  }
+  add("Breaking Benjamin.nfo", 4_200, null);
+  return out;
+}
+
 /** The priorities files were given, torrent by torrent. */
 const filePriorities = new Map<string, Map<number, Priority>>();
 
@@ -138,6 +167,7 @@ let settings: Settings = {
   alt_limits: false,
   alt_schedule: { on: true, spans: [{ days: [true, true, true, true, true, false, false], from: 9 * 60, to: 18 * 60 }] },
   watch: [{ folder: "/Users/me/Downloads/Torrents", category: "Films" }],
+  recent_folders: ["/Volumes/Big/Music", "/Users/me/Movies", "/Volumes/Big/Films/Seen it twice and would again"],
   active_downloads: 2,
   seed_ratio: 6,
   seed_minutes: null,
@@ -346,6 +376,12 @@ export const mock: Api = {
   },
   async preview(source) {
     await wait(source.kind === "link" ? 1800 : 200);
+    // A link to anything with "music" in it is a discography: a torrent of many folders.
+    if (source.kind === "link" && /music/i.test(source.value)) {
+      const name = "Breaking Benjamin";
+      const all = discography();
+      return { id: "c".repeat(40), name, total_bytes: all.reduce((a, f) => a + f.length, 0), files: all, output_folder: `${settings.download_folder}/${name}`, play_file: null, existing_files: [] };
+    }
     const name = "Spring (2019) Blender Open Movie";
     return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
   },
@@ -354,6 +390,8 @@ export const mock: Api = {
   },
   async cancelPending() {},
   async add(_source, options) {
+    // A folder chosen for it is offered first next time.
+    if (options.folder && options.folder !== settings.download_folder) settings.recent_folders = [options.folder, ...settings.recent_folders.filter((f) => f !== options.folder)].slice(0, 10);
     const t = torrent(torrents.length + 1, "Spring (2019) Blender Open Movie", options.paused ? "paused" : "downloading", 1.4 * GIB, 0, options.paused ? {} : { download_speed: 4.1 * MIB, peers_connected: 21, peers_seen: 180 });
     torrents.push(t);
     return { id: t.id, already_present: false };
@@ -534,6 +572,9 @@ export const mock: Api = {
     known.name = to.trim();
     for (const t of torrents) if (t.category === from) t.category = known.name;
   },
+  async forgetFolders(folder) {
+    settings.recent_folders = folder == null ? [] : settings.recent_folders.filter((f) => f !== folder);
+  },
   async removeCategory(name) {
     categories = categories.filter((c) => c.name !== name);
     for (const t of torrents) if (t.category === name) t.category = null;
@@ -565,7 +606,7 @@ export const mock: Api = {
     const restart = s.listen_port !== settings.listen_port || s.dht !== settings.dht || s.utp !== settings.utp || s.upnp !== settings.upnp;
     // Which set holds is not saved with the rest; a schedule that is new is followed at once.
     const follow = s.alt_schedule.on && JSON.stringify(s.alt_schedule) !== JSON.stringify(settings.alt_schedule);
-    settings = { ...structuredClone(s), alt_limits: follow ? holds(s.alt_schedule, minuteOfWeekNow()) : settings.alt_limits };
+    settings = { ...structuredClone(s), alt_limits: follow ? holds(s.alt_schedule, minuteOfWeekNow()) : settings.alt_limits, recent_folders: settings.recent_folders };
     shareOut();
     return restart;
   },

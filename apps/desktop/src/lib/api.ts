@@ -339,6 +339,9 @@ export interface Settings {
   alt_schedule: Schedule;
   /** The folders watched for torrents to add. */
   watch: WatchFolder[];
+  /** Folders torrents were saved into of late, other than the download folder, the
+      latest first. Kept as torrents are added and moved, not saved with the settings. */
+  recent_folders: string[];
   /** How many torrents download at once, the rest waiting their turn; null for all. */
   active_downloads: number | null;
   /** A torrent that has everything stops seeding at this many times its size given, or
@@ -419,6 +422,8 @@ export interface Api {
   renameCategory(from: string, to: string): Promise<void>;
   /** Does away with a category; the torrents in it are in none. */
   removeCategory(name: string): Promise<void>;
+  /** Takes a folder off those saved into of late, or all of them (null). */
+  forgetFolders(folder: string | null): Promise<void>;
   /** For how long torrents seed once they have everything. */
   setSeeding(ids: string[], rule: SeedRule): Promise<void>;
   /** The speed limits over all torrents, without the rest of the settings: those of the
@@ -477,6 +482,7 @@ const real: Api = {
   saveCategory: (name, folder) => invoke("save_category", { name, folder }),
   renameCategory: (from, to) => invoke("rename_category", { from, to }),
   removeCategory: (name) => invoke("remove_category", { name }),
+  forgetFolders: (folder) => invoke("forget_folders", { folder }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),
   play: (id, file) => invoke("play", { id, file }),

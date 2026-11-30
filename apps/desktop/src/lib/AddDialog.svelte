@@ -2,8 +2,11 @@
   // Adding a torrent: say where it comes from, look at what is in it, choose what to download.
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, inTauri, message, type Category, type Preview, type Source } from "./api";
+  import { api, inTauri, message, type Category, type FileEntry, type Preview, type Source } from "./api";
   import Combo from "./Combo.svelte";
+  import ContextMenu, { type MenuGroup } from "./ContextMenu.svelte";
+  import { buildTree, matching } from "./filetree";
+  import FileTree from "./FileTree.svelte";
   import { size } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
@@ -38,11 +41,56 @@
   async function pickCategory(name: string) {
     category = name;
     const own = categories.find((c) => c.name === name)?.folder;
-    if (!own || !preview) return;
-    folder = own;
+    if (own) await useFolder(own);
+  }
+
+  /** The download folder, and the folders torrents were saved into of late: offered
+      beside "Change", so that the folder music goes to is one click away. */
+  let downloads = $state("");
+  let recent = $state<string[]>([]);
+  onMount(async () => {
+    try {
+      const { settings } = await api.getSettings();
+      downloads = settings.download_folder;
+      recent = settings.recent_folders;
+    } catch {
+      // Without them there is "Change", as before.
+    }
+  });
+  let recentMenu = $state<{ x: number; y: number } | null>(null);
+  const folderName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path;
+  const recentGroups = $derived.by((): MenuGroup[] => {
+    const at = folder ?? downloads;
+    const groups: MenuGroup[] = [{ items: [{ label: t("add.downloadFolder"), detail: downloads, checked: at === downloads, onpick: () => void useFolder(null) }] }];
+    if (recent.length > 0) {
+      groups.push({ title: t("add.recent"), items: recent.map((f) => ({ label: folderName(f), detail: f, checked: at === f, onpick: () => void useFolder(f) })) });
+      groups.push({
+        items: [
+          {
+            label: t("add.forgetRecent"),
+            onpick: async () => {
+              try {
+                await api.forgetFolders(null);
+                recent = [];
+              } catch (e) {
+                error = message(e);
+              }
+            },
+          },
+        ],
+      });
+    }
+    return groups;
+  });
+
+  /** Saves into `path`, or the download folder (null): the files of the torrent's names
+      that are there are another set, and asked about anew. */
+  async function useFolder(path: string | null) {
+    if (!preview) return;
+    folder = path === downloads ? null : path;
     overExisting = false;
     try {
-      existing = await api.existingFiles(preview.id, own);
+      existing = await api.existingFiles(preview.id, folder);
     } catch (e) {
       error = message(e);
     }
@@ -69,6 +117,7 @@
       if (mine !== attempt) return;
       preview = p;
       chosen = new Set(p.files.map((f) => f.index));
+      find = "";
       existing = p.existing_files;
       overExisting = false;
     } catch (e) {
@@ -93,15 +142,7 @@
   async function chooseFolder() {
     if (!inTauri) return;
     const path = await open({ directory: true, defaultPath: folder ?? undefined });
-    if (typeof path !== "string" || !preview) return;
-    folder = path;
-    // Another folder, other files in it: asked about anew.
-    overExisting = false;
-    try {
-      existing = await api.existingFiles(preview.id, path);
-    } catch (e) {
-      error = message(e);
-    }
+    if (typeof path === "string") await useFolder(path);
   }
 
   async function add() {
@@ -121,14 +162,23 @@
     }
   }
 
-  function toggle(index: number) {
-    const next = new Set(chosen);
-    if (!next.delete(index)) next.add(index);
-    chosen = next;
-  }
+  /** The files in their folders, and those that have what was typed to look for. */
+  const tree = $derived(buildTree(preview?.files ?? []));
+  let find = $state("");
+  const matches = $derived(matching(tree, find));
+  /** What the box at the head of the list is about: every file, or those found. */
+  const headFiles = $derived(matches ? [...matches] : tree.all);
+  const headState = $derived(headFiles.filter((f) => chosen.has(f.index)).length);
+  /** Enough files that one is looked for rather than found by eye. */
+  const FIND_FROM = 20;
 
-  function toggleAll() {
-    chosen = allChosen ? new Set() : new Set(preview!.files.map((f) => f.index));
+  function choose(files: FileEntry[], on: boolean) {
+    const next = new Set(chosen);
+    for (const f of files) {
+      if (on) next.add(f.index);
+      else next.delete(f.index);
+    }
+    chosen = next;
   }
 
   function close() {
@@ -219,6 +269,19 @@
             <span class="label">{t("add.saveTo")}</span>
             <span class="path">{destination}</span>
           </div>
+          {#if downloads && (recent.length > 0 || folder != null)}
+            <button
+              class="btn recent"
+              aria-haspopup="menu"
+              aria-expanded={recentMenu != null}
+              onclick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                recentMenu = recentMenu ? null : { x: r.left, y: r.bottom + 6 };
+              }}
+            >
+              {t("add.recentShort")}<Icon name="chevron" size={14} />
+            </button>
+          {/if}
           {#if inTauri}<button class="btn" onclick={chooseFolder}>{t("add.changeFolder")}</button>{/if}
         </div>
         {#if categories.length > 0}
@@ -240,18 +303,28 @@
         {/if}
 
         <div class="files-head">
-          <label><input type="checkbox" checked={allChosen} indeterminate={chosen.size > 0 && !allChosen} onchange={toggleAll} />{plural("add.files", preview.files.length)}</label>
+          <label>
+            <input type="checkbox" checked={headState === headFiles.length && headFiles.length > 0} indeterminate={headState > 0 && headState < headFiles.length} onchange={() => choose(headFiles, headState < headFiles.length)} />
+            {matches ? plural("tree.found", matches.size) : plural("add.files", preview.files.length)}
+          </label>
+          {#if preview.files.length >= FIND_FROM}
+            <input class="field find" type="search" bind:value={find} placeholder={t("tree.find")} aria-label={t("tree.find")} spellcheck="false" />
+          {/if}
           <span class="figures">{t("add.chosenSize", { chosen: size(chosenBytes), total: size(preview.total_bytes) })}</span>
         </div>
-        <ul class="files">
-          {#each preview.files as f (f.index)}
-            <li>
-              <label><input type="checkbox" checked={chosen.has(f.index)} onchange={() => toggle(f.index)} /><span class="name" title={f.path}>{f.path}</span></label>
-              {#if existing.includes(f.index)}<span class="there-mark">{t("add.existingMark")}</span>{/if}
-              <span class="figures">{size(f.length)}</span>
-            </li>
-          {/each}
-        </ul>
+        <FileTree {tree} {matches} key={preview.id} label={t("details.files")} chosen={(f) => chosen.has(f.index)} onchoose={choose} cells="auto 76px">
+          {#snippet after(row)}
+            {#if row.kind === "file"}
+              <span class="there-mark">{existing.includes(row.file.index) ? t("add.existingMark") : ""}</span>
+              <span class="figures">{size(row.file.length)}</span>
+            {:else}
+              {@const there = row.folder.all.filter((f) => existing.includes(f.index)).length}
+              <span class="there-mark">{there > 0 ? t("add.existingMark") : ""}</span>
+              <span class="figures">{size(row.folder.length)}</span>
+            {/if}
+          {/snippet}
+        </FileTree>
+        {#if matches && matches.size === 0}<p class="nothing">{t("tree.nothing")}</p>{/if}
         <label class="start"><input type="checkbox" bind:checked={startNow} />{t("add.startNow")}</label>
         <label class="start"><input type="checkbox" bind:checked={inOrder} />{t("add.inOrder")}</label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -265,6 +338,12 @@
     {/if}
   </div>
 </div>
+
+<!-- Outside the dialog: its blurred glass would be what the menu is placed against, not
+     the window. -->
+{#if recentMenu}
+  <ContextMenu x={recentMenu.x} y={recentMenu.y} label={t("add.recent")} groups={recentGroups} onclose={() => (recentMenu = null)} />
+{/if}
 
 <style>
   h2 {
@@ -439,23 +518,31 @@
     color: var(--mist);
     font-weight: 400;
   }
-  .files {
-    list-style: none;
-    margin: 0;
-    padding: 0;
+  .files-head .figures {
+    flex: none;
+    white-space: nowrap;
   }
-  .files li {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    gap: 12px;
-    min-height: 34px;
-    border-bottom: 1px solid var(--hairline);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 34px;
+  .find {
+    flex: 1;
+    min-width: 0;
+    max-width: 260px;
+    margin-inline-start: auto;
+    padding-block: 5px;
+    font-weight: 400;
   }
-  .files li > span {
+  .figures {
     color: var(--mist);
+    text-align: end;
+    white-space: nowrap;
+  }
+  .nothing {
+    margin: 12px 0 0;
+    color: var(--mist);
+  }
+  .recent {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     white-space: nowrap;
   }
   label {
@@ -470,11 +557,6 @@
     width: 16px;
     height: 16px;
     flex: none;
-  }
-  .name {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
   .start {
     margin-top: 16px;

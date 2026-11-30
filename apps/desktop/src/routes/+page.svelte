@@ -914,7 +914,7 @@
         onfiles={(files) => run(() => api.setFiles(focus!, files))}
         onlimits={(download, upload) => run(() => api.setTorrentLimits(focus!, download, upload))}
         onpriority={(priority) => run(() => api.setPriority([focus!], priority))}
-        onfilepriority={(file, priority) => run(() => api.setFilePriority(focus!, [file], priority))}
+        onfilepriority={(files, priority) => run(() => api.setFilePriority(focus!, files, priority))}
         oncheck={() => run(() => api.recheck([focus!]))}
         oninorder={(inOrder) => run(() => api.setInOrder([focus!], inOrder))}
         onseeding={(rule) => run(() => api.setSeeding([focus!], rule))}

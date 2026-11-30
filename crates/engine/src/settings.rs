@@ -10,6 +10,9 @@ use crate::{
     schedule::Schedule,
 };
 
+/// How many folders torrents were saved into of late are kept to be offered again.
+const RECENT_FOLDERS: usize = 10;
+
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,6 +51,10 @@ pub struct Settings {
     pub categories: Vec<Category>,
     /// The folders watched for torrents to add.
     pub watch: Vec<WatchFolder>,
+    /// Folders torrents were saved into of late, other than the download folder, the
+    /// latest first: offered when the next one is added. Kept by the engine as torrents
+    /// are added and moved, not with the other settings.
+    pub recent_folders: Vec<PathBuf>,
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
@@ -84,6 +91,7 @@ impl Default for Settings {
             alt_schedule: Schedule::default(),
             categories: Vec::new(),
             watch: Vec::new(),
+            recent_folders: Vec::new(),
             active_downloads: None,
             seed_ratio: None,
             seed_minutes: None,
@@ -125,6 +133,19 @@ impl Settings {
         std::fs::rename(&tmp, file).with_context(|| format!("replacing {}", file.display()))
     }
 
+    /// Puts a folder files were just saved into at the top of the recent ones. The
+    /// download folder is always offered and is not one of them. Says whether the list
+    /// changed.
+    pub(crate) fn remember_folder(&mut self, folder: &Path) -> bool {
+        if folder == self.download_folder || self.recent_folders.first().is_some_and(|f| f == folder) {
+            return false;
+        }
+        self.recent_folders.retain(|f| f != folder);
+        self.recent_folders.insert(0, folder.to_owned());
+        self.recent_folders.truncate(RECENT_FOLDERS);
+        true
+    }
+
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
     pub fn speed_limits(&self) -> [Option<u32>; 2] {
         if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
@@ -155,4 +176,26 @@ pub(crate) fn random_u64() -> u64 {
 /// "BitTorrent" (6881-6889).
 fn random_port() -> u16 {
     49152 + (random_u64() % (65536 - 49152)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_folders_saved_into_of_late() {
+        let mut s = Settings { download_folder: "/d".into(), ..Default::default() };
+        // Where everything goes anyway is not one of them.
+        assert!(!s.remember_folder(Path::new("/d")));
+        for n in 0..12 {
+            assert!(s.remember_folder(&PathBuf::from(format!("/f{n}"))));
+        }
+        assert_eq!(s.recent_folders.len(), RECENT_FOLDERS);
+        assert_eq!((s.recent_folders[0].to_str(), s.recent_folders[9].to_str()), (Some("/f11"), Some("/f2")));
+        // Chosen again, one goes to the top and is there once.
+        assert!(s.remember_folder(Path::new("/f5")));
+        assert!(!s.remember_folder(Path::new("/f5")));
+        assert_eq!(s.recent_folders.iter().filter(|f| f.to_str() == Some("/f5")).count(), 1);
+        assert_eq!((s.recent_folders[0].to_str(), s.recent_folders[1].to_str()), (Some("/f5"), Some("/f11")));
+    }
 }

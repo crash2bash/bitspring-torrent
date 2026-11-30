@@ -18,7 +18,8 @@
     bare = false,
     onchange,
   }: {
-    value: Priority;
+    /** Null for things of more than one priority (a folder's files): no position is on. */
+    value: Priority | null;
     /** What the priority is of, for those who cannot see where the switch stands. */
     label: string;
     bare?: boolean;
@@ -30,7 +31,7 @@
     if (!by) return;
     e.preventDefault();
     e.stopPropagation();
-    const next = LEVELS[Math.max(0, Math.min(LEVELS.length - 1, LEVELS.indexOf(value) + by))];
+    const next = LEVELS[Math.max(0, Math.min(LEVELS.length - 1, LEVELS.indexOf(value ?? "normal") + (value ? by : 0)))];
     if (next !== value) onchange(next);
     // The position that is on is the one the keys are in.
     const group = e.currentTarget as HTMLElement;
@@ -46,7 +47,7 @@
       aria-checked={value === level}
       aria-label={bare ? t(`priority.${level}`) : undefined}
       title={bare ? t(`priority.${level}`) : undefined}
-      tabindex={value === level ? 0 : -1}
+      tabindex={value === level || (value == null && level === "normal") ? 0 : -1}
       data-level={level}
       class:on={value === level}
       onclick={() => value !== level && onchange(level)}

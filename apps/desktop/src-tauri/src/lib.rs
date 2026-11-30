@@ -338,6 +338,12 @@ fn remove_category(backend: State<'_, Backend>, name: String) -> Cmd<()> {
     backend.engine()?.remove_category(&name).map_err(text)
 }
 
+/// Takes a folder off those saved into of late, or all of them (`folder` null).
+#[tauri::command(async)]
+fn forget_folders(backend: State<'_, Backend>, folder: Option<String>) -> Cmd<()> {
+    backend.engine()?.forget_folders(folder.as_deref()).map_err(text)
+}
+
 /// Switches to the second set of speed limits, or back to the usual one, by hand.
 #[tauri::command(async)]
 fn set_alt_limits(backend: State<'_, Backend>, second: bool) -> Cmd<()> {
@@ -484,6 +490,7 @@ pub fn run() {
             save_category,
             rename_category,
             remove_category,
+            forget_folders,
             take_incoming,
             stream_url,
             play,
