@@ -8,6 +8,13 @@
 //! trackers (a "run", from a torrent's start to its stop) writes on it and is told by it
 //! when each tracker is due: the moment is the board's, so that somebody asking for an
 //! announce now, or a torrent that has just finished, moves it.
+//!
+//! The trackers are in tiers (BEP 12), as a torrent's maker put them: the trackers of a
+//! tier are, as a rule, the same tracker at several addresses, and the tiers are others
+//! to fall back on. Of a tier one tracker is asked, the one in use (the first, until
+//! another answers in its place), and the others wait in reserve; when it fails, all of
+//! them are tried at once, and the first that answers is the one in use from then on.
+//! Every tier is asked, or only the first that has a tracker answering (`Tiers`).
 
 use std::time::{Duration, SystemTime};
 
@@ -43,12 +50,37 @@ pub enum TrackerState {
     Refused,
     /// Never asked: not a kind of tracker we can speak to.
     Unsupported,
+    /// Not asked for now: another tracker of its tier is in use, or a tier before its
+    /// own has one answering (`Tiers`).
+    Standby,
+}
+
+/// What of a torrent's tiers of trackers is asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tiers {
+    /// Every tracker of a tier, and not only the one in use.
+    pub every_tracker: bool,
+    /// Every tier, and not only the first that has a tracker answering. (The tiers after
+    /// it are kept in reserve while it answers, as BEP 12 has it.)
+    pub every_tier: bool,
+}
+
+impl Default for Tiers {
+    /// As qBittorrent asks them: every tier, one tracker of each.
+    fn default() -> Self {
+        Self {
+            every_tracker: false,
+            every_tier: true,
+        }
+    }
 }
 
 /// One tracker, as it stands.
 #[derive(Debug, Clone)]
 pub struct TrackerRow {
     pub url: Url,
+    /// Its tier, from 0: the order of the tiers, with none left out.
+    pub tier: u32,
     pub state: TrackerState,
     /// What the tracker said besides peers, or what went wrong.
     pub message: Option<String>,
@@ -96,13 +128,27 @@ struct Row {
     knows_us: bool,
     /// Something happened while a request was on its way that it must be told at once.
     hurry: bool,
+    /// Its tier. The rows are kept in the order of their tiers, and the tiers are
+    /// numbered from 0 with none left out.
+    tier: u32,
+    /// The tracker of its tier in use: the first to have answered, or the first of the
+    /// tier before any has. One of a tier at the most.
+    current: bool,
+    /// Not to be asked for now (`Inner::arrange`).
+    standby: bool,
+    /// Asked for by hand while in reserve: asked once all the same.
+    forced: bool,
 }
 
 impl Row {
-    fn new(id: u64, url: Url) -> Self {
+    fn new(id: u64, url: Url, tier: u32) -> Self {
         Self {
             id,
             url,
+            tier,
+            current: false,
+            standby: false,
+            forced: false,
             state: TrackerState::Idle,
             message: None,
             peers: None,
@@ -130,11 +176,79 @@ struct Inner {
     /// The run asking the trackers now, when `live`; the last one otherwise.
     run: u64,
     live: bool,
+    tiers: Tiers,
 }
 
 impl Inner {
     fn row(&mut self, id: u64) -> Option<&mut Row> {
         self.rows.iter_mut().find(|r| r.id == id)
+    }
+
+    /// The tiers numbered from 0 again, in their order, with none left out.
+    fn renumber(&mut self) {
+        let mut last = None;
+        let mut tier = 0;
+        for r in &mut self.rows {
+            if last.is_some_and(|l| l != r.tier) {
+                tier += 1;
+            }
+            last = Some(r.tier);
+            r.tier = tier;
+        }
+    }
+
+    /// Which trackers are asked and which are kept in reserve, from where each stands.
+    /// Says whether that changed for any.
+    fn arrange(&mut self) -> bool {
+        let Tiers { every_tracker, every_tier } = self.tiers;
+        let mut changed = false;
+        // Whether no tier before this one has a tracker answering.
+        let mut none_before = true;
+        let mut start = 0;
+        while start < self.rows.len() {
+            let tier = self.rows[start].tier;
+            let end = start + self.rows[start..].iter().take_while(|r| r.tier == tier).count();
+            let rows = &mut self.rows[start..end];
+            start = end;
+
+            // The tracker in use stays so until it fails or goes. Gone (or none yet):
+            // the first of the tier that has not failed.
+            if !rows.iter().any(|r| r.current && !r.never_asked()) {
+                for r in rows.iter_mut() {
+                    r.current = false;
+                }
+                if let Some(r) = rows.iter_mut().find(|r| !r.never_asked() && r.state != TrackerState::Failed) {
+                    r.current = true;
+                }
+            }
+            // A tier fails when what is asked of it does: every tracker of it, or the
+            // one in use. Then all of it is asked, each tracker as its last failure has
+            // it, and the first to answer is the one in use.
+            let failing = if every_tracker {
+                rows.iter().all(|r| r.never_asked() || r.state == TrackerState::Failed)
+            } else {
+                !rows.iter().any(|r| r.current && r.state != TrackerState::Failed)
+            };
+            let asked = every_tier || none_before;
+            none_before &= failing;
+            for r in rows.iter_mut() {
+                let standby = !r.never_asked() && !(asked && (every_tracker || failing || r.current));
+                if r.standby != standby {
+                    r.standby = standby;
+                    changed = true;
+                    // Out of reserve: asked as soon as it may be, not when its last
+                    // answer said.
+                    if !standby {
+                        let now = Instant::now();
+                        let may = r.tried.map_or(now, |t| (t + r.gap).max(now));
+                        if r.next.is_none_or(|at| may < at) {
+                            r.next = Some(may);
+                        }
+                    }
+                }
+            }
+        }
+        changed
     }
 }
 
@@ -170,11 +284,30 @@ pub(crate) fn kind(url: &Url, local_trackers: bool) -> Result<Kind, (TrackerStat
 }
 
 impl Board {
-    /// The trackers in the order given, each once.
+    /// The trackers in the order given, each once, each in a tier of its own.
     pub fn new(urls: impl IntoIterator<Item = Url>) -> Self {
         let board = Self::default();
         board.add(urls);
         board
+    }
+
+    /// The trackers in their tiers, each once (where it is first).
+    pub fn tiered<T: IntoIterator<Item = Url>>(tiers: impl IntoIterator<Item = T>) -> Self {
+        let board = Self::default();
+        board.add_tiers(tiers);
+        board
+    }
+
+    /// What of the tiers is asked. Holds at once, for a running torrent too.
+    pub fn set_tiers(&self, tiers: Tiers) {
+        let changed = {
+            let mut g = self.inner.lock();
+            g.tiers = tiers;
+            g.arrange()
+        };
+        if changed {
+            self.wake.notify_waiters();
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -190,52 +323,112 @@ impl Board {
         self.inner.lock().rows.iter().map(|r| r.url.clone()).collect()
     }
 
+    /// The trackers in their tiers.
+    pub fn tiers(&self) -> Vec<Vec<Url>> {
+        let g = self.inner.lock();
+        let mut tiers: Vec<Vec<Url>> = Vec::new();
+        let mut last = None;
+        for r in &g.rows {
+            if last != Some(r.tier) {
+                tiers.push(Vec::new());
+                last = Some(r.tier);
+            }
+            tiers.last_mut().expect("pushed").push(r.url.clone());
+        }
+        tiers
+    }
+
     pub fn rows(&self) -> Vec<TrackerRow> {
         let now = Instant::now();
         let g = self.inner.lock();
         g.rows
             .iter()
-            .map(|r| TrackerRow {
-                url: r.url.clone(),
-                state: r.state,
-                message: r.message.clone(),
-                peers: r.peers,
-                seeders: r.seeders,
-                leechers: r.leechers,
-                last: r.last,
-                next_in: match r.state {
-                    TrackerState::Waiting | TrackerState::Working | TrackerState::Failed if g.live => {
-                        Some(r.next.map_or(Duration::ZERO, |at| at.saturating_duration_since(now)))
-                    }
-                    _ => None,
-                },
+            .map(|r| {
+                let waits = g.live && r.standby && !r.forced && r.state != TrackerState::Asking;
+                TrackerRow {
+                    url: r.url.clone(),
+                    tier: r.tier,
+                    state: if waits { TrackerState::Standby } else { r.state },
+                    message: r.message.clone(),
+                    peers: r.peers,
+                    seeders: r.seeders,
+                    leechers: r.leechers,
+                    last: r.last,
+                    next_in: match r.state {
+                        TrackerState::Waiting | TrackerState::Working | TrackerState::Failed if g.live && !waits => {
+                            Some(r.next.map_or(Duration::ZERO, |at| at.saturating_duration_since(now)))
+                        }
+                        _ => None,
+                    },
+                }
             })
             .collect()
     }
 
-    /// Adds the trackers that are not there yet; says how many that was. They are asked
-    /// at once if the torrent is running.
+    /// Adds the trackers that are not there yet, each in a tier of its own after the
+    /// others; says how many that was. They are asked at once if the torrent is running.
     pub fn add(&self, urls: impl IntoIterator<Item = Url>) -> usize {
+        self.add_tiers(urls.into_iter().map(|url| [url]))
+    }
+
+    /// Adds the trackers that are not there yet, in tiers after the others; says how
+    /// many that was. They are asked as their tiers are, at once if the torrent is
+    /// running.
+    pub fn add_tiers<T: IntoIterator<Item = Url>>(&self, tiers: impl IntoIterator<Item = T>) -> usize {
         let mut added = 0;
         {
             let mut g = self.inner.lock();
-            for url in urls {
-                if g.rows.iter().any(|r| r.url == url) {
-                    continue;
+            let mut tier = g.rows.last().map_or(0, |r| r.tier + 1);
+            for urls in tiers {
+                let before = added;
+                for url in urls {
+                    if g.rows.iter().any(|r| r.url == url) {
+                        continue;
+                    }
+                    g.ids += 1;
+                    let mut row = Row::new(g.ids, url, tier);
+                    if g.live {
+                        row.state = TrackerState::Waiting;
+                    }
+                    g.rows.push(row);
+                    added += 1;
                 }
-                g.ids += 1;
-                let mut row = Row::new(g.ids, url);
-                if g.live {
-                    row.state = TrackerState::Waiting;
+                if added > before {
+                    tier += 1;
                 }
-                g.rows.push(row);
-                added += 1;
             }
+            g.arrange();
         }
         if added > 0 {
             self.wake.notify_waiters();
         }
         added
+    }
+
+    /// Puts a tracker in another tier: one there is (from 0), or, one past the last, a
+    /// tier of its own after the others. It goes last in that tier. Says whether it is
+    /// one of the torrent's.
+    pub fn set_tier(&self, url: &Url, tier: u32) -> bool {
+        {
+            let mut g = self.inner.lock();
+            let Some(i) = g.rows.iter().position(|r| &r.url == url) else {
+                return false;
+            };
+            let mut row = g.rows.remove(i);
+            // Between the tiers there is room for it: the others' numbers are doubled.
+            for r in &mut g.rows {
+                r.tier *= 2;
+            }
+            row.tier = tier.saturating_mul(2);
+            row.current = false;
+            g.rows.push(row);
+            // Stable: it is last of the rows of its tier.
+            g.rows.sort_by_key(|r| r.tier);
+            g.renumber();
+            g.arrange();
+        }
+        self.wake.notify_waiters();
+        true
     }
 
     /// Takes the trackers off; says how many were there. A tracker that knew of us is
@@ -245,6 +438,8 @@ impl Board {
             let mut g = self.inner.lock();
             let before = g.rows.len();
             g.rows.retain(|r| !urls.contains(&r.url));
+            g.renumber();
+            g.arrange();
             before - g.rows.len()
         };
         if removed > 0 {
@@ -256,7 +451,8 @@ impl Board {
     /// Somebody wants the trackers (or the one) asked now. Says how many will be, and
     /// they are asked as soon as they may be: a tracker says how often it will be asked
     /// at most, and one that did not is given a minute. Nothing, when the torrent is
-    /// not running.
+    /// not running. Of all of them, those in reserve are left so; one named is asked
+    /// all the same, once.
     pub fn announce(&self, only: Option<&Url>) -> usize {
         let now = Instant::now();
         let mut asked = 0;
@@ -269,6 +465,12 @@ impl Board {
             for r in &mut g.rows {
                 if r.run != run || r.never_asked() || only.is_some_and(|u| u != &r.url) {
                     continue;
+                }
+                if r.standby {
+                    if only.is_none() {
+                        continue;
+                    }
+                    r.forced = true;
                 }
                 asked += 1;
                 if r.state == TrackerState::Asking {
@@ -298,7 +500,7 @@ impl Board {
             for r in &mut g.rows {
                 if r.state == TrackerState::Asking {
                     r.hurry = true;
-                } else {
+                } else if !r.standby {
                     r.next = Some(now);
                 }
             }
@@ -327,7 +529,9 @@ impl Board {
                 r.gap = GAP;
                 r.knows_us = false;
                 r.hurry = false;
+                r.forced = false;
             }
+            g.arrange();
             g.run
         };
         self.wake.notify_waiters();
@@ -392,18 +596,21 @@ impl Board {
                     return false;
                 }
                 match g.row(id) {
-                    Some(r) => r.next,
+                    // In reserve: until it is not.
+                    Some(r) if r.standby && !r.forced => None,
+                    Some(r) => Some(r.next),
                     None => return false,
                 }
             };
             match at {
-                Some(at) if at > Instant::now() => {
+                None => woken.await,
+                Some(Some(at)) if at > Instant::now() => {
                     tokio::select! {
                         _ = tokio::time::sleep_until(at) => {}
                         _ = &mut woken => {}
                     }
                 }
-                _ => return true,
+                Some(_) => return true,
             }
         }
     }
@@ -412,6 +619,7 @@ impl Board {
         if let Some(r) = self.inner.lock().row(id) {
             r.state = TrackerState::Asking;
             r.hurry = false;
+            r.forced = false;
         }
     }
 
@@ -420,6 +628,7 @@ impl Board {
         let now = Instant::now();
         let mut g = self.inner.lock();
         let Some(r) = g.row(id) else { return };
+        let tier = r.tier;
         // As the published crate has it: the shortest interval the tracker allows, when
         // it names one.
         let interval = forced
@@ -435,6 +644,19 @@ impl Board {
         r.gap = answer.min_interval.unwrap_or(GAP).min(interval);
         r.next = Some(if r.hurry { now } else { now + interval });
         r.knows_us = true;
+        // The tracker in use of its tier, if that one is not answering.
+        let taken = g.rows.iter().any(|o| {
+            o.tier == tier && o.id != id && o.current && !o.never_asked() && o.state != TrackerState::Failed
+        });
+        if !taken {
+            for o in g.rows.iter_mut().filter(|o| o.tier == tier) {
+                o.current = o.id == id;
+            }
+        }
+        if g.arrange() {
+            drop(g);
+            self.wake.notify_waiters();
+        }
     }
 
     pub(crate) fn failed(&self, id: u64, message: String, again_in: Duration) {
@@ -450,14 +672,23 @@ impl Board {
         r.tried = Some(now);
         r.gap = GAP_AFTER_FAILURE.min(again_in);
         r.next = Some(if r.hurry { now + r.gap } else { now + again_in });
+        if g.arrange() {
+            drop(g);
+            self.wake.notify_waiters();
+        }
     }
 
     /// The tracker is one that is never asked.
     pub(crate) fn never(&self, id: u64, state: TrackerState, message: String) {
-        if let Some(r) = self.inner.lock().row(id) {
-            r.state = state;
-            r.message = Some(message);
-            r.next = None;
+        let mut g = self.inner.lock();
+        let Some(r) = g.row(id) else { return };
+        r.state = state;
+        r.message = Some(message);
+        r.next = None;
+        r.standby = false;
+        if g.arrange() {
+            drop(g);
+            self.wake.notify_waiters();
         }
     }
 }
@@ -643,5 +874,153 @@ mod tests {
         // What the first asker still says goes nowhere.
         board.failed(id, "late".into(), Duration::from_secs(1));
         assert_eq!(board.rows()[0].state, TrackerState::Waiting);
+    }
+
+    fn states(board: &Board) -> Vec<TrackerState> {
+        board.rows().iter().map(|r| r.state).collect()
+    }
+
+    /// Whether the tracker is due within a second (the clock moves by itself here).
+    async fn due_soon(board: &Board, id: u64, run: u64) -> bool {
+        tokio::time::timeout(Duration::from_secs(1), board.due(id, run)).await.is_ok()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_tracker_of_a_tier_and_the_others_in_reserve() {
+        use TrackerState::*;
+        let [a, b, c, d] = ["udp://a.example:1", "udp://b.example:1", "udp://c.example:1", "udp://d.example:1"].map(url);
+        let board = Board::tiered([vec![a.clone(), b.clone(), c.clone()], vec![d.clone()]]);
+        assert_eq!(board.rows().iter().map(|r| r.tier).collect::<Vec<_>>(), [0, 0, 0, 1]);
+        assert_eq!(board.tiers(), [vec![a.clone(), b.clone(), c.clone()], vec![d.clone()]]);
+        // Not running: nothing is in reserve, nothing is asked.
+        assert_eq!(states(&board), [Idle, Idle, Idle, Idle]);
+
+        let run = board.begin();
+        let ids: Vec<u64> = board.take_unasked(run).into_iter().map(|(id, _)| id).collect();
+        // The first of each tier.
+        assert_eq!(states(&board), [Waiting, Standby, Standby, Waiting]);
+        assert!(due_soon(&board, ids[0], run).await);
+        assert!(!due_soon(&board, ids[1], run).await, "in reserve");
+        assert_eq!(board.rows()[1].next_in, None);
+
+        // It fails: all the others of its tier are tried at once.
+        board.asking(ids[0]);
+        board.failed(ids[0], "no answer".into(), Duration::from_secs(40));
+        assert_eq!(states(&board), [Failed, Waiting, Waiting, Waiting]);
+        assert!(due_soon(&board, ids[1], run).await && due_soon(&board, ids[2], run).await);
+        board.asking(ids[1]);
+        board.asking(ids[2]);
+        // The first to answer is the one in use; the other goes back in reserve, and so
+        // does the one that failed.
+        board.answered(ids[2], answer(1800, None), None);
+        assert_eq!(states(&board), [Standby, Asking, Working, Waiting]);
+        board.answered(ids[1], answer(1800, None), None);
+        assert_eq!(states(&board), [Standby, Standby, Working, Waiting]);
+        assert!(!due_soon(&board, ids[0], run).await, "the one that failed is not tried again");
+        // The order is the torrent's still.
+        assert_eq!(board.tiers()[0], [a.clone(), b.clone(), c.clone()]);
+
+        // The one in use fails: the others come out of reserve, each as soon as it may.
+        tokio::time::advance(Duration::from_secs(100)).await;
+        board.asking(ids[2]);
+        board.failed(ids[2], "no answer".into(), Duration::from_secs(40));
+        assert_eq!(states(&board), [Failed, Working, Failed, Waiting]);
+        assert_eq!(board.rows()[0].next_in, Some(Duration::ZERO), "its 40 s are long over");
+        assert_eq!(board.rows()[1].next_in, Some(Duration::ZERO), "not in the 1800 s it was given");
+
+        // Taken off while in use: the first of the tier that has not failed.
+        board.answered(ids[1], answer(1800, None), None);
+        assert_eq!(states(&board), [Standby, Working, Standby, Waiting]);
+        assert_eq!(board.remove(&[b.clone()]), 1);
+        assert_eq!(states(&board), [Failed, Failed, Waiting], "none has not failed: all are tried");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_tier_answering_and_no_other() {
+        use TrackerState::*;
+        let [a, b, c] = ["udp://a.example:1", "udp://b.example:1", "udp://c.example:1"].map(url);
+        let board = Board::tiered([vec![a.clone()], vec![b.clone()], vec![c.clone()]]);
+        board.set_tiers(Tiers { every_tracker: false, every_tier: false });
+        let run = board.begin();
+        let ids: Vec<u64> = board.take_unasked(run).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(states(&board), [Waiting, Standby, Standby]);
+
+        board.asking(ids[0]);
+        board.failed(ids[0], "no answer".into(), Duration::from_secs(40));
+        assert_eq!(states(&board), [Failed, Waiting, Standby]);
+        board.asking(ids[1]);
+        board.answered(ids[1], answer(1800, None), None);
+        assert_eq!(states(&board), [Failed, Working, Standby]);
+        // The first tier is tried again as its failure has it, and when it answers, the
+        // tier after it goes back in reserve.
+        assert!(!due_soon(&board, ids[0], run).await);
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert!(due_soon(&board, ids[0], run).await);
+        board.asking(ids[0]);
+        board.answered(ids[0], answer(1800, None), None);
+        assert_eq!(states(&board), [Working, Standby, Standby]);
+
+        // Every tier: all of them.
+        board.set_tiers(Tiers { every_tracker: false, every_tier: true });
+        assert_eq!(states(&board), [Working, Working, Waiting]);
+        assert!(board.rows()[1].next_in.unwrap() < GAP, "out of reserve: a minute after its answer at the most");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn every_tracker_of_a_tier() {
+        use TrackerState::*;
+        let [a, b] = ["udp://a.example:1", "udp://b.example:1"].map(url);
+        let board = Board::tiered([vec![a.clone(), b.clone()]]);
+        let run = board.begin();
+        let ids: Vec<u64> = board.take_unasked(run).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(states(&board), [Waiting, Standby]);
+        board.set_tiers(Tiers { every_tracker: true, every_tier: true });
+        assert_eq!(states(&board), [Waiting, Waiting]);
+        assert!(due_soon(&board, ids[1], run).await);
+        board.set_tiers(Tiers::default());
+        assert_eq!(states(&board), [Waiting, Standby]);
+
+        // One in reserve asked for by hand is asked, once; all of them asked for leave
+        // it in reserve.
+        assert_eq!(board.announce(None), 1);
+        assert_eq!(board.announce(Some(&b)), 1);
+        assert_eq!(states(&board), [Waiting, Waiting]);
+        assert!(due_soon(&board, ids[1], run).await);
+        board.asking(ids[1]);
+        board.answered(ids[1], answer(1800, None), None);
+        assert_eq!(states(&board), [Waiting, Standby]);
+        assert!(!due_soon(&board, ids[1], run).await);
+
+        // Trackers of a kind never asked are passed over.
+        let board = Board::tiered([vec![url("wss://w.example"), a.clone()]]);
+        let run = board.begin();
+        let ids: Vec<u64> = board.take_unasked(run).into_iter().map(|(id, _)| id).collect();
+        assert_eq!(states(&board), [Waiting, Standby]);
+        board.never(ids[0], Unsupported, "wss".into());
+        assert_eq!(states(&board), [Unsupported, Waiting]);
+    }
+
+    #[test]
+    fn trackers_put_in_other_tiers() {
+        let [a, b, c, d, e] = ["udp://a.example:1", "udp://b.example:1", "udp://c.example:1", "udp://d.example:1", "udp://e.example:1"].map(url);
+        let board = Board::tiered([vec![a.clone(), b.clone()], vec![c.clone(), a.clone()], vec![]]);
+        assert_eq!(board.tiers(), [vec![a.clone(), b.clone()], vec![c.clone()]], "each once, where it is first");
+
+        // Added: after the others, a tier to a list, and one to an address when single.
+        assert_eq!(board.add_tiers([vec![d.clone(), b.clone()]]), 1);
+        assert_eq!(board.add([e.clone()]), 1);
+        assert_eq!(board.tiers(), [vec![a.clone(), b.clone()], vec![c.clone()], vec![d.clone()], vec![e.clone()]]);
+
+        // Into a tier there is, last in it; into one of its own after the others.
+        assert!(board.set_tier(&a, 2));
+        assert_eq!(board.tiers(), [vec![b.clone()], vec![c.clone()], vec![d.clone(), a.clone()], vec![e.clone()]]);
+        assert!(board.set_tier(&b, 4));
+        assert_eq!(board.tiers(), [vec![c.clone()], vec![d.clone(), a.clone()], vec![e.clone()], vec![b.clone()]], "its own tier went");
+        assert!(board.set_tier(&c, 0), "where it is already");
+        assert!(!board.set_tier(&url("udp://nobody.example:1"), 0));
+
+        // A tier emptied is gone, and the numbers close up.
+        assert_eq!(board.remove(&[e]), 1);
+        assert_eq!(board.rows().iter().map(|r| r.tier).collect::<Vec<_>>(), [0, 1, 1, 2]);
     }
 }

@@ -1185,13 +1185,28 @@ impl Engine {
 
     // ---------------------------------------------------------------- trackers
 
-    /// Adds trackers to a torrent, each an address on a line of its own or in a list; says
-    /// how many were not among its trackers yet. A running torrent asks them at once, and
-    /// they stay with the torrent over restarts.
+    /// Adds trackers to a torrent, as they are typed: an address to a line, an empty
+    /// line between tiers. They go in tiers after its others. Says how many were not
+    /// among its trackers yet. A running torrent asks them at once, as their tiers are
+    /// asked, and they stay with the torrent over restarts.
     pub async fn add_trackers(&self, id: &str, trackers: &[String]) -> anyhow::Result<usize> {
         let t = self.torrent(id)?;
-        let urls = tracker_urls(trackers)?;
-        Ok(self.session.add_trackers(&t, urls).await)
+        let tiers = tracker_tiers(trackers)?
+            .into_iter()
+            .map(|tier| tier.iter().map(|u| u.parse()).collect::<Result<Vec<url::Url>, _>>())
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self.session.add_tracker_tiers(&t, tiers).await)
+    }
+
+    /// Puts one of a torrent's trackers in another tier: one of its tiers (from 0), or,
+    /// one past the last, a tier of its own after them. It goes last in that tier.
+    pub async fn set_tracker_tier(&self, id: &str, tracker: &str, tier: u32) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        let url: url::Url = tracker.trim().parse().with_context(|| format!("not an address: {tracker}"))?;
+        let tiers = t.trackers().last().map_or(0, |r| r.tier + 1);
+        anyhow::ensure!(tier <= tiers, "the torrent has {tiers} tiers of trackers");
+        anyhow::ensure!(self.session.set_tracker_tier(&t, &url, tier).await, "not one of the torrent's trackers: {url}");
+        Ok(())
     }
 
     /// Takes trackers off a torrent; says how many were among them.
@@ -1835,6 +1850,7 @@ impl Engine {
         let limits = new.speed_limits();
         self.session.ratelimits.set_download_bps(limits[DOWN].and_then(NonZeroU32::new));
         self.session.ratelimits.set_upload_bps(limits[UP].and_then(NonZeroU32::new));
+        self.session.set_tracker_tiers(new.tracker_tiers());
         let restart = self.started_with.needs_restart(&new);
         *self.settings.write().unwrap() = new;
         self.share_out();
@@ -2030,6 +2046,7 @@ fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
         peer_limit: s.peers_per_torrent,
         disable_local_service_discovery: !s.local_discovery,
         local_trackers: s.local_trackers,
+        tracker_tiers: s.tracker_tiers(),
         client_name_and_version: Some(format!("BitSpring Torrent {}", env!("CARGO_PKG_VERSION"))),
         ..Default::default()
     }
@@ -2154,7 +2171,7 @@ fn source_path(path: &str) -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-/// Trackers as they are typed for a new torrent, an address to a line: an empty line
+/// Trackers as they are typed, for a new torrent or one there is, an address to a line: an empty line
 /// begins the next tier.
 fn tracker_tiers(typed: &[String]) -> anyhow::Result<Vec<Vec<String>>> {
     let mut tiers: Vec<Vec<String>> = vec![Vec::new()];
@@ -2204,6 +2221,7 @@ fn tracker_entry(row: librqbit::TrackerRow) -> TrackerEntry {
     use librqbit::TrackerState as S;
     TrackerEntry {
         url: row.url.to_string(),
+        tier: row.tier,
         status: match row.state {
             S::Idle => TrackerStatus::Idle,
             S::Waiting => TrackerStatus::Waiting,
@@ -2212,6 +2230,7 @@ fn tracker_entry(row: librqbit::TrackerRow) -> TrackerEntry {
             S::Failed => TrackerStatus::Failed,
             S::Refused => TrackerStatus::Refused,
             S::Unsupported => TrackerStatus::Unsupported,
+            S::Standby => TrackerStatus::Standby,
         },
         message: row.message,
         peers: row.peers,

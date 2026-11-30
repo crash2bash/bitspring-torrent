@@ -91,6 +91,13 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   taken off it while it runs, and asked by hand, which each honours as soon as it allows
   (a tracker says how often it will be asked at most). They are told when a torrent
   finishes, at once, and when it stops, so that they stop giving its address to others
+- Tiers of trackers, as a torrent's maker put them (BEP 12): the trackers of a tier are as
+  a rule one tracker at several addresses, so one of them is asked and the others are
+  kept in reserve; when it fails they are all tried at once, and the first to answer is
+  the one asked from then on. Every tier is asked, or, as the specification has it, only
+  the first with a tracker answering, the others in reserve; either can be switched in
+  the settings (every tracker of a tier, every tier). A tracker can be put in another
+  tier, and trackers added in tiers of their own
 - Web seeds (BEP 19): the servers a .torrent file or a magnet link names as having the
   torrent's files are asked for pieces beside the peers, by the same rules and within
   the same speed limits, and what they give is checked like anything else. A torrent
@@ -139,8 +146,7 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
-BitTorrent v2, a queue that passes over torrents nobody is seeding, tracker
-tiers (every tracker of a torrent is asked), RSS, search,
+BitTorrent v2, a queue that passes over torrents nobody is seeding, search,
 an IP filter in the interface, a remote (web) interface, a switch to make the app the
 default for magnet links, a background service on Android.
 
@@ -181,7 +187,8 @@ cargo run -p torrent-cli -- --limit 2000 --priority high "magnet:..." --priority
 
 The second line is the limits at work: 2000 KiB/s over both torrents, divided four parts to
 one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--trackers`
-prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
+prints each torrent's trackers as they answer or fail, `--tracker URL` adds one (several in a row are a tier, `--tier` between
+them begins the next; `--every-tracker on` and `--every-tier off` are the two switches),
 `--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
 `--map` prints the piece maps, `--web-seed URL` adds a web seed, `--web-seeds` prints them,
 `--category NAME` and `--tag NAME` put a torrent in a category and a tag on it.

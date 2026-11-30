@@ -3,6 +3,7 @@
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
 //!         [--alt-limit KIB] [--alt-up-limit KIB] [--alt on|off] [--alt-at HH:MM-HH:MM | off]...
 //!         [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]
+//!         [--every-tracker on|off] [--every-tier on|off]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
 //!          [--files N,N,...] [--tracker URL]... [--web-seed URL]... [--move-to DIR [--take-found]]
 //!          MAGNET | URL | FILE.torrent]... [--map] [--web-seeds]
@@ -23,7 +24,11 @@
 //! against its hashes again; what that came to is printed when it is done.
 //! `--trackers` prints each torrent's trackers whenever something about one changes (it
 //! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
-//! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
+//! new or in the list, and those given one after another are a tier (`--tier` between two
+//! begins the next one); `--announce SECS` asks every tracker by hand so long after the
+//! start. Of a tier one tracker is asked and the others are in reserve until it fails,
+//! unless `--every-tracker on`; every tier is asked, unless `--every-tier off`, which asks
+//! only the first that has a tracker answering (both saved).
 //! `--create PATH` makes a torrent of a file or a folder, with the `--tracker`s and
 //! `--web-seed`s given before it (a `--tier` between trackers begins the next tier), and
 //! with `--piece KIB`, `--private`, `--comment TEXT`, `--source TEXT`; `--out FILE` is where
@@ -98,6 +103,14 @@ async fn main() -> anyhow::Result<()> {
     let mut category: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let (mut show_trackers, mut announce_after) = (false, None);
+    let (mut every_tracker, mut every_tier): (Option<bool>, Option<bool>) = (None, None);
+    let on_off = |v: Option<String>, what: &str| -> anyhow::Result<bool> {
+        match v.as_deref() {
+            Some("on") => Ok(true),
+            Some("off") => Ok(false),
+            _ => anyhow::bail!("{what} needs on or off"),
+        }
+    };
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
@@ -129,6 +142,8 @@ async fn main() -> anyhow::Result<()> {
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
             "--trackers" => show_trackers = true,
+            "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
+            "--every-tier" => every_tier = Some(on_off(args.next(), "--every-tier")?),
             "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
             "--web-seed" => web_seeds.push(args.next().context("--web-seed needs an address")?),
             "--web-seeds" => show_web_seeds = true,
@@ -203,7 +218,13 @@ async fn main() -> anyhow::Result<()> {
     let engine = Engine::start(Paths { state, default_downloads: downloads }).await?;
     let mut settings = engine.settings();
     println!("saving to {}", settings.download_folder.display());
-    if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() || alt_limit.is_some() || alt_up_limit.is_some() || alt_at.is_some() {
+    if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() || alt_limit.is_some() || alt_up_limit.is_some() || alt_at.is_some() || every_tracker.is_some() || every_tier.is_some() {
+        if let Some(on) = every_tracker {
+            settings.announce_every_tracker = on;
+        }
+        if let Some(on) = every_tier {
+            settings.announce_every_tier = on;
+        }
         if let Some(l) = alt_limit {
             settings.alt_download_limit = Some(l).filter(|&l| l > 0);
         }
@@ -624,10 +645,12 @@ fn tracker_line(r: &TrackerEntry) -> String {
         TrackerStatus::Failed => "failed",
         TrackerStatus::Refused => "refused",
         TrackerStatus::Unsupported => "unsupported",
+        TrackerStatus::Standby => "in reserve",
     };
     let count = |n: Option<u32>| n.map_or("-".to_owned(), |n| n.to_string());
     format!(
-        "{status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  next {:>6}  {}{}",
+        "tier {:<2} {status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  next {:>6}  {}{}",
+        r.tier + 1,
         count(r.peers),
         count(r.seeders),
         count(r.leechers),

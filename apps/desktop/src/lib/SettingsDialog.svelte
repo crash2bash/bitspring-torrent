@@ -246,6 +246,8 @@
           <label class="check"><input type="checkbox" bind:checked={s.dht} /><span>{t("settings.dht")}<small>{t("settings.dhtHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.local_discovery} /><span>{t("settings.lsd")}<small>{t("settings.lsdHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.local_trackers} /><span>{t("settings.localTrackers")}<small>{t("settings.localTrackersHint")}</small></span></label>
+          <label class="check"><input type="checkbox" bind:checked={s.announce_every_tracker} /><span>{t("settings.everyTracker")}<small>{t("settings.everyTrackerHint")}</small></span></label>
+          <label class="check"><input type="checkbox" bind:checked={s.announce_every_tier} /><span>{t("settings.everyTier")}<small>{t("settings.everyTierHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.utp} /><span>{t("settings.utp")}<small>{t("settings.utpHint")}</small></span></label>
           <div class="row">
             <label for="set-proxy">{t("settings.proxy")}</label>

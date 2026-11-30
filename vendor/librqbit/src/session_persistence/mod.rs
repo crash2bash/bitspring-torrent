@@ -28,6 +28,10 @@ pub struct SerializedTorrent {
     torrent_bytes: Bytes,
     // Ours: a list and not a set, to keep the order the torrent names them in.
     trackers: Vec<String>,
+    /// Ours: the tier of each tracker, from 0; empty in what was saved before there were
+    /// tiers (each tracker is a tier of its own then).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tracker_tiers: Vec<u32>,
     /// Ours: the web seeds; `None` in what was saved before they were, and where they
     /// are not (the torrent file's own are asked then).
     #[serde(default)]
@@ -66,6 +70,7 @@ impl SerializedTorrent {
             overwrite: true,
             // Ours: the list as it was saved, which is not always the torrent file's.
             only_trackers: Some(self.trackers),
+            only_tracker_tiers: Some(self.tracker_tiers),
             only_web_seeds: self.web_seeds,
             ..Default::default()
         };

@@ -100,7 +100,7 @@ pub use make_torrent::{MadeTorrent, MakeProgress, MakeTorrentOptions, Measured, 
 pub use move_files::{FoundFiles, MoveProgress, MoveReport};
 pub use web_seeds::{WebSeedRow, WebSeedState};
 // Ours: a torrent's trackers as they stand (`ManagedTorrent::trackers`).
-pub use tracker_comms::{TrackerRow, TrackerState};
+pub use tracker_comms::{Tiers as TrackerTiers, TrackerRow, TrackerState};
 pub use listen::{ListenerMode, ListenerOptions};
 pub use peer_connection::PeerConnectionOptions;
 pub use session::{

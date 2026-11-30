@@ -295,12 +295,18 @@ pub enum TrackerStatus {
     Refused,
     /// Never asked: not a kind of tracker this engine speaks to (a WebTorrent one, say).
     Unsupported,
+    /// Not asked for now: another tracker of its tier is in use, or a tier before its own
+    /// has one answering (see [`crate::Settings::announce_every_tracker`] and
+    /// [`crate::Settings::announce_every_tier`]).
+    Standby,
 }
 
 /// A tracker of one torrent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TrackerEntry {
     pub url: String,
+    /// Its tier, from 0, with none left out; the list is in the order of the tiers.
+    pub tier: u32,
     pub status: TrackerStatus,
     /// What the tracker said besides peers, or what went wrong, in its own or the
     /// engine's words (English).

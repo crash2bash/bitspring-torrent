@@ -33,6 +33,14 @@ pub struct Settings {
     /// Ask trackers on this machine and the local network too. Off, no torrent can have
     /// requests sent there: its trackers are whoever made it chose.
     pub local_trackers: bool,
+    /// A torrent's trackers are in tiers, as its maker put them: the trackers of a tier
+    /// are, as a rule, one tracker at several addresses, and the tiers are others to fall
+    /// back on. Off (the default), one tracker of a tier is asked at a time, and the
+    /// others when it fails; on, all of them.
+    pub announce_every_tracker: bool,
+    /// On (the default), every tier is asked; off, only the first that has a tracker
+    /// answering, the others in reserve, as the BitTorrent specification has it.
+    pub announce_every_tier: bool,
     /// Bytes per second; `None` for no limit.
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
@@ -83,6 +91,8 @@ impl Default for Settings {
             dht: true,
             local_discovery: true,
             local_trackers: false,
+            announce_every_tracker: false,
+            announce_every_tier: true,
             download_limit: None,
             upload_limit: None,
             alt_download_limit: None,
@@ -146,6 +156,11 @@ impl Settings {
         true
     }
 
+    /// What of a torrent's tiers of trackers is asked.
+    pub(crate) fn tracker_tiers(&self) -> librqbit::TrackerTiers {
+        librqbit::TrackerTiers { every_tracker: self.announce_every_tracker, every_tier: self.announce_every_tier }
+    }
+
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
     pub fn speed_limits(&self) -> [Option<u32>; 2] {
         if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
@@ -181,6 +196,14 @@ fn random_port() -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiers_of_trackers_in_settings_saved_before_them() {
+        // As qBittorrent asks them: every tier, one tracker of each.
+        let s: Settings = serde_json::from_str(r#"{"download_folder": "/d", "local_trackers": true}"#).unwrap();
+        assert!(s.local_trackers && s.announce_every_tier && !s.announce_every_tracker);
+        assert_eq!(s.tracker_tiers(), librqbit::TrackerTiers::default());
+    }
 
     #[test]
     fn the_folders_saved_into_of_late() {

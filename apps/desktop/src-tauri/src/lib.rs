@@ -219,10 +219,18 @@ fn cancel_move(backend: State<'_, Backend>, id: String) -> Cmd<()> {
     Ok(())
 }
 
-/// Adds trackers to a torrent, as typed: an address to a line. Says how many were new.
+/// Adds trackers to a torrent, as typed: an address to a line, an empty line between
+/// tiers, which go after its others. Says how many were new.
 #[tauri::command]
 async fn add_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<String>) -> Cmd<usize> {
     backend.engine()?.add_trackers(&id, &trackers).await.map_err(text)
+}
+
+/// Puts one of a torrent's trackers in another tier (from 0; one past the last for a
+/// tier of its own).
+#[tauri::command]
+async fn set_tracker_tier(backend: State<'_, Backend>, id: String, tracker: String, tier: u32) -> Cmd<()> {
+    backend.engine()?.set_tracker_tier(&id, &tracker, tier).await.map_err(text)
 }
 
 /// Adds web seeds to a torrent, as typed: an address to a line. Says how many were new.
@@ -535,6 +543,7 @@ pub fn run() {
             move_files,
             cancel_move,
             add_trackers,
+            set_tracker_tier,
             remove_trackers,
             add_web_seeds,
             remove_web_seeds,
@@ -612,6 +621,7 @@ mod tests {
     fn a_tracker_as_the_interface_reads_it() {
         let row = torrent_engine::TrackerEntry {
             url: "wss://tracker.example/".into(),
+            tier: 2,
             status: torrent_engine::TrackerStatus::Unsupported,
             message: None,
             peers: Some(3),
@@ -622,6 +632,8 @@ mod tests {
         };
         let json = serde_json::to_value(&row).unwrap();
         assert_eq!(json["status"], "unsupported");
+        assert_eq!(json["tier"], 2);
+        assert_eq!(serde_json::to_value(torrent_engine::TrackerStatus::Standby).unwrap(), "standby");
         assert_eq!(json["peers"], 3);
         assert_eq!(json["next_in_secs"], 0);
         assert!(json["seeders"].is_null() && json["message"].is_null());

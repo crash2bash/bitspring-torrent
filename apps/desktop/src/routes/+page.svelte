@@ -1099,6 +1099,7 @@
         onseeding={(rule) => run(() => api.setSeeding([focus!], rule))}
         ontrackersadd={(typed) => addTrackers(focus!, typed)}
         ontrackerremove={(url) => run(() => api.removeTrackers(focus!, [url]))}
+        ontrackertier={(url, tier) => run(() => api.setTrackerTier(focus!, url, tier))}
         onwebseedsadd={(typed) => addWebSeeds(focus!, typed)}
         onwebseedremove={(url) => run(() => api.removeWebSeeds(focus!, [url]))}
         {categories}

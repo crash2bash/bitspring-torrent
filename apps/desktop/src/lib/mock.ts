@@ -223,6 +223,8 @@ let settings: Settings = {
   dht: true,
   local_discovery: true,
   local_trackers: false,
+  announce_every_tracker: false,
+  announce_every_tier: true,
   download_limit: null,
   upload_limit: 512 * 1024,
   alt_download_limit: 2 * MIB,
@@ -273,8 +275,9 @@ function step() {
 }
 
 /** Checks of files that are running: what each torrent was doing before, and how far it had got. */
-// Each torrent's trackers, made up when first looked at; `next_at` is when one is asked again.
-type MockTracker = Omit<TrackerEntry, "next_in_secs"> & { next_at: number };
+// Each torrent's trackers, made up when first looked at; `next_at` is when one is asked again,
+// `current` marks the one of its tier in use.
+type MockTracker = Omit<TrackerEntry, "next_in_secs"> & { next_at: number; current?: boolean };
 const trackerLists = new Map<string, MockTracker[]>();
 const running = (t: TorrentSummary) => t.state === "downloading" || t.state === "seeding";
 
@@ -283,12 +286,14 @@ function trackersOf(id: string): MockTracker[] {
   if (!list) {
     const now = Date.now();
     const ago = (secs: number) => Math.round(now / 1000) - secs;
+    // A tier of two addresses of one tracker (the second in reserve), and three tiers of one.
     list = [
-      { url: "udp://tracker.opentrackr.org:1337/announce", status: "working", message: null, peers: 200, seeders: 298, leechers: 107, last_at: ago(412), next_at: now + 3291_000 },
-      { url: "udp://explodie.org:6969/announce", status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(95), next_at: now + 2005_000 },
-      { url: "https://tracker.example.org/announce?passkey=4f2a", status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, last_at: ago(31), next_at: now + 49_000 },
-      { url: "wss://tracker.btorrent.xyz/", status: "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
-      { url: "http://192.168.1.1/announce", status: "refused", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+      { url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, current: true, status: "working", message: null, peers: 200, seeders: 298, leechers: 107, last_at: ago(412), next_at: now + 3291_000 },
+      { url: "udp://open.tracker.cl:1337/announce", tier: 0, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(1395), next_at: now + 405_000 },
+      { url: "https://tracker.example.org/announce?passkey=4f2a", tier: 1, status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, last_at: ago(31), next_at: now + 49_000 },
+      { url: "udp://explodie.org:6969/announce", tier: 2, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(95), next_at: now + 2005_000 },
+      { url: "wss://tracker.btorrent.xyz/", tier: 3, status: "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+      { url: "http://192.168.1.1/announce", tier: 4, status: "refused", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
     ];
     trackerLists.set(id, list);
   }
@@ -319,17 +324,53 @@ function webSeedsOf(t: TorrentSummary): WebSeedEntry[] {
   return structuredClone(list);
 }
 
+const neverAsked = (r: MockTracker) => r.status === "refused" || r.status === "unsupported";
+
+/** The trackers kept in reserve, as the engine's board has them: of a tier, all but the one
+    in use unless it failed; of the tiers, those after the first answering when not every tier
+    is asked. */
+function inReserve(list: MockTracker[]): Set<MockTracker> {
+  const reserve = new Set<MockTracker>();
+  let noneBefore = true;
+  for (const tier of [...new Set(list.map((r) => r.tier))]) {
+    const rows = list.filter((r) => r.tier === tier);
+    if (!rows.some((r) => r.current && !neverAsked(r))) {
+      rows.forEach((r) => (r.current = false));
+      const first = rows.find((r) => !neverAsked(r) && r.status !== "failed");
+      if (first) first.current = true;
+    }
+    const failing = settings.announce_every_tracker
+      ? rows.every((r) => neverAsked(r) || r.status === "failed")
+      : !rows.some((r) => r.current && r.status !== "failed");
+    const asked = settings.announce_every_tier || noneBefore;
+    noneBefore &&= failing;
+    for (const r of rows) if (!neverAsked(r) && !(asked && (settings.announce_every_tracker || failing || r.current))) reserve.add(r);
+  }
+  return reserve;
+}
+
+/** The tiers numbered from 0 again, with none left out. */
+function renumber(list: MockTracker[]) {
+  const order = [...new Set(list.map((r) => r.tier))];
+  for (const r of list) r.tier = order.indexOf(r.tier);
+}
+
 /** The trackers as the engine would give them now: asked when due, idle while the torrent is stopped. */
 function trackersNow(t: TorrentSummary): TrackerEntry[] {
   const now = Date.now();
+  const reserve = inReserve(trackersOf(t.id));
   return trackersOf(t.id).map((r) => {
-    const never = r.status === "refused" || r.status === "unsupported";
+    const never = neverAsked(r);
+    if (!never && reserve.has(r)) {
+      const { next_at, current, ...row } = r;
+      return { ...row, status: running(t) ? "standby" : "idle", next_in_secs: null };
+    }
     if (!never && running(t) && now >= r.next_at) {
       // Asked: the one that failed fails again, the others answer.
       const failed = r.url.includes("example.org");
       Object.assign(r, failed ? { status: "failed" } : { status: "working", peers: r.peers ?? 34, seeders: r.seeders ?? 12, leechers: r.leechers ?? 5 }, { last_at: Math.round(now / 1000), next_at: now + (failed ? 80_000 : 1800_000) });
     }
-    const { next_at, ...row } = r;
+    const { next_at, current, ...row } = r;
     if (never) return { ...row, next_in_secs: null };
     if (!running(t)) return { ...row, status: "idle", next_in_secs: null };
     return { ...row, next_in_secs: Math.max(0, Math.ceil((next_at - now) / 1000)) };
@@ -520,15 +561,39 @@ export const mock: Api = {
   },
   async addTrackers(id, typed) {
     const list = trackersOf(find(id).id);
+    const lines = typed.flatMap((x) => x.split("\n")).map((x) => x.trim());
+    for (const line of lines) if (line && !/^[a-z]+:\/\/[^/]+/i.test(line)) throw `not an address: ${line}`;
+    // After the last tier; an empty line begins the next one.
+    let tier = (list.at(-1)?.tier ?? -1) + 1;
     let added = 0;
-    for (const line of typed.flatMap((x) => x.split("\n")).map((x) => x.trim()).filter(Boolean)) {
-      if (!/^[a-z]+:\/\/[^/]+/i.test(line)) throw `not an address: ${line}`;
+    let inTier = 0;
+    for (const line of lines) {
+      if (!line) {
+        if (inTier) tier++;
+        inTier = 0;
+        continue;
+      }
       if (list.some((r) => r.url === line)) continue;
       const known = /^(https?|udp):/.test(line);
-      list.push({ url: line, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: Date.now() + 1500 });
+      list.push({ url: line, tier, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: Date.now() + 1500 });
       added++;
+      inTier++;
     }
     return added;
+  },
+  async setTrackerTier(id, tracker, tier) {
+    const list = trackersOf(find(id).id);
+    const row = list.find((r) => r.url === tracker);
+    if (!row) throw `not one of the torrent's trackers: ${tracker}`;
+    const tiers = (list.at(-1)?.tier ?? -1) + 1;
+    if (tier > tiers) throw `the torrent has ${tiers} tiers of trackers`;
+    // Last in the tier it goes to, the others in their order.
+    list.splice(list.indexOf(row), 1);
+    for (const r of list) r.tier *= 2;
+    Object.assign(row, { tier: tier * 2, current: false });
+    list.push(row);
+    list.sort((a, b) => a.tier - b.tier);
+    renumber(list);
   },
   async addWebSeeds(id, typed) {
     const t = find(id);
@@ -554,14 +619,16 @@ export const mock: Api = {
     const list = trackersOf(find(id).id);
     const before = list.length;
     trackerLists.set(id, list.filter((r) => !urls.includes(r.url)));
+    renumber(trackerLists.get(id)!);
     return before - trackerLists.get(id)!.length;
   },
   async announce(ids, tracker) {
     let asked = 0;
     for (const t of ids.map(find)) {
       if (!running(t)) continue;
+      const reserve = inReserve(trackersOf(t.id));
       for (const r of trackersOf(t.id)) {
-        if ((tracker && r.url !== tracker) || r.status === "refused" || r.status === "unsupported") continue;
+        if ((tracker && r.url !== tracker) || neverAsked(r) || (!tracker && reserve.has(r))) continue;
         // Not sooner than a minute after it was last asked.
         r.next_at = Math.min(r.next_at, Math.max(Date.now(), (r.last_at ?? 0) * 1000 + 60_000));
         asked++;

@@ -135,13 +135,14 @@ impl JsonSessionPersistenceStore {
             bail!("storages other than FilesystemStorageFactory are not supported");
         }
 
+        // Ours: with the tier of each.
+        let tiers = torrent.shared().trackers.tiers();
         let st = SerializedTorrent {
-            trackers: torrent
-                .shared()
-                .trackers
-                .urls()
+            trackers: tiers.iter().flatten().map(|u| u.to_string()).collect(),
+            tracker_tiers: tiers
                 .iter()
-                .map(|u| u.to_string())
+                .enumerate()
+                .flat_map(|(tier, urls)| std::iter::repeat_n(tier as u32, urls.len()))
                 .collect(),
             web_seeds: Some(
                 torrent

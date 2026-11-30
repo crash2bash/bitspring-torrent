@@ -90,6 +90,14 @@ What differs from the published crate:
 - `src/session.rs`, `AddTorrentOptions::only_trackers`, and `src/session_persistence/`: a
   torrent is put back with the trackers it was saved with, in their order, and not with
   those of its .torrent file plus the saved ones
+- `src/session.rs`: a torrent's trackers in the tiers of its .torrent file's announce-list
+  (the published crate made one list of them), those of a magnet link and those asked
+  for besides each a tier of its own; `AddTorrentOptions::only_tracker_tiers`, the tiers
+  saved with a torrent (`tracker_tiers` in the JSON, beside `trackers`; a torrent saved
+  before has each tracker a tier of its own); `SessionOptions::tracker_tiers` and
+  `Session::set_tracker_tiers`, what of the tiers is asked; `Session::add_tracker_tiers`
+  and `Session::set_tracker_tier`. The .torrent file made for a magnet link keeps the
+  tiers
 - `src/torrent_state/live/mod.rs`, `on_piece_completed`: the trackers are told that the
   torrent has finished when it does, not when each is next due
 - `src/tests/e2e_trackers.rs` (new): a torrent that finds nobody is given a tracker while
@@ -190,13 +198,21 @@ unless that is asked for. A torrent names its trackers, so one "at" 127.0.0.1 or
 192.168.1.1 is a stranger's way to what only this machine can reach. And: what is known
 of each tracker is kept and can be read, the list can be changed and the trackers asked
 by hand while they are being asked, and they are told what a tracker is owed word of.
+And tiers (BEP 12): the published crate asked every tracker of a torrent, whatever
+tier it was in.
 
 - `src/board.rs` (new): `Board`, a torrent's trackers in their order, each with its state
   (`TrackerRow`: answered or failed and how, the peers, seeds and leeches of its last
   answer, when it is asked next). `add`, `remove`, `announce` (by hand: not sooner than
   the tracker's own shortest interval, or a minute after it was last asked) and
   `announce_now` (the torrent finished). The moment each tracker is due is the board's,
-  and whoever asks it waits on the board. Its tests are in the same file
+  and whoever asks it waits on the board. The trackers are in tiers (`tiered`,
+  `add_tiers`, `set_tier`, `tiers`), and the board decides which are asked and which
+  wait in reserve (`TrackerState::Standby`): of a tier, the one in use (the first, until
+  another answers in its place) or all of them, all at once when the one in use fails;
+  every tier, or the first with one answering (`Tiers`, `set_tiers`, changed while they
+  are asked). One in reserve asked for by name is asked once. Its tests are in the same
+  file
 - `src/tracker_comms.rs`: `TrackerComms::start` takes a board in place of a set of
   addresses and always gives a stream. The published crate's two loops (HTTP and UDP,
   each with its own way of trying again) are one, `ask_tracker`, which writes on the

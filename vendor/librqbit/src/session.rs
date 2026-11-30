@@ -70,7 +70,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
-use tracker_comms::{Board as TrackerBoard, TrackerComms, UdpTrackerClient};
+use tracker_comms::{Board as TrackerBoard, Tiers as TrackerTiers, TrackerComms, UdpTrackerClient};
 
 pub const SUPPORTED_SCHEMES: [&str; 3] = ["http:", "https:", "magnet:"];
 
@@ -122,6 +122,8 @@ pub struct Session {
     // `local_trackers` is set, asks nothing of this machine or the local network.
     tracker_client: reqwest::Client,
     local_trackers: bool,
+    // Ours: what of each torrent's tiers of trackers is asked (board.rs).
+    tracker_tiers: parking_lot::Mutex<TrackerTiers>,
     udp_tracker_client: UdpTrackerClient,
     disable_trackers: bool,
 
@@ -308,6 +310,10 @@ pub struct AddTorrentOptions {
     /// that may have been added to and taken from.
     pub only_trackers: Option<Vec<String>>,
 
+    /// Ours: the tier of each of `only_trackers`, from 0. Without it (or with one that
+    /// does not fit) each is a tier of its own.
+    pub only_tracker_tiers: Option<Vec<u32>>,
+
     /// Ours: web seeds to ask besides those the torrent or the link names.
     pub web_seeds: Option<Vec<String>>,
 
@@ -458,6 +464,11 @@ pub struct SessionOptions {
     /// torrent cannot have requests sent there (see librqbit-tracker-comms, reach.rs).
     pub local_trackers: bool,
 
+    /// Ours: what of a torrent's tiers of trackers is asked (BEP 12): of a tier the
+    /// tracker in use or all of them, every tier or the first with one answering. It can
+    /// be changed while the session runs (`Session::set_tracker_tiers`).
+    pub tracker_tiers: TrackerTiers,
+
     /// Enable fastresume, to restore state quickly after restart.
     pub fastresume: bool,
 
@@ -519,6 +530,7 @@ impl Default for SessionOptions {
             bind_device_name: None,
             disable_trackers: false,
             local_trackers: false,
+            tracker_tiers: TrackerTiers::default(),
             fastresume: false,
             persistence: None,
             peer_id: None,
@@ -543,20 +555,21 @@ impl Default for SessionOptions {
     }
 }
 
-fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[url::Url]) -> anyhow::Result<Bytes> {
+// Ours: the trackers in their tiers.
+fn torrent_file_from_info_bytes(info_bytes: &[u8], trackers: &[Vec<url::Url>]) -> anyhow::Result<Bytes> {
     #[derive(Serialize)]
     struct Tmp<'a> {
         announce: &'a str,
         #[serde(rename = "announce-list")]
-        announce_list: &'a [&'a [url::Url]],
+        announce_list: &'a [Vec<url::Url>],
         info: bencode::raw_value::RawValue<&'a [u8]>,
     }
 
     let mut w = Vec::new();
     let v = Tmp {
         info: bencode::raw_value::RawValue(info_bytes),
-        announce: trackers.first().map(|s| s.as_str()).unwrap_or(""),
-        announce_list: &[trackers],
+        announce: trackers.iter().flatten().next().map(|s| s.as_str()).unwrap_or(""),
+        announce_list: trackers,
     };
     bencode_serialize_to_writer(&v, &mut w)?;
     Ok(w.into())
@@ -571,10 +584,29 @@ pub(crate) struct CheckedIncomingConnection {
     pub handshake: Handshake,
 }
 
+/// Ours: trackers given as a list with the tier of each (as they are saved), in their
+/// tiers. Without the tiers, or with tiers that do not fit the list, each is a tier of
+/// its own. Addresses that are not addresses are left out.
+fn in_tiers(trackers: Vec<String>, tiers: Option<&[u32]>) -> Vec<Vec<url::Url>> {
+    let tiers = tiers.filter(|t| t.len() == trackers.len());
+    let mut grouped: Vec<(u32, Vec<url::Url>)> = Vec::new();
+    for (i, tracker) in trackers.into_iter().enumerate() {
+        let Ok(url) = url::Url::parse(&tracker) else { continue };
+        let tier = tiers.map_or(i as u32, |t| t[i]);
+        match grouped.iter_mut().find(|(t, _)| *t == tier) {
+            Some((_, urls)) => urls.push(url),
+            None => grouped.push((tier, vec![url])),
+        }
+    }
+    grouped.sort_by_key(|(tier, _)| *tier);
+    grouped.into_iter().map(|(_, urls)| urls).collect()
+}
+
 struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
-    trackers: Vec<url::Url>,
+    // Ours: in their tiers.
+    trackers: Vec<Vec<url::Url>>,
     /// Ours: the web seeds the link or the torrent file names.
     web_seeds: Vec<url::Url>,
     name: Option<String>,
@@ -838,6 +870,7 @@ impl Session {
                 reqwest_client,
                 tracker_client,
                 local_trackers: opts.local_trackers,
+                tracker_tiers: parking_lot::Mutex::new(opts.tracker_tiers),
                 connector: stream_connector,
                 root_span: opts.root_span,
                 stats: Arc::new(SessionStats::new()),
@@ -1177,13 +1210,12 @@ impl Session {
                     InternalAddResult {
                         info_hash,
                         web_seeds: crate::web_seeds::of_magnet(&magnet_link),
-                        trackers: opts
-                            .only_trackers
-                            .clone()
-                            .unwrap_or(magnet.trackers)
-                            .into_iter()
-                            .filter_map(|t| url::Url::parse(&t).ok())
-                            .collect(),
+                        // Ours: each tracker of a link a tier of its own, as libtorrent
+                        // has them.
+                        trackers: match opts.only_trackers.clone() {
+                            Some(only) => in_tiers(only, opts.only_tracker_tiers.as_deref()),
+                            None => in_tiers(magnet.trackers, None),
+                        },
                         metadata: None,
                         name: magnet.name,
                     }
@@ -1206,23 +1238,27 @@ impl Session {
                         }
                     };
 
-                    let mut trackers = torrent
-                        .meta
-                        .iter_announce()
-                        .unique()
-                        .filter_map(|tracker| match std::str::from_utf8(tracker.as_ref()) {
-                            Ok(url) => Some(url.to_owned()),
-                            Err(_) => {
-                                warn!("cannot parse tracker url as utf-8, ignoring");
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>();
+                    // Ours: in the tiers of the torrent's announce-list (or its one
+                    // announce), the trackers asked for besides each a tier of its
+                    // own after them.
+                    let text = |tracker: &ByteBufOwned| match std::str::from_utf8(tracker.as_ref()) {
+                        Ok(url) => url::Url::parse(url).ok(),
+                        Err(_) => {
+                            warn!("cannot parse tracker url as utf-8, ignoring");
+                            None
+                        }
+                    };
+                    let mut trackers: Vec<Vec<url::Url>> =
+                        if torrent.meta.announce_list.iter().flatten().next().is_some() {
+                            torrent.meta.announce_list.iter().map(|tier| tier.iter().filter_map(text).collect()).collect()
+                        } else {
+                            torrent.meta.announce.iter().filter_map(text).map(|url| vec![url]).collect()
+                        };
                     if let Some(custom_trackers) = opts.trackers.clone() {
-                        trackers.extend(custom_trackers);
+                        trackers.extend(in_tiers(custom_trackers, None));
                     }
                     if let Some(only) = opts.only_trackers.clone() {
-                        trackers = only;
+                        trackers = in_tiers(only, opts.only_tracker_tiers.as_deref());
                     }
 
                     InternalAddResult {
@@ -1233,10 +1269,7 @@ impl Session {
                             torrent.torrent_bytes,
                             torrent.meta.info.raw_bytes.0,
                         )?),
-                        trackers: trackers
-                            .iter()
-                            .filter_map(|t| url::Url::parse(t).ok())
-                            .collect(),
+                        trackers,
                         name: None,
                     }
                 }
@@ -1320,13 +1353,14 @@ impl Session {
         // torrent is in the list (tracker_comms, board.rs). The trackers of the session
         // go on it too, except for a private torrent, which is asked of its own alone.
         // (A put-back torrent's list is as it was saved, with those already in it.)
-        let board = Arc::new(TrackerBoard::new(trackers.iter().cloned().chain(
+        let board = Arc::new(TrackerBoard::tiered(trackers.into_iter().chain(
             (!private && opts.only_trackers.is_none())
-                .then(|| self.trackers.iter().cloned())
+                .then(|| self.trackers.iter().map(|t| vec![t.clone()]))
                 .into_iter()
                 .flatten(),
         )));
-        let trackers = board.urls();
+        board.set_tiers(*self.tracker_tiers.lock());
+        let trackers = board.tiers();
 
         let make_peer_rx = || {
             self.make_peer_rx(
@@ -1791,14 +1825,42 @@ impl Session {
         removed
     }
 
-    /// Ours. Adds trackers to a torrent; says how many were not there yet. They are
-    /// asked at once if the torrent is running, and are saved with it.
+    /// Ours. Adds trackers to a torrent, each in a tier of its own after the others;
+    /// says how many were not there yet. They are asked at once if the torrent is
+    /// running, and are saved with it.
     pub async fn add_trackers(&self, handle: &ManagedTorrentHandle, trackers: Vec<url::Url>) -> usize {
-        let added = handle.shared().trackers.add(trackers);
+        self.add_tracker_tiers(handle, trackers.into_iter().map(|t| vec![t]).collect()).await
+    }
+
+    /// Ours. Adds trackers to a torrent in tiers after its others; says how many were
+    /// not there yet.
+    pub async fn add_tracker_tiers(&self, handle: &ManagedTorrentHandle, tiers: Vec<Vec<url::Url>>) -> usize {
+        let added = handle.shared().trackers.add_tiers(tiers);
         if added > 0 {
             self.try_update_persistence_metadata(handle).await;
         }
         added
+    }
+
+    /// Ours. Puts a torrent's tracker in another of its tiers (from 0), or, one past the
+    /// last, in a tier of its own after them. Says whether it is one of its trackers.
+    pub async fn set_tracker_tier(&self, handle: &ManagedTorrentHandle, tracker: &url::Url, tier: u32) -> bool {
+        let moved = handle.shared().trackers.set_tier(tracker, tier);
+        if moved {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        moved
+    }
+
+    /// Ours. What of the torrents' tiers of trackers is asked, from now on, of the
+    /// running ones too.
+    pub fn set_tracker_tiers(&self, tiers: TrackerTiers) {
+        *self.tracker_tiers.lock() = tiers;
+        self.with_torrents(|torrents| {
+            for (_, t) in torrents {
+                t.shared().trackers.set_tiers(tiers);
+            }
+        });
     }
 
     /// Ours. Takes trackers off a torrent; says how many were there.
@@ -1861,7 +1923,7 @@ impl Session {
         self: &Arc<Self>,
         info_hash: Id20,
         peer_rx: PeerStream,
-        trackers: &[url::Url],
+        trackers: &[Vec<url::Url>],
         peer_opts: Option<PeerConnectionOptions>,
     ) -> anyhow::Result<ResolveMagnetResult> {
         match read_metainfo_from_peer_receiver(
@@ -2062,10 +2124,16 @@ mod tests {
 
     #[test]
     fn test_torrent_file_from_info_and_bytes() {
-        fn get_trackers(info: &TorrentMetaV1<ByteBuf>) -> Vec<url::Url> {
-            info.iter_announce()
-                .filter_map(|t| std::str::from_utf8(t.as_ref()).ok().map(|t| t.to_owned()))
-                .filter_map(|t| t.parse().ok())
+        // Ours: the trackers in their tiers.
+        fn get_trackers(info: &TorrentMetaV1<ByteBuf>) -> Vec<Vec<url::Url>> {
+            info.announce_list
+                .iter()
+                .map(|tier| {
+                    tier.iter()
+                        .filter_map(|t| std::str::from_utf8(t.as_ref()).ok())
+                        .filter_map(|t| t.parse().ok())
+                        .collect_vec()
+                })
                 .collect_vec()
         }
 
@@ -2073,6 +2141,7 @@ mod tests {
             include_bytes!("../resources/ubuntu-21.04-desktop-amd64.iso.torrent");
         let parsed = torrent_from_bytes(&orig_full_torrent[..]).unwrap();
         let parsed_trackers = get_trackers(&parsed);
+        assert_eq!(parsed_trackers.len(), 2, "two tiers of one tracker each");
 
         let generated_torrent =
             torrent_file_from_info_bytes(parsed.info.raw_bytes.as_ref(), &parsed_trackers).unwrap();
@@ -2080,5 +2149,24 @@ mod tests {
         assert_eq!(parsed.info_hash, generated_parsed.info_hash);
         assert_eq!(parsed.info, generated_parsed.info);
         assert_eq!(parsed_trackers, get_trackers(&generated_parsed));
+    }
+
+    // Ours.
+    #[test]
+    fn trackers_as_saved_back_in_their_tiers() {
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect_vec();
+        let urls = |v: &[&str]| v.iter().map(|s| s.parse::<url::Url>().unwrap()).collect_vec();
+        let saved = list(&["udp://a.example:1", "udp://b.example:1", "not an address", "udp://c.example:1"]);
+        assert_eq!(
+            super::in_tiers(saved.clone(), Some(&[0, 0, 1, 1])),
+            [urls(&["udp://a.example:1", "udp://b.example:1"]), urls(&["udp://c.example:1"])]
+        );
+        // Saved before there were tiers, or tiers that do not fit: each its own.
+        for tiers in [None, Some(&[0u32][..])] {
+            assert_eq!(
+                super::in_tiers(saved.clone(), tiers),
+                [urls(&["udp://a.example:1"]), urls(&["udp://b.example:1"]), urls(&["udp://c.example:1"])]
+            );
+        }
     }
 }

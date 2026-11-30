@@ -271,9 +271,10 @@ export interface PeerEntry {
 }
 
 /** Where a tracker stands: not asked while the torrent is stopped (`idle`), about to be
- *  asked, being asked, answered, failed; or never asked, being on this machine or the local
- *  network (`refused`) or not a kind the engine speaks to (`unsupported`). */
-export type TrackerStatus = "idle" | "waiting" | "asking" | "working" | "failed" | "refused" | "unsupported";
+ *  asked, being asked, answered, failed; not asked for now, another of its tier being in use
+ *  or an earlier tier answering (`standby`); or never asked, being on this machine or the
+ *  local network (`refused`) or not a kind the engine speaks to (`unsupported`). */
+export type TrackerStatus = "idle" | "waiting" | "asking" | "working" | "failed" | "standby" | "refused" | "unsupported";
 
 export type WebSeedStatus = "idle" | "working" | "failed" | "refused" | "unsupported";
 
@@ -289,6 +290,8 @@ export interface WebSeedEntry {
 
 export interface TrackerEntry {
   url: string;
+  /** Its tier, from 0; the list is in the order of the tiers. */
+  tier: number;
   status: TrackerStatus;
   /** What the tracker said besides peers, or what went wrong (English, as it came). */
   message: string | null;
@@ -306,7 +309,7 @@ export interface TrackerEntry {
 export interface TorrentDetails {
   summary: TorrentSummary;
   files: FileEntry[];
-  /** In the order the torrent names them, those added by hand after. */
+  /** Tier by tier, in the order the torrent names them, those added by hand after. */
   trackers: TrackerEntry[];
   web_seeds: WebSeedEntry[];
   /** A private torrent: its peers come from its trackers and from nowhere else. */
@@ -408,6 +411,10 @@ export interface Settings {
   local_discovery: boolean;
   /** Trackers on this machine and the local network are asked too. */
   local_trackers: boolean;
+  /** Every tracker of a tier is asked, not only the one in use. */
+  announce_every_tracker: boolean;
+  /** Every tier is asked, not only the first with a tracker answering. */
+  announce_every_tier: boolean;
   /** Bytes per second; null for no limit. */
   download_limit: number | null;
   upload_limit: number | null;
@@ -475,8 +482,12 @@ export interface Api {
    *  fails or is called off. */
   moveFiles(id: string, folder: string, takeFound?: boolean): Promise<MoveOutcome>;
   cancelMove(id: string): Promise<void>;
-  /** Adds trackers to a torrent, as typed (an address to a line); resolves to how many were new. */
+  /** Adds trackers to a torrent, as typed (an address to a line, an empty line between
+   *  tiers, which go after its others); resolves to how many were new. */
   addTrackers(id: string, trackers: string[]): Promise<number>;
+  /** Puts a tracker in another tier: one there is (from 0), or one past the last for a tier
+   *  of its own. */
+  setTrackerTier(id: string, tracker: string, tier: number): Promise<void>;
   removeTrackers(id: string, trackers: string[]): Promise<number>;
   /** Adds web seeds, as typed (an address to a line); says how many were new. */
   addWebSeeds(id: string, webSeeds: string[]): Promise<number>;
@@ -564,6 +575,7 @@ const real: Api = {
   moveFiles: (id, folder, takeFound = false) => invoke("move_files", { id, folder, takeFound }),
   cancelMove: (id) => invoke("cancel_move", { id }),
   addTrackers: (id, trackers) => invoke("add_trackers", { id, trackers }),
+  setTrackerTier: (id, tracker, tier) => invoke("set_tracker_tier", { id, tracker, tier }),
   removeTrackers: (id, trackers) => invoke("remove_trackers", { id, trackers }),
   addWebSeeds: (id, webSeeds) => invoke("add_web_seeds", { id, webSeeds }),
   removeWebSeeds: (id, webSeeds) => invoke("remove_web_seeds", { id, webSeeds }),

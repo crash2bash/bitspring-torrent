@@ -38,6 +38,7 @@
     onseeding,
     ontrackersadd,
     ontrackerremove,
+    ontrackertier,
     onwebseedsadd,
     onwebseedremove,
     categories,
@@ -78,6 +79,8 @@
     /** Add the trackers typed, an address to a line; resolves to whether that went well. */
     ontrackersadd: (typed: string) => Promise<boolean>;
     ontrackerremove: (url: string) => void;
+    /** Put a tracker in another tier: one there is (from 0), or one past the last. */
+    ontrackertier: (url: string, tier: number) => void;
     /** Web seeds as typed, an address to a line; whether they were taken. */
     onwebseedsadd: (typed: string) => Promise<boolean>;
     onwebseedremove: (url: string) => void;
@@ -197,13 +200,21 @@
   }
   /** A tracker is asked only while the torrent runs, and never one that is not asked at all. */
   const asks = (r: TrackerEntry) => isRunning(s.state) && (r.status === "waiting" || r.status === "working" || r.status === "failed");
+  /** One in reserve is asked when asked for by name, once. */
+  const asksByHand = (r: TrackerEntry) => asks(r) || (isRunning(s.state) && r.status === "standby");
   /** What there is to say of a tracker under its address: why it is not asked, what went
    *  wrong, or what it said itself. */
   function said(r: TrackerEntry): string {
     if (r.status === "refused") return t("trackers.refusedWhy");
     if (r.status === "unsupported") return t("trackers.unsupportedWhy");
+    if (r.status === "standby") {
+      const inTier = details.trackers.some((o) => o.tier === r.tier && o.url !== r.url && o.status !== "standby" && o.status !== "refused" && o.status !== "unsupported");
+      return t(inTier ? "trackers.standbyTier" : "trackers.standbyEarlier");
+    }
     return r.status === "failed" || r.status === "working" || r.status === "asking" ? (r.message ?? "") : "";
   }
+  /** How many tiers the torrent's trackers are in; a torrent with one to each needs no word on them. */
+  const tierCount = $derived(details.trackers.length ? details.trackers[details.trackers.length - 1].tier + 1 : 0);
   const count = (n: number | null) => (n == null ? "–" : new Intl.NumberFormat().format(n));
 
   /** The files in their folders, and those that have what was typed to look for. */
@@ -536,12 +547,23 @@
         <table class="trackers">
           <thead>
             <tr>
-              <th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num">{t("trackers.next")}</th><th></th>
+              <th class="tier" title={t("trackers.tiersHint")}>{t("trackers.tier")}</th><th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num">{t("trackers.next")}</th><th></th>
             </tr>
           </thead>
           <tbody>
-            {#each details.trackers as r (r.url)}
-              <tr class={r.status}>
+            {#each details.trackers as r, i (r.url)}
+              <!-- The trackers of a tier together, under one rule; the tier's number on each, to
+                   move one to another. -->
+              <tr class={r.status} class:tier-next={i > 0 && details.trackers[i - 1].tier === r.tier}>
+                <td class="tier">
+                  <label class="tier-pick" title={t("trackers.tiersHint")}>
+                    <select class="figures" value={r.tier} onchange={(e) => ontrackertier(r.url, Number(e.currentTarget.value))} aria-label={t("trackers.tierOf", { url: r.url })}>
+                      {#each { length: tierCount } as _, n (n)}<option value={n}>{n + 1}</option>{/each}
+                      <option value={tierCount}>{t("trackers.tierNew")}</option>
+                    </select>
+                    <span class="figures" aria-hidden="true">{r.tier + 1}</span><Icon name="chevron" size={12} />
+                  </label>
+                </td>
                 <td class="address">
                   <span class="selectable">{r.url}</span>
                   {#if said(r)}<small>{said(r)}</small>{/if}
@@ -555,7 +577,7 @@
                   {#if removing === r.url}
                     <button class="btn danger" onclick={() => ((removing = ""), ontrackerremove(r.url))} onblur={() => (removing = "")}>{t("trackers.removeDo")}</button>
                   {:else}
-                    <button class="icon-btn" onclick={() => onannounce(r.url)} disabled={!asks(r)} aria-label={t("trackers.askOne", { url: r.url })} title={t("trackers.ask")}><Icon name="again" size={16} /></button>
+                    <button class="icon-btn" onclick={() => onannounce(r.url)} disabled={!asksByHand(r)} aria-label={t("trackers.askOne", { url: r.url })} title={t("trackers.ask")}><Icon name="again" size={16} /></button>
                     <button class="icon-btn" onclick={() => (removing = r.url)} aria-label={t("trackers.removeOne", { url: r.url })} title={t("trackers.remove")}><Icon name="close" size={16} /></button>
                   {/if}
                 </td>
@@ -920,8 +942,60 @@
   .trackers tr.waiting .status i {
     background: var(--brass);
   }
-  .trackers tr:is(.idle, .refused, .unsupported) :is(.address span, .status) {
+  .trackers tr:is(.idle, .refused, .unsupported, .standby) :is(.address span, .status) {
     color: var(--mist);
+  }
+  /* In reserve: a ring, where the ones asked have a dot. */
+  .trackers tr.standby .status i {
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--mist-dim);
+  }
+  /* The trackers of a tier under one rule: no line between them, and their number quieter
+     after the first. */
+  .trackers tr.tier-next td {
+    border-top-color: transparent;
+  }
+  .trackers tr.tier-next .tier-pick {
+    color: var(--mist-dim);
+  }
+  .trackers .tier {
+    padding-inline-end: 6px;
+  }
+  /* The tier's number, with the list of tiers over it: a native list to choose from, drawn
+     as the number it is. */
+  .tier-pick {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    min-width: 34px;
+    padding: 2px 6px;
+    margin-inline-start: -6px;
+    border-radius: var(--r-sm);
+    color: var(--porcelain);
+  }
+  .tier-pick :global(svg) {
+    opacity: 0;
+    color: var(--mist);
+  }
+  .tier-pick:hover {
+    background: var(--glass);
+  }
+  .tier-pick:hover :global(svg),
+  .tier-pick:focus-within :global(svg) {
+    opacity: 1;
+  }
+  .tier-pick:focus-within {
+    outline: 2px solid var(--porcelain);
+    outline-offset: 0;
+  }
+  .tier-pick select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    opacity: 0;
+    cursor: pointer;
+    appearance: none;
   }
   .trackers .row-actions {
     padding-inline-end: 0;
@@ -945,8 +1019,11 @@
   .trackers :is(th, td).num {
     padding-inline-start: 12px;
   }
-  .trackers td:not(.address, .row-actions) {
+  .trackers td:not(.address, .row-actions, .tier) {
     padding-top: 9px;
+  }
+  .trackers td.tier {
+    padding-top: 6px;
   }
 
   table {
