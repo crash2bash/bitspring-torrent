@@ -71,6 +71,10 @@ pub struct Settings {
     /// such limit. A torrent can have limits of its own, or none, in place of these.
     pub seed_ratio: Option<f32>,
     pub seed_minutes: Option<u32>,
+    /// On a phone: the app keeps seeding when it is not on screen, as it keeps
+    /// downloading. Off (the default), what only seeds waits for the app to be opened:
+    /// a phone's battery and its data are not spent on others unasked.
+    pub seed_in_background: bool,
     /// Connected peers per torrent; `None` for the engine's own limit.
     pub peers_per_torrent: Option<usize>,
     /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
@@ -105,6 +109,7 @@ impl Default for Settings {
             active_downloads: None,
             seed_ratio: None,
             seed_minutes: None,
+            seed_in_background: false,
             peers_per_torrent: None,
             proxy: None,
             video_player: None,

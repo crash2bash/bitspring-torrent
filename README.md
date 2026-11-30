@@ -163,12 +163,18 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   own) with a folder inside if wanted, the system's own picker giving addresses no file
   can be written at. Back closes what is open, as Escape does on a computer, and with
   nothing open puts the app behind the others, downloads going on
+- Downloads go on on Android with the app not on screen, the screen off, or the app
+  swiped away from the recent ones: a service says so in a notification (what is
+  downloading, and how fast), and the processor is kept awake while it runs. Seeding goes
+  on unseen too when that is switched on (it spends the battery and the data on others).
+  Opened again, the app is as it was; swiped away, it ends by itself when nothing is left
+  to do, saving where everything is
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
 BitTorrent v2, a queue that passes over torrents nobody is seeding, search,
 an IP filter in the interface, a remote (web) interface, a switch to make the app the
-default for magnet links, a background service on Android.
+default for magnet links.
 
 ## Layout
 

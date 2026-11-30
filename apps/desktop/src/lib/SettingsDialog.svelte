@@ -231,6 +231,10 @@
             </div>
           </div>
           <p class="note after">{t("settings.seedOwnNote")}</p>
+          {#if onPhone}
+            <!-- Downloading goes on unseen always; seeding only when asked: it spends the battery and the data on others. -->
+            <label class="check"><input type="checkbox" bind:checked={s.seed_in_background} /><span>{t("settings.seedBackground")}<small>{t("settings.seedBackgroundHint")}</small></span></label>
+          {/if}
         {:else}
           <p class="note lead">{restartPending ? t("settings.restartPending") : t("settings.restartNote")}</p>
           <div class="row two">

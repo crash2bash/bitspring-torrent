@@ -43,11 +43,18 @@ export function speed(bytesPerSecond: number): string {
 
 /** The parts `speed()` is made of, for the backend, which writes the speed on the Dock icon
     (in the window's title on Windows and Linux) and has no translations of its own. */
-export function speedWording(): { units: string[]; per_second: string; decimal: string } {
+export function speedWording() {
+  // A phone's notification of work going on unseen: each count in the forms the
+  // language has for it (the backend picks the form, knowing the language).
+  const forms = (key: string) => Object.fromEntries(["zero", "one", "two", "few", "many", "other"].map((f) => [f, t(`${key}.${f}`)]).filter(([f, s]) => s !== `${key}.${f}`));
   return {
     units: UNITS.map((u) => t(u)),
     per_second: t("unit.perSecond", { size: "{size}" }),
     decimal: new Intl.NumberFormat(i18n.locale, { minimumFractionDigits: 1 }).format(1.5).replace(/\d/g, ""),
+    locale: i18n.locale,
+    channel: t("notice.channel"),
+    downloading: forms("notice.downloading"),
+    seeding: forms("notice.seeding"),
   };
 }
 

@@ -1,5 +1,7 @@
 //! The app's backend: the engine, and the commands the interface calls on it.
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod background;
 mod incoming;
 #[cfg(desktop)]
 mod player;
@@ -647,6 +649,9 @@ pub fn run() {
             app.manage(Backend(engine));
             #[cfg(desktop)]
             speed::show(app.handle());
+            // A phone stops an app it cannot see, unless a service of it is at work.
+            #[cfg(target_os = "android")]
+            background::keep(app.handle());
             // Windows and Linux start the program with the link or the file as its argument.
             #[cfg(desktop)]
             incoming::deliver(app.handle(), std::env::args().skip(1), std::env::current_dir().ok().as_deref());
@@ -722,6 +727,15 @@ pub fn run() {
             // was started for it.
             #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
             RunEvent::Opened { urls } => incoming::deliver(app, urls.iter().map(|u| u.as_str()), None),
+            // Android takes the window of an app swiped away from the recent ones; while
+            // something downloads (the background service runs), the app goes on without it,
+            // and is given a window again when it is opened.
+            #[cfg(target_os = "android")]
+            RunEvent::ExitRequested { api, code: None, .. } if background::at_work() => {
+                tracing::info!("the window is gone; going on in the background");
+                api.prevent_exit();
+                background::window_when_opened(app);
+            }
             // Resume data is written on the way out, so the next start does not re-check files.
             RunEvent::Exit => {
                 if let Ok(engine) = app.state::<Backend>().engine() {

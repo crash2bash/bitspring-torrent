@@ -273,6 +273,7 @@ let settings: Settings = {
   active_downloads: 2,
   seed_ratio: 6,
   seed_minutes: null,
+  seed_in_background: false,
   peers_per_torrent: null,
   proxy: null,
   video_player: null,

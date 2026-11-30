@@ -2,7 +2,7 @@
 //! Mac, in the window's title on Windows and Linux. A taskbar icon has no room for text; the
 //! title is what the taskbar shows for a window, on hover and in its list of windows.
 
-use std::sync::Mutex;
+use std::{collections::HashMap, sync::Mutex};
 
 use serde::Deserialize;
 
@@ -10,6 +10,7 @@ use serde::Deserialize;
 /// translations of its own, and the speed has to keep showing while the window is hidden
 /// and its timers are not running.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
 pub(crate) struct Wording {
     /// The units' names from bytes up, each 1024 of the one before.
     units: Vec<String>,
@@ -17,14 +18,27 @@ pub(crate) struct Wording {
     per_second: String,
     /// What stands between the whole part and the tenths.
     decimal: String,
+    /// The language, for the forms of a count (background.rs).
+    pub(crate) locale: String,
+    /// A phone's notification of work going on unseen (background.rs): what its kind of
+    /// notification is called, and "Downloading 3 torrents", "Seeding 2 torrents" in each
+    /// form the language has for a count (`one`, `few`, `many`, `other`), `{n}` the count.
+    pub(crate) channel: String,
+    pub(crate) downloading: HashMap<String, String>,
+    pub(crate) seeding: HashMap<String, String>,
 }
 
 impl Default for Wording {
     fn default() -> Self {
+        let forms = |one: &str, other: &str| HashMap::from([("one".to_owned(), one.to_owned()), ("other".to_owned(), other.to_owned())]);
         Self {
             units: ["B", "KiB", "MiB", "GiB", "TiB"].map(String::from).to_vec(),
             per_second: "{size}/s".into(),
             decimal: ".".into(),
+            locale: "en".into(),
+            channel: "Downloads".into(),
+            downloading: forms("Downloading {n} torrent", "Downloading {n} torrents"),
+            seeding: forms("Seeding {n} torrent", "Seeding {n} torrents"),
         }
     }
 }
@@ -38,8 +52,7 @@ impl Shown {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = wording;
     }
 
-    #[cfg(desktop)]
-    fn get(&self) -> Wording {
+    pub(crate) fn get(&self) -> Wording {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }

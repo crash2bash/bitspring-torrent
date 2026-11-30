@@ -471,6 +471,8 @@ export interface Settings {
       after this many minutes of seeding; null for no such limit. */
   seed_ratio: number | null;
   seed_minutes: number | null;
+  /** On a phone: seeding goes on while the app is not on screen, as downloading does. */
+  seed_in_background: boolean;
   peers_per_torrent: number | null;
   proxy: string | null;
   /** The program videos are watched in; null for BitSpring Video wherever it is installed. */

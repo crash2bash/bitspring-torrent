@@ -35,6 +35,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # What a phone's Back does with nothing open: the app goes behind the others (lib.rs).
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+# The process's Java VM and the application context, for the background service.
+ndk-context = "0.1"
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 tauri-plugin-single-instance = "2"
