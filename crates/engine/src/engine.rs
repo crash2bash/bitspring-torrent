@@ -566,7 +566,7 @@ impl Engine {
             let new = match answer {
                 Ok(parsed) => rss::merge(feed, parsed, now),
                 Err(e) => {
-                    tracing::info!("feed {url}: {e:#}");
+                    tracing::info!("feed {}: {e:#}", rss::shown(url));
                     feed.checked_at = Some(now);
                     feed.error = Some(format!("{e:#}"));
                     return Ok(());
@@ -606,7 +606,7 @@ impl Engine {
             Ok(())
         });
         if let Err(e) = saved {
-            tracing::warn!("keeping what feed {url} said: {e:#}");
+            tracing::warn!("keeping what feed {} said: {e:#}", rss::shown(url));
         }
         self.checking_feeds.lock().unwrap().remove(url);
 
@@ -618,16 +618,17 @@ impl Engine {
                 let mut notices = Vec::new();
                 let mut had = false;
                 for (id, title, torrent) in releases {
-                    let added = engine.add(AddSource::Link(torrent), options()).await;
+                    let added = engine.add(AddSource::Link(torrent.clone()), options()).await;
                     let failed = match &added {
                         Ok(_) => None,
                         // One that is in the list already is as good as added.
                         Err(e) if format!("{e:#}").contains("already in the list") => None,
-                        Err(e) => Some(format!("{e:#}")),
+                        // What went wrong may name the torrent's address, key and all.
+                        Err(e) => Some(format!("{e:#}").replace(&torrent, &rss::shown(&torrent))),
                     };
                     match &failed {
-                        None => tracing::info!("rule \"{}\" added \"{title}\" from {url}", rule.name),
-                        Some(why) => tracing::warn!("rule \"{}\" could not add \"{title}\" from {url}: {why}", rule.name),
+                        None => tracing::info!("rule \"{}\" added \"{title}\" from {}", rule.name, rss::shown(&url)),
+                        Some(why) => tracing::warn!("rule \"{}\" could not add \"{title}\" from {}: {why}", rule.name, rss::shown(&url)),
                     }
                     if let Some(why) = failed {
                         notices.push(Notice::FeedFailed { rule: rule.name.clone(), title, why });
@@ -670,8 +671,14 @@ impl Engine {
         let response = self.session.http_client().get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking the feed")?;
         anyhow::ensure!(response.status().is_success(), "the server answered {}", response.status());
         anyhow::ensure!(response.content_length().is_none_or(|n| n as usize <= FEED_LARGEST), "the feed is larger than {} MiB", FEED_LARGEST >> 20);
-        let bytes = response.bytes().await.map_err(|e| e.without_url()).context("reading the feed")?;
-        anyhow::ensure!(bytes.len() <= FEED_LARGEST, "the feed is larger than {} MiB", FEED_LARGEST >> 20);
+        // Read a piece at a time and given up on as soon as it is too large: a server that
+        // says nothing of its answer's length, or says less than it sends, is not believed.
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| e.without_url()).context("reading the feed")? {
+            anyhow::ensure!(bytes.len() + chunk.len() <= FEED_LARGEST, "the feed is larger than {} MiB", FEED_LARGEST >> 20);
+            bytes.extend_from_slice(&chunk);
+        }
         rss::parse(&bytes)
     }
 

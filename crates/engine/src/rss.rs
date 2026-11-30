@@ -261,6 +261,32 @@ fn take_attributes(entry: &mut Entry, name: &str, e: &BytesStart) {
     }
 }
 
+/// Whether an address is a web page's: http or https.
+fn is_web(address: &str) -> bool {
+    url::Url::parse(address).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
+/// An address as it may be written down where others may read it (a log): without what
+/// is a key or a password in it, which the addresses of private trackers' feeds and
+/// torrents carry (`?passkey=...`, `user:password@`). A magnet link is its info hash.
+pub(crate) fn shown(address: &str) -> String {
+    if let Some(rest) = address.strip_prefix("magnet:?") {
+        let hash = rest.split('&').find_map(|p| p.strip_prefix("xt=urn:btih:")).unwrap_or("…");
+        return format!("magnet:?xt=urn:btih:{hash}");
+    }
+    match url::Url::parse(address) {
+        Ok(mut u) => {
+            let hidden = u.query().is_some() || !u.username().is_empty() || u.password().is_some();
+            u.set_query(None);
+            u.set_fragment(None);
+            let _ = u.set_username("");
+            let _ = u.set_password(None);
+            if hidden { format!("{u}?…") } else { u.to_string() }
+        }
+        Err(_) => "(an address that does not parse)".to_owned(),
+    }
+}
+
 /// Takes what a feed said into what is kept of it. Entries it had before keep what is known
 /// of them (read, added); new ones go on top in the feed's order. Says which are new.
 pub(crate) fn merge(feed: &mut Feed, parsed: Parsed, now: u64) -> Vec<String> {
@@ -278,7 +304,9 @@ pub(crate) fn merge(feed: &mut Feed, parsed: Parsed, now: u64) -> Vec<String> {
         if id.is_empty() || feed.items.iter().chain(fresh.iter()).any(|i: &FeedItem| i.id == id) {
             continue;
         }
-        let page = e.link.clone().filter(|l| Some(l) != torrent.as_ref());
+        // A page is opened in the browser when asked for: a web page, and nothing else a
+        // feed may name (a file on this machine, another program's scheme).
+        let page = e.link.clone().filter(|l| Some(l) != torrent.as_ref() && is_web(l));
         new_ids.push(id.clone());
         fresh.push(FeedItem {
             id,
@@ -500,6 +528,19 @@ mod tests {
         assert!(rule(r"S0[56]E\d+", "", true).matches(title));
         assert!(!rule(r"^expanse", "", true).matches(title));
         assert!(Matcher::new(&FeedRule { must: "(".into(), regex: true, ..Default::default() }).is_err());
+    }
+
+    #[test]
+    fn what_is_written_down_of_an_address() {
+        assert_eq!(shown("https://tracker.example/rss.php?passkey=SECRET&cat=5"), "https://tracker.example/rss.php?…");
+        assert_eq!(shown("https://me:SECRET@feeds.example/a.xml"), "https://feeds.example/a.xml?…");
+        assert_eq!(shown("https://feeds.example/a.xml"), "https://feeds.example/a.xml");
+        assert_eq!(shown("magnet:?xt=urn:btih:abc&dn=x&tr=https%3A%2F%2Ft.example%2Fannounce%3Fpasskey%3DSECRET"), "magnet:?xt=urn:btih:abc");
+        // A feed's link that is not a web page is not kept as one.
+        let feed = parse(br#"<rss><channel><item><title>a</title><guid>1</guid><link>file:///etc/passwd</link><enclosure url="magnet:?xt=urn:btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c" type="application/x-bittorrent"/></item></channel></rss>"#).unwrap();
+        let mut kept = Feed { url: "u".into(), name: "u".into(), named: false, items: vec![], checked_at: None, error: None };
+        merge(&mut kept, feed, 1);
+        assert_eq!(kept.items[0].page, None);
     }
 
     #[test]

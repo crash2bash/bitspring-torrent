@@ -156,7 +156,8 @@
     e.stopPropagation();
     const items: MenuItem[] = [{ label: t("feeds.downloadShort"), icon: "down", disabled: !item.torrent, onpick: () => downloadEntry(f.url, item) }];
     if (item.torrent) items.push({ label: t(item.torrent.startsWith("magnet:") ? "feeds.copyMagnet" : "feeds.copyLink"), icon: "copy", onpick: () => void copy(item.torrent!) });
-    if (item.page && inTauri) {
+    // Only a web page: the feed says what the address is, and a browser is what opens it.
+    if (item.page && /^https?:\/\//i.test(item.page) && inTauri) {
       items.push({
         label: t("feeds.openPage"),
         onpick: async () => {

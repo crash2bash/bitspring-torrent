@@ -10,6 +10,9 @@
     "dialog:allow-ask",
     "dialog:allow-save",
     "opener:allow-reveal-item-in-dir",
-    "opener:allow-open-url"
+    {
+      "identifier": "opener:allow-open-url",
+      "allow": [{ "url": "https://*" }, { "url": "http://*" }]
+    }
   ]
 }
