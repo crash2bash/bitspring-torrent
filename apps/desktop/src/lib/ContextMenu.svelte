@@ -52,12 +52,16 @@
   let menu = $state<HTMLElement>();
   /** Where it is put: at the pointer, moved to stay whole inside the window. */
   let place = $state<{ left: number; top: number; up: boolean } | null>(null);
+  /** Taller than the window: it scrolls. A menu that fits does not, which is also what
+      keeps Android's web view from drawing a second copy of a blurred box that could. */
+  let tall = $state(false);
 
   const items = () => [...(menu?.querySelectorAll<HTMLButtonElement>("button:not(:disabled)") ?? [])];
 
   onMount(() => {
     const r = menu!.getBoundingClientRect();
     const edge = 8;
+    tall = menu!.scrollHeight > menu!.clientHeight + 1;
     const up = y + r.height > window.innerHeight - edge && y - r.height >= edge;
     place = {
       left: Math.max(edge, Math.min(x, window.innerWidth - r.width - edge)),
@@ -105,6 +109,7 @@
   class="menu"
   class:up={place?.up}
   class:placed={place != null}
+  class:tall
   role="menu"
   tabindex="-1"
   aria-label={label}
@@ -158,7 +163,6 @@
     min-width: 232px;
     max-width: min(320px, calc(100vw - 16px));
     max-height: calc(100vh - 16px);
-    overflow-y: auto;
     padding: 6px;
     background: var(--glass-menu);
     -webkit-backdrop-filter: var(--blur);
@@ -172,6 +176,9 @@
     /* Not seen until it has been measured and put where it fits. */
     visibility: hidden;
     transform-origin: top left;
+  }
+  .menu.tall {
+    overflow-y: auto;
   }
   .menu.placed {
     visibility: visible;

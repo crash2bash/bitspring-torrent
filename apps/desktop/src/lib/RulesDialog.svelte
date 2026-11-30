@@ -122,9 +122,9 @@
   }
 
   async function chooseFolder() {
-    const { open: pick } = await import("@tauri-apps/plugin-dialog");
-    const path = await pick({ directory: true, title: t("rules.folderTitle") });
-    if (typeof path === "string") draft.folder = path;
+    const { chooseFolder: pick } = await import("./folders");
+    const path = await pick(t("rules.folderTitle"), draft.folder || null);
+    if (path) draft.folder = path;
   }
 
   async function setOptions() {

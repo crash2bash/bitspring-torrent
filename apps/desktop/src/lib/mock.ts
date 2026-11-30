@@ -855,6 +855,14 @@ export const mock: Api = {
     const t = find(id);
     return [t.output_folder, path].filter(Boolean).join("/");
   },
+  async folderPlaces() {
+    return [
+      { kind: "downloads", path: "/storage/emulated/0/Download" },
+      { kind: "documents", path: "/storage/emulated/0/Documents" },
+      { kind: "app", path: "/storage/emulated/0/Android/data/dev.bitspring.torrent/files/Download" },
+    ];
+  },
+  async toBackground() {},
   async openPlace() {
     throw "Opening files is up to the system, which a browser does not have.";
   },

@@ -2,6 +2,7 @@
   // Adding a torrent: say where it comes from, look at what is in it, choose what to download.
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
+  import { chooseFolder as pick, onPhone } from "./folders";
   import { api, inTauri, message, type Category, type FileEntry, type Preview, type Source } from "./api";
   import Combo from "./Combo.svelte";
   import ContextMenu, { type MenuGroup } from "./ContextMenu.svelte";
@@ -140,9 +141,9 @@
   }
 
   async function chooseFolder() {
-    if (!inTauri) return;
-    const path = await open({ directory: true, defaultPath: folder ?? undefined });
-    if (typeof path === "string") await useFolder(path);
+    if (!inTauri && !onPhone) return;
+    const path = await pick(t("add.saveTo"), folder ?? downloads);
+    if (path) await useFolder(path);
   }
 
   async function add() {
@@ -282,7 +283,7 @@
               {t("add.recentShort")}<Icon name="chevron" size={14} />
             </button>
           {/if}
-          {#if inTauri}<button class="btn" onclick={chooseFolder}>{t("add.changeFolder")}</button>{/if}
+          {#if inTauri || onPhone}<button class="btn" onclick={chooseFolder}>{t("add.changeFolder")}</button>{/if}
         </div>
         {#if categories.length > 0}
           <div class="category">

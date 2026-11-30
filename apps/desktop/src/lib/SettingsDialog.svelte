@@ -1,5 +1,6 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
+  import { chooseFolder as pick, onPhone } from "./folders";
   import { api, inTauri, message, type Category, type SessionSummary, type Settings } from "./api";
   import { i18n, LOCALES, t } from "./i18n.svelte";
   import Combo from "./Combo.svelte";
@@ -63,16 +64,16 @@
     .catch((e) => (error = message(e)));
 
   async function chooseFolder() {
-    if (!inTauri || !s) return;
-    const path = await open({ directory: true, defaultPath: s.download_folder });
-    if (typeof path === "string") s.download_folder = path;
+    if ((!inTauri && !onPhone) || !s) return;
+    const path = await pick(t("settings.choose"), s.download_folder);
+    if (path) s.download_folder = path;
   }
 
   /** A folder to watch: chosen, or typed where there is no chooser. */
   let typedWatch = $state("");
   async function watchFolder() {
     if (!s) return;
-    const path = inTauri ? await open({ directory: true, title: t("watch.choose") }) : typedWatch.trim();
+    const path = inTauri || onPhone ? await pick(t("watch.choose")) : typedWatch.trim();
     if (typeof path !== "string" || !path || s.watch.some((w) => w.folder === path)) return;
     s.watch = [...s.watch, { folder: path, category: null }];
     typedWatch = "";
@@ -149,7 +150,7 @@
             <label for="set-folder">{t("settings.folder")}</label>
             <div class="with-button">
               <input id="set-folder" class="field" bind:value={s.download_folder} spellcheck="false" />
-              {#if inTauri}<button class="btn" onclick={chooseFolder}>{t("settings.choose")}</button>{/if}
+              {#if inTauri || onPhone}<button class="btn" onclick={chooseFolder}>{t("settings.choose")}</button>{/if}
             </div>
           </div>
 
@@ -170,7 +171,7 @@
               </ul>
             {/if}
             <div class="with-button">
-              {#if !inTauri}<input class="field" bind:value={typedWatch} placeholder={t("watch.choose")} spellcheck="false" />{/if}
+              {#if !inTauri && !onPhone}<input class="field" bind:value={typedWatch} placeholder={t("watch.choose")} spellcheck="false" />{/if}
               <button type="button" class="btn" onclick={watchFolder}><Icon name="plus" size={16} />{t("watch.add")}</button>
             </div>
 

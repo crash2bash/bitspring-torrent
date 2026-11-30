@@ -7,6 +7,7 @@
   import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
   import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
   import { Rows } from "$lib/rows.svelte";
+  import { chooseFolder } from "$lib/folders";
   import AddDialog from "$lib/AddDialog.svelte";
   import CreateDialog from "$lib/CreateDialog.svelte";
   import ContextMenu, { type MenuGroup, type MenuItem } from "$lib/ContextMenu.svelte";
@@ -224,9 +225,8 @@
   }
 
   async function categoryFolder(c: Category) {
-    const { open } = await import("@tauri-apps/plugin-dialog");
-    const folder = await open({ directory: true, title: t("category.folderTitle", { name: c.name }), defaultPath: c.folder ?? undefined });
-    if (typeof folder === "string") await run(() => api.saveCategory(c.name, folder));
+    const folder = await chooseFolder(t("category.folderTitle", { name: c.name }), c.folder);
+    if (folder) await run(() => api.saveCategory(c.name, folder));
   }
 
   /** What can be done with a category. */
@@ -234,7 +234,7 @@
     e.preventDefault();
     e.stopPropagation();
     const items: MenuItem[] = [{ label: t("category.rename"), onpick: () => (naming = { old: c.name, name: c.name, ids: [] }) }];
-    if (inTauri && !mobile) items.push({ label: t("category.folder"), icon: "folder", onpick: () => void categoryFolder(c) });
+    if (inTauri) items.push({ label: t("category.folder"), icon: "folder", onpick: () => void categoryFolder(c) });
     if (c.folder) items.push({ label: t("category.noFolder"), onpick: () => void run(() => api.saveCategory(c.name, null)) });
     menu = {
       ...menuAt(e),
@@ -519,9 +519,13 @@
   async function moveFiles(ids: string[]) {
     if (!inTauri || ids.length === 0) return;
     const first = torrents.find((x) => x.id === ids[0]);
-    const { open, ask } = await import("@tauri-apps/plugin-dialog");
-    const folder = await open({ directory: true, title: t("move.choose"), defaultPath: first?.output_folder });
-    if (typeof folder !== "string") return;
+    const { ask } = await import("@tauri-apps/plugin-dialog");
+    // Offered where the torrent's own folder is: a torrent of several files goes into a
+    // folder of its name inside the one chosen, and offering that one would nest it twice.
+    const own = first?.output_folder;
+    const around = own && first && (own.endsWith(`/${first.name}`) || own.endsWith(`\\${first.name}`)) ? own.slice(0, -first.name.length - 1) : own;
+    const folder = await chooseFolder(t("move.choose"), around);
+    if (!folder) return;
     for (const id of ids) {
       const name = torrents.find((x) => x.id === id)?.name ?? id;
       // The row says "moving" as soon as the move has begun.
@@ -679,7 +683,7 @@
       groups.push(look);
     }
     // Where a folder can be chosen. One whose files are being checked or moved is not moved.
-    if (inTauri && !mobile) {
+    if (inTauri) {
       const movable = ids.filter((id) => !["checking", "moving"].includes(these.find((y) => y.id === id)?.state ?? ""));
       groups.push({ items: [{ label: t("move.do"), icon: "folder", disabled: movable.length === 0, onpick: () => void moveFiles(movable) }] });
     }
@@ -704,7 +708,8 @@
         {
           items: [
             { label: t("action.add"), icon: "plus", onpick: () => queueAdd(null) },
-            { label: t("create.open"), onpick: () => (createOpen = true) },
+            // A phone's file picker gives addresses the engine cannot read files at.
+            ...(mobile ? [] : [{ label: t("create.open"), onpick: () => (createOpen = true) }]),
             { label: t("menu.selectAll"), disabled: visible.length === 0, onpick: () => (selected = new Set(visible.map((y) => y.id))) },
           ],
         },
@@ -816,6 +821,29 @@
   // The backend writes the download speed on the app's icon, in the words used here: told
   // at start and again when the language changes.
   $effect(() => void api.speedWording(speedWording()).catch(() => {}));
+
+  // A phone's Back closes what is open on top, as Escape does on a computer (a menu, a
+  // dialog, a torrent's details); with nothing open it puts the app behind the others,
+  // where Android would close it and end the downloads.
+  onMount(() => {
+    if (!mobile || !inTauri) return;
+    let listener: { unregister: () => Promise<void> } | undefined;
+    let gone = false;
+    void import("@tauri-apps/api/app").then(async ({ onBackButtonPress }) => {
+      const l = await onBackButtonPress(() => {
+        if (removing) removing = null;
+        else if (dialogOpen || focus != null || limitsOpen || document.querySelector(".scrim")) {
+          (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        } else void api.toBackground().catch(() => {});
+      });
+      if (gone) void l.unregister();
+      else listener = l;
+    });
+    return () => {
+      gone = true;
+      void listener?.unregister();
+    };
+  });
 
   onMount(() => {
     void refresh();
@@ -1141,7 +1169,7 @@
         oncategory={(name) => run(() => api.setCategory([focus!], name))}
         ontags={(add, remove) => run(() => api.setTags([focus!], add, remove))}
         onannounce={(url) => announce([focus!], url)}
-        onmove={inTauri && !mobile ? () => moveFiles([focus!]) : undefined}
+        onmove={inTauri ? () => moveFiles([focus!]) : undefined}
         oncancelmove={() => run(() => api.cancelMove(focus!))}
       />
     </div>
@@ -1196,7 +1224,7 @@
   <!-- One dialog per torrent in the line, made anew for each: what is typed and chosen in
        one does not carry over to the next. -->
   {#key addQueue[0].id}
-    <AddDialog {categories} oncreate={() => ((addQueue = []), (createOpen = true))} initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
+    <AddDialog {categories} oncreate={mobile ? undefined : () => ((addQueue = []), (createOpen = true))} initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
   {/key}
 {/if}
 
@@ -1996,6 +2024,10 @@
       padding: 0 12px 10px;
       overflow-x: auto;
       scrollbar-width: none;
+    }
+    /* Older Android web views know nothing of scrollbar-width and draw a bar under the row. */
+    nav::-webkit-scrollbar {
+      display: none;
     }
     nav button {
       grid-template-columns: 10px auto auto;

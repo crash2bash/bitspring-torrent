@@ -431,6 +431,67 @@ fn stream_url(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<Strin
         .ok_or_else(|| "the stream endpoint is not running".to_owned())
 }
 
+/// The phone's own Downloads folder, given the app's (`.../Android/data/<app>/files/Download`
+/// under the same storage), when the app may write there: Android 11 and later let an app
+/// make files in it without asking; on 9 and 10 that takes a permission, and the app's
+/// own folder is kept.
+#[cfg(target_os = "android")]
+fn public_downloads(own: &std::path::Path) -> Option<std::path::PathBuf> {
+    shared_folder(own, "Download")
+}
+
+/// A folder of the phone's shared storage (`Download`, `Documents`), the one the app's own
+/// folder is under, when the app may make files in it.
+#[cfg(target_os = "android")]
+fn shared_folder(own: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let own = own.to_str()?;
+    let storage = &own[..own.find("/Android/data/")?];
+    let folder = std::path::Path::new(storage).join(name);
+    let probe = folder.join(".bitspring-torrent-probe");
+    std::fs::create_dir_all(&probe).ok()?;
+    let _ = std::fs::remove_dir(&probe);
+    Some(folder)
+}
+
+/// A place files can be saved in, for choosing a folder where there is no folder picker
+/// the engine can use (a phone).
+#[derive(Serialize)]
+struct Place {
+    /// "downloads", "documents" or "app": what the interface calls it.
+    kind: &'static str,
+    path: String,
+}
+
+/// The places a folder can be chosen in on a phone: its Downloads and Documents where the
+/// app may write there, and the app's own folder, which is always there (and goes with
+/// the app). On a computer, its Downloads and Documents.
+#[tauri::command]
+fn folder_places(app: AppHandle) -> Vec<Place> {
+    let paths = app.path();
+    let place = |kind, path: std::path::PathBuf| Place { kind, path: path.to_string_lossy().into_owned() };
+    let mut out = Vec::new();
+    #[cfg(target_os = "android")]
+    if let Ok(own) = paths.download_dir() {
+        if let Some(d) = shared_folder(&own, "Download") {
+            out.push(place("downloads", d));
+        }
+        if let Some(d) = shared_folder(&own, "Documents") {
+            out.push(place("documents", d));
+        }
+        out.push(place("app", own));
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(d) = paths.download_dir() {
+            out.push(place("downloads", d));
+        }
+        if let Ok(d) = paths.document_dir() {
+            out.push(place("documents", d));
+        }
+    }
+    out
+}
+
 /// Where a file or a folder of a torrent is on disk: `path` as the details give it, empty
 /// for the torrent's own folder.
 #[tauri::command(async)]
@@ -471,6 +532,25 @@ fn reveal_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: S
         return Err("nothing of it is on disk yet".to_owned());
     }
     app.opener().reveal_item_in_dir(&place).map_err(text)
+}
+
+/// Puts the app behind the others, as Home would: what a phone's Back does with nothing
+/// open, so that the downloads go on, where closing the app would end them.
+#[tauri::command]
+fn to_background(window: tauri::WebviewWindow) -> Cmd<()> {
+    #[cfg(target_os = "android")]
+    window
+        .with_webview(|w| {
+            w.jni_handle().exec(|env, activity, _| {
+                if let Err(e) = env.call_method(activity, "moveTaskToBack", "(Z)Z", &[jni::objects::JValue::Bool(1)]) {
+                    tracing::warn!("could not put the app behind the others: {e}");
+                }
+            })
+        })
+        .map_err(text)?;
+    #[cfg(not(target_os = "android"))]
+    let _ = window;
+    Ok(())
 }
 
 /// Starts the video player on a file of a torrent, to watch it while it downloads.
@@ -524,6 +604,7 @@ pub fn run() {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .init();
 
+    #[cfg_attr(mobile, allow(unused_mut))]
     let mut builder = tauri::Builder::default();
     #[cfg(desktop)]
     {
@@ -552,8 +633,12 @@ pub fn run() {
                 .app_data_dir()
                 .map_err(text)
                 .and_then(|state| {
-                    // No Downloads folder (a bare Linux session, a phone): a folder of our own.
+                    // No Downloads folder (a bare Linux session): a folder of our own.
                     let default_downloads = paths.download_dir().unwrap_or_else(|_| state.join("downloads"));
+                    // A phone's Downloads, where its files app and players find them, and
+                    // not the app's own folder there, which goes when the app goes.
+                    #[cfg(target_os = "android")]
+                    let default_downloads = public_downloads(&default_downloads).unwrap_or(default_downloads);
                     tauri::async_runtime::block_on(Engine::start(Paths { state, default_downloads })).map_err(text)
                 });
             if let Err(e) = &engine {
@@ -620,6 +705,8 @@ pub fn run() {
             take_incoming,
             stream_url,
             place_of,
+            folder_places,
+            to_background,
             open_place,
             reveal_place,
             play,

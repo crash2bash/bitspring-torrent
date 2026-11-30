@@ -157,6 +157,12 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   settings). For any other player, the stream's address is copied instead
 - The download speed without the window: on the app's icon in the Dock on a Mac, in the
   window's title on Windows and Linux
+- On Android: torrents are saved in the phone's Downloads, where its files app and
+  players find them (on Android 11 and later; on 9 and 10 in the app's own folder). A
+  folder is chosen among the places an app may save in (Downloads, Documents, the app's
+  own) with a folder inside if wanted, the system's own picker giving addresses no file
+  can be written at. Back closes what is open, as Escape does on a computer, and with
+  nothing open puts the app behind the others, downloads going on
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
@@ -188,8 +194,15 @@ Needs Rust and Node.js. From `apps/desktop`:
 npm ci
 npx tauri dev                 # run the desktop app
 npx tauri build               # installer for this computer
-npx tauri android build       # Android (needs ANDROID_HOME and NDK_HOME)
+npx tauri android build       # Android (needs ANDROID_HOME, NDK_HOME and a JDK; see below)
 npm run dev                   # the interface alone in a browser, on stand-in data
+```
+
+Android, a debug build for an emulator or a phone of 64-bit ARM:
+
+```
+ANDROID_HOME=~/Library/Android/sdk NDK_HOME=~/Library/Android/sdk/ndk/27.2.12479018 \
+    npx tauri android build --debug --apk --target aarch64
 ```
 
 The engine alone:

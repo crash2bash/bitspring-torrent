@@ -39,6 +39,12 @@ export interface MoveOutcome {
   short_by: number | null;
 }
 
+/** A place a folder can be chosen in where there is no folder picker (a phone). */
+export interface Place {
+  kind: "downloads" | "documents" | "app";
+  path: string;
+}
+
 /** Of a torrent among torrents, and of a file among a torrent's files. */
 export type Priority = "low" | "normal" | "high";
 
@@ -577,6 +583,10 @@ export interface Api {
   /** Where a file or a folder of a torrent is on disk: `path` as the details give it, empty
       for the torrent's own folder. */
   placeOf(id: string, path: string): Promise<string>;
+  /** Where a folder can be chosen on a phone: its Downloads and Documents, the app's own. */
+  folderPlaces(): Promise<Place[]>;
+  /** Puts the app behind the others, downloads going on (a phone's Back with nothing open). */
+  toBackground(): Promise<void>;
   /** Opens a file or a folder of a torrent with what the system opens it with. */
   openPlace(id: string, path: string): Promise<void>;
   /** Shows a file or a folder of a torrent in the file manager, picked out in its folder
@@ -645,6 +655,8 @@ const real: Api = {
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),
   placeOf: (id, path) => invoke("place_of", { id, path }),
+  folderPlaces: () => invoke("folder_places"),
+  toBackground: () => invoke("to_background"),
   openPlace: (id, path) => invoke("open_place", { id, path }),
   revealPlace: (id, path) => invoke("reveal_place", { id, path }),
   play: (id, file) => invoke("play", { id, file }),
