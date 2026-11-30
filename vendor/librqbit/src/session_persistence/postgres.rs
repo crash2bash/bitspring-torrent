@@ -36,6 +36,8 @@ impl TorrentsTableRecord {
                 info_hash: Id20::from_bytes(&self.info_hash).ok()?,
                 torrent_bytes: self.torrent_bytes.into(),
                 trackers: self.trackers.into_iter().collect(),
+                // Not kept here: the torrent file's own are asked.
+                web_seeds: None,
                 output_folder: PathBuf::from(self.output_folder),
                 only_files: self
                     .only_files

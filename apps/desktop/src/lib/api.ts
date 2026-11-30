@@ -129,6 +129,18 @@ export interface PeerEntry {
  *  network (`refused`) or not a kind the engine speaks to (`unsupported`). */
 export type TrackerStatus = "idle" | "waiting" | "asking" | "working" | "failed" | "refused" | "unsupported";
 
+export type WebSeedStatus = "idle" | "working" | "failed" | "refused" | "unsupported";
+
+/** A server on the web the torrent's files can be had from besides its peers. */
+export interface WebSeedEntry {
+  url: string;
+  status: WebSeedStatus;
+  /** What went wrong (English, as it came). */
+  message: string | null;
+  /** What it has given since the app started. */
+  downloaded_bytes: number;
+}
+
 export interface TrackerEntry {
   url: string;
   status: TrackerStatus;
@@ -150,6 +162,7 @@ export interface TorrentDetails {
   files: FileEntry[];
   /** In the order the torrent names them, those added by hand after. */
   trackers: TrackerEntry[];
+  web_seeds: WebSeedEntry[];
   /** A private torrent: its peers come from its trackers and from nowhere else. */
   private: boolean;
   peers: PeerEntry[];
@@ -307,6 +320,9 @@ export interface Api {
   /** Adds trackers to a torrent, as typed (an address to a line); resolves to how many were new. */
   addTrackers(id: string, trackers: string[]): Promise<number>;
   removeTrackers(id: string, trackers: string[]): Promise<number>;
+  /** Adds web seeds, as typed (an address to a line); says how many were new. */
+  addWebSeeds(id: string, webSeeds: string[]): Promise<number>;
+  removeWebSeeds(id: string, webSeeds: string[]): Promise<number>;
   /** Asks the torrents' trackers for peers now, or the one named. Resolves to how many will
    *  be asked: none of a torrent that is not running. */
   announce(ids: string[], tracker?: string): Promise<number>;
@@ -353,6 +369,8 @@ const real: Api = {
   cancelMove: (id) => invoke("cancel_move", { id }),
   addTrackers: (id, trackers) => invoke("add_trackers", { id, trackers }),
   removeTrackers: (id, trackers) => invoke("remove_trackers", { id, trackers }),
+  addWebSeeds: (id, webSeeds) => invoke("add_web_seeds", { id, webSeeds }),
+  removeWebSeeds: (id, webSeeds) => invoke("remove_web_seeds", { id, webSeeds }),
   announce: (ids, tracker) => invoke("announce", { ids, tracker: tracker ?? null }),
   setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),

@@ -65,6 +65,17 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   taken off it while it runs, and asked by hand, which each honours as soon as it allows
   (a tracker says how often it will be asked at most). They are told when a torrent
   finishes, at once, and when it stops, so that they stop giving its address to others
+- Web seeds (BEP 19): the servers a .torrent file or a magnet link names as having the
+  torrent's files are asked for pieces beside the peers, by the same rules and within
+  the same speed limits, and what they give is checked like anything else. A torrent
+  with web seeds downloads with no peer anywhere. Each is shown with where it stands
+  (what it has given, or what its server answered), and they can be added to a torrent
+  and taken off it while it runs. Like trackers, none on this machine or the local
+  network is asked unless that is switched on
+- The last pieces of a torrent do not wait for whoever happens to have them: once every
+  piece still wanted is with some peer, a peer with nothing to do takes over the one
+  that has been with another the longest, and asks only for what the other did not
+  bring, so nothing is downloaded twice
 - Moving a torrent's files to another folder, where it goes on from where it was, with
   nothing downloaded or checked again. On the same disk that is at once; to another disk
   the files are copied, as they are (a half-downloaded file does not grow to its full
@@ -102,7 +113,7 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - English and Russian
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
-BitTorrent v2, web seeds, a queue that passes over torrents nobody is seeding, tracker
+BitTorrent v2, a queue that passes over torrents nobody is seeding, tracker
 tiers (every tracker of a torrent is asked), categories and tags, RSS, search, creating torrents,
 an IP filter in the interface, a remote (web) interface, a switch to make the app the
 default for magnet links, a background service on Android.
@@ -117,7 +128,8 @@ default for magnet links, a background service on Android.
   runs, the rarest pieces first, a check of the files that can be asked for and says what
   it found, holepunching, a UDP port forwarded on the router, trackers kept off the local
   network, each tracker's state, with a list that can be changed while a torrent runs,
-  and a torrent's files moved to another folder (what was changed is in `vendor/README.md`)
+  a torrent's files moved to another folder, web seeds, and an endgame (what was changed
+  is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
 
@@ -145,7 +157,7 @@ The second line is the limits at work: 2000 KiB/s over both torrents, divided fo
 one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--trackers`
 prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
 `--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
-`--map` prints the piece maps. `--alt-limit KIB` is the second set of limits, `--alt on`
+`--map` prints the piece maps, `--web-seed URL` adds a web seed, `--web-seeds` prints them. `--alt-limit KIB` is the second set of limits, `--alt on`
 switches to it, `--alt-at 23:00-07:00` has the clock do that.
 
 ## For players

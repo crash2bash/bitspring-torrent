@@ -80,6 +80,8 @@ struct Resolved {
     torrent_bytes: Vec<u8>,
     /// Peers met while fetching the description: the download starts with them.
     seen_peers: Vec<SocketAddr>,
+    /// The web seeds it names. Those of a magnet link are not in `torrent_bytes`.
+    web_seeds: Vec<String>,
 }
 
 /// What a torrent has given and how long it has seeded, over every run. The session counts
@@ -325,6 +327,7 @@ impl Engine {
             .unwrap_or_default();
 
         let trackers = torrent.trackers().into_iter().map(tracker_entry).collect();
+        let web_seeds = torrent.web_seeds().into_iter().map(web_seed_entry).collect();
         let private = torrent.with_metadata(|m| m.info.info().private).unwrap_or(false);
 
         // Peers are known only while the torrent is running.
@@ -354,6 +357,7 @@ impl Engine {
             summary,
             files,
             trackers,
+            web_seeds,
             private,
             peers,
             total_pieces,
@@ -421,6 +425,7 @@ impl Engine {
             overwrite: true,
             output_folder: Some(folder.to_string_lossy().into_owned()),
             initial_peers: Some(r.seen_peers.clone()),
+            web_seeds: Some(r.web_seeds.clone()),
             ..Default::default()
         };
         let response = self
@@ -508,6 +513,7 @@ impl Engine {
             subfolder,
             torrent_bytes: list.torrent_bytes.to_vec(),
             seen_peers: list.seen_peers,
+            web_seeds: list.web_seeds.iter().map(|u| u.to_string()).collect(),
         });
         let mut cache = self.resolved.lock().unwrap();
         // Dialogs closed without adding leave their torrents here; a few is all we keep.
@@ -705,6 +711,26 @@ impl Engine {
         let t = self.torrent(id)?;
         let urls = tracker_urls(trackers)?;
         Ok(self.session.remove_trackers(&t, &urls).await)
+    }
+
+    /// Adds web seeds to a torrent, each an http(s) address on a line of its own or in a
+    /// list: servers its files can be had from besides its peers. Says how many were not
+    /// among its web seeds yet. A running torrent asks them at once, and they stay with
+    /// the torrent over restarts.
+    pub async fn add_web_seeds(&self, id: &str, web_seeds: &[String]) -> anyhow::Result<usize> {
+        let t = self.torrent(id)?;
+        let urls = tracker_urls(web_seeds)?;
+        if let Some(other) = urls.iter().find(|u| !matches!(u.scheme(), "http" | "https")) {
+            bail!("a web seed is an http or https address: {other}");
+        }
+        Ok(self.session.add_web_seeds(&t, urls).await)
+    }
+
+    /// Takes web seeds off a torrent; says how many were among them.
+    pub async fn remove_web_seeds(&self, id: &str, web_seeds: &[String]) -> anyhow::Result<usize> {
+        let t = self.torrent(id)?;
+        let urls = tracker_urls(web_seeds)?;
+        Ok(self.session.remove_web_seeds(&t, &urls).await)
     }
 
     /// Asks a torrent's trackers for peers now, all of them or the one named; says how
@@ -1404,6 +1430,22 @@ fn tracker_urls(typed: &[String]) -> anyhow::Result<Vec<url::Url>> {
             Ok(url)
         })
         .collect()
+}
+
+fn web_seed_entry(row: librqbit::WebSeedRow) -> WebSeedEntry {
+    use librqbit::WebSeedState as S;
+    WebSeedEntry {
+        url: row.url.to_string(),
+        status: match row.state {
+            S::Idle => WebSeedStatus::Idle,
+            S::Working => WebSeedStatus::Working,
+            S::Failed => WebSeedStatus::Failed,
+            S::Refused => WebSeedStatus::Refused,
+            S::Unsupported => WebSeedStatus::Unsupported,
+        },
+        message: row.message,
+        downloaded_bytes: row.downloaded_bytes,
+    }
 }
 
 fn tracker_entry(row: librqbit::TrackerRow) -> TrackerEntry {

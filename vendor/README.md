@@ -94,6 +94,32 @@ What differs from the published crate:
   torrent has finished when it does, not when each is next due
 - `src/tests/e2e_trackers.rs` (new): a torrent that finds nobody is given a tracker while
   it runs, finds the seeder through it and downloads; what the tracker is told of both
+- `src/web_seeds.rs` (new): a torrent's web seeds (BEP 19) and what is known of each,
+  kept like its trackers; the `url-list` of a .torrent file and the `ws=` of a magnet
+  link read; a file's address made of a web seed's. Its tests are in the same file
+- `src/torrent_state/live/web_seed.rs` (new): the web seeds asked for pieces while the
+  torrent runs, each as a peer that has everything, given pieces by the same rules and
+  held to the same speed limits, but taking a piece from a peer only when none is free
+  (`PieceTracker::acquire_piece_politely`). A piece is asked for as byte ranges of the
+  files it lies in; one that fails is left alone for longer each time, one that gives
+  what is not the torrent's is dropped. Asked with the trackers' client, so none on the
+  local network unless the session says so
+- `src/torrent_state/live/mod.rs`: `write_to_disk`, which takes in a received chunk,
+  moved out of the peer's handler it was nested in and made to say what became of the
+  chunk (`Accepted`), so that a web seed hands its chunks in the same way. A peer asks
+  only for the chunks of a piece that are not written yet
+  (`ChunkTracker::is_chunk_downloaded`): a piece taken over from another peer is not
+  downloaded again from its start
+- `src/piece_tracker.rs`: the endgame. With every piece still wanted in somebody's
+  hands, a peer with nothing to do takes over the one that has been with another the
+  longest, if that is longer than a piece takes it (a peer that has not finished one
+  waits 5 s, and nobody less than 2 s)
+- `src/session.rs`: `AddTorrentOptions::web_seeds` and `only_web_seeds`,
+  `Session::add_web_seeds` and `remove_web_seeds`, `ListOnlyResponse::web_seeds`;
+  `session_persistence`: the web seeds saved with a torrent (JSON; not in Postgres)
+- `src/tests/e2e_web_seeds.rs` (new): a torrent downloaded whole from a web server with
+  no peer; a server that gives other bytes, one without the files, one that does not
+  give parts of a file, one on the local network; the list over a restart
 - `src/move_files.rs` (new): moving a torrent's files from one folder to another. Renamed
   where that can be done (the same disk), with the renames undone if one fails; copied
   otherwise, holes kept as holes, and the originals removed only when every copy is

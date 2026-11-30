@@ -307,6 +307,13 @@ pub struct AddTorrentOptions {
     /// torrent that is being put back as it was saved comes with these: its list is one
     /// that may have been added to and taken from.
     pub only_trackers: Option<Vec<String>>,
+
+    /// Ours: web seeds to ask besides those the torrent or the link names.
+    pub web_seeds: Option<Vec<String>>,
+
+    /// Ours: the web seeds to ask, in place of those the torrent or the link names
+    /// (as `only_trackers` is for trackers: the list as it was saved).
+    pub only_web_seeds: Option<Vec<String>>,
 }
 
 pub struct ListOnlyResponse {
@@ -316,6 +323,10 @@ pub struct ListOnlyResponse {
     pub output_folder: PathBuf,
     pub seen_peers: Vec<SocketAddr>,
     pub torrent_bytes: Bytes,
+    /// Ours: the web seeds the link or the torrent file names. Those of a link are in
+    /// nothing else that comes back here: whoever adds the torrent from `torrent_bytes`
+    /// gives them along (`AddTorrentOptions::web_seeds`).
+    pub web_seeds: Vec<url::Url>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -564,6 +575,8 @@ struct InternalAddResult {
     info_hash: Id20,
     metadata: Option<TorrentMetadata>,
     trackers: Vec<url::Url>,
+    /// Ours: the web seeds the link or the torrent file names.
+    web_seeds: Vec<url::Url>,
     name: Option<String>,
 }
 
@@ -1148,7 +1161,8 @@ impl Session {
                 AddTorrent::Url(magnet)
                     if magnet.starts_with("magnet:") || is_bare_info_hash(&magnet) =>
                 {
-                    let magnet = Magnet::parse(&magnet)
+                    let magnet_link = magnet;
+                    let magnet = Magnet::parse(&magnet_link)
                         .context("provided path is not a valid magnet URL")?;
                     let info_hash = magnet
                         .as_id20()
@@ -1162,6 +1176,7 @@ impl Session {
 
                     InternalAddResult {
                         info_hash,
+                        web_seeds: crate::web_seeds::of_magnet(&magnet_link),
                         trackers: opts
                             .only_trackers
                             .clone()
@@ -1212,6 +1227,7 @@ impl Session {
 
                     InternalAddResult {
                         info_hash: torrent.meta.info_hash,
+                        web_seeds: crate::web_seeds::of_torrent(&torrent.torrent_bytes),
                         metadata: Some(TorrentMetadata::new(
                             torrent.meta.info.data.validate()?,
                             torrent.torrent_bytes,
@@ -1284,8 +1300,19 @@ impl Session {
             info_hash,
             metadata,
             trackers,
+            web_seeds,
             name,
         } = add_res;
+
+        // Ours: the torrent's web seeds, kept like its trackers. One that is put back
+        // comes with its list as it was saved.
+        let web_seeds = Arc::new(crate::web_seeds::WebSeeds::new(match &opts.only_web_seeds {
+            Some(only) => crate::web_seeds::parse(only),
+            None => web_seeds
+                .into_iter()
+                .chain(crate::web_seeds::parse(opts.web_seeds.iter().flatten()))
+                .collect(),
+        }));
 
         let private = metadata.as_ref().is_some_and(|m| m.info.info().private);
 
@@ -1384,6 +1411,7 @@ impl Session {
                 output_folder,
                 seen_peers,
                 torrent_bytes: metadata.torrent_bytes,
+                web_seeds: web_seeds.urls(),
             }));
         }
 
@@ -1424,6 +1452,7 @@ impl Session {
                 span,
                 info_hash,
                 trackers: board,
+                web_seeds,
                 spawner: self.spawner.clone(),
                 peer_id: self.peer_id,
                 storage_factory,
@@ -1728,6 +1757,32 @@ impl Session {
             warn!(id = handle.id(), "could not start the torrent after moving its files: {e:#}");
         }
         moved
+    }
+
+    /// Ours. The client web seeds are asked with, and whether those on this machine
+    /// and the local network may be: the trackers' client and the trackers' rule, a web
+    /// seed being as much of a stranger's choosing as a tracker is.
+    pub(crate) fn web_client(&self) -> (reqwest::Client, bool) {
+        (self.tracker_client.clone(), self.local_trackers)
+    }
+
+    /// Ours. Adds web seeds to a torrent; says how many were not there yet. A running
+    /// torrent asks them at once, and they are saved with it.
+    pub async fn add_web_seeds(&self, handle: &ManagedTorrentHandle, web_seeds: Vec<url::Url>) -> usize {
+        let added = handle.shared().web_seeds.add(web_seeds);
+        if added > 0 {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        added
+    }
+
+    /// Ours. Takes web seeds off a torrent; says how many were there.
+    pub async fn remove_web_seeds(&self, handle: &ManagedTorrentHandle, web_seeds: &[url::Url]) -> usize {
+        let removed = handle.shared().web_seeds.remove(web_seeds);
+        if removed > 0 {
+            self.try_update_persistence_metadata(handle).await;
+        }
+        removed
     }
 
     /// Ours. Adds trackers to a torrent; says how many were not there yet. They are

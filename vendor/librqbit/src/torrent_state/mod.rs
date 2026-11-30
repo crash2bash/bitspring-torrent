@@ -186,6 +186,8 @@ pub struct ManagedTorrentShared {
     /// and taken from, and asked now (the published crate had a set of addresses here,
     /// fixed when the torrent was added).
     pub trackers: Arc<tracker_comms::Board>,
+    /// Ours: the torrent's web seeds and what is known of each (`web_seeds.rs`).
+    pub(crate) web_seeds: Arc<crate::web_seeds::WebSeeds>,
     pub peer_id: Id20,
     pub span: tracing::Span,
     pub(crate) options: ManagedTorrentOptions,
@@ -416,6 +418,12 @@ impl ManagedTorrent {
     /// did not and why, and when each is asked next.
     pub fn trackers(&self) -> Vec<tracker_comms::TrackerRow> {
         self.shared.trackers.rows()
+    }
+
+    /// Ours. The torrent's web seeds as they stand: which gave what, which did not
+    /// and why.
+    pub fn web_seeds(&self) -> Vec<crate::web_seeds::WebSeedRow> {
+        self.shared.web_seeds.rows()
     }
 
     /// Ours. Asks the torrent's trackers (or the one) now, as soon as each allows;

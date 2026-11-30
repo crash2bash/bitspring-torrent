@@ -225,6 +225,17 @@ async fn add_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<Str
     backend.engine()?.add_trackers(&id, &trackers).await.map_err(text)
 }
 
+/// Adds web seeds to a torrent, as typed: an address to a line. Says how many were new.
+#[tauri::command]
+async fn add_web_seeds(backend: State<'_, Backend>, id: String, web_seeds: Vec<String>) -> Cmd<usize> {
+    backend.engine()?.add_web_seeds(&id, &web_seeds).await.map_err(text)
+}
+
+#[tauri::command]
+async fn remove_web_seeds(backend: State<'_, Backend>, id: String, web_seeds: Vec<String>) -> Cmd<usize> {
+    backend.engine()?.remove_web_seeds(&id, &web_seeds).await.map_err(text)
+}
+
 #[tauri::command]
 async fn remove_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<String>) -> Cmd<usize> {
     backend.engine()?.remove_trackers(&id, &trackers).await.map_err(text)
@@ -396,6 +407,8 @@ pub fn run() {
             cancel_move,
             add_trackers,
             remove_trackers,
+            add_web_seeds,
+            remove_web_seeds,
             announce,
             set_in_order,
             set_seeding,

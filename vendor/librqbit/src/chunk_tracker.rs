@@ -286,6 +286,15 @@ impl ChunkTracker {
         }
     }
 
+    /// Ours: whether a chunk of a piece that is not whole yet has been written. Whoever
+    /// takes a piece over from another does not ask for what the other already brought.
+    pub(crate) fn is_chunk_downloaded(&self, chunk: &ChunkInfo) -> bool {
+        self.chunk_status
+            .get(chunk.absolute_index as usize)
+            .map(|b| *b)
+            .unwrap_or(false)
+    }
+
     pub fn is_chunk_ready_to_upload(&self, chunk: &ChunkInfo) -> bool {
         self.have
             .as_slice()

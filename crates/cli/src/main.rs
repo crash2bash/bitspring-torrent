@@ -4,8 +4,8 @@
 //!         [--alt-limit KIB] [--alt-up-limit KIB] [--alt on|off] [--alt-at HH:MM-HH:MM | off]...
 //!         [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
-//!          [--files N,N,...] [--tracker URL]... [--move-to DIR [--take-found]]
-//!          MAGNET | URL | FILE.torrent]... [--map]
+//!          [--files N,N,...] [--tracker URL]... [--web-seed URL]... [--move-to DIR [--take-found]]
+//!          MAGNET | URL | FILE.torrent]... [--map] [--web-seeds]
 //!
 //! Starts the engine, adds the torrents given, and prints the list every second until Ctrl-C.
 //! The address printed for a playable file can be opened in a player while it downloads.
@@ -24,6 +24,9 @@
 //! `--trackers` prints each torrent's trackers whenever something about one changes (it
 //! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
 //! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
+//! `--web-seed URL` adds a web seed (a server that has the torrent's files) to the torrent
+//! that follows; `--web-seeds` prints each torrent's web seeds whenever something about one
+//! changes (it gave, it failed and why).
 //! `--move-to DIR` moves the files of the torrent that follows into another folder, where it
 //! goes on as it was; what that came to is printed when it is done. Files of its names
 //! that are in that folder already, where its own are not where it had them, stop the move
@@ -49,6 +52,7 @@ struct Source {
     move_to: Option<String>,
     take_found: bool,
     files: Option<Vec<usize>>,
+    web_seeds: Vec<String>,
 }
 
 #[tokio::main]
@@ -67,6 +71,8 @@ async fn main() -> anyhow::Result<()> {
     let mut take_found = false;
     let mut files: Option<Vec<usize>> = None;
     let mut show_map = false;
+    let mut web_seeds: Vec<String> = Vec::new();
+    let mut show_web_seeds = false;
     let (mut show_trackers, mut announce_after) = (false, None);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
@@ -100,6 +106,8 @@ async fn main() -> anyhow::Result<()> {
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
             "--trackers" => show_trackers = true,
             "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
+            "--web-seed" => web_seeds.push(args.next().context("--web-seed needs an address")?),
+            "--web-seeds" => show_web_seeds = true,
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
             "--move-to" => move_to = Some(args.next().context("--move-to needs a folder")?),
             "--take-found" => take_found = true,
@@ -134,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
                 move_to: move_to.take(),
                 take_found: std::mem::take(&mut take_found),
                 files: files.take(),
+                web_seeds: std::mem::take(&mut web_seeds),
             }),
         }
     }
@@ -175,7 +184,7 @@ async fn main() -> anyhow::Result<()> {
         engine.set_alt_limits(second)?;
     }
 
-    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files } in sources {
+    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
@@ -185,6 +194,9 @@ async fn main() -> anyhow::Result<()> {
             }
             if !trackers.is_empty() {
                 println!("{} tracker(s) added to {id}", engine.add_trackers(&id, &trackers).await?);
+            }
+            if !web_seeds.is_empty() {
+                println!("{} web seed(s) added to {id}", engine.add_web_seeds(&id, &web_seeds).await?);
             }
             if let Some(folder) = &move_to {
                 move_files(&engine, &id, folder, take_found).await;
@@ -229,6 +241,9 @@ async fn main() -> anyhow::Result<()> {
         if !trackers.is_empty() {
             println!("{} tracker(s) added", engine.add_trackers(&added.id, &trackers).await?);
         }
+        if !web_seeds.is_empty() {
+            println!("{} web seed(s) added", engine.add_web_seeds(&added.id, &web_seeds).await?);
+        }
         if let Some(folder) = &move_to {
             move_files(&engine, &added.id, folder, take_found).await;
         }
@@ -249,6 +264,8 @@ async fn main() -> anyhow::Result<()> {
     let mut trackers_told: HashMap<String, Vec<TrackerEntry>> = HashMap::new();
     // Which set of speed limits held when that was last printed.
     let mut set_told: Option<bool> = None;
+    // The web seeds as they were last printed, torrent by torrent.
+    let mut web_seeds_told: HashMap<String, Vec<torrent_engine::WebSeedEntry>> = HashMap::new();
     // The maps as they were last printed.
     let mut maps_told: HashMap<String, (String, String)> = HashMap::new();
     let started = std::time::Instant::now();
@@ -287,6 +304,17 @@ async fn main() -> anyhow::Result<()> {
                         println!("  {}", tracker_line(r));
                     }
                     trackers_told.insert(t.id.clone(), details.trackers);
+                }
+            }
+            if show_web_seeds && let Ok(details) = engine.details(&t.id) {
+                // What each has given grows all the time; that is printed, not waited for.
+                let still = |rows: &[torrent_engine::WebSeedEntry]| rows.iter().cloned().map(|r| torrent_engine::WebSeedEntry { downloaded_bytes: 0, ..r }).collect::<Vec<_>>();
+                if web_seeds_told.get(&t.id).is_none_or(|was| still(was) != still(&details.web_seeds)) {
+                    println!("web seeds of {}:{}", t.name, if details.web_seeds.is_empty() { " none" } else { "" });
+                    for r in &details.web_seeds {
+                        println!("  {:<12} {:>10}  {}{}", format!("{:?}", r.status).to_lowercase(), size(r.downloaded_bytes), r.url, r.message.as_deref().map(|m| format!("  ({m})")).unwrap_or_default());
+                    }
+                    web_seeds_told.insert(t.id.clone(), details.web_seeds);
                 }
             }
             if show_map && let Ok(details) = engine.details(&t.id) {

@@ -143,6 +143,15 @@ impl JsonSessionPersistenceStore {
                 .iter()
                 .map(|u| u.to_string())
                 .collect(),
+            web_seeds: Some(
+                torrent
+                    .shared()
+                    .web_seeds
+                    .urls()
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect(),
+            ),
             info_hash: torrent.info_hash(),
             // we don't serialize this here, but to a file instead.
             torrent_bytes: Default::default(),

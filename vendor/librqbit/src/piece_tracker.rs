@@ -17,6 +17,16 @@
 //! they were given, by tiers: nothing of a lower tier is asked for while the peer has
 //! something of a higher one, and within a tier the rarest piece goes first whichever of
 //! its files it is in. Pieces a stream is waiting for come before either.
+//!
+//! Ours too: the endgame. rqbit lets a peer with nothing to do take a piece from one
+//! three times slower than itself, which a peer that has not finished a piece yet
+//! cannot do at all, and which leaves the last pieces of a torrent with whoever has
+//! them, however slow, while faster peers stand idle. Once every piece still wanted is
+//! with somebody, a peer with nothing to do takes over the piece that has been with
+//! another the longest, if that is longer than a whole piece takes it itself. It asks
+//! only for the chunks the other has not brought (`ChunkTracker::is_chunk_downloaded`),
+//! so nothing is downloaded twice, where the usual endgame asks several peers for the
+//! same data and throws the copies away.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +44,12 @@ use crate::{
     torrent_state::live::peers::availability::Availability,
     type_aliases::{FileInfos, FilePriorities, PeerHandle},
 };
+
+/// Ours: in the endgame, how long a piece is left with whoever has it by a peer that
+/// has not finished a piece yet, and at the least by any peer (so that two fast peers
+/// do not pass the last piece between them).
+const ENDGAME_PATIENCE: Duration = Duration::from_secs(5);
+const ENDGAME_PATIENCE_LEAST: Duration = Duration::from_secs(2);
 
 /// Tracks a piece currently being downloaded.
 #[derive(Debug, Clone)]
@@ -98,6 +114,8 @@ pub struct PieceTracker {
     in_order: bool,
     /// Where each tier of files ends in the order of files. Empty: all files are one tier.
     tier_ends: Vec<usize>,
+    /// [`ENDGAME_PATIENCE_LEAST`], which a test has no time for.
+    endgame_patience_least: Duration,
 }
 
 impl PieceTracker {
@@ -111,6 +129,7 @@ impl PieceTracker {
             availability: None,
             in_order: false,
             tier_ends: Vec::new(),
+            endgame_patience_least: ENDGAME_PATIENCE_LEAST,
         }
     }
 
@@ -159,14 +178,38 @@ impl PieceTracker {
     ///
     /// If `Stolen` is returned, the caller MUST call `peers.on_steal()` to notify
     /// the old peer and update counters.
-    pub fn acquire_piece<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>) -> AcquireResult
+    pub fn acquire_piece<I, P, S>(&mut self, req: AcquireRequest<I, P, S>) -> AcquireResult
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        self.acquire(req, true)
+    }
+
+    /// Ours: [`PieceTracker::acquire_piece`] without its first step. A piece is taken
+    /// from another only when none is free, and then from one three times slower. For
+    /// what is there to help the peers and not to do their work (a web seed).
+    pub(crate) fn acquire_piece_politely<I, P, S>(
+        &mut self,
+        req: AcquireRequest<I, P, S>,
+    ) -> AcquireResult
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
+        self.acquire(req, false)
+    }
+
+    fn acquire<I, P, S>(&mut self, mut req: AcquireRequest<I, P, S>, eager: bool) -> AcquireResult
     where
         I: Iterator<Item = ValidPieceIndex>,
         P: Fn(ValidPieceIndex) -> bool,
         S: Fn(ValidPieceIndex) -> bool,
     {
         // 1. Try steal with 10x threshold (very slow peer)
-        if let Some(result) = self.try_steal(&req, 10.0) {
+        if eager && let Some(result) = self.try_steal(&req, 10.0) {
             return result;
         }
 
@@ -197,6 +240,24 @@ impl PieceTracker {
         // 3. Try steal with 3x threshold (moderately slow peer)
         if let Some(result) = self.try_steal(&req, 3.0) {
             return result;
+        }
+
+        // 4. Ours, the endgame: every piece still wanted is with somebody. The one that
+        // has been with another the longest is taken over, if that is longer than a
+        // whole piece takes this peer.
+        if self
+            .chunks
+            .iter_queued_pieces(req.file_priorities, req.file_infos)
+            .next()
+            .is_none()
+        {
+            let patience = req
+                .peer_avg_time
+                .unwrap_or(ENDGAME_PATIENCE)
+                .max(self.endgame_patience_least);
+            if let Some(result) = self.try_steal_after(&req, patience) {
+                return result;
+            }
         }
 
         AcquireResult::NoneAvailable
@@ -283,7 +344,21 @@ impl PieceTracker {
         S: Fn(ValidPieceIndex) -> bool,
     {
         let my_avg = req.peer_avg_time?;
-        let min_elapsed = Duration::from_secs_f64(my_avg.as_secs_f64() * threshold);
+        self.try_steal_after(req, Duration::from_secs_f64(my_avg.as_secs_f64() * threshold))
+    }
+
+    /// Ours, cut out of `try_steal`: takes the piece that has been with another peer the
+    /// longest, if that is at least `min_elapsed`.
+    fn try_steal_after<I, P, S>(
+        &mut self,
+        req: &AcquireRequest<I, P, S>,
+        min_elapsed: Duration,
+    ) -> Option<AcquireResult>
+    where
+        I: Iterator<Item = ValidPieceIndex>,
+        P: Fn(ValidPieceIndex) -> bool,
+        S: Fn(ValidPieceIndex) -> bool,
+    {
 
         // Find the slowest piece from another peer that exceeds threshold
         // and that the stealing peer actually has (can download)
@@ -964,6 +1039,59 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// What a peer asking for a piece is given, nobody keeping count of who has what.
+    fn asked(
+        tracker: &mut PieceTracker,
+        files: &(FileInfos, FilePriorities),
+        peer: PeerHandle,
+        avg_ms: Option<u64>,
+        has: impl Fn(ValidPieceIndex) -> bool,
+    ) -> AcquireResult {
+        tracker.acquire_piece(AcquireRequest {
+            peer,
+            peer_avg_time: avg_ms.map(Duration::from_millis),
+            priority_pieces: std::iter::empty(),
+            file_priorities: &files.1,
+            file_infos: &files.0,
+            peer_has_piece: has,
+            can_steal: |_| true,
+        })
+    }
+
+    #[test]
+    fn the_endgame() {
+        let mut tracker = PieceTracker::new(make_test_chunk_tracker(2));
+        tracker.endgame_patience_least = Duration::ZERO;
+        let file_infos = make_test_file_infos(2);
+        let files = (file_infos.clone(), make_default_file_priorities(&file_infos));
+        let (slow, fast) = (peer(1), peer(2));
+
+        // One piece is with a slow peer, the other still anybody's.
+        let AcquireResult::Reserved(first) = asked(&mut tracker, &files, slow, None, |_| true) else {
+            panic!("the first piece is free");
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        // A faster peer that has only that piece gets nothing: the slow one is not three
+        // times slower, and this is no endgame while a piece is nobody's.
+        let only_first = |p: ValidPieceIndex| p == first;
+        assert!(matches!(asked(&mut tracker, &files, fast, Some(20), only_first), AcquireResult::NoneAvailable));
+        // It takes the other piece: now every piece wanted is with somebody.
+        let AcquireResult::Reserved(second) = asked(&mut tracker, &files, fast, Some(20), |_| true) else {
+            panic!("the second piece is free");
+        };
+        assert_ne!(first, second);
+        // With nothing else to do, it takes over the piece the slow peer has had for
+        // longer than a piece takes it.
+        match asked(&mut tracker, &files, fast, Some(20), |_| true) {
+            AcquireResult::Stolen { piece, from_peer } => assert_eq!((piece, from_peer), (first, slow)),
+            other => panic!("the endgame: {other:?}"),
+        }
+        // And is left with it: nobody takes a piece that was only just taken. Least of
+        // all a peer that has not finished one yet, which waits the longest.
+        assert!(matches!(asked(&mut tracker, &files, slow, None, |_| true), AcquireResult::NoneAvailable));
+        assert!(matches!(asked(&mut tracker, &files, peer(3), Some(20), |_| true), AcquireResult::NoneAvailable));
     }
 
     #[test]

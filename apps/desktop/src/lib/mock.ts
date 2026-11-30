@@ -1,7 +1,7 @@
 // A stand-in backend for working on the interface in a browser (vite dev outside the app).
 // A handful of torrents in every state, moving a little each second.
 
-import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry } from "./api";
+import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
 import { holds, minuteOfWeekNow, nextSwitch } from "./schedule";
 
 const MIB = 1024 * 1024;
@@ -187,6 +187,30 @@ function trackersOf(id: string): MockTracker[] {
   return list;
 }
 
+/** The web seeds of each torrent. One torrent comes with two: one that gives, one whose
+    server does not have the files. */
+const webSeedLists = new Map<string, WebSeedEntry[]>();
+function webSeedsOf(t: TorrentSummary): WebSeedEntry[] {
+  if (!webSeedLists.has(t.id)) {
+    webSeedLists.set(
+      t.id,
+      t.name.startsWith("Sintel")
+        ? [
+            { url: "https://download.blender.org/demo/movies/", status: "working", message: null, downloaded_bytes: 0 },
+            { url: "https://mirror.example.org/films/", status: "failed", message: "HTTP 404 Not Found", downloaded_bytes: 0 },
+          ]
+        : [],
+    );
+  }
+  const list = webSeedLists.get(t.id)!;
+  for (const r of list) {
+    // Asked only while there is something to download: one that gives, gives a little more.
+    if (r.status === "working" || r.status === "idle") r.status = t.state === "downloading" ? "working" : "idle";
+    if (r.status === "working") r.downloaded_bytes += 1.4 * MIB;
+  }
+  return structuredClone(list);
+}
+
 /** The trackers as the engine would give them now: asked when due, idle while the torrent is stopped. */
 function trackersNow(t: TorrentSummary): TrackerEntry[] {
   const now = Date.now();
@@ -284,6 +308,7 @@ export const mock: Api = {
       summary: structuredClone(t),
       files: files(t.name, t.total_bytes).map((f) => ({ ...f, priority: filePriorities.get(id)?.get(f.index) ?? "normal" })),
       trackers: trackersNow(t),
+      web_seeds: webSeedsOf(t),
       private: false,
       peers:
         t.peers_connected === 0
@@ -386,6 +411,26 @@ export const mock: Api = {
       added++;
     }
     return added;
+  },
+  async addWebSeeds(id, typed) {
+    const t = find(id);
+    webSeedsOf(t);
+    const list = webSeedLists.get(t.id)!;
+    let added = 0;
+    for (const line of typed.flatMap((x) => x.split("\n")).map((x) => x.trim()).filter(Boolean)) {
+      if (!/^https?:\/\/[^/]+/i.test(line)) throw `a web seed is an http or https address: ${line}`;
+      if (list.some((r) => r.url === line)) continue;
+      const local = /\/\/(localhost|127\.|192\.168\.|10\.)/.test(line);
+      list.push({ url: line, status: local ? "refused" : "idle", message: local ? "it is on this machine or the local network" : null, downloaded_bytes: 0 });
+      added++;
+    }
+    return added;
+  },
+  async removeWebSeeds(id, urls) {
+    const t = find(id);
+    const list = webSeedsOf(t);
+    webSeedLists.set(t.id, (webSeedLists.get(t.id) ?? []).filter((r) => !urls.includes(r.url)));
+    return list.length - webSeedLists.get(t.id)!.length;
   },
   async removeTrackers(id, urls) {
     const list = trackersOf(find(id).id);

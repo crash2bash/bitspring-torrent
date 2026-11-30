@@ -35,6 +35,8 @@
     onseeding,
     ontrackersadd,
     ontrackerremove,
+    onwebseedsadd,
+    onwebseedremove,
     onannounce,
     onmove,
     oncancelmove,
@@ -70,6 +72,9 @@
     /** Add the trackers typed, an address to a line; resolves to whether that went well. */
     ontrackersadd: (typed: string) => Promise<boolean>;
     ontrackerremove: (url: string) => void;
+    /** Web seeds as typed, an address to a line; whether they were taken. */
+    onwebseedsadd: (typed: string) => Promise<boolean>;
+    onwebseedremove: (url: string) => void;
     /** Ask the trackers for peers now: the one named, or all. */
     onannounce: (url?: string) => void;
     /** Choose another folder and move the files there; absent where no folder can be chosen. */
@@ -149,7 +154,20 @@
     adding = false;
     typedTrackers = "";
     removing = "";
+    addingSeeds = false;
+    typedSeeds = "";
   });
+  // The same for web seeds, on the tab they share with the peers.
+  let addingSeeds = $state(false);
+  let typedSeeds = $state("");
+  async function addWebSeeds(e: SubmitEvent) {
+    e.preventDefault();
+    if (!typedSeeds.trim()) return;
+    if (await onwebseedsadd(typedSeeds)) {
+      addingSeeds = false;
+      typedSeeds = "";
+    }
+  }
   async function addTrackers(e: SubmitEvent) {
     e.preventDefault();
     if (!typedTrackers.trim()) return;
@@ -362,6 +380,47 @@
         {/each}
       </ul>
     {:else if tab === "peers"}
+      <!-- Web seeds: servers the files come from besides the peers, and above them. -->
+      <div class="tracker-bar">
+        <button class="btn" onclick={() => (addingSeeds = !addingSeeds)} aria-expanded={addingSeeds}><Icon name="plus" size={14} />{t("webseeds.add")}</button>
+        {#if details.web_seeds.length === 0}<span class="dim">{t("webseeds.none")}</span>{/if}
+      </div>
+      {#if addingSeeds}
+        <form class="tracker-add" onsubmit={addWebSeeds}>
+          <!-- svelte-ignore a11y_autofocus -->
+          <textarea class="field" rows="2" bind:value={typedSeeds} aria-label={t("webseeds.addLabel")} placeholder={t("webseeds.addLabel")} spellcheck="false" autocapitalize="off" autofocus></textarea>
+          <div>
+            <button class="btn primary" type="submit" disabled={!typedSeeds.trim()}>{t("trackers.addDo")}</button>
+            <button class="btn" type="button" onclick={() => (addingSeeds = false)}>{t("common.cancel")}</button>
+          </div>
+        </form>
+      {/if}
+      {#if details.web_seeds.length > 0}
+        <table class="trackers web-seeds">
+          <thead>
+            <tr><th>{t("webseeds.address")}</th><th>{t("trackers.status")}</th><th class="num">↓</th><th></th></tr>
+          </thead>
+          <tbody>
+            {#each details.web_seeds as r (r.url)}
+              <tr class={r.status === "idle" ? "idle" : r.status}>
+                <td class="address">
+                  <span class="selectable">{r.url}</span>
+                  {#if r.status === "refused"}<small>{t("webseeds.refusedWhy")}</small>{:else if r.message}<small>{r.message}</small>{/if}
+                </td>
+                <td class="status"><i></i>{t(`webseeds.is.${r.status}`)}</td>
+                <td class="num figures">{r.downloaded_bytes > 0 ? size(r.downloaded_bytes) : "–"}</td>
+                <td class="row-actions">
+                  {#if removing === r.url}
+                    <button class="btn danger" onclick={() => ((removing = ""), onwebseedremove(r.url))} onblur={() => (removing = "")}>{t("trackers.removeDo")}</button>
+                  {:else}
+                    <button class="icon-btn" onclick={() => (removing = r.url)} aria-label={t("trackers.removeOne", { url: r.url })} title={t("webseeds.remove")}><Icon name="close" size={16} /></button>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      {/if}
       {#if details.peers.length === 0}
         <p class="empty">{isRunning(s.state) ? t("peers.none") : t("peers.stopped")}</p>
       {:else}

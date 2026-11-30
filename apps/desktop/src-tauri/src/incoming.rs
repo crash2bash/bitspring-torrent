@@ -81,7 +81,8 @@ fn without_local_trackers(magnet: &str) -> String {
         .query_pairs()
         .filter(|(key, value)| {
             let key = key.to_ascii_lowercase();
-            if key == "tr" || key.starts_with("tr.") {
+            // A web seed ("ws") is asked like a tracker, by whoever wrote the link.
+            if key == "tr" || key.starts_with("tr.") || key == "ws" {
                 may_be_asked(value)
             } else if key == "x.pe" {
                 // A peer to connect to straight away. The engine does not read these today.
@@ -185,6 +186,15 @@ mod tests {
     }
 
     const HASH: &str = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel+%D1%84";
+
+    #[test]
+    fn web_seeds_a_stranger_may_not_name() {
+        // A web seed is asked as a tracker is, at an address of the link's choosing.
+        let seeds = "ws=http%3A%2F%2F192.168.1.1%2Ffiles%2F&ws=https%3A%2F%2Fmirror.example%2Fpub%2F&WS=http://localhost:8080/&ws=http://2130706433/";
+        let link = link(&format!("{HASH}&{seeds}")).unwrap();
+        assert_eq!(parts(&link, "ws"), ["https://mirror.example/pub/"]);
+        assert!(parts(&link, "WS").is_empty());
+    }
 
     #[test]
     fn links_from_a_browser() {

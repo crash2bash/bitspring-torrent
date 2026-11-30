@@ -359,6 +359,19 @@
     return ok;
   }
 
+  async function addWebSeeds(id: string, typed: string): Promise<boolean> {
+    let ok = true;
+    try {
+      const added = await api.addWebSeeds(id, [typed]);
+      say(added > 0 ? plural("webseeds.added", added) : t("webseeds.addedNone"));
+    } catch (e) {
+      say(message(e));
+      ok = false;
+    }
+    await refresh();
+    return ok;
+  }
+
   /** Opens the details panel on a torrent, on the tab meant. */
   function openDetails(id: string, tab: Tab) {
     selected = new Set([id]);
@@ -776,6 +789,8 @@
         onseeding={(rule) => run(() => api.setSeeding([focus!], rule))}
         ontrackersadd={(typed) => addTrackers(focus!, typed)}
         ontrackerremove={(url) => run(() => api.removeTrackers(focus!, [url]))}
+        onwebseedsadd={(typed) => addWebSeeds(focus!, typed)}
+        onwebseedremove={(url) => run(() => api.removeWebSeeds(focus!, [url]))}
         onannounce={(url) => announce([focus!], url)}
         onmove={inTauri && !mobile ? () => moveFiles([focus!]) : undefined}
         oncancelmove={() => run(() => api.cancelMove(focus!))}

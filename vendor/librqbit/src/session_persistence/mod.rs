@@ -28,6 +28,10 @@ pub struct SerializedTorrent {
     torrent_bytes: Bytes,
     // Ours: a list and not a set, to keep the order the torrent names them in.
     trackers: Vec<String>,
+    /// Ours: the web seeds; `None` in what was saved before they were, and where they
+    /// are not (the torrent file's own are asked then).
+    #[serde(default)]
+    web_seeds: Option<Vec<String>>,
     output_folder: PathBuf,
     only_files: Option<Vec<usize>>,
     is_paused: bool,
@@ -62,6 +66,7 @@ impl SerializedTorrent {
             overwrite: true,
             // Ours: the list as it was saved, which is not always the torrent file's.
             only_trackers: Some(self.trackers),
+            only_web_seeds: self.web_seeds,
             ..Default::default()
         };
 

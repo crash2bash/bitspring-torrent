@@ -222,6 +222,36 @@ pub struct TrackerEntry {
     pub next_in_secs: Option<u64>,
 }
 
+/// Where a web seed stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebSeedStatus {
+    /// Not asked: the torrent is stopped, or wants nothing just now.
+    Idle,
+    /// It gave what it was last asked for.
+    Working,
+    /// It did not; `message` says why. It is asked again later, unless it failed too
+    /// often or gave what is not the torrent's.
+    Failed,
+    /// Never asked: it is on this machine or the local network (see
+    /// [`crate::Settings::local_trackers`], which is for web seeds too).
+    Refused,
+    /// Never asked: not an http(s) address, or a server that does not give parts of a file.
+    Unsupported,
+}
+
+/// A web seed of one torrent: an address on the web its files can be had from besides
+/// its peers (BEP 19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WebSeedEntry {
+    pub url: String,
+    pub status: WebSeedStatus,
+    /// What went wrong, in the server's or the engine's words (English).
+    pub message: Option<String>,
+    /// What it has given since the engine started: bytes, of pieces that came whole.
+    pub downloaded_bytes: u64,
+}
+
 /// Everything about one torrent, for the details panel.
 #[derive(Debug, Clone, Serialize)]
 pub struct TorrentDetails {
@@ -229,6 +259,7 @@ pub struct TorrentDetails {
     pub files: Vec<FileEntry>,
     /// In the order the torrent names them, those added by hand after.
     pub trackers: Vec<TrackerEntry>,
+    pub web_seeds: Vec<WebSeedEntry>,
     /// A private torrent: its peers come from its trackers and from nowhere else.
     pub private: bool,
     pub peers: Vec<PeerEntry>,
