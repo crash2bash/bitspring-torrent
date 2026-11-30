@@ -606,9 +606,14 @@ async fn move_files(engine: &Engine, id: &str, folder: &str, take_found: bool) {
             "not moved: {} file(s) of its names are in {} already, and not where it had them; --take-found takes them as its own (they are checked, and what does not match is downloaded over)",
             m.found_files, m.folder
         ),
+        Ok(torrent_engine::MoveOutcome { no_room: Some(room), folder, .. }) => println!(
+            "not moved: there is not room for its files on the disk of {folder}: they take {}, and {} is free",
+            size(room.need),
+            size(room.free)
+        ),
         Ok(m) if !m.moved => println!("its files are in {} already", m.folder),
         Ok(m) => println!(
-            "moved {} file(s), {}, to {} in {:.1} s{}{}{}",
+            "moved {} file(s), {}, to {} in {:.1} s{}{}{}{}",
             m.moved_files,
             size(m.moved_bytes),
             m.folder,
@@ -616,6 +621,7 @@ async fn move_files(engine: &Engine, id: &str, folder: &str, take_found: bool) {
             if m.copied { " (another disk: copied)" } else { "" },
             if m.found_files > 0 { format!("; {} file(s) were there already and are being checked", m.found_files) } else { String::new() },
             if m.left_behind > 0 { format!("; {} file(s) could not be removed from the old place", m.left_behind) } else { String::new() },
+            m.short_by.map(|short| format!("; that disk has not room for the rest of the download: {} short", size(short))).unwrap_or_default(),
         ),
         Err(e) => println!("not moved: {e:#}"),
     }

@@ -149,6 +149,13 @@ What differs from the published crate:
   torrent whose files are being moved is neither started nor checked
 - `src/session.rs`, `Session::move_files`: stops a running torrent for the move, saves
   the new folder, clears away what is left at the old one, and starts the torrent again
+- `src/move_files.rs`: nothing is copied to another disk without room for the files
+  there ([`NoRoom`], with a little to spare): what they take is what they take now where
+  that disk keeps holes, and their length where it does not (HFS+, FAT, exFAT); the
+  report says what is left there after them and how much the chosen files will grow by
+  as they are filled in (`room_left`, `to_grow`). `disk`: which disk a file is on, what
+  it takes, what a disk has free and whether it keeps holes, on macOS, Linux and Android
+  (statvfs, statfs) and Windows (GetDiskFreeSpaceEx, GetVolumeInformation)
 - `src/tests/e2e_move.rs` (new): a running torrent moved and still seeding with nothing
   checked again; a stopped one; a folder with a file of its name in it; a file moved
   by hand, refused and then taken; after a restart

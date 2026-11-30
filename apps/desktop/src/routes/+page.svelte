@@ -539,7 +539,9 @@
         }
         // Told to leave them: nothing was done, and there is nothing to say.
         if (!taken) continue;
-        if (m.found_files > 0) say(t("move.found", { name, folder: m.folder }));
+        if (m.no_room) say(t("move.noRoom", { name, folder: m.folder, need: size(m.no_room.need), free: size(m.no_room.free) }));
+        else if (m.short_by != null) say(t("move.short", { name, folder: m.folder, short: size(m.short_by) }));
+        else if (m.found_files > 0) say(t("move.found", { name, folder: m.folder }));
         else if (m.left_behind > 0) say(plural("move.leftBehind", m.left_behind).replaceAll("{name}", name));
         else if (m.moved_files > 0) say(t("move.done", { name, folder: m.folder }));
         else say(t("move.already", { name }));

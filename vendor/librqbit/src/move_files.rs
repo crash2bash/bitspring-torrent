@@ -14,6 +14,15 @@
 //! own file of that name, which a download would write over: nothing is moved then
 //! either ([`FoundFiles`]) unless the caller says such files are to be taken, and then
 //! the caller is told how many were, to check them.
+//!
+//! Nor is anything moved to another disk that has not room for it ([`NoRoom`]): a copy
+//! that fills the disk would be undone, but only after it had filled it, and whatever
+//! else writes there would have found it full. What a copy takes there is what the files
+//! take on disk now where the disk keeps holes (APFS, NTFS, ext4 and the like: a file
+//! half downloaded may be mostly holes), and their whole length where it does not (HFS+,
+//! FAT, exFAT: most thumb drives), with a little to spare. The report says how much is
+//! left there after it, and how much more the copies will take as they are filled in,
+//! for the caller to say whether the rest of the download fits.
 
 use std::{
     fs::File,
@@ -58,6 +67,42 @@ pub struct MoveReport {
     pub found_files: usize,
     /// Copied files whose originals could not be removed afterwards; they are still there.
     pub left_behind: Vec<PathBuf>,
+    /// What the new disk had free after the copy, when the files were copied to another
+    /// disk and what it has free could be found out.
+    pub room_left: Option<u64>,
+    /// How much more the copies will take there once they are whole (their holes filled
+    /// in); 0 when nothing was copied.
+    pub to_grow: u64,
+}
+
+/// Why nothing was moved: the files go to another disk, which has not room for them.
+/// `need` is what they take on disk, with a little to spare; `free` what the disk has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRoom {
+    pub need: u64,
+    pub free: u64,
+}
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "there is not room for the files on that disk: they take {} bytes, and {} are free; nothing was moved", self.need, self.free)
+    }
+}
+
+impl std::error::Error for NoRoom {}
+
+/// What is kept free on a disk the files are copied to, besides what they take.
+const SPARE: u64 = 64 * 1024 * 1024;
+
+/// What a move to another disk takes there, and what the disk has free (when it can be
+/// found out).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Space {
+    /// What the files that cross to another disk will take there as they are copied.
+    need: u64,
+    /// How much more they will take there once they are whole.
+    grow: u64,
+    free: Option<u64>,
 }
 
 /// Why nothing was moved: this many files of the torrent's names are at the new place,
@@ -124,18 +169,27 @@ pub(crate) fn found_files(from: &Path, to: &Path, files: &[PathBuf]) -> usize {
 /// that are left empty are removed either way. `take_found`: files found at the new
 /// place where the torrent's own are missing are taken as the torrent's; without it
 /// they stop the move ([`FoundFiles`]).
+/// `chosen`, one to a file: whether it is downloaded, and will be filled in where it goes.
 pub(crate) fn move_files(
     from: &Path,
     to: &Path,
     files: &[PathBuf],
+    chosen: &[bool],
     remove_root: bool,
     take_found: bool,
     progress: &MoveProgress,
 ) -> anyhow::Result<(MoveReport, Leftovers)> {
-    move_files_by(from, to, files, remove_root, take_found, progress, |a, b| std::fs::rename(a, b))
+    // Files are known by where they are going, for the space they will take there.
+    let grows: std::collections::HashSet<PathBuf> =
+        files.iter().zip(chosen).filter(|(_, c)| **c).map(|(f, _)| to.join(f)).collect();
+    move_files_by(from, to, files, remove_root, take_found, progress, |a, b| std::fs::rename(a, b), |to_move, to| {
+        disk::space(to_move, to, |dst| grows.contains(dst))
+    })
 }
 
-/// [`move_files`] with the renaming given: a test has no second disk to rename across.
+/// [`move_files`] with the renaming and the disks' space given: a test has no second
+/// disk to rename across, nor one that is full.
+#[allow(clippy::too_many_arguments)]
 fn move_files_by(
     from: &Path,
     to: &Path,
@@ -144,6 +198,7 @@ fn move_files_by(
     take_found: bool,
     progress: &MoveProgress,
     rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    space: impl Fn(&[(PathBuf, PathBuf, u64)], &Path) -> Space,
 ) -> anyhow::Result<(MoveReport, Leftovers)> {
     let to_was_there = to.exists();
     if from == to {
@@ -169,6 +224,13 @@ fn move_files_by(
     }
     if report.found_files > 0 && !take_found {
         return Err(FoundFiles(report.found_files).into());
+    }
+    let space = space(&to_move, to);
+    if let Some(free) = space.free
+        && space.need > 0
+        && space.need.saturating_add(SPARE) > free
+    {
+        return Err(NoRoom { need: space.need.saturating_add(SPARE), free }.into());
     }
     progress.total_bytes.store(to_move.iter().map(|(_, _, len)| len).sum(), Ordering::Relaxed);
     progress.moved_bytes.store(0, Ordering::Relaxed);
@@ -229,6 +291,10 @@ fn move_files_by(
         .collect();
     report.moved_files = to_move.len();
     report.moved_bytes = to_move.iter().map(|(_, _, len)| len).sum();
+    if report.copied {
+        report.room_left = space.free.map(|free| free.saturating_sub(space.need));
+        report.to_grow = space.grow;
+    }
     debug!(?report, "moved {} to {}", from.display(), to.display());
     Ok((report, Leftovers { from: from.to_owned(), originals, files: files.to_owned(), remove_root }))
 }
@@ -280,6 +346,179 @@ fn copy_file(src: &Path, dst: &Path, progress: &MoveProgress) -> anyhow::Result<
     Ok(())
 }
 
+/// What the disks say: which one a file is on, what it takes there, what one has free.
+mod disk {
+    use std::path::{Path, PathBuf};
+
+    use super::Space;
+
+    /// What the files that go to another disk take there, and what that disk has free.
+    /// `grows`: whether a file (by where it goes) is downloaded, and will be filled in.
+    pub(super) fn space(to_move: &[(PathBuf, PathBuf, u64)], to: &Path, grows: impl Fn(&Path) -> bool) -> Space {
+        // The new folder may not be there yet: the disk is the one of the nearest folder
+        // around it that is.
+        let Some(there) = to.ancestors().find(|p| p.exists()) else {
+            return Space::default();
+        };
+        let holes = keeps_holes(there);
+        let (mut need, mut grow) = (0u64, 0u64);
+        for (src, dst, len) in to_move.iter().filter(|(src, _, _)| !same_disk(src, there)) {
+            let at_new = if holes { taken(src).unwrap_or(*len).min(*len) } else { *len };
+            need += at_new;
+            if grows(dst) {
+                grow += len - at_new;
+            }
+        }
+        Space { need, grow, free: if need > 0 { free(there) } else { None } }
+    }
+
+    /// Whether the disk keeps a file's holes as holes. Those that do not fill them in
+    /// when the file is given its length, and a copy takes its whole length there.
+    #[cfg(target_vendor = "apple")]
+    pub(super) fn keeps_holes(path: &Path) -> bool {
+        nix::sys::statfs::statfs(path).is_ok_and(|s| matches!(s.filesystem_type_name(), "apfs" | "zfs" | "btrfs"))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) fn keeps_holes(path: &Path) -> bool {
+        // FAT, exFAT, HFS, HFS+: the ones a thumb drive or another system's disk is.
+        const NO_HOLES: [i64; 4] = [0x4d44, 0x2011_bab0, 0x4244, 0x482b];
+        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+        nix::sys::statfs::statfs(path).is_ok_and(|s| !NO_HOLES.contains(&(s.filesystem_type().0 as i64)))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn keeps_holes(path: &Path) -> bool {
+        use windows::{Win32::Storage::FileSystem::GetVolumeInformationW, core::PCWSTR};
+        let Some(root) = volume(path) else { return false };
+        let root: Vec<u16> = root.into_iter().chain(Some(0)).collect();
+        let mut flags = 0u32;
+        let ok = unsafe { GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, Some(&mut flags), None) }.is_ok();
+        // FILE_SUPPORTS_SPARSE_FILES
+        ok && flags & 0x40 != 0
+    }
+
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
+    pub(super) fn keeps_holes(_: &Path) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
+    fn same_disk(a: &Path, b: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match (a.metadata(), b.metadata()) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    }
+
+    /// What a file takes on disk: less than its length where it has holes.
+    #[cfg(unix)]
+    fn taken(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        let m = path.metadata().ok()?;
+        Some((m.blocks() * 512).min(m.len().next_multiple_of(m.blksize().max(1))))
+    }
+
+    #[cfg(unix)]
+    fn free(path: &Path) -> Option<u64> {
+        let s = nix::sys::statvfs::statvfs(path).ok()?;
+        #[allow(clippy::unnecessary_cast)]
+        Some(s.blocks_available() as u64 * s.fragment_size() as u64)
+    }
+
+    #[cfg(windows)]
+    fn wide(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str().encode_wide().chain(Some(0)).collect()
+    }
+
+    #[cfg(windows)]
+    fn volume(path: &Path) -> Option<Vec<u16>> {
+        use windows::{Win32::Storage::FileSystem::GetVolumePathNameW, core::PCWSTR};
+        let mut out = vec![0u16; 1024];
+        unsafe { GetVolumePathNameW(PCWSTR(wide(path).as_ptr()), &mut out) }.ok()?;
+        let end = out.iter().position(|c| *c == 0).unwrap_or(out.len());
+        out.truncate(end);
+        Some(out.iter().map(|c| if (b'a' as u16..=b'z' as u16).contains(c) { c - 32 } else { *c }).collect())
+    }
+
+    #[cfg(windows)]
+    fn same_disk(a: &Path, b: &Path) -> bool {
+        match (volume(a), volume(b)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+    }
+
+    #[cfg(windows)]
+    fn taken(path: &Path) -> Option<u64> {
+        use windows::{Win32::Storage::FileSystem::GetCompressedFileSizeW, core::PCWSTR};
+        let mut high = 0u32;
+        let low = unsafe { GetCompressedFileSizeW(PCWSTR(wide(path).as_ptr()), Some(&mut high)) };
+        (low != u32::MAX).then(|| (u64::from(high) << 32) | u64::from(low))
+    }
+
+    #[cfg(windows)]
+    fn free(path: &Path) -> Option<u64> {
+        use windows::{Win32::Storage::FileSystem::GetDiskFreeSpaceExW, core::PCWSTR};
+        let mut available = 0u64;
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(path).as_ptr()), Some(&mut available), None, None) }.ok()?;
+        Some(available)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn same_disk(_: &Path, _: &Path) -> bool {
+        true
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn taken(_: &Path) -> Option<u64> {
+        None
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn free(_: &Path) -> Option<u64> {
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn on_this_disk_nothing_is_needed() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("a.bin");
+            std::fs::write(&src, vec![1u8; 100_000]).unwrap();
+            let space = space(&[(src.clone(), dir.path().join("new/a.bin"), 100_000)], &dir.path().join("new/deeper"), |_| true);
+            assert_eq!(space, Space { need: 0, grow: 0, free: None });
+        }
+
+        #[test]
+        fn a_file_with_holes_takes_less_than_its_length() {
+            let dir = tempfile::tempdir().unwrap();
+            let src = dir.path().join("holes.bin");
+            let f = std::fs::File::create(&src).unwrap();
+            f.set_len(512 * 1024 * 1024).unwrap();
+            drop(f);
+            let taken = taken(&src).unwrap();
+            assert!(taken < 1024 * 1024, "{taken}");
+            assert!(free(dir.path()).is_some_and(|f| f > 0));
+        }
+
+        /// The disks of this machine, as the system names them: this test's folder, and
+        /// a FAT one where there is one (a disk image made for it).
+        #[test]
+        #[cfg(target_vendor = "apple")]
+        fn which_disks_keep_holes() {
+            let dir = tempfile::tempdir().unwrap();
+            let kind = nix::sys::statfs::statfs(dir.path()).unwrap().filesystem_type_name().to_owned();
+            assert_eq!(keeps_holes(dir.path()), kind == "apfs", "{kind}");
+        }
+    }
+}
+
 /// Removes the folders the files were in that have nothing left in them, the deepest
 /// first, and the root itself only when told to.
 fn remove_empty_folders(root: &Path, files: &[PathBuf], and_root: bool) {
@@ -314,7 +553,7 @@ mod tests {
 
     /// Both steps of a move, as a session makes them.
     fn moved(from: &Path, to: &Path, files: &[PathBuf], remove_root: bool, progress: &MoveProgress) -> anyhow::Result<MoveReport> {
-        let (mut report, leftovers) = move_files(from, to, files, remove_root, true, progress)?;
+        let (mut report, leftovers) = move_files(from, to, files, &vec![true; files.len()], remove_root, true, progress)?;
         report.left_behind = leftovers.clear();
         Ok(report)
     }
@@ -328,6 +567,30 @@ mod tests {
                 std::fs::rename(a, b)
             }
         }
+    }
+
+    /// Another disk with this much free: every file crosses to it, whole.
+    fn room(free: u64) -> impl Fn(&[(PathBuf, PathBuf, u64)], &Path) -> Space {
+        move |to_move, _| Space { need: to_move.iter().map(|(_, _, len)| len).sum(), grow: 0, free: Some(free) }
+    }
+
+    #[test]
+    fn not_to_a_disk_without_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (from, to) = (dir.path().join("old"), dir.path().join("new"));
+        write(&from.join("a.bin"), &vec![1u8; 1000]);
+        write(&from.join("sub/b.bin"), b"b");
+        let files = paths(&["a.bin", "sub/b.bin"]);
+        let progress = MoveProgress::default();
+        let err = move_files_by(&from, &to, &files, true, false, &progress, other_disk(&from), room(SPARE)).unwrap_err();
+        assert_eq!(err.downcast_ref::<NoRoom>(), Some(&NoRoom { need: 1001 + SPARE, free: SPARE }));
+        // Nothing was touched.
+        assert!(from.join("a.bin").exists() && from.join("sub/b.bin").exists());
+        assert!(!to.exists());
+        // With room, it goes, and says what is left.
+        let (report, _) = move_files_by(&from, &to, &files, true, false, &progress, other_disk(&from), room(SPARE + 5000)).unwrap();
+        assert!(report.copied);
+        assert_eq!(report.room_left, Some(SPARE + 5000 - 1001));
     }
 
     #[test]
@@ -386,7 +649,7 @@ mod tests {
         let files = paths(&["big.bin", "sub/small.bin", "empty.bin"]);
         let progress = MoveProgress::default();
 
-        let (mut report, leftovers) = move_files_by(&from, &to, &files, true, false, &progress, other_disk(&from)).unwrap();
+        let (mut report, leftovers) = move_files_by(&from, &to, &files, true, false, &progress, other_disk(&from), room(u64::MAX)).unwrap();
         // The copies are whole, and the originals are there until they are cleared away.
         assert_eq!(std::fs::read(to.join("sub/small.bin")).unwrap(), b"small");
         assert!(from.join("big.bin").exists() && from.join("sub/small.bin").exists());
@@ -431,7 +694,7 @@ mod tests {
         write(&from.join("c.bin"), b"left behind");
         // Whose they are nobody has said: nothing is moved, and it is said how many there are.
         let files = paths(&["a.bin", "sub/b.bin", "c.bin"]);
-        let err = move_files(&from, &to, &files, true, false, &MoveProgress::default()).unwrap_err();
+        let err = move_files(&from, &to, &files, &[true; 3], true, false, &MoveProgress::default()).unwrap_err();
         assert_eq!(err.downcast_ref::<FoundFiles>(), Some(&FoundFiles(2)));
         assert!(from.join("c.bin").exists() && !to.join("c.bin").exists());
         // Said to be the torrent's: taken, and the rest moved to them.
@@ -462,7 +725,7 @@ mod tests {
         // Copies: the same, and the originals were never touched.
         let (from, to) = (dir.path().join("old"), dir.path().join("far"));
         write(&to.join("blocked"), b"a file, not a folder");
-        move_files_by(&from, &to, &files, true, false, &MoveProgress::default(), other_disk(&from)).unwrap_err();
+        move_files_by(&from, &to, &files, true, false, &MoveProgress::default(), other_disk(&from), room(u64::MAX)).unwrap_err();
         assert_eq!(std::fs::read(from.join("sub/b.bin")).unwrap(), b"b");
         assert!(!to.join("a.bin").exists() && !to.join("sub").exists());
         assert!(to.join("blocked").exists(), "what was there before stays");
@@ -477,14 +740,23 @@ mod tests {
         let files = paths(&["a.bin", "b.bin"]);
         let progress = MoveProgress::default();
         // Called off when the first megabyte has gone over.
-        let err = move_files_by(&from, &to, &files, true, false, &progress, |a, b| {
-            if a.starts_with(&from) != b.starts_with(&from) {
-                progress.cancel();
-                Err(std::io::ErrorKind::CrossesDevices.into())
-            } else {
-                std::fs::rename(a, b)
-            }
-        })
+        let err = move_files_by(
+            &from,
+            &to,
+            &files,
+            true,
+            false,
+            &progress,
+            |a, b| {
+                if a.starts_with(&from) != b.starts_with(&from) {
+                    progress.cancel();
+                    Err(std::io::ErrorKind::CrossesDevices.into())
+                } else {
+                    std::fs::rename(a, b)
+                }
+            },
+            room(u64::MAX),
+        )
         .unwrap_err();
         assert!(format!("{err:#}").contains("called off"), "{err:#}");
         assert_eq!(std::fs::read(from.join("a.bin")).unwrap().len(), 3 * COPY_BUF);

@@ -32,6 +32,11 @@ export interface MoveOutcome {
   found_files: number;
   /** Copied files whose originals could not be removed from the old place. */
   left_behind: number;
+  /** Nothing was moved: the folder is on another disk, which has not room for the files
+   *  (what they take there, with a little to spare, and what it has free; bytes). */
+  no_room: { need: number; free: number } | null;
+  /** Moved, but the new disk has not room for the rest of the download: so many bytes short. */
+  short_by: number | null;
 }
 
 /** Of a torrent among torrents, and of a file among a torrent's files. */

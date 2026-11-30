@@ -1148,8 +1148,19 @@ impl Engine {
             Some(name) if own => base.join(name),
             _ => base,
         };
+        let nothing = |folder: &Path| MoveOutcome {
+            folder: folder.to_string_lossy().into_owned(),
+            moved: false,
+            moved_files: 0,
+            moved_bytes: 0,
+            copied: false,
+            found_files: 0,
+            left_behind: 0,
+            no_room: None,
+            short_by: None,
+        };
         if to == from {
-            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 });
+            return Ok(nothing(&to));
         }
         let progress = Arc::new(librqbit::MoveProgress::default());
         {
@@ -1164,7 +1175,13 @@ impl Engine {
         if let Err(e) = &moved
             && let Some(&librqbit::FoundFiles(found_files)) = e.downcast_ref()
         {
-            return Ok(MoveOutcome { folder: to.to_string_lossy().into_owned(), moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files, left_behind: 0 });
+            return Ok(MoveOutcome { found_files, ..nothing(&to) });
+        }
+        // Nor is there room for them there.
+        if let Err(e) = &moved
+            && let Some(&librqbit::NoRoom { need, free }) = e.downcast_ref()
+        {
+            return Ok(MoveOutcome { no_room: Some(NoRoom { need, free }), ..nothing(&to) });
         }
         let report = moved.with_context(|| format!("moving the files to {}", to.display()))?;
         tracing::info!("{id}: {} file(s), {} bytes moved to {}", report.moved_files, report.moved_bytes, to.display());
@@ -1175,6 +1192,9 @@ impl Engine {
                 tracing::warn!("checking {id} after its files were found in {}: {e:#}", to.display());
             }
         }
+        // What the copies will take there as they are filled in, against what the new
+        // disk has left after them.
+        let short_by = report.room_left.filter(|left| *left < report.to_grow).map(|left| report.to_grow - left);
         Ok(MoveOutcome {
             folder: to.to_string_lossy().into_owned(),
             moved: true,
@@ -1183,6 +1203,8 @@ impl Engine {
             copied: report.copied,
             found_files: report.found_files,
             left_behind: report.left_behind.len(),
+            no_room: None,
+            short_by,
         })
     }
 

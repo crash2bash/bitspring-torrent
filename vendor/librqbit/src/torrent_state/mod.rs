@@ -281,12 +281,14 @@ impl ManagedTorrent {
     ) -> anyhow::Result<(crate::move_files::MoveReport, crate::move_files::Leftovers)> {
         let metadata = self.metadata.load_full().context("torrent is not resolved")?;
         let from = self.shared.output_folder();
-        let files: Vec<PathBuf> = metadata
+        let only = self.only_files();
+        let (files, chosen): (Vec<PathBuf>, Vec<bool>) = metadata
             .file_infos
             .iter()
-            .filter(|f| !f.attrs.padding)
-            .map(|f| f.relative_filename.clone())
-            .collect();
+            .enumerate()
+            .filter(|(_, f)| !f.attrs.padding)
+            .map(|(i, f)| (f.relative_filename.clone(), only.as_ref().is_none_or(|o| o.contains(&i))))
+            .unzip();
         // Before the files are closed: opening them again where they were would make
         // anew the ones that are not there, and those are the ones this is about.
         if !take_found {
@@ -319,7 +321,7 @@ impl ManagedTorrent {
             }
         }
 
-        let moved = crate::move_files::move_files(&from, to, &files, remove_root, take_found, progress);
+        let moved = crate::move_files::move_files(&from, to, &files, &chosen, remove_root, take_found, progress);
         if moved.is_ok() {
             *self.shared.moved_to.write() = Some(to.to_owned());
         }

@@ -124,7 +124,10 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   lost if the move fails or is called off, and no file that is in the new folder already
   is written over. Files of the torrent's names found there, with its own gone from
   where they were (moved by hand, or somebody's that only share a name), are taken as
-  its own only when that is said, and checked then
+  its own only when that is said, and checked then. Nothing is copied to a disk without
+  room for it, counted as that disk will hold the files (a thumb drive's FAT or exFAT
+  fills a half-downloaded file's holes in); and when there is room for the files but not
+  for the rest of the download, that is said
 - A priority for each file of a torrent: the higher are downloaded first
 - The pieces the fewest peers have are downloaded first, which is what gets a torrent few
   are sharing finished before the one peer with its last piece leaves. A torrent can be

@@ -585,7 +585,10 @@ export const mock: Api = {
     if (t.state === "checking") throw "moving the files: the files are being checked";
     if (t.state === "moving") throw "its files are being moved already";
     const to = `${folder.replace(/\/$/, "")}/${t.name}`;
-    if (to === t.output_folder) return { folder: to, moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0 };
+    const nothing = { folder: to, moved: false, moved_files: 0, moved_bytes: 0, copied: false, found_files: 0, left_behind: 0, no_room: null, short_by: null };
+    if (to === t.output_folder) return nothing;
+    // A small disk, as a thumb drive is: what does not fit there is not moved.
+    if (folder.startsWith("/Volumes/Small")) return { ...nothing, no_room: { need: t.progress_bytes + 64 * MIB, free: Math.round(t.progress_bytes / 3) } };
     // As to another disk: a few seconds of copying, which can be called off.
     const was = { state: t.state, speeds: [t.download_speed, t.upload_speed] };
     const total = t.progress_bytes;
@@ -599,7 +602,10 @@ export const mock: Api = {
     Object.assign(t, { state: was.state, download_speed: was.speeds[0], upload_speed: was.speeds[1], moving: null });
     if (movesOff.delete(id)) throw `moving the files to ${to}: the move was called off`;
     t.output_folder = to;
-    return { folder: to, moved: true, moved_files: 5, moved_bytes: total, copied: true, found_files: 0, left_behind: 0 };
+    const toCome = t.total_bytes - t.progress_bytes;
+    // A disk with room for what there is, and not for the rest.
+    const short = folder.startsWith("/Volumes/Tight") && toCome > 0 ? toCome - 200 * MIB : null;
+    return { folder: to, moved: true, moved_files: 5, moved_bytes: total, copied: true, found_files: 0, left_behind: 0, no_room: null, short_by: short };
   },
   async cancelMove(id) {
     if (find(id).state === "moving") movesOff.add(id);

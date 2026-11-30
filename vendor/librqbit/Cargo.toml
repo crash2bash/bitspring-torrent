@@ -223,7 +223,8 @@ default-features = false
 
 [dependencies.nix]
 version = "0.30"
-features = ["uio"]
+# Ours: "fs" for what a disk has free before files are copied to it (move_files.rs).
+features = ["uio", "fs"]
 
 [dependencies.notify]
 version = "8"
@@ -396,4 +397,6 @@ features = [
     "Win32_System",
     "Win32_System_IO",
     "Win32_System_Ioctl",
+    # Ours: which disk a file is on, what it takes there, what a disk has free (move_files.rs).
+    "Win32_Storage_FileSystem",
 ]

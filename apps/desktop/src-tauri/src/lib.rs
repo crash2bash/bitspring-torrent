@@ -656,10 +656,13 @@ mod tests {
         assert_eq!(serde_json::to_value(torrent_engine::TorrentState::Moving).unwrap(), "moving");
         let view = torrent_engine::MoveView { moved_bytes: 3, total_bytes: 9 };
         assert_eq!(serde_json::to_value(view).unwrap(), serde_json::json!({"moved_bytes": 3, "total_bytes": 9}));
-        let outcome = torrent_engine::MoveOutcome { folder: "/there/Name".into(), moved: true, moved_files: 2, moved_bytes: 9, copied: true, found_files: 0, left_behind: 1 };
+        let outcome = torrent_engine::MoveOutcome { folder: "/there/Name".into(), moved: true, moved_files: 2, moved_bytes: 9, copied: true, found_files: 0, left_behind: 1, no_room: None, short_by: Some(7) };
         let json = serde_json::to_value(&outcome).unwrap();
         assert_eq!((json["folder"].as_str(), json["moved"].as_bool()), (Some("/there/Name"), Some(true)));
         assert_eq!((json["copied"].as_bool(), json["left_behind"].as_u64()), (Some(true), Some(1)));
+        assert_eq!((json["no_room"].is_null(), json["short_by"].as_u64()), (true, Some(7)));
+        let refused = torrent_engine::MoveOutcome { moved: false, no_room: Some(torrent_engine::NoRoom { need: 10, free: 4 }), short_by: None, ..outcome };
+        assert_eq!(serde_json::to_value(&refused).unwrap()["no_room"], serde_json::json!({"need": 10, "free": 4}));
     }
 
     /// A tracker as src/lib/api.ts reads it (`TrackerEntry`).

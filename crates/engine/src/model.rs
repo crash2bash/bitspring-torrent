@@ -52,6 +52,19 @@ pub struct MoveOutcome {
     pub found_files: usize,
     /// Copied files whose originals could not be removed and are still at the old place.
     pub left_behind: usize,
+    /// Nothing was moved: the folder is on another disk, which has not room for the files.
+    pub no_room: Option<NoRoom>,
+    /// Moved, but the new disk has not room for the rest of the download: this many bytes
+    /// short of it.
+    pub short_by: Option<u64>,
+}
+
+/// What a disk lacks for a torrent's files: what they take there (with a little to spare)
+/// and what it has free, bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct NoRoom {
+    pub need: u64,
+    pub free: u64,
 }
 
 /// A folder that is watched for torrents: a .torrent file put in it (or a .magnet file,

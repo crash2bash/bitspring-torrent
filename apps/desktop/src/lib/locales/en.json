@@ -317,6 +317,8 @@
   "move.leftBehind.one": "“{name}” is moved, but {n} file could not be removed from the old folder.",
   "move.leftBehind.other": "“{name}” is moved, but {n} files could not be removed from the old folder.",
   "move.failed": "“{name}” was not moved: {why}",
+  "move.noRoom": "“{name}” was not moved: the disk of {folder} has {free} free, and its files need {need}. Nothing was touched.",
+  "move.short": "“{name}” is now in {folder}, but it cannot finish downloading there: the disk is {short} short.",
   "action.startNow": "Start now, past the queue",
   "details.speedTab": "Speed",
   "limit.down": "Download",
