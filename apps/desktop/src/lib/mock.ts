@@ -1,7 +1,7 @@
 // A stand-in backend for working on the interface in a browser (vite dev outside the app).
 // A handful of torrents in every state, moving a little each second.
 
-import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
+import type { Api, Category, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
 import { holds, minuteOfWeekNow, nextSwitch } from "./schedule";
 
 const MIB = 1024 * 1024;
@@ -23,6 +23,8 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
     id: order.toString(16).padStart(40, "a"),
     order,
     name,
+    category: null,
+    tags: [],
     state,
     error: null,
     progress_bytes: Math.round(total * done),
@@ -56,9 +58,9 @@ function torrent(order: number, name: string, state: TorrentSummary["state"], to
 const partly = (t: TorrentSummary) => t.name.startsWith("Big Buck Bunny");
 
 let torrents: TorrentSummary[] = [
-  torrent(1, "Sintel (2010) 4K", "downloading", 5.2 * GIB, 0.42, { download_speed: 6.9 * MIB, upload_speed: 310 * 1024, eta_secs: 452, peers_connected: 38, peers_seen: 612, uploaded_bytes: 0.3 * GIB, priority: "high" }),
-  torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB, seeded_secs: 5 * 3600 + 720 }),
-  torrent(3, "ubuntu-26.10-desktop-amd64.iso", "downloading", 6.1 * GIB, 0.07, { download_speed: 820 * 1024, eta_secs: 7300, peers_connected: 12, peers_seen: 95, priority: "low", download_limit: MIB }),
+  torrent(1, "Sintel (2010) 4K", "downloading", 5.2 * GIB, 0.42, { category: "Films", tags: ["4K", "Blender"], download_speed: 6.9 * MIB, upload_speed: 310 * 1024, eta_secs: 452, peers_connected: 38, peers_seen: 612, uploaded_bytes: 0.3 * GIB, priority: "high" }),
+  torrent(2, "Big Buck Bunny 1080p 60fps", "seeding", 355 * MIB, 1, { category: "Films", tags: ["Blender"], upload_speed: 1.2 * MIB, peers_connected: 9, peers_seen: 140, uploaded_bytes: 1.9 * GIB, seeded_secs: 5 * 3600 + 720 }),
+  torrent(3, "ubuntu-26.10-desktop-amd64.iso", "downloading", 6.1 * GIB, 0.07, { category: "Linux", download_speed: 820 * 1024, eta_secs: 7300, peers_connected: 12, peers_seen: 95, priority: "low", download_limit: MIB }),
   torrent(8, "Spring (2019) Blender Open Movie", "queued", 1.4 * GIB, 0.02),
   torrent(4, "Tears of Steel (2012)", "paused", 1.7 * GIB, 0.63),
   torrent(5, "Cosmos Laundromat - First Cycle", "completed", 2.4 * GIB, 1, { uploaded_bytes: 4.9 * GIB, seeded_secs: 31 * 3600, seeding: { rule: "own", ratio: 2, minutes: null } }),
@@ -96,6 +98,13 @@ function shareOut() {
     }
   }
 }
+
+/** The categories, one of them with a folder of its own. */
+let categories: Category[] = [
+  { name: "Films", folder: "/Volumes/Big/Films" },
+  { name: "Linux", folder: null },
+  { name: "Music", folder: null },
+];
 
 /** The speed limits that hold now: the usual set's, or the second's. */
 function inForce(): { download_limit: number | null; upload_limit: number | null } {
@@ -283,6 +292,7 @@ export const mock: Api = {
     step();
     const sum = (k: "download_speed" | "upload_speed" | "peers_connected") => torrents.reduce((a, t) => a + t[k], 0);
     return {
+      categories: structuredClone(categories),
       torrents: structuredClone(torrents),
       session: {
         download_speed: sum("download_speed"),
@@ -463,6 +473,32 @@ export const mock: Api = {
       t.seeding = structuredClone(rule);
       seedOn.delete(t.id);
     }
+  },
+  async setCategory(ids, category) {
+    const name = category?.trim() || null;
+    if (name && !categories.some((c) => c.name === name)) categories.push({ name, folder: null });
+    for (const t of ids.map(find)) t.category = name;
+  },
+  async setTags(ids, add, remove) {
+    const typed = (list: string[]) => list.flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean);
+    for (const t of ids.map(find)) t.tags = [...new Set([...t.tags.filter((x) => !typed(remove).includes(x)), ...typed(add)])].sort();
+  },
+  async saveCategory(name, folder) {
+    const known = categories.find((c) => c.name === name.trim());
+    if (known) known.folder = folder;
+    else if (name.trim()) categories.push({ name: name.trim(), folder });
+    else throw "a name is needed";
+  },
+  async renameCategory(from, to) {
+    if (from !== to && categories.some((c) => c.name === to.trim())) throw `there is a category "${to.trim()}" already`;
+    const known = categories.find((c) => c.name === from);
+    if (!known) throw "no such category";
+    known.name = to.trim();
+    for (const t of torrents) if (t.category === from) t.category = known.name;
+  },
+  async removeCategory(name) {
+    categories = categories.filter((c) => c.name !== name);
+    for (const t of torrents) if (t.category === name) t.category = null;
   },
   async setInOrder(ids, inOrder) {
     for (const t of ids.map(find)) t.in_order = inOrder;

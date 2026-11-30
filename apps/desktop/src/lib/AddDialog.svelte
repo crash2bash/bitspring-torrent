@@ -2,16 +2,20 @@
   // Adding a torrent: say where it comes from, look at what is in it, choose what to download.
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, inTauri, message, type Preview, type Source } from "./api";
+  import { api, inTauri, message, type Category, type Preview, type Source } from "./api";
+  import Combo from "./Combo.svelte";
   import { size } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
 
   let {
     initial,
+    categories = [],
     onclose,
     onadded,
   }: {
+    /** The categories there are to put the torrent in. */
+    categories?: Category[];
     /** A source the dialog was opened with (a dropped file, a pasted link): looked at right away. */
     initial: Source | null;
     onclose: () => void;
@@ -26,6 +30,20 @@
   let chosen = $state<Set<number>>(new Set());
   let folder = $state<string | null>(null);
   let startNow = $state(true);
+  let category = $state("");
+  /** A category with a folder of its own is where its torrents are saved. */
+  async function pickCategory(name: string) {
+    category = name;
+    const own = categories.find((c) => c.name === name)?.folder;
+    if (!own || !preview) return;
+    folder = own;
+    overExisting = false;
+    try {
+      existing = await api.existingFiles(preview.id, own);
+    } catch (e) {
+      error = message(e);
+    }
+  }
   /** From each file's start to its end, and not the rarest pieces first. */
   let inOrder = $state(false);
   /** Files of the torrent's names that are in the folder already, and whether the person
@@ -90,7 +108,7 @@
     try {
       const r = await api.add(
         { kind: "previewed", value: preview.id },
-        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow, over_existing: existing.length > 0 && overExisting, in_order: inOrder },
+        { folder, only_files: allChosen ? null : [...chosen].sort((a, b) => a - b), paused: !startNow, over_existing: existing.length > 0 && overExisting, in_order: inOrder, category: category || null },
       );
       onadded(r.id, r.already_present);
     } catch (e) {
@@ -196,6 +214,12 @@
           </div>
           {#if inTauri}<button class="btn" onclick={chooseFolder}>{t("add.changeFolder")}</button>{/if}
         </div>
+        {#if categories.length > 0}
+          <div class="category">
+            <span class="label">{t("category.of")}</span>
+            <Combo label={t("category.of")} choices={[{ value: "", label: t("category.none") }, ...categories.map((c) => ({ value: c.name, label: c.name, meta: c.folder ?? undefined }))]} bind:value={() => category, (v) => void pickCategory(v)} />
+          </div>
+        {/if}
 
         {#if existing.length > 0}
           <!-- Not an error, and not to be passed by: these may be the person's own files. -->
@@ -307,6 +331,17 @@
     flex: 1;
   }
 
+  .category {
+    display: grid;
+    grid-template-columns: auto minmax(0, 320px);
+    align-items: center;
+    gap: 12px;
+    margin-top: 10px;
+  }
+  .category .label {
+    color: var(--mist);
+    font-size: var(--t-sm);
+  }
   .where {
     display: flex;
     align-items: center;

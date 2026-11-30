@@ -3,7 +3,7 @@
 //! the session's own list, which knows none of this.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     sync::Mutex,
 };
@@ -96,6 +96,10 @@ pub(crate) struct Care {
     pub seeding: SeedRule,
     /// Started by a person with its limit already reached: it seeds until a person stops it.
     pub seed_on: bool,
+    /// The category it is in, of those in the settings; one at the most.
+    pub category: Option<String>,
+    /// The tags on it, as many as are wanted.
+    pub tags: BTreeSet<String>,
 }
 
 pub(crate) struct Book {
@@ -158,6 +162,27 @@ impl Book {
         if changed {
             self.save(&pages);
         }
+    }
+
+    /// A category has another name now, or is no more: every torrent that was in it is
+    /// in the one named, or in none. Saves the book once.
+    pub fn recategorize(&self, from: &str, to: Option<&str>) {
+        let mut pages = self.pages.lock().unwrap();
+        let mut changed = false;
+        for page in pages.values_mut().filter(|p| p.category.as_deref() == Some(from)) {
+            page.category = to.map(str::to_owned);
+            changed = true;
+        }
+        pages.retain(|_, page| *page != Care::default());
+        if changed {
+            self.save(&pages);
+        }
+    }
+
+    /// Every tag that is on some torrent, each once, in order.
+    pub fn tags(&self) -> Vec<String> {
+        let pages = self.pages.lock().unwrap();
+        pages.values().flat_map(|p| p.tags.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect()
     }
 
     pub fn forget(&self, id: &str) {

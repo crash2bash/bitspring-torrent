@@ -269,6 +269,7 @@ impl Engine {
             now - u64::from(second) + u64::from(minutes) * 60
         });
         Snapshot {
+            categories: settings.categories.clone(),
             torrents,
             session: SessionSummary {
                 download_speed: stats.download_speed.as_bytes(),
@@ -402,7 +403,13 @@ impl Engine {
     /// Adds a torrent and, unless asked otherwise, starts it. Returns its id.
     pub async fn add(&self, source: AddSource, options: AddOptions) -> anyhow::Result<AddOutcome> {
         let r = self.resolve(source).await?;
-        let base = options.folder.map(PathBuf::from).unwrap_or_else(|| self.settings().download_folder.clone());
+        let category = options.category.as_deref().map(label).transpose()?;
+        let base = options.folder.map(PathBuf::from).unwrap_or_else(|| {
+            let settings = self.settings.read().unwrap();
+            // A category with a folder of its own is where its torrents go.
+            let of_category = category.as_ref().and_then(|name| settings.categories.iter().find(|c| c.name == *name)?.folder.clone());
+            of_category.unwrap_or_else(|| settings.download_folder.clone())
+        });
         let folder = base.join(&r.subfolder);
         // Files of the torrent's names that are there already would be written over wherever
         // they differ from it. That is right for a download left half done and wrong for
@@ -436,6 +443,15 @@ impl Engine {
         self.resolved.lock().unwrap().remove(&r.id);
         if options.in_order && matches!(response, AddTorrentResponse::Added(..)) {
             self.set_in_order(&r.id, true)?;
+        }
+        if matches!(response, AddTorrentResponse::Added(..)) {
+            let ids = [r.id.clone()];
+            if category.is_some() {
+                self.set_category(&ids, category.as_deref())?;
+            }
+            if !options.tags.is_empty() {
+                self.set_tags(&ids, &options.tags, &[])?;
+            }
         }
         // With only so many downloading at once, the newcomer may have to wait: said now,
         // before it has been seen to start and stop.
@@ -795,6 +811,88 @@ impl Engine {
         Ok(())
     }
 
+    // ---------------------------------------------------------------- categories and tags
+
+    /// Every tag that is on some torrent. A tag is there for as long as a torrent has it.
+    pub fn tags(&self) -> Vec<String> {
+        self.book.tags()
+    }
+
+    /// Makes a category, or gives one that is there another folder: where a torrent
+    /// added in it is saved unless another folder is chosen, `None` for where all
+    /// downloads go. The files of torrents already in it stay where they are.
+    pub fn save_category(&self, name: &str, folder: Option<&str>) -> anyhow::Result<()> {
+        let name = label(name)?;
+        let folder = folder.map(str::trim).filter(|f| !f.is_empty()).map(PathBuf::from);
+        if let Some(folder) = &folder {
+            anyhow::ensure!(folder.is_absolute(), "not a folder: {}", folder.display());
+        }
+        let mut settings = self.settings();
+        match settings.categories.iter_mut().find(|c| c.name == name) {
+            Some(category) => category.folder = folder,
+            None => settings.categories.push(Category { name, folder }),
+        }
+        self.apply_settings(settings).map(|_| ())
+    }
+
+    /// Gives a category another name. The torrents in it stay in it.
+    pub fn rename_category(&self, from: &str, to: &str) -> anyhow::Result<()> {
+        let to = label(to)?;
+        let mut settings = self.settings();
+        anyhow::ensure!(from == to || !settings.categories.iter().any(|c| c.name == to), "there is a category \"{to}\" already");
+        settings.categories.iter_mut().find(|c| c.name == from).context("no such category")?.name = to.clone();
+        self.apply_settings(settings)?;
+        self.book.recategorize(from, Some(&to));
+        Ok(())
+    }
+
+    /// Does away with a category. The torrents in it are in none, and are otherwise as
+    /// they were.
+    pub fn remove_category(&self, name: &str) -> anyhow::Result<()> {
+        let mut settings = self.settings();
+        settings.categories.retain(|c| c.name != name);
+        self.apply_settings(settings)?;
+        self.book.recategorize(name, None);
+        Ok(())
+    }
+
+    /// Puts torrents in a category, which is made if there is none of the name, or in
+    /// none. Their files stay where they are.
+    pub fn set_category(&self, ids: &[String], category: Option<&str>) -> anyhow::Result<()> {
+        let category = category.map(label).transpose()?;
+        for id in ids {
+            self.torrent(id)?;
+        }
+        if let Some(name) = &category
+            && !self.settings.read().unwrap().categories.iter().any(|c| c.name == *name)
+        {
+            self.save_category(name, None)?;
+        }
+        for id in ids {
+            self.book.change(id, |c| c.category = category.clone());
+        }
+        Ok(())
+    }
+
+    /// Puts tags on torrents and takes tags off them. Tags typed with commas between them
+    /// are so many tags.
+    pub fn set_tags(&self, ids: &[String], add: &[String], remove: &[String]) -> anyhow::Result<()> {
+        let split = |typed: &[String]| typed.iter().flat_map(|t| t.split(',')).map(str::trim).filter(|t| !t.is_empty()).map(label).collect::<anyhow::Result<Vec<_>>>();
+        let (add, remove) = (split(add)?, split(remove)?);
+        for id in ids {
+            self.torrent(id)?;
+        }
+        for id in ids {
+            self.book.change(id, |c| {
+                for tag in &remove {
+                    c.tags.remove(tag);
+                }
+                c.tags.extend(add.iter().cloned());
+            });
+        }
+        Ok(())
+    }
+
     /// A torrent's priority among the others: its part of a speed that is divided, and its
     /// place in the queue.
     pub fn set_priority(&self, id: &str, priority: Priority) -> anyhow::Result<()> {
@@ -1133,6 +1231,8 @@ impl Engine {
             // [`Settings::alt_limits`]). A schedule that is new or changed is followed from
             // this moment: what it says holds now.
             let now = self.settings.read().unwrap();
+            // Nor are the categories: they are made and changed where they are used.
+            new.categories = now.categories.clone();
             new.alt_limits = now.alt_limits;
             if new.alt_schedule.on && new.alt_schedule != now.alt_schedule {
                 let says = new.alt_schedule.holds(schedule::now().0);
@@ -1249,6 +1349,8 @@ impl Engine {
             }
         });
         s.priority = care.priority;
+        s.category = care.category.clone();
+        s.tags = care.tags.iter().cloned().collect();
         s.download_limit = care.download_limit;
         s.upload_limit = care.upload_limit;
         let share = self.order.lock().unwrap().shares.get(&s.id).copied().unwrap_or_default();
@@ -1365,6 +1467,8 @@ fn summarize(t: &Arc<ManagedTorrent>) -> TorrentSummary {
         id: t.info_hash().as_string(),
         order: t.id(),
         name: t.name().unwrap_or_else(|| t.info_hash().as_string()),
+        category: None,
+        tags: Vec::new(),
         state,
         error: stats.error,
         progress_bytes: stats.progress_bytes,
@@ -1432,6 +1536,16 @@ fn tracker_urls(typed: &[String]) -> anyhow::Result<Vec<url::Url>> {
         .collect()
 }
 
+/// The name of a category or a tag, as it is kept: without the space around it, and one
+/// that can be shown on a line.
+fn label(name: &str) -> anyhow::Result<String> {
+    let name = name.trim();
+    anyhow::ensure!(!name.is_empty(), "a name is needed");
+    anyhow::ensure!(name.chars().count() <= 64, "a name of 64 characters at the most: {name}");
+    anyhow::ensure!(!name.chars().any(|c| c.is_control() || c == ','), "a name of one line, without commas: {name:?}");
+    Ok(name.to_owned())
+}
+
 fn web_seed_entry(row: librqbit::WebSeedRow) -> WebSeedEntry {
     use librqbit::WebSeedState as S;
     WebSeedEntry {
@@ -1492,6 +1606,15 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_categories_and_tags() {
+        assert_eq!(label("  Films ").unwrap(), "Films");
+        assert_eq!(label("кино 4K").unwrap(), "кино 4K");
+        for bad in ["", "   ", "a,b", "two\nlines", &"x".repeat(65)] {
+            assert!(label(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn trackers_as_they_are_typed() {

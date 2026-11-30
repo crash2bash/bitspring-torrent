@@ -37,10 +37,21 @@ export interface MoveOutcome {
 /** Of a torrent among torrents, and of a file among a torrent's files. */
 export type Priority = "low" | "normal" | "high";
 
+/** A category torrents are put in: one for a torrent at the most. */
+export interface Category {
+  name: string;
+  /** Where a torrent added in it is saved unless another folder is chosen; null for where
+      all downloads go. */
+  folder: string | null;
+}
+
 export interface TorrentSummary {
   id: string;
   order: number;
   name: string;
+  /** The category it is in, and the tags on it. */
+  category: string | null;
+  tags: string[];
   state: TorrentState;
   error: string | null;
   progress_bytes: number;
@@ -203,6 +214,8 @@ export interface SessionSummary {
 export interface Snapshot {
   torrents: TorrentSummary[];
   session: SessionSummary;
+  /** The categories there are, whether any torrent is in them or not. */
+  categories: Category[];
 }
 
 export type Source = { kind: "link"; value: string } | { kind: "path"; value: string } | { kind: "previewed"; value: string };
@@ -227,6 +240,9 @@ export interface AddOptions {
   over_existing: boolean;
   /** Download it from each file's start to its end. */
   in_order: boolean;
+  /** The category to put it in; with no folder chosen it is saved to the category's. */
+  category?: string | null;
+  tags?: string[];
 }
 
 /** A stretch of the day on some days of the week. One that ends before it begins ends the
@@ -328,6 +344,15 @@ export interface Api {
   announce(ids: string[], tracker?: string): Promise<number>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
+  /** Puts torrents in a category (made if there is none of the name), or in none. */
+  setCategory(ids: string[], category: string | null): Promise<void>;
+  /** Puts tags on torrents and takes tags off them. */
+  setTags(ids: string[], add: string[], remove: string[]): Promise<void>;
+  /** Makes a category, or gives one that is there another folder (null: where all downloads go). */
+  saveCategory(name: string, folder: string | null): Promise<void>;
+  renameCategory(from: string, to: string): Promise<void>;
+  /** Does away with a category; the torrents in it are in none. */
+  removeCategory(name: string): Promise<void>;
   /** For how long torrents seed once they have everything. */
   setSeeding(ids: string[], rule: SeedRule): Promise<void>;
   /** The speed limits over all torrents, without the rest of the settings: those of the
@@ -376,6 +401,11 @@ const real: Api = {
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   setAltLimits: (second) => invoke("set_alt_limits", { second }),
+  setCategory: (ids, category) => invoke("set_category", { ids, category }),
+  setTags: (ids, add, remove) => invoke("set_tags", { ids, add, remove }),
+  saveCategory: (name, folder) => invoke("save_category", { name, folder }),
+  renameCategory: (from, to) => invoke("rename_category", { from, to }),
+  removeCategory: (name) => invoke("remove_category", { name }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),
   play: (id, file) => invoke("play", { id, file }),

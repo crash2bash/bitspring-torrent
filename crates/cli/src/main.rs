@@ -24,6 +24,8 @@
 //! `--trackers` prints each torrent's trackers whenever something about one changes (it
 //! answered, it failed and why); `--tracker URL` adds a tracker to the torrent that follows,
 //! new or in the list; `--announce SECS` asks every tracker by hand so long after the start.
+//! `--category NAME` puts the torrent that follows in a category and `--tag NAME` puts a
+//! tag on it; both are printed after its name.
 //! `--web-seed URL` adds a web seed (a server that has the torrent's files) to the torrent
 //! that follows; `--web-seeds` prints each torrent's web seeds whenever something about one
 //! changes (it gave, it failed and why).
@@ -53,6 +55,8 @@ struct Source {
     take_found: bool,
     files: Option<Vec<usize>>,
     web_seeds: Vec<String>,
+    category: Option<String>,
+    tags: Vec<String>,
 }
 
 #[tokio::main]
@@ -73,6 +77,8 @@ async fn main() -> anyhow::Result<()> {
     let mut show_map = false;
     let mut web_seeds: Vec<String> = Vec::new();
     let mut show_web_seeds = false;
+    let mut category: Option<String> = None;
+    let mut tags: Vec<String> = Vec::new();
     let (mut show_trackers, mut announce_after) = (false, None);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
@@ -108,6 +114,8 @@ async fn main() -> anyhow::Result<()> {
             "--announce" => announce_after = Some(args.next().context("--announce needs a number of seconds")?.parse::<u64>().context("--announce needs a number of seconds")?),
             "--web-seed" => web_seeds.push(args.next().context("--web-seed needs an address")?),
             "--web-seeds" => show_web_seeds = true,
+            "--category" => category = Some(args.next().context("--category needs a name")?),
+            "--tag" => tags.push(args.next().context("--tag needs a name")?),
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
             "--move-to" => move_to = Some(args.next().context("--move-to needs a folder")?),
             "--take-found" => take_found = true,
@@ -143,6 +151,8 @@ async fn main() -> anyhow::Result<()> {
                 take_found: std::mem::take(&mut take_found),
                 files: files.take(),
                 web_seeds: std::mem::take(&mut web_seeds),
+                category: category.take(),
+                tags: std::mem::take(&mut tags),
             }),
         }
     }
@@ -184,7 +194,7 @@ async fn main() -> anyhow::Result<()> {
         engine.set_alt_limits(second)?;
     }
 
-    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds } in sources {
+    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
@@ -197,6 +207,12 @@ async fn main() -> anyhow::Result<()> {
             }
             if !web_seeds.is_empty() {
                 println!("{} web seed(s) added to {id}", engine.add_web_seeds(&id, &web_seeds).await?);
+            }
+            if category.is_some() {
+                engine.set_category(std::slice::from_ref(&id), category.as_deref())?;
+            }
+            if !tags.is_empty() {
+                engine.set_tags(std::slice::from_ref(&id), &tags, &[])?;
             }
             if let Some(folder) = &move_to {
                 move_files(&engine, &id, folder, take_found).await;
@@ -233,7 +249,7 @@ async fn main() -> anyhow::Result<()> {
         if !preview.existing_files.is_empty() {
             println!("continuing {} file(s) already in {}", preview.existing_files.len(), preview.output_folder);
         }
-        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, in_order, only_files: files, ..Default::default() }).await?;
+        let added = engine.add(AddSource::Previewed(preview.id), AddOptions { over_existing: true, in_order, only_files: files, category, tags, ..Default::default() }).await?;
         if added.already_present {
             println!("already in the list");
         }
@@ -381,7 +397,10 @@ async fn main() -> anyhow::Result<()> {
                 t.peers_seen,
                 format!("{:?}", t.priority).to_lowercase(),
                 if t.in_order { "in order  " } else { "" },
-                t.name,
+                match (&t.category, t.tags.is_empty()) {
+                    (None, true) => t.name.clone(),
+                    (category, _) => format!("{} [{}{}{}]", t.name, category.as_deref().unwrap_or(""), if category.is_some() && !t.tags.is_empty() { "; " } else { "" }, t.tags.join(", ")),
+                },
                 t.error.as_deref().map(|e| format!("  ({e})")).unwrap_or_default(),
             );
         }

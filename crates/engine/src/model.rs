@@ -54,6 +54,16 @@ pub struct MoveOutcome {
     pub left_behind: usize,
 }
 
+/// A category torrents are put in: one for a torrent at the most.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Category {
+    pub name: String,
+    /// Where a torrent added in this category is saved, unless another folder is chosen
+    /// for it; `None` for the folder all downloads go to.
+    #[serde(default)]
+    pub folder: Option<std::path::PathBuf>,
+}
+
 /// One row of the torrent list.
 #[derive(Debug, Clone, Serialize)]
 pub struct TorrentSummary {
@@ -62,6 +72,9 @@ pub struct TorrentSummary {
     /// The order torrents were added in.
     pub order: usize,
     pub name: String,
+    /// The category it is in, and the tags on it.
+    pub category: Option<String>,
+    pub tags: Vec<String>,
     pub state: TorrentState,
     pub error: Option<String>,
     /// Bytes downloaded and verified, of the files chosen for download.
@@ -309,6 +322,8 @@ pub struct SessionSummary {
 pub struct Snapshot {
     pub torrents: Vec<TorrentSummary>,
     pub session: SessionSummary,
+    /// The categories there are, whether any torrent is in them or not.
+    pub categories: Vec<Category>,
 }
 
 /// Where a torrent comes from.
@@ -358,6 +373,13 @@ pub struct AddOptions {
     /// Download it from each file's start to its end (see [`TorrentSummary::in_order`]).
     #[serde(default)]
     pub in_order: bool,
+    /// The category to put it in (made if there is none of the name). With no folder
+    /// chosen, it is saved to the category's folder, if that has one.
+    #[serde(default)]
+    pub category: Option<String>,
+    /// Tags to put on it.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]

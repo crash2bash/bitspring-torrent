@@ -1,13 +1,13 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, inTauri, message, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
+  import { api, inTauri, message, type Category, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
   import { switchTime } from "$lib/schedule";
   import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
   import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
   import AddDialog from "$lib/AddDialog.svelte";
-  import ContextMenu, { type MenuGroup } from "$lib/ContextMenu.svelte";
+  import ContextMenu, { type MenuGroup, type MenuItem } from "$lib/ContextMenu.svelte";
   import Details, { type Tab } from "$lib/Details.svelte";
   import Icon from "$lib/Icon.svelte";
   import PieceMap from "$lib/PieceMap.svelte";
@@ -55,10 +55,64 @@
   const counts = $derived(Object.fromEntries(FILTERS.map((f) => [f, torrents.filter((x) => matches(x, f)).length])) as Record<Filter, number>);
   const visible = $derived.by(() => {
     const q = query.trim().toLocaleLowerCase();
-    const list = torrents.filter((x) => matches(x, filter) && (!q || x.name.toLocaleLowerCase().includes(q)));
+    const list = torrents.filter((x) => matches(x, filter) && (!category || x.category === category) && (!tag || x.tags.includes(tag)) && (!q || x.name.toLocaleLowerCase().includes(q)));
     return sorted(list, sortKey, sortDescending, i18n.locale);
   });
   const chosen = $derived(torrents.filter((x) => selected.has(x.id)));
+
+  /** The category and the tag the list is narrowed to, besides the state. */
+  let category = $state<string | null>(null);
+  let tag = $state<string | null>(null);
+  const categories = $derived(snap?.categories ?? []);
+  /** A tag is there for as long as a torrent has it. */
+  const tags = $derived([...new Set(torrents.flatMap((x) => x.tags))].sort((a, b) => a.localeCompare(b, i18n.locale)));
+  // One that is no more narrows nothing.
+  $effect(() => {
+    if (category != null && !categories.some((c) => c.name === category)) category = null;
+  });
+  $effect(() => {
+    if (tag != null && !tags.includes(tag)) tag = null;
+  });
+
+  /** A category being named in the side panel: a new one (for the torrents it is then given
+      to, if any), or one that is getting another name. */
+  let naming = $state<{ old: string | null; name: string; ids: string[] } | null>(null);
+  async function nameCategory(e: SubmitEvent) {
+    e.preventDefault();
+    const n = naming;
+    naming = null;
+    const name = n?.name.trim();
+    if (!n || !name || name === n.old) return;
+    await run(async () => {
+      if (n.old != null) await api.renameCategory(n.old, name);
+      else if (n.ids.length > 0) await api.setCategory(n.ids, name);
+      // (One of that name keeps its folder.)
+      else await api.saveCategory(name, categories.find((c) => c.name === name)?.folder ?? null);
+    });
+  }
+
+  async function categoryFolder(c: Category) {
+    const { open } = await import("@tauri-apps/plugin-dialog");
+    const folder = await open({ directory: true, title: t("category.folderTitle", { name: c.name }), defaultPath: c.folder ?? undefined });
+    if (typeof folder === "string") await run(() => api.saveCategory(c.name, folder));
+  }
+
+  /** What can be done with a category. */
+  function categoryMenu(e: MouseEvent, c: Category) {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: MenuItem[] = [{ label: t("category.rename"), onpick: () => (naming = { old: c.name, name: c.name, ids: [] }) }];
+    if (inTauri && !mobile) items.push({ label: t("category.folder"), icon: "folder", onpick: () => void categoryFolder(c) });
+    if (c.folder) items.push({ label: t("category.noFolder"), onpick: () => void run(() => api.saveCategory(c.name, null)) });
+    menu = {
+      ...menuAt(e),
+      label: c.name,
+      groups: [
+        { title: c.folder ?? undefined, items },
+        { items: [{ label: t("category.remove"), icon: "trash", danger: true, onpick: () => void run(() => api.removeCategory(c.name)) }] },
+      ],
+    };
+  }
   const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || removing != null || menu != null);
 
   /** `sized`: the column whose width the grip at this head's start changes. */
@@ -424,6 +478,26 @@
       },
       { title: t("priority.title"), items: [priority("high"), priority("normal"), priority("low")] },
       {
+        title: t("category.title"),
+        items: [
+          ...categories.map((c) => ({ label: c.name, checked: these.every((y) => y.category === c.name), onpick: () => void run(() => api.setCategory(ids, c.name)) })),
+          ...(categories.length > 0 ? [{ label: t("category.none"), checked: these.every((y) => !y.category), onpick: () => void run(() => api.setCategory(ids, null)) }] : []),
+          // Named in the side panel, and given to these torrents once it has a name.
+          { label: t("category.add"), icon: "plus" as const, onpick: () => (naming = { old: null, name: "", ids }) },
+        ],
+      },
+      ...(tags.length > 0
+        ? [
+            {
+              title: t("tags.title"),
+              items: tags.map((name) => {
+                const on = these.every((y) => y.tags.includes(name));
+                return { label: name, toggle: true, checked: on, onpick: () => void run(() => api.setTags(ids, on ? [] : [name], on ? [name] : [])) };
+              }),
+            },
+          ]
+        : []),
+      {
         items: [
           { label: t("order.inOrder"), toggle: true, checked: these.every((y) => y.in_order), onpick: () => void run(() => api.setInOrder(ids, !these.every((y) => y.in_order))) },
           // One that is being checked is not asked to start over.
@@ -639,7 +713,57 @@
         </button>
       {/each}
     </nav>
+    <nav class="labels" aria-label={t("category.title")}>
+      <h2>
+        <span>{t("category.title")}</span>
+        <button class="icon-btn" onclick={() => (naming = { old: null, name: "", ids: [] })} aria-label={t("category.add")} title={t("category.add")}><Icon name="plus" size={14} /></button>
+      </h2>
+      {#each categories as c (c.name)}
+        {#if naming?.old === c.name}
+          {@render nameField()}
+        {:else}
+          <button class:on={category === c.name} aria-pressed={category === c.name} onclick={() => (category = category === c.name ? null : c.name)} oncontextmenu={(e) => categoryMenu(e, c)} title={c.folder ?? undefined}>
+            <span class="cell of-category"></span>
+            <span class="label">{c.name}</span>
+            <span class="count figures">{torrents.filter((x) => x.category === c.name).length || ""}</span>
+          </button>
+        {/if}
+      {/each}
+      {#if naming && naming.old == null}{@render nameField()}{/if}
+    </nav>
+    {#if tags.length > 0}
+      <nav class="labels" aria-label={t("tags.title")}>
+        <h2><span>{t("tags.title")}</span></h2>
+        {#each tags as name (name)}
+          <button class:on={tag === name} aria-pressed={tag === name} onclick={() => (tag = tag === name ? null : name)}>
+            <span class="cell of-tag"></span>
+            <span class="label">{name}</span>
+            <span class="count figures">{torrents.filter((x) => x.tags.includes(name)).length || ""}</span>
+          </button>
+        {/each}
+      </nav>
+    {/if}
   </aside>
+
+  {#snippet nameField()}
+    <form class="naming" onsubmit={nameCategory}>
+      <!-- svelte-ignore a11y_autofocus -->
+      <input
+        class="field"
+        bind:value={() => naming?.name ?? "", (v) => naming && (naming.name = v)}
+        aria-label={t("category.name")}
+        placeholder={t("category.name")}
+        maxlength="64"
+        autofocus
+        onblur={() => (naming = null)}
+        onkeydown={(e) => {
+          if (e.key !== "Escape") return;
+          e.stopPropagation();
+          naming = null;
+        }}
+      />
+    </form>
+  {/snippet}
 
   <header class="bar" data-tauri-drag-region>
     <button class="btn primary add" onclick={() => queueAdd(null)} aria-label={t("action.add")}>
@@ -791,6 +915,9 @@
         ontrackerremove={(url) => run(() => api.removeTrackers(focus!, [url]))}
         onwebseedsadd={(typed) => addWebSeeds(focus!, typed)}
         onwebseedremove={(url) => run(() => api.removeWebSeeds(focus!, [url]))}
+        {categories}
+        oncategory={(name) => run(() => api.setCategory([focus!], name))}
+        ontags={(add, remove) => run(() => api.setTags([focus!], add, remove))}
         onannounce={(url) => announce([focus!], url)}
         onmove={inTauri && !mobile ? () => moveFiles([focus!]) : undefined}
         oncancelmove={() => run(() => api.cancelMove(focus!))}
@@ -843,7 +970,7 @@
   <!-- One dialog per torrent in the line, made anew for each: what is typed and chosen in
        one does not carry over to the next. -->
   {#key addQueue[0].id}
-    <AddDialog initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
+    <AddDialog {categories} initial={addQueue[0].source} onclose={() => (addQueue = addQueue.slice(1))} onadded={added} />
   {/key}
 {/if}
 
@@ -980,6 +1107,39 @@
   }
   .cell.error {
     background: var(--alarm);
+  }
+  /* Categories and tags: the list narrowed further, by what a person has called things. */
+  .labels {
+    margin-top: 14px;
+  }
+  .labels h2 {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 26px;
+    margin: 0;
+    padding: 0 4px 0 10px;
+    color: var(--mist-dim);
+    font-size: var(--t-sm);
+    font-weight: 500;
+  }
+  .labels .label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cell.of-category {
+    border-radius: 50%;
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--mist-dim);
+  }
+  .cell.of-tag {
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--mist-dim);
+    transform: rotate(45deg) scale(0.8);
+  }
+  .naming .field {
+    width: 100%;
   }
   .count {
     color: var(--mist-dim);
@@ -1487,6 +1647,10 @@
 
   /* ---------------------------------------------------------------- a phone */
   @media (max-width: 720px) {
+    /* The filters are a strip over the list here, with no room for more. */
+    .labels {
+      display: none;
+    }
     .app {
       grid-template-columns: minmax(0, 1fr);
       grid-template-rows: auto auto minmax(0, 1fr) auto;

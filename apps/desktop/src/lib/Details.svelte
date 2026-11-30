@@ -4,11 +4,12 @@
 
 <script lang="ts">
   // Everything about one torrent: where its data is, its files, who it is talking to.
-  import type { Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry } from "./api";
+  import type { Priority, SeedRule, SessionSummary, TorrentDetails, TrackerEntry, Category } from "./api";
   import { eta, percent, rate, ratio, size, speed, times, typed } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
   import PieceMap from "./PieceMap.svelte";
+  import Combo from "./Combo.svelte";
   import PrioritySwitch from "./PrioritySwitch.svelte";
   import SpeedScale from "./SpeedScale.svelte";
   import { isRunning, tone } from "./state";
@@ -37,6 +38,9 @@
     ontrackerremove,
     onwebseedsadd,
     onwebseedremove,
+    categories,
+    oncategory,
+    ontags,
     onannounce,
     onmove,
     oncancelmove,
@@ -75,6 +79,11 @@
     /** Web seeds as typed, an address to a line; whether they were taken. */
     onwebseedsadd: (typed: string) => Promise<boolean>;
     onwebseedremove: (url: string) => void;
+    /** The categories there are to choose from. */
+    categories: Category[];
+    oncategory: (name: string | null) => void;
+    /** Tags to put on the torrent, and tags to take off it. */
+    ontags: (add: string[], remove: string[]) => void;
     /** Ask the trackers for peers now: the one named, or all. */
     onannounce: (url?: string) => void;
     /** Choose another folder and move the files there; absent where no folder can be chosen. */
@@ -157,6 +166,14 @@
     addingSeeds = false;
     typedSeeds = "";
   });
+  // A tag being typed.
+  let typedTag = $state("");
+  function addTag(e: SubmitEvent) {
+    e.preventDefault();
+    if (!typedTag.trim()) return;
+    ontags([typedTag], []);
+    typedTag = "";
+  }
   // The same for web seeds, on the tab they share with the peers.
   let addingSeeds = $state(false);
   let typedSeeds = $state("");
@@ -298,6 +315,21 @@
             {:else if onmove}
               <button class="btn" onclick={onmove} disabled={s.state === "checking"}><Icon name="folder" size={14} />{t("move.do")}</button>
             {/if}
+          </dd>
+        </div>
+        <div>
+          <dt>{t("category.of")}</dt>
+          <dd class="category">
+            <Combo label={t("category.of")} choices={[{ value: "", label: t("category.none") }, ...categories.map((c) => ({ value: c.name, label: c.name, meta: c.folder ?? undefined }))]} bind:value={() => s.category ?? "", (v) => oncategory(v || null)} />
+          </dd>
+        </div>
+        <div class="wide">
+          <dt>{t("tags.title")}</dt>
+          <dd class="tags">
+            {#each s.tags as name (name)}
+              <span class="tag">{name}<button class="icon-btn" onclick={() => ontags([], [name])} aria-label={t("tags.remove", { tag: name })} title={t("tags.remove", { tag: name })}><Icon name="close" size={12} /></button></span>
+            {/each}
+            <form onsubmit={addTag}><input class="field" bind:value={typedTag} placeholder={t("tags.add")} aria-label={t("tags.add")} maxlength="64" /></form>
           </dd>
         </div>
         <div class="wide">
@@ -499,6 +531,30 @@
 </section>
 
 <style>
+  /* The tags on a torrent, each with the way to take it off, and the field for another. */
+  .tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 1px 2px 1px 10px;
+    border-radius: var(--r-pill);
+    background: var(--well);
+    box-shadow: var(--rim);
+    font-size: var(--t-sm);
+  }
+  .tags .field {
+    width: 150px;
+    padding-block: 3px;
+  }
+  .category {
+    max-width: 260px;
+  }
   .details {
     display: flex;
     flex-direction: column;

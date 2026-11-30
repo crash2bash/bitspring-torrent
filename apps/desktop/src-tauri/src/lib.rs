@@ -278,6 +278,35 @@ fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: 
     backend.engine()?.set_speed_limits(download, upload).map_err(text)
 }
 
+/// Puts torrents in a category (made if there is none of the name), or in none.
+#[tauri::command(async)]
+fn set_category(backend: State<'_, Backend>, ids: Vec<String>, category: Option<String>) -> Cmd<()> {
+    backend.engine()?.set_category(&ids, category.as_deref()).map_err(text)
+}
+
+/// Puts tags on torrents and takes tags off them.
+#[tauri::command(async)]
+fn set_tags(backend: State<'_, Backend>, ids: Vec<String>, add: Vec<String>, remove: Vec<String>) -> Cmd<()> {
+    backend.engine()?.set_tags(&ids, &add, &remove).map_err(text)
+}
+
+/// Makes a category, or gives one that is there another folder (`null`: the folder all
+/// downloads go to).
+#[tauri::command(async)]
+fn save_category(backend: State<'_, Backend>, name: String, folder: Option<String>) -> Cmd<()> {
+    backend.engine()?.save_category(&name, folder.as_deref()).map_err(text)
+}
+
+#[tauri::command(async)]
+fn rename_category(backend: State<'_, Backend>, from: String, to: String) -> Cmd<()> {
+    backend.engine()?.rename_category(&from, &to).map_err(text)
+}
+
+#[tauri::command(async)]
+fn remove_category(backend: State<'_, Backend>, name: String) -> Cmd<()> {
+    backend.engine()?.remove_category(&name).map_err(text)
+}
+
 /// Switches to the second set of speed limits, or back to the usual one, by hand.
 #[tauri::command(async)]
 fn set_alt_limits(backend: State<'_, Backend>, second: bool) -> Cmd<()> {
@@ -414,6 +443,11 @@ pub fn run() {
             set_seeding,
             set_speed_limits,
             set_alt_limits,
+            set_category,
+            set_tags,
+            save_category,
+            rename_category,
+            remove_category,
             take_incoming,
             stream_url,
             play,
