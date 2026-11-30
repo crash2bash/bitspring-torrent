@@ -217,6 +217,10 @@
       return;
     }
     tellOfChecks(snap.torrents);
+    // What was done unasked meanwhile: a torrent taken from a watched folder, one that was not.
+    for (const n of await api.takeNotices().catch(() => [])) {
+      say(n.kind === "watch_added" ? t("watch.added", { name: n.name }) : t("watch.failed", { file: n.file, why: n.why }));
+    }
     // Torrents removed since (here or by a finished "remove") drop out of the selection.
     if ([...selected].some((id) => !snap!.torrents.some((x) => x.id === id))) {
       selected = new Set([...selected].filter((id) => snap!.torrents.some((x) => x.id === id)));
@@ -991,6 +995,7 @@
 {#if settingsOpen}
   <SettingsDialog
     {mobile}
+    {categories}
     session={snap?.session}
     onclose={() => (settingsOpen = false)}
     onsaved={(restart) => {

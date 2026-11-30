@@ -37,6 +37,17 @@ export interface MoveOutcome {
 /** Of a torrent among torrents, and of a file among a torrent's files. */
 export type Priority = "low" | "normal" | "high";
 
+/** A folder watched for torrents: a .torrent file put in it (or a .magnet file of links)
+    is added by itself. */
+export interface WatchFolder {
+  folder: string;
+  /** The category what is found there is put in, and saved to the folder of. */
+  category: string | null;
+}
+
+/** Something the engine did by itself that a person will want to know of. */
+export type Notice = { kind: "watch_added"; file: string; name: string } | { kind: "watch_failed"; file: string; why: string };
+
 /** A torrent to be made of a file or a folder. */
 export interface NewTorrent {
   path: string;
@@ -326,6 +337,8 @@ export interface Settings {
   alt_limits: boolean;
   /** When the clock switches to the second set and back. */
   alt_schedule: Schedule;
+  /** The folders watched for torrents to add. */
+  watch: WatchFolder[];
   /** How many torrents download at once, the rest waiting their turn; null for all. */
   active_downloads: number | null;
   /** A torrent that has everything stops seeding at this many times its size given, or
@@ -388,6 +401,8 @@ export interface Api {
   announce(ids: string[], tracker?: string): Promise<number>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
+  /** What the engine did unasked since this was last asked; each thing is told once. */
+  takeNotices(): Promise<Notice[]>;
   /** What there is to make a torrent of at a path: a file or a folder. */
   measureSource(path: string): Promise<SourceMeasure>;
   /** Makes a torrent: every byte of the files is read, which takes as long as that does. */
@@ -452,6 +467,7 @@ const real: Api = {
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   setAltLimits: (second) => invoke("set_alt_limits", { second }),
+  takeNotices: () => invoke("take_notices"),
   measureSource: (path) => invoke("measure_source", { path }),
   createTorrent: (torrent) => invoke("create_torrent", { new: torrent }),
   creating: () => invoke("creating"),

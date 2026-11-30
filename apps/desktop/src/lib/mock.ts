@@ -137,6 +137,7 @@ let settings: Settings = {
   alt_upload_limit: 100 * 1024,
   alt_limits: false,
   alt_schedule: { on: true, spans: [{ days: [true, true, true, true, true, false, false], from: 9 * 60, to: 18 * 60 }] },
+  watch: [{ folder: "/Users/me/Downloads/Torrents", category: "Films" }],
   active_downloads: 2,
   seed_ratio: 6,
   seed_minutes: null,
@@ -478,6 +479,9 @@ export const mock: Api = {
       t.seeding = structuredClone(rule);
       seedOn.delete(t.id);
     }
+  },
+  async takeNotices() {
+    return [];
   },
   async measureSource(path) {
     if (!path.startsWith("/")) throw `not a file or a folder: ${path}`;

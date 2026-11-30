@@ -278,6 +278,13 @@ fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: 
     backend.engine()?.set_speed_limits(download, upload).map_err(text)
 }
 
+/// What the engine did unasked since this was last asked (a torrent added from a watched
+/// folder, one that could not be): each thing is told once.
+#[tauri::command(async)]
+fn take_notices(backend: State<'_, Backend>) -> Cmd<Vec<torrent_engine::Notice>> {
+    Ok(backend.engine()?.take_notices())
+}
+
 /// What there is to make a torrent of at a path: its name, size and number of files.
 #[tauri::command(async)]
 fn measure_source(backend: State<'_, Backend>, path: String) -> Cmd<torrent_engine::SourceMeasure> {
@@ -467,6 +474,7 @@ pub fn run() {
             set_seeding,
             set_speed_limits,
             set_alt_limits,
+            take_notices,
             measure_source,
             create_torrent,
             creating,

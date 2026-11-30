@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::{model::Category, schedule::Schedule};
+use crate::{
+    model::{Category, WatchFolder},
+    schedule::Schedule,
+};
 
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,6 +46,8 @@ pub struct Settings {
     /// The categories torrents are put in. Changed with the engine's own calls for them
     /// ([`crate::Engine::save_category`] and the others), not with the other settings.
     pub categories: Vec<Category>,
+    /// The folders watched for torrents to add.
+    pub watch: Vec<WatchFolder>,
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
@@ -78,6 +83,7 @@ impl Default for Settings {
             alt_limits: false,
             alt_schedule: Schedule::default(),
             categories: Vec::new(),
+            watch: Vec::new(),
             active_downloads: None,
             seed_ratio: None,
             seed_minutes: None,

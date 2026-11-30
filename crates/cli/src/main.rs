@@ -29,6 +29,8 @@
 //! with `--piece KIB`, `--private`, `--comment TEXT`, `--source TEXT`; `--out FILE` is where
 //! the .torrent file is written, and `--seed` adds the torrent to the list to seed from
 //! where its files are. With nothing else to do, bst ends when the torrent is made.
+//! `--watch DIR` has a folder watched: a .torrent file put there (or a .magnet file of
+//! links) is added by itself, in the `--category` given before it, if one was; saved.
 //! `--category NAME` puts the torrent that follows in a category and `--tag NAME` puts a
 //! tag on it; both are printed after its name.
 //! `--web-seed URL` adds a web seed (a server that has the torrent's files) to the torrent
@@ -85,6 +87,7 @@ async fn main() -> anyhow::Result<()> {
     // Torrents to make, and what was said of the one to come.
     let mut creates: Vec<NewTorrent> = Vec::new();
     let mut new = NewTorrent::default();
+    let mut watch: Vec<torrent_engine::WatchFolder> = Vec::new();
     let mut category: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let (mut show_trackers, mut announce_after) = (false, None);
@@ -134,6 +137,7 @@ async fn main() -> anyhow::Result<()> {
                 let path = std::path::absolute(args.next().context("--create needs a file or a folder")?)?;
                 creates.push(NewTorrent { path: path.to_string_lossy().into_owned(), trackers: std::mem::take(&mut trackers), web_seeds: std::mem::take(&mut web_seeds), ..std::mem::take(&mut new) });
             }
+            "--watch" => watch.push(torrent_engine::WatchFolder { folder: std::path::absolute(args.next().context("--watch needs a folder")?)?, category: category.take() }),
             "--category" => category = Some(args.next().context("--category needs a name")?),
             "--tag" => tags.push(args.next().context("--tag needs a name")?),
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
@@ -212,6 +216,14 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
+    }
+    if !watch.is_empty() {
+        let mut settings = engine.settings();
+        settings.watch.extend(watch);
+        engine.update_settings(settings)?;
+        for w in &engine.settings().watch {
+            println!("watching {}{}", w.folder.display(), w.category.as_deref().map(|c| format!(" (category {c})")).unwrap_or_default());
+        }
     }
 
     let only_making = !creates.is_empty() && sources.is_empty() && creates.iter().all(|c| !c.seed);
@@ -349,6 +361,12 @@ async fn main() -> anyhow::Result<()> {
             announce_after = None;
             for t in &snap.torrents {
                 println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None)?, t.name);
+            }
+        }
+        for notice in engine.take_notices() {
+            match notice {
+                torrent_engine::Notice::WatchAdded { file, name } => println!("from a watched folder: {file} added as {name}"),
+                torrent_engine::Notice::WatchFailed { file, why } => println!("from a watched folder: {file} not added: {why}"),
             }
         }
         let s = &snap.session;

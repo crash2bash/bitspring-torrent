@@ -40,6 +40,18 @@ use crate::{
 /// from other peers) before giving up. A torrent nobody is sharing never answers.
 const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// How often the watched folders are looked into. A file is taken when it is the same
+/// at two looks in a row: one that is still being written is left to be finished.
+const WATCH_EVERY: Duration = Duration::from_secs(3);
+
+/// What is added to the name of a file from a watched folder once it has been dealt with:
+/// it is not looked at again, and is there for whoever wants to know what became of it.
+const WATCHED_ADDED: &str = "added";
+const WATCHED_FAILED: &str = "failed";
+
+/// How many things done unasked are kept to be told of, if nobody asks.
+const NOTICES_KEPT: usize = 50;
+
 /// How often order is kept: the queue looked over, the speed limits divided again.
 const ROUND: Duration = Duration::from_secs(1);
 
@@ -141,6 +153,8 @@ pub struct Engine {
     /// The torrents whose files are being moved, each with how far that has got. They
     /// are stopped for it, and nothing starts, stops, checks or removes them meanwhile.
     moving: Mutex<HashMap<String, Arc<librqbit::MoveProgress>>>,
+    /// What was done unasked and not yet told of.
+    notices: Mutex<Vec<Notice>>,
     /// The torrent that is being made of somebody's files, if one is: how far, and the
     /// way to call it off. One at a time.
     making: Mutex<Option<Arc<librqbit::MakeProgress>>>,
@@ -205,6 +219,7 @@ impl Engine {
             rechecking: Mutex::default(),
             moving: Mutex::default(),
             making: Mutex::default(),
+            notices: Mutex::default(),
             clock: Mutex::new((clock, Instant::now())),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -239,7 +254,94 @@ impl Engine {
             }
         });
 
+        // And the watched folders are looked into.
+        let weak = Arc::downgrade(&engine);
+        tokio::spawn(async move {
+            // The files seen at the last look, as they were then, and those being dealt with.
+            let mut seen: HashMap<PathBuf, (u64, Option<std::time::SystemTime>)> = HashMap::new();
+            let taking: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
+            loop {
+                tokio::time::sleep(WATCH_EVERY).await;
+                let Some(engine) = weak.upgrade() else { break };
+                if engine.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut now = HashMap::new();
+                for watch in engine.settings().watch {
+                    for (file, as_it_is) in watched_files(&watch.folder) {
+                        // The same as it was a look ago, and nobody on it yet: it is taken.
+                        if seen.get(&file) == Some(&as_it_is) && taking.lock().unwrap().insert(file.clone()) {
+                            let (engine, taking, watch) = (engine.clone(), taking.clone(), watch.clone());
+                            tokio::spawn(async move {
+                                // One that could not be marked stays taken: it is not
+                                // dealt with again at every look for as long as this runs.
+                                if engine.take_watched(&file, &watch).await {
+                                    taking.lock().unwrap().remove(&file);
+                                }
+                            });
+                        } else {
+                            now.insert(file, as_it_is);
+                        }
+                    }
+                }
+                seen = now;
+            }
+        });
+
         Ok(engine)
+    }
+
+    /// Adds what a file in a watched folder holds, and marks the file as dealt with by
+    /// adding to its name: it is not removed, being somebody's file. Says whether it
+    /// could be marked.
+    async fn take_watched(&self, file: &Path, watch: &WatchFolder) -> bool {
+        let shown = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let options = || AddOptions { category: watch.category.clone(), ..Default::default() };
+        let added = async {
+            let mut names = Vec::new();
+            if file.extension().is_some_and(|e| e.eq_ignore_ascii_case("magnet")) {
+                let links = tokio::fs::read_to_string(file).await.context("reading the file")?;
+                for link in links.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    let outcome = self.add(AddSource::Link(link.to_owned()), options()).await?;
+                    names.push(self.torrent(&outcome.id).ok().and_then(|t| t.name()).unwrap_or(outcome.id));
+                }
+                anyhow::ensure!(!names.is_empty(), "there is no link in it");
+            } else {
+                let bytes = tokio::fs::read(file).await.context("reading the file")?;
+                let outcome = self.add(AddSource::File(bytes), options()).await?;
+                names.push(self.torrent(&outcome.id).ok().and_then(|t| t.name()).unwrap_or(outcome.id));
+            }
+            anyhow::Ok(names)
+        }
+        .await;
+        let (mark, notices) = match added {
+            Ok(names) => {
+                tracing::info!("{}: added from a watched folder", file.display());
+                (WATCHED_ADDED, names.into_iter().map(|name| Notice::WatchAdded { file: shown.clone(), name }).collect::<Vec<_>>())
+            }
+            // One that is in the list already is as good as added.
+            Err(e) if format!("{e:#}").contains("already in the list") => (WATCHED_ADDED, Vec::new()),
+            Err(e) => {
+                tracing::warn!("{}: not added from a watched folder: {e:#}", file.display());
+                (WATCHED_FAILED, vec![Notice::WatchFailed { file: shown.clone(), why: format!("{e:#}") }])
+            }
+        };
+        let mut marked = file.as_os_str().to_owned();
+        marked.push(format!(".{mark}"));
+        let renamed = tokio::fs::rename(file, &marked).await;
+        if let Err(e) = &renamed {
+            tracing::warn!("{}: could not be marked as {mark}: {e}", file.display());
+        }
+        let mut kept = self.notices.lock().unwrap();
+        kept.extend(notices);
+        let over = kept.len().saturating_sub(NOTICES_KEPT);
+        kept.drain(..over);
+        renamed.is_ok()
+    }
+
+    /// What the engine did unasked since this was last asked: each thing is told once.
+    pub fn take_notices(&self) -> Vec<Notice> {
+        std::mem::take(&mut *self.notices.lock().unwrap())
     }
 
     /// Stops the session, writing resume data. The engine is of no use after it.
@@ -1330,6 +1432,12 @@ impl Engine {
     /// the queue, the download folder of new torrents). Returns whether the rest needs a restart.
     pub fn update_settings(&self, mut new: Settings) -> anyhow::Result<bool> {
         new.alt_schedule.check()?;
+        // Each watched folder once, and a folder that can be found.
+        let mut folders = HashSet::new();
+        new.watch.retain(|w| folders.insert(w.folder.clone()));
+        if let Some(w) = new.watch.iter().find(|w| !w.folder.is_absolute()) {
+            bail!("not a folder to watch: {}", w.folder.display());
+        }
         {
             // Which set of speed limits holds is not a setting among the others (see
             // [`Settings::alt_limits`]). A schedule that is new or changed is followed from
@@ -1640,6 +1748,23 @@ fn tracker_urls(typed: &[String]) -> anyhow::Result<Vec<url::Url>> {
         .collect()
 }
 
+/// The files in a watched folder that are there to be added (.torrent, and .magnet with
+/// links in it), each with its size and when it was last written.
+fn watched_files(folder: &Path) -> Vec<(PathBuf, (u64, Option<std::time::SystemTime>))> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            let wanted = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("torrent") || e.eq_ignore_ascii_case("magnet"));
+            let meta = entry.metadata().ok().filter(|m| wanted && m.is_file())?;
+            Some((path, (meta.len(), meta.modified().ok())))
+        })
+        .collect()
+}
+
 /// The file or folder a torrent is made of, as it was given.
 fn source_path(path: &str) -> anyhow::Result<PathBuf> {
     let path = PathBuf::from(path.trim());
@@ -1737,6 +1862,22 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_watched_folder_has_to_add() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-watch", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub.torrent")).unwrap();
+        for name in ["a.torrent", "B.TORRENT", "links.magnet", "a.torrent.added", "b.torrent.failed", "notes.txt", "sub.torrent/inside.torrent"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let mut found: Vec<String> = watched_files(&dir).into_iter().map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        found.sort();
+        // Not what was dealt with before, not a folder, not what is in a folder inside.
+        assert_eq!(found, ["B.TORRENT", "a.torrent", "links.magnet"]);
+        assert!(watched_files(&dir.join("nowhere")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn trackers_of_a_new_torrent() {

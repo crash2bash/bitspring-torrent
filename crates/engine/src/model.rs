@@ -54,6 +54,26 @@ pub struct MoveOutcome {
     pub left_behind: usize,
 }
 
+/// A folder that is watched for torrents: a .torrent file put in it (or a .magnet file,
+/// which is a text file of magnet links, one to a line) is added by itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchFolder {
+    pub folder: std::path::PathBuf,
+    /// The category what is found there is put in, and saved to the folder of.
+    #[serde(default)]
+    pub category: Option<String>,
+}
+
+/// Something the engine did by itself that a person will want to know of.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Notice {
+    /// A file in a watched folder was added as this torrent.
+    WatchAdded { file: String, name: String },
+    /// A file in a watched folder could not be added.
+    WatchFailed { file: String, why: String },
+}
+
 /// A torrent to be made of a file or a folder ([`crate::Engine::create_torrent`]).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]

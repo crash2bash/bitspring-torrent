@@ -49,6 +49,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   that has got shown and a way to call it off, and go into the torrent in the order of
   their names, so the same folder is the same torrent wherever it is made. It can be
   seeded at once from where the files are
+- Watched folders: a .torrent file put in one (or a .magnet file, a text file of magnet
+  links) is added by itself, in the category chosen for the folder. The file is kept,
+  marked as added or as failed, and what came of it is said. A torrent whose files are
+  already where it would be saved is not added this way: nobody was asked whether to
+  write over them
 - Categories and tags. A torrent is in one category at the most and has as many tags
   as are wanted; the list is narrowed to a category or a tag from the side panel, beside
   the states. A category can have a folder of its own, where a torrent added in it is
@@ -170,7 +175,8 @@ prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
 `--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
 `--map` prints the piece maps, `--web-seed URL` adds a web seed, `--web-seeds` prints them,
 `--category NAME` and `--tag NAME` put a torrent in a category and a tag on it.
-`--out FILE.torrent --create PATH` makes a torrent of a file or a folder (`--seed` to seed it). `--alt-limit KIB` is the second set of limits, `--alt on`
+`--out FILE.torrent --create PATH` makes a torrent of a file or a folder (`--seed` to seed it).
+`--watch DIR` has a folder watched for torrents to add. `--alt-limit KIB` is the second set of limits, `--alt on`
 switches to it, `--alt-at 23:00-07:00` has the clock do that.
 
 ## For players

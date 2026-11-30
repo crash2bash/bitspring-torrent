@@ -1,6 +1,6 @@
 <script lang="ts">
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, inTauri, message, type SessionSummary, type Settings } from "./api";
+  import { api, inTauri, message, type Category, type SessionSummary, type Settings } from "./api";
   import { i18n, LOCALES, t } from "./i18n.svelte";
   import Combo from "./Combo.svelte";
   import Icon from "./Icon.svelte";
@@ -13,8 +13,11 @@
     onclose,
     onsaved,
     session,
+    categories = [],
     mobile = false,
   }: {
+    /** The categories there are, for what a watched folder's torrents are put in. */
+    categories?: Category[];
     onclose: () => void;
     onsaved: (restart: boolean) => void;
     /** The speeds right now, shown on the scales the limits are set on. */
@@ -63,6 +66,16 @@
     if (!inTauri || !s) return;
     const path = await open({ directory: true, defaultPath: s.download_folder });
     if (typeof path === "string") s.download_folder = path;
+  }
+
+  /** A folder to watch: chosen, or typed where there is no chooser. */
+  let typedWatch = $state("");
+  async function watchFolder() {
+    if (!s) return;
+    const path = inTauri ? await open({ directory: true, title: t("watch.choose") }) : typedWatch.trim();
+    if (typeof path !== "string" || !path || s.watch.some((w) => w.folder === path)) return;
+    s.watch = [...s.watch, { folder: path, category: null }];
+    typedWatch = "";
   }
 
   async function choosePlayer() {
@@ -141,6 +154,26 @@
           </div>
 
           {#if !mobile}
+            <h3>{t("watch.title")}</h3>
+            <p class="note">{t("watch.note")}</p>
+            {#if s.watch.length > 0}
+              <ul class="watched">
+                {#each s.watch as w, index (w.folder)}
+                  <li>
+                    <span class="path selectable" title={w.folder}>{w.folder}</span>
+                    {#if categories.length > 0}
+                      <Combo label={t("category.of")} choices={[{ value: "", label: t("category.none") }, ...categories.map((c) => ({ value: c.name, label: c.name }))]} bind:value={() => w.category ?? "", (v) => (s!.watch[index].category = v || null)} />
+                    {/if}
+                    <button type="button" class="icon-btn" onclick={() => (s!.watch = s!.watch.filter((x) => x.folder !== w.folder))} aria-label={t("watch.remove", { folder: w.folder })} title={t("watch.removeOne")}><Icon name="close" size={16} /></button>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            <div class="with-button">
+              {#if !inTauri}<input class="field" bind:value={typedWatch} placeholder={t("watch.choose")} spellcheck="false" />{/if}
+              <button type="button" class="btn" onclick={watchFolder}><Icon name="plus" size={16} />{t("watch.add")}</button>
+            </div>
+
             <h3>{t("settings.playing")}</h3>
             <div class="row">
               <label for="set-player">{t("settings.player")}</label>
@@ -314,6 +347,34 @@
   }
   .schedule {
     margin-top: 10px;
+  }
+  /* The watched folders: each a line, with the category its torrents go to. */
+  .watched {
+    display: grid;
+    gap: 6px;
+    margin: 0 0 10px;
+    padding: 0;
+    list-style: none;
+  }
+  .watched li {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 180px) auto;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 6px 6px 12px;
+    border-radius: var(--r-md, 10px);
+    background: var(--well);
+  }
+  .watched .path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .with-button .btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
   }
   .note {
     margin: -4px 0 12px;
