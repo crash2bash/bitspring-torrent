@@ -26,7 +26,8 @@ export function mayOpen(path: string, folder: boolean): boolean {
   const name = parts[parts.length - 1];
   const dot = name.lastIndexOf(".");
   const ext = dot > 0 ? name.slice(dot + 1) : null;
-  // A folder whose name ends as a bundle's would (a dot and letters) is one thing to macOS.
-  if (folder) return !(ext && /^\p{L}+$/u.test(ext));
+  // A folder only with no ending after a dot, or figures: macOS takes "Extras.app" for a
+  // program, Windows "Extras.{21EC2020-...}" for what that number names.
+  if (folder) return ext == null || /^[0-9]*$/.test(ext);
   return ext != null && PASSIVE.has(ext.toLowerCase());
 }

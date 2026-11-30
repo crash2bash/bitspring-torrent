@@ -13,9 +13,10 @@
 //! holds where a list of what may not would miss something. A name the system would read
 //! otherwise than it is written is not opened either: Windows drops dots and spaces at a
 //! name's end ("setup.exe." is setup.exe), and a colon names a stream of the file. A
-//! folder is opened unless its name ends as a bundle's would (a dot and letters: macOS
-//! takes such a folder for one thing, and opening "Extras.app" runs it), and nothing that
-//! is a link to elsewhere. The interface keeps the same rules, in `src/lib/may-open.ts`,
+//! folder is opened only when its name has no ending after a dot but figures ("Season.1",
+//! "Movie.2010"): macOS takes a folder ending as "Extras.app" does for a program, and
+//! Windows one ending as "Extras.{21EC2020-...}" does for whatever that number names.
+//! Nothing that is a link to elsewhere is opened. The interface keeps the same rules, in `src/lib/may-open.ts`,
 //! to grey "Open" out; these are what hold.
 
 use std::path::Path;
@@ -53,10 +54,13 @@ pub fn file_may_open(name: &str) -> bool {
         && name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && PASSIVE.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// Whether a folder of this name is opened: not one whose name ends as a bundle's would.
+/// Whether a folder of this name is opened: one with no ending after a dot, or figures.
 pub fn folder_may_open(name: &str) -> bool {
     plain(name)
-        && !name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.chars().all(|c| c.is_alphabetic()))
+        && match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() => ext.chars().all(|c| c.is_ascii_digit()),
+            _ => true,
+        }
 }
 
 /// What is handed to the system to open, if this place on disk is opened: by its name and
@@ -121,10 +125,10 @@ mod tests {
 
     #[test]
     fn folders_unless_named_as_bundles() {
-        for name in ["Extras", "Season.1", "Movie.2010", "Disc 1", ".hidden"] {
+        for name in ["Extras", "Season.1", "Movie.2010", "v1.2.3", "Disc 1", "Album {Deluxe}", ".hidden"] {
             assert!(folder_may_open(name), "{name}");
         }
-        for name in ["Extras.app", "Thing.prefPane", "Album.Web", "Folder.", "a:b"] {
+        for name in ["Extras.app", "Thing.prefPane", "Album.Web", "Extras.{21EC2020-3AEA-1069-A2DD-08002B30309D}", "Mix.2010a", "Folder.", "a:b"] {
             assert!(!folder_may_open(name), "{name}");
         }
     }
