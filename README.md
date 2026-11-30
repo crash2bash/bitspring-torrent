@@ -57,6 +57,13 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   marked as added or as failed, and what came of it is said. A torrent whose files are
   already where it would be saved is not added this way: nobody was asked whether to
   write over them
+- Feeds of torrents (RSS 2.0 and Atom, in whatever encoding they declare), asked every so
+  many minutes, their entries shown newest first and added by hand with the add dialog.
+  Rules download what comes by themselves: words a title must and must not have (or a
+  regular expression), the feeds they look at, a category, a folder, added stopped or
+  not, and each episode of a series once (S01E05, 1x05 and S1E5 are one episode; when a
+  release of it cannot be added, the next one is tried). A rule takes what comes after it
+  is made; what is there already it shows, to be added by hand
 - Categories and tags. A torrent is in one category at the most and has as many tags
   as are wanted; the list is narrowed to a category or a tag from the side panel, beside
   the states. A category can have a folder of its own, where a torrent added in it is
@@ -179,7 +186,7 @@ prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
 `--map` prints the piece maps, `--web-seed URL` adds a web seed, `--web-seeds` prints them,
 `--category NAME` and `--tag NAME` put a torrent in a category and a tag on it.
 `--out FILE.torrent --create PATH` makes a torrent of a file or a folder (`--seed` to seed it).
-`--watch DIR` has a folder watched for torrents to add. `--alt-limit KIB` is the second set of limits, `--alt on`
+`--watch DIR` has a folder watched for torrents to add. `--feed URL` adds a feed, and `--rule WORDS` a rule that downloads from feeds. `--alt-limit KIB` is the second set of limits, `--alt on`
 switches to it, `--alt-at 23:00-07:00` has the clock do that.
 
 ## For players

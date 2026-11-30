@@ -21,3 +21,9 @@ url = "2"
 # The time of day and the day of the week here, for the schedule of the speed limits.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
+# Feeds of torrents: asked through the session's own HTTP client, read as XML, matched
+# with rules, and decoded from whatever encoding they declare.
+reqwest = { version = "0.13", default-features = false }
+quick-xml = "0.41"
+regex = "1"
+encoding_rs = "0.8"

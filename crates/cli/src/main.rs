@@ -31,6 +31,12 @@
 //! where its files are. With nothing else to do, bst ends when the torrent is made.
 //! `--watch DIR` has a folder watched: a .torrent file put there (or a .magnet file of
 //! links) is added by itself, in the `--category` given before it, if one was; saved.
+//! `--feed URL` adds a feed of torrents (RSS or Atom) and asks it now and then
+//! (`--feed-every MIN`, 30 by default); its entries are printed as they come. `--rule WORDS`
+//! makes a rule that downloads the entries whose title has all those words (`|` between
+//! groups of them is "or", `*` any letters), but none of `--rule-not WORDS` given before
+//! it, each episode once with `--episodes` before it, in the `--category` given before it.
+//! Feeds and rules are saved; what the rules add is printed.
 //! `--category NAME` puts the torrent that follows in a category and `--tag NAME` puts a
 //! tag on it; both are printed after its name.
 //! `--web-seed URL` adds a web seed (a server that has the torrent's files) to the torrent
@@ -88,6 +94,7 @@ async fn main() -> anyhow::Result<()> {
     let mut creates: Vec<NewTorrent> = Vec::new();
     let mut new = NewTorrent::default();
     let mut watch: Vec<torrent_engine::WatchFolder> = Vec::new();
+    let (mut feeds, mut rules, mut feed_every, mut rule_not, mut episodes): (Vec<String>, Vec<torrent_engine::FeedRule>, Option<u32>, String, bool) = (Vec::new(), Vec::new(), None, String::new(), false);
     let mut category: Option<String> = None;
     let mut tags: Vec<String> = Vec::new();
     let (mut show_trackers, mut announce_after) = (false, None);
@@ -138,6 +145,18 @@ async fn main() -> anyhow::Result<()> {
                 creates.push(NewTorrent { path: path.to_string_lossy().into_owned(), trackers: std::mem::take(&mut trackers), web_seeds: std::mem::take(&mut web_seeds), ..std::mem::take(&mut new) });
             }
             "--watch" => watch.push(torrent_engine::WatchFolder { folder: std::path::absolute(args.next().context("--watch needs a folder")?)?, category: category.take() }),
+            "--feed" => feeds.push(args.next().context("--feed needs an address")?),
+            "--feed-every" => feed_every = Some(args.next().context("--feed-every needs minutes")?.parse().context("--feed-every needs minutes")?),
+            "--rule-not" => rule_not = args.next().context("--rule-not needs words")?,
+            "--episodes" => episodes = true,
+            "--rule" => rules.push(torrent_engine::FeedRule {
+                name: format!("bst {}", rules.len() + 1),
+                must: args.next().context("--rule needs words")?,
+                must_not: std::mem::take(&mut rule_not),
+                once_per_episode: std::mem::take(&mut episodes),
+                category: category.take(),
+                ..Default::default()
+            }),
             "--category" => category = Some(args.next().context("--category needs a name")?),
             "--tag" => tags.push(args.next().context("--tag needs a name")?),
             "--tracker" => trackers.push(args.next().context("--tracker needs an address")?),
@@ -225,6 +244,29 @@ async fn main() -> anyhow::Result<()> {
             println!("watching {}{}", w.folder.display(), w.category.as_deref().map(|c| format!(" (category {c})")).unwrap_or_default());
         }
     }
+
+    let show_feeds = !feeds.is_empty() || !rules.is_empty();
+    if let Some(every) = feed_every {
+        let auto = engine.feeds().auto;
+        engine.set_feed_options(every, auto)?;
+    }
+    for rule in rules {
+        let name = rule.name.clone();
+        // Made anew each run: it takes what comes from now on.
+        let _ = engine.remove_rule(&name);
+        engine.save_rule(rule, None)?;
+        let rule = engine.feeds().rules.into_iter().find(|r| r.name == name).context("the rule just made")?;
+        let now: Vec<String> = engine.match_rule(&rule)?.into_iter().map(|m| m.title).collect();
+        println!("rule \"{name}\": what a title must have: \"{}\", must not: \"{}\"; it would match {} entr(y/ies) there now", rule.must, rule.must_not, now.len());
+    }
+    for url in feeds {
+        match engine.add_feed(&url).await {
+            Ok(()) => {}
+            Err(e) => println!("feed {url}: {e:#}"),
+        }
+    }
+    let mut feeds_told: HashMap<String, (usize, Option<String>)> = HashMap::new();
+    let mut items_told: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     let only_making = !creates.is_empty() && sources.is_empty() && creates.iter().all(|c| !c.seed);
     for new in creates {
@@ -367,6 +409,29 @@ async fn main() -> anyhow::Result<()> {
             match notice {
                 torrent_engine::Notice::WatchAdded { file, name } => println!("from a watched folder: {file} added as {name}"),
                 torrent_engine::Notice::WatchFailed { file, why } => println!("from a watched folder: {file} not added: {why}"),
+                torrent_engine::Notice::FeedAdded { rule, title } => println!("rule \"{rule}\" added \"{title}\""),
+                torrent_engine::Notice::FeedFailed { rule, title, why } => println!("rule \"{rule}\" could not add \"{title}\": {why}"),
+            }
+        }
+        if show_feeds {
+            for feed in engine.feeds().feeds {
+                let state = (feed.items.len(), feed.error.clone());
+                if feeds_told.get(&feed.url) != Some(&state) {
+                    match &feed.error {
+                        Some(e) => println!("feed {} ({}): {e}", feed.name, feed.url),
+                        None => println!("feed {} ({}): {} entr(y/ies)", feed.name, feed.url, feed.items.len()),
+                    }
+                    feeds_told.insert(feed.url.clone(), state);
+                }
+                for item in feed.items.iter().rev().filter(|i| items_told.insert(format!("{}\n{}", feed.url, i.id))) {
+                    println!(
+                        "  {} {}{}{}",
+                        if item.first_look { "·" } else { "+" },
+                        item.title,
+                        item.size.map(|n| format!(" ({})", size(n))).unwrap_or_default(),
+                        item.torrent.as_deref().map(|t| format!("  {}", &t[..t.len().min(70)])).unwrap_or_else(|| "  (nothing to add)".to_owned()),
+                    );
+                }
             }
         }
         let s = &snap.session;

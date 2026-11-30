@@ -72,6 +72,10 @@ pub enum Notice {
     WatchAdded { file: String, name: String },
     /// A file in a watched folder could not be added.
     WatchFailed { file: String, why: String },
+    /// A rule downloaded an entry of a feed.
+    FeedAdded { rule: String, title: String },
+    /// A rule matched an entry of a feed that could not be added.
+    FeedFailed { rule: String, title: String, why: String },
 }
 
 /// A torrent to be made of a file or a folder ([`crate::Engine::create_torrent`]).
@@ -401,6 +405,8 @@ pub struct Snapshot {
     pub session: SessionSummary,
     /// The categories there are, whether any torrent is in them or not.
     pub categories: Vec<Category>,
+    /// Entries of feeds nobody has looked at yet.
+    pub feeds_unread: usize,
 }
 
 /// Where a torrent comes from.
@@ -464,4 +470,128 @@ pub struct AddOutcome {
     pub id: String,
     /// It was in the list already; nothing was added.
     pub already_present: bool,
+}
+
+/// A feed of torrents (RSS or Atom) the engine looks at now and then.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Feed {
+    /// Its address, which is also what it is known by.
+    pub url: String,
+    /// What it is called: what the person named it, or the feed's own title.
+    pub name: String,
+    /// The name is the person's, and the feed's own title does not replace it.
+    #[serde(default)]
+    pub named: bool,
+    /// Newest first, as the feed has them; those it has dropped are kept a while.
+    #[serde(default)]
+    pub items: Vec<FeedItem>,
+    /// When it was last asked, in seconds since 1970.
+    #[serde(default)]
+    pub checked_at: Option<u64>,
+    /// What went wrong the last time it was asked; `None` when it answered.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One entry of a feed: as a rule a torrent, with what is said of it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FeedItem {
+    /// What the feed knows it by (its guid, or its address when it has none).
+    pub id: String,
+    pub title: String,
+    /// What to add: a magnet link or the address of a .torrent file.
+    #[serde(default)]
+    pub torrent: Option<String>,
+    /// The page about it, where the feed gives one.
+    #[serde(default)]
+    pub page: Option<String>,
+    /// When it was published, in seconds since 1970, where the feed says.
+    #[serde(default)]
+    pub published: Option<u64>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// When this engine first saw it, in seconds since 1970.
+    pub seen_at: u64,
+    /// It was in the feed the first time the feed was asked: it is not new, and no rule
+    /// downloads it by itself.
+    #[serde(default)]
+    pub first_look: bool,
+    #[serde(default)]
+    pub read: bool,
+    /// It was added to the list, by a rule or by hand.
+    #[serde(default)]
+    pub added: bool,
+}
+
+/// What is downloaded from feeds by itself: entries whose title the rule matches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeedRule {
+    /// What it is known by; one rule to a name.
+    pub name: String,
+    pub on: bool,
+    /// What a title must have. Words apart must all be in it, in any order; `|` between
+    /// them is "or"; `*` stands for anything. Nothing here: every title. With `regex`, a
+    /// regular expression instead. Letters' case does not matter either way.
+    pub must: String,
+    /// What a title must not have, in the same words; nothing here: nothing is kept out.
+    pub must_not: String,
+    pub regex: bool,
+    /// The feeds it looks at, by address; none: all of them.
+    pub feeds: Vec<String>,
+    /// One episode of a series once: the same "S01E05" in another release is passed by.
+    pub once_per_episode: bool,
+    /// Where what it downloads goes: a category, a folder (the category's, or the
+    /// download folder, when none), and whether it is added stopped.
+    pub category: Option<String>,
+    pub folder: Option<std::path::PathBuf>,
+    pub paused: bool,
+    /// When it was made, in seconds since 1970: it takes what came after.
+    pub made_at: u64,
+    /// The episodes it has downloaded, when it downloads each once.
+    pub episodes: Vec<String>,
+}
+
+impl Default for FeedRule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            on: true,
+            must: String::new(),
+            must_not: String::new(),
+            regex: false,
+            feeds: Vec::new(),
+            once_per_episode: false,
+            category: None,
+            folder: None,
+            paused: false,
+            made_at: 0,
+            episodes: Vec::new(),
+        }
+    }
+}
+
+/// The feeds, their entries and the rules, for the feeds' page.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FeedsView {
+    pub feeds: Vec<Feed>,
+    pub rules: Vec<FeedRule>,
+    /// How often each feed is asked, in minutes.
+    pub every_minutes: u32,
+    /// Whether the rules download anything at all.
+    pub auto: bool,
+    /// The feeds being asked right now, by address.
+    pub checking: Vec<String>,
+}
+
+/// An entry a rule matches.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuleMatch {
+    pub feed: String,
+    pub id: String,
+    pub title: String,
+    /// The episode it is, as the rule sees it ("S01E05"), when it is one.
+    pub episode: Option<String>,
+    /// It would be passed by as an episode the rule has downloaded already.
+    pub had: bool,
 }

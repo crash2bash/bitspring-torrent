@@ -30,6 +30,7 @@ use crate::{
     care::{Book, Care, Priority, SeedRule, seeded_enough},
     media,
     model::*,
+    rss::{self, Feeds, Matcher},
     schedule::{self, Followed},
     settings::Settings,
     shares::{self, Capacity, Claim, InLine},
@@ -48,6 +49,13 @@ const WATCH_EVERY: Duration = Duration::from_secs(3);
 /// it is not looked at again, and is there for whoever wants to know what became of it.
 const WATCHED_ADDED: &str = "added";
 const WATCHED_FAILED: &str = "failed";
+
+/// How often it is looked whether a feed is due to be asked.
+const FEEDS_LOOKED_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a feed has to answer, and how much of an answer is taken.
+const FEED_TIMEOUT: Duration = Duration::from_secs(30);
+const FEED_LARGEST: usize = 8 << 20;
 
 /// How many things done unasked are kept to be told of, if nobody asks.
 const NOTICES_KEPT: usize = 50;
@@ -155,6 +163,11 @@ pub struct Engine {
     moving: Mutex<HashMap<String, Arc<librqbit::MoveProgress>>>,
     /// What was done unasked and not yet told of.
     notices: Mutex<Vec<Notice>>,
+    /// Feeds of torrents and the rules that download from them, kept in `rss.json`.
+    feeds: Mutex<Feeds>,
+    feeds_file: PathBuf,
+    /// The feeds being asked now, by address: one asking of a feed at a time.
+    checking_feeds: Mutex<HashSet<String>>,
     /// The torrent that is being made of somebody's files, if one is: how far, and the
     /// way to call it off. One at a time.
     making: Mutex<Option<Arc<librqbit::MakeProgress>>>,
@@ -220,6 +233,9 @@ impl Engine {
             moving: Mutex::default(),
             making: Mutex::default(),
             notices: Mutex::default(),
+            feeds: Mutex::new(Feeds::load(&paths.state.join("rss.json"))),
+            feeds_file: paths.state.join("rss.json"),
+            checking_feeds: Mutex::default(),
             clock: Mutex::new((clock, Instant::now())),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
@@ -288,6 +304,29 @@ impl Engine {
             }
         });
 
+        // And the feeds are asked, each when it is due.
+        let weak = Arc::downgrade(&engine);
+        tokio::spawn(async move {
+            loop {
+                {
+                    let Some(engine) = weak.upgrade() else { break };
+                    if engine.stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let now = unix_now();
+                    let due: Vec<String> = {
+                        let feeds = engine.feeds.lock().unwrap();
+                        let every = u64::from(feeds.every_minutes.max(1)) * 60;
+                        feeds.feeds.iter().filter(|f| f.checked_at.is_none_or(|at| now.saturating_sub(at) >= every)).map(|f| f.url.clone()).collect()
+                    };
+                    for url in due {
+                        engine.check_feed(&url).await;
+                    }
+                }
+                tokio::time::sleep(FEEDS_LOOKED_EVERY).await;
+            }
+        });
+
         Ok(engine)
     }
 
@@ -332,16 +371,308 @@ impl Engine {
         if let Err(e) = &renamed {
             tracing::warn!("{}: could not be marked as {mark}: {e}", file.display());
         }
+        self.notify(notices);
+        renamed.is_ok()
+    }
+
+    /// Keeps things done unasked to be told of: the latest of them, if nobody asks.
+    fn notify(&self, notices: impl IntoIterator<Item = Notice>) {
         let mut kept = self.notices.lock().unwrap();
         kept.extend(notices);
         let over = kept.len().saturating_sub(NOTICES_KEPT);
         kept.drain(..over);
-        renamed.is_ok()
     }
 
     /// What the engine did unasked since this was last asked: each thing is told once.
     pub fn take_notices(&self) -> Vec<Notice> {
         std::mem::take(&mut *self.notices.lock().unwrap())
+    }
+
+    // ---------------------------------------------------------------- feeds
+
+    /// The feeds with their entries, and the rules.
+    pub fn feeds(&self) -> FeedsView {
+        let checking = self.checking_feeds.lock().unwrap().iter().cloned().collect();
+        self.feeds.lock().unwrap().view(checking)
+    }
+
+    /// Changes what is kept of feeds and saves it.
+    fn change_feeds<T>(&self, change: impl FnOnce(&mut Feeds) -> anyhow::Result<T>) -> anyhow::Result<T> {
+        let mut feeds = self.feeds.lock().unwrap();
+        let mut changed = feeds.clone();
+        let out = change(&mut changed)?;
+        changed.save(&self.feeds_file)?;
+        *feeds = changed;
+        Ok(out)
+    }
+
+    /// Adds a feed by its address and asks it at once. A feed that does not answer, or
+    /// answers with something that is not a feed, is kept with what went wrong: it may be
+    /// down for now.
+    pub async fn add_feed(self: &Arc<Self>, url: &str) -> anyhow::Result<()> {
+        let url = url.trim();
+        let parsed = url::Url::parse(url).with_context(|| format!("not an address: {url}"))?;
+        anyhow::ensure!(matches!(parsed.scheme(), "http" | "https"), "a feed is an http or https address: {url}");
+        self.change_feeds(|feeds| {
+            anyhow::ensure!(!feeds.feeds.iter().any(|f| f.url == url), "this feed is in the list already");
+            feeds.feeds.push(Feed { url: url.to_owned(), name: parsed.host_str().unwrap_or(url).to_owned(), named: false, items: Vec::new(), checked_at: None, error: None });
+            Ok(())
+        })?;
+        self.check_feed(url).await;
+        Ok(())
+    }
+
+    pub fn remove_feed(&self, url: &str) -> anyhow::Result<()> {
+        self.change_feeds(|feeds| {
+            let before = feeds.feeds.len();
+            feeds.feeds.retain(|f| f.url != url);
+            anyhow::ensure!(feeds.feeds.len() < before, "no such feed");
+            Ok(())
+        })
+    }
+
+    /// Gives a feed a name of one's own, or (`None`) the feed's own title back, which comes
+    /// the next time it is asked.
+    pub fn rename_feed(&self, url: &str, name: Option<&str>) -> anyhow::Result<()> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        self.change_feeds(|feeds| {
+            let feed = feeds.feeds.iter_mut().find(|f| f.url == url).context("no such feed")?;
+            feed.named = name.is_some();
+            if let Some(name) = name {
+                feed.name = name.to_owned();
+            }
+            Ok(())
+        })
+    }
+
+    /// Asks one feed now, or all of them (`None`), whether they are due or not.
+    pub async fn refresh_feeds(self: &Arc<Self>, url: Option<&str>) {
+        let urls: Vec<String> = match url {
+            Some(url) => vec![url.to_owned()],
+            None => self.feeds.lock().unwrap().feeds.iter().map(|f| f.url.clone()).collect(),
+        };
+        let mut checks = tokio::task::JoinSet::new();
+        for url in urls {
+            let engine = self.clone();
+            checks.spawn(async move { engine.check_feed(&url).await });
+        }
+        checks.join_all().await;
+    }
+
+    /// Marks entries as looked at: these of one feed, all of one feed (`ids` empty), or all
+    /// of every feed (`url` too `None`).
+    pub fn mark_read(&self, url: Option<&str>, ids: &[String]) -> anyhow::Result<()> {
+        self.change_feeds(|feeds| {
+            for feed in feeds.feeds.iter_mut().filter(|f| url.is_none_or(|u| f.url == u)) {
+                for item in feed.items.iter_mut().filter(|i| ids.is_empty() || ids.contains(&i.id)) {
+                    item.read = true;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Notes that an entry was added by hand: it is shown as added, and is read.
+    pub fn feed_item_added(&self, url: &str, id: &str) -> anyhow::Result<()> {
+        self.change_feeds(|feeds| {
+            let item = feeds.feeds.iter_mut().find(|f| f.url == url).and_then(|f| f.items.iter_mut().find(|i| i.id == id)).context("no such entry")?;
+            item.added = true;
+            item.read = true;
+            Ok(())
+        })
+    }
+
+    /// How often feeds are asked, in minutes, and whether rules download anything.
+    pub fn set_feed_options(&self, every_minutes: u32, auto: bool) -> anyhow::Result<()> {
+        anyhow::ensure!((1..=7 * 24 * 60).contains(&every_minutes), "feeds are asked every minute at most, and once a week at least");
+        self.change_feeds(|feeds| {
+            feeds.every_minutes = every_minutes;
+            feeds.auto = auto;
+            Ok(())
+        })
+    }
+
+    /// Makes a rule, or changes the one called `was`. A rule that is changed keeps when it
+    /// was made, so it does not take what came before it, and the episodes it has had.
+    pub fn save_rule(&self, mut rule: FeedRule, was: Option<&str>) -> anyhow::Result<()> {
+        rule.name = label(&rule.name)?;
+        Matcher::new(&rule)?;
+        if let Some(folder) = &rule.folder {
+            anyhow::ensure!(folder.is_absolute(), "not a folder: {}", folder.display());
+        }
+        if let Some(category) = &rule.category {
+            rule.category = Some(label(category)?);
+        }
+        self.change_feeds(|feeds| {
+            let at = was.and_then(|was| feeds.rules.iter().position(|r| r.name == was));
+            if feeds.rules.iter().enumerate().any(|(n, r)| r.name == rule.name && Some(n) != at) {
+                bail!("there is a rule called \"{}\" already", rule.name);
+            }
+            match at {
+                Some(n) => {
+                    let old = &feeds.rules[n];
+                    rule.made_at = old.made_at;
+                    rule.episodes = old.episodes.clone();
+                    feeds.rules[n] = rule;
+                }
+                None => {
+                    rule.made_at = unix_now();
+                    rule.episodes.clear();
+                    feeds.rules.push(rule);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub fn remove_rule(&self, name: &str) -> anyhow::Result<()> {
+        self.change_feeds(|feeds| {
+            let before = feeds.rules.len();
+            feeds.rules.retain(|r| r.name != name);
+            anyhow::ensure!(feeds.rules.len() < before, "no such rule");
+            Ok(())
+        })
+    }
+
+    /// The entries of the feeds now that a rule matches, newest first: what it would have
+    /// downloaded, had it been there when they came.
+    pub fn match_rule(&self, rule: &FeedRule) -> anyhow::Result<Vec<RuleMatch>> {
+        let matcher = Matcher::new(rule)?;
+        let feeds = self.feeds.lock().unwrap();
+        let mut found: Vec<(u64, RuleMatch)> = Vec::new();
+        for feed in feeds.feeds.iter().filter(|f| rss::rule_looks_at(rule, &f.url)) {
+            for item in feed.items.iter().filter(|i| matcher.matches(&i.title)) {
+                let episode = rule.once_per_episode.then(|| rss::episode(&item.title)).flatten();
+                let had = episode.as_ref().is_some_and(|e| rule.episodes.contains(e));
+                found.push((item.published.unwrap_or(item.seen_at), RuleMatch { feed: feed.url.clone(), id: item.id.clone(), title: item.title.clone(), episode, had }));
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0));
+        Ok(found.into_iter().map(|(_, m)| m).collect())
+    }
+
+    /// Asks a feed for what it has now, keeps that, and has the rules download what is new
+    /// and theirs. A feed being asked already is not asked twice.
+    async fn check_feed(self: &Arc<Self>, url: &str) {
+        if !self.checking_feeds.lock().unwrap().insert(url.to_owned()) {
+            return;
+        }
+        let answer = self.fetch_feed(url).await;
+        let now = unix_now();
+        let mut downloads = Vec::new();
+        let saved = self.change_feeds(|feeds| {
+            let auto = feeds.auto;
+            let Some(feed) = feeds.feeds.iter_mut().find(|f| f.url == url) else { return Ok(()) };
+            let new = match answer {
+                Ok(parsed) => rss::merge(feed, parsed, now),
+                Err(e) => {
+                    tracing::info!("feed {url}: {e:#}");
+                    feed.checked_at = Some(now);
+                    feed.error = Some(format!("{e:#}"));
+                    return Ok(());
+                }
+            };
+            if !auto || new.is_empty() {
+                return Ok(());
+            }
+            let items: Vec<FeedItem> = feed.items.iter().filter(|i| new.contains(&i.id)).cloned().collect();
+            for rule in feeds.rules.iter_mut().filter(|r| r.on && rss::rule_looks_at(r, url)) {
+                let Ok(matcher) = Matcher::new(rule) else { continue };
+                // The feed's order is newest first: the episodes are taken oldest first.
+                for item in items.iter().rev() {
+                    let Some(torrent) = item.torrent.clone() else { continue };
+                    let taken = |d: &FeedDownload| d.releases.iter().any(|(id, ..)| *id == item.id);
+                    if item.seen_at < rule.made_at || !matcher.matches(&item.title) || downloads.iter().any(taken) {
+                        continue;
+                    }
+                    let release = (item.id.clone(), item.title.clone(), torrent);
+                    let episode = rule.once_per_episode.then(|| rss::episode(&item.title)).flatten();
+                    if let Some(episode) = &episode {
+                        // Another release of an episode taken in this same asking: the one
+                        // to try if that one cannot be added.
+                        if let Some(d) = downloads.iter_mut().find(|d| d.rule.name == rule.name && d.episode.as_ref() == Some(episode)) {
+                            d.releases.push(release);
+                            continue;
+                        }
+                        if rule.episodes.contains(episode) {
+                            continue;
+                        }
+                        // Written down now, before it is added: it is not taken twice.
+                        rule.episodes.push(episode.clone());
+                    }
+                    downloads.push(FeedDownload { rule: rule.clone(), releases: vec![release], episode });
+                }
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            tracing::warn!("keeping what feed {url} said: {e:#}");
+        }
+        self.checking_feeds.lock().unwrap().remove(url);
+
+        for FeedDownload { rule, releases, episode } in downloads {
+            let (engine, url) = (self.clone(), url.to_owned());
+            tokio::spawn(async move {
+                let options = || AddOptions { category: rule.category.clone(), folder: rss::rule_folder(&rule), paused: rule.paused, ..Default::default() };
+                // The releases of an episode one after another, until one is added.
+                let mut notices = Vec::new();
+                let mut had = false;
+                for (id, title, torrent) in releases {
+                    let added = engine.add(AddSource::Link(torrent), options()).await;
+                    let failed = match &added {
+                        Ok(_) => None,
+                        // One that is in the list already is as good as added.
+                        Err(e) if format!("{e:#}").contains("already in the list") => None,
+                        Err(e) => Some(format!("{e:#}")),
+                    };
+                    match &failed {
+                        None => tracing::info!("rule \"{}\" added \"{title}\" from {url}", rule.name),
+                        Some(why) => tracing::warn!("rule \"{}\" could not add \"{title}\" from {url}: {why}", rule.name),
+                    }
+                    if let Some(why) = failed {
+                        notices.push(Notice::FeedFailed { rule: rule.name.clone(), title, why });
+                        continue;
+                    }
+                    let kept = engine.change_feeds(|feeds| {
+                        if let Some(item) = feeds.feeds.iter_mut().find(|f| f.url == url).and_then(|f| f.items.iter_mut().find(|i| i.id == id)) {
+                            item.added = true;
+                        }
+                        Ok(())
+                    });
+                    if let Err(e) = kept {
+                        tracing::warn!("keeping what rule \"{}\" did: {e:#}", rule.name);
+                    }
+                    if added.is_ok_and(|o| !o.already_present) {
+                        notices.push(Notice::FeedAdded { rule: rule.name.clone(), title });
+                    }
+                    had = true;
+                    break;
+                }
+                // An episode not had after all may come in a release yet to come.
+                if !had
+                    && let Some(episode) = &episode
+                    && let Err(e) = engine.change_feeds(|feeds| {
+                        if let Some(r) = feeds.rules.iter_mut().find(|r| r.name == rule.name) {
+                            r.episodes.retain(|e| e != episode);
+                        }
+                        Ok(())
+                    })
+                {
+                    tracing::warn!("keeping what rule \"{}\" did: {e:#}", rule.name);
+                }
+                engine.notify(notices);
+            });
+        }
+    }
+
+    /// What a feed has now, read.
+    async fn fetch_feed(&self, url: &str) -> anyhow::Result<rss::Parsed> {
+        let response = self.session.http_client().get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking the feed")?;
+        anyhow::ensure!(response.status().is_success(), "the server answered {}", response.status());
+        anyhow::ensure!(response.content_length().is_none_or(|n| n as usize <= FEED_LARGEST), "the feed is larger than {} MiB", FEED_LARGEST >> 20);
+        let bytes = response.bytes().await.map_err(|e| e.without_url()).context("reading the feed")?;
+        anyhow::ensure!(bytes.len() <= FEED_LARGEST, "the feed is larger than {} MiB", FEED_LARGEST >> 20);
+        rss::parse(&bytes)
     }
 
     /// Stops the session, writing resume data. The engine is of no use after it.
@@ -374,7 +705,9 @@ impl Engine {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             now - u64::from(second) + u64::from(minutes) * 60
         });
+        let feeds_unread = self.feeds.lock().unwrap().feeds.iter().flat_map(|f| &f.items).filter(|i| !i.read).count();
         Snapshot {
+            feeds_unread,
             categories: settings.categories.clone(),
             torrents,
             session: SessionSummary {
@@ -1603,6 +1936,20 @@ impl Engine {
 }
 
 /// `have` is one bit per piece, the first piece in the highest bit of the first byte.
+/// What a rule is to download from a feed: an entry, or the releases of one episode, to
+/// be tried in turn until one is added.
+struct FeedDownload {
+    rule: FeedRule,
+    /// Each one's id, title, and what to add.
+    releases: Vec<(String, String, String)>,
+    episode: Option<String>,
+}
+
+/// Seconds since 1970.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn has_piece(have: &[u8], piece: usize) -> bool {
     have.get(piece / 8).is_some_and(|b| b & (0x80 >> (piece % 8)) != 0)
 }

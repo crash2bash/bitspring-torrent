@@ -280,6 +280,69 @@ fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: 
 
 /// What the engine did unasked since this was last asked (a torrent added from a watched
 /// folder, one that could not be): each thing is told once.
+/// The feeds of torrents with their entries, and the rules that download from them.
+#[tauri::command(async)]
+fn feeds(backend: State<'_, Backend>) -> Cmd<torrent_engine::FeedsView> {
+    Ok(backend.engine()?.feeds())
+}
+
+/// Adds a feed and asks it at once.
+#[tauri::command]
+async fn add_feed(backend: State<'_, Backend>, url: String) -> Cmd<()> {
+    backend.engine()?.add_feed(&url).await.map_err(text)
+}
+
+#[tauri::command(async)]
+fn remove_feed(backend: State<'_, Backend>, url: String) -> Cmd<()> {
+    backend.engine()?.remove_feed(&url).map_err(text)
+}
+
+/// A name of one's own for a feed, or (null) the feed's own title back.
+#[tauri::command(async)]
+fn rename_feed(backend: State<'_, Backend>, url: String, name: Option<String>) -> Cmd<()> {
+    backend.engine()?.rename_feed(&url, name.as_deref()).map_err(text)
+}
+
+/// Asks one feed now, or all of them (url null).
+#[tauri::command]
+async fn refresh_feeds(backend: State<'_, Backend>, url: Option<String>) -> Cmd<()> {
+    backend.engine()?.refresh_feeds(url.as_deref()).await;
+    Ok(())
+}
+
+/// Marks entries read: these of a feed, all of a feed (ids empty), all of all (url null).
+#[tauri::command(async)]
+fn mark_read(backend: State<'_, Backend>, url: Option<String>, ids: Vec<String>) -> Cmd<()> {
+    backend.engine()?.mark_read(url.as_deref(), &ids).map_err(text)
+}
+
+#[tauri::command(async)]
+fn feed_item_added(backend: State<'_, Backend>, url: String, id: String) -> Cmd<()> {
+    backend.engine()?.feed_item_added(&url, &id).map_err(text)
+}
+
+#[tauri::command(async)]
+fn set_feed_options(backend: State<'_, Backend>, every_minutes: u32, auto: bool) -> Cmd<()> {
+    backend.engine()?.set_feed_options(every_minutes, auto).map_err(text)
+}
+
+/// Makes a rule, or changes the one called `was`.
+#[tauri::command(async)]
+fn save_rule(backend: State<'_, Backend>, rule: torrent_engine::FeedRule, was: Option<String>) -> Cmd<()> {
+    backend.engine()?.save_rule(rule, was.as_deref()).map_err(text)
+}
+
+#[tauri::command(async)]
+fn remove_rule(backend: State<'_, Backend>, name: String) -> Cmd<()> {
+    backend.engine()?.remove_rule(&name).map_err(text)
+}
+
+/// The entries there are now that a rule matches.
+#[tauri::command(async)]
+fn match_rule(backend: State<'_, Backend>, rule: torrent_engine::FeedRule) -> Cmd<Vec<torrent_engine::RuleMatch>> {
+    backend.engine()?.match_rule(&rule).map_err(text)
+}
+
 #[tauri::command(async)]
 fn take_notices(backend: State<'_, Backend>) -> Cmd<Vec<torrent_engine::Notice>> {
     Ok(backend.engine()?.take_notices())
@@ -481,6 +544,17 @@ pub fn run() {
             set_speed_limits,
             set_alt_limits,
             take_notices,
+            feeds,
+            add_feed,
+            remove_feed,
+            rename_feed,
+            refresh_feeds,
+            mark_read,
+            feed_item_added,
+            set_feed_options,
+            save_rule,
+            remove_rule,
+            match_rule,
             measure_source,
             create_torrent,
             creating,

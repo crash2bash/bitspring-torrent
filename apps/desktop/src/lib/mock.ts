@@ -1,7 +1,7 @@
 // A stand-in backend for working on the interface in a browser (vite dev outside the app).
 // A handful of torrents in every state, moving a little each second.
 
-import type { Api, Category, CreateProgress, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
+import type { Api, Category, CreateProgress, Feed, FeedItem, FeedRule, FeedsView, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry, WebSeedEntry } from "./api";
 import { holds, minuteOfWeekNow, nextSwitch } from "./schedule";
 
 const MIB = 1024 * 1024;
@@ -134,6 +134,69 @@ let madeOff = false;
 const torrent_ = torrent;
 
 /** The categories, one of them with a folder of its own. */
+/** Feeds of torrents: a series in two qualities, a distribution's releases, and one that
+    does not answer. */
+const NOW = Math.floor(Date.now() / 1000);
+function feedItem(id: string, title: string, hoursAgo: number, size: number | null, extra: Partial<FeedItem> = {}): FeedItem {
+  return { id, title, torrent: `magnet:?xt=urn:btih:${id.padEnd(40, "0").slice(0, 40)}`, page: `https://example.org/t/${id}`, published: NOW - hoursAgo * 3600, size, seen_at: NOW - hoursAgo * 3600, first_look: hoursAgo > 30, read: hoursAgo > 30, added: false, ...extra };
+}
+let feeds: FeedsView = {
+  every_minutes: 30,
+  auto: true,
+  checking: [],
+  feeds: [
+    {
+      url: "https://showrss.example/user/12345.rss",
+      name: "Open series",
+      named: false,
+      checked_at: NOW - 600,
+      error: null,
+      items: [
+        feedItem("a6", "The.Blender.Open.Series.S02E06.1080p.WEB.h264-SPRITE", 2, 1.9 * GIB),
+        feedItem("b6", "The.Blender.Open.Series.S02E06.720p.WEB.h264-SPRITE", 2, 980 * MIB),
+        feedItem("a5", "The.Blender.Open.Series.S02E05.1080p.WEB.h264-SPRITE", 26, 1.8 * GIB, { added: true, read: true }),
+        feedItem("b5", "The.Blender.Open.Series.S02E05.720p.WEB.h264-SPRITE", 26, 950 * MIB, { read: true }),
+        feedItem("c1", "Cosmos Laundromat S01E01 First Cycle 2160p", 50, 4.2 * GIB),
+        feedItem("a4", "The.Blender.Open.Series.S02E04.1080p.WEB.h264-SPRITE", 170, 1.8 * GIB),
+        feedItem("b4", "The.Blender.Open.Series.S02E04.720p.WEB.h264-SPRITE", 170, 940 * MIB),
+      ],
+    },
+    {
+      url: "https://distrowatch.com/news/torrents.xml",
+      name: "DistroWatch - Torrents",
+      named: false,
+      checked_at: NOW - 1200,
+      error: null,
+      items: [
+        feedItem("d1", "ubuntu-26.10-desktop-amd64.iso.torrent", 5, 6.1 * GIB),
+        feedItem("d2", "Fedora-Workstation-Live-44-1.6.x86_64.iso.torrent", 9, 2.3 * GIB),
+        feedItem("d3", "archlinux-2026.11.01-x86_64.iso.torrent", 40, 1.3 * GIB),
+        feedItem("d4", "debian-14.1.0-amd64-netinst.iso.torrent", 60, 760 * MIB),
+      ],
+    },
+    { url: "https://tracker.example/rss/private?key=…", name: "Private tracker", named: true, checked_at: NOW - 300, error: "the server answered 403 Forbidden", items: [] },
+  ],
+  rules: [
+    { name: "Blender series in 1080p", on: true, must: "blender open series 1080p", must_not: "", regex: false, feeds: ["https://showrss.example/user/12345.rss"], once_per_episode: true, category: "Films", folder: null, paused: false, made_at: NOW - 30 * 3600, episodes: ["S02E05"] },
+  ],
+};
+
+/** The engine's rule, in short: words all there, `|` for "or", `*` for any letters. */
+function ruleMatches(rule: FeedRule, title: string): boolean {
+  const test = (text: string) => {
+    if (rule.regex) return text.trim() ? new RegExp(text, "i").test(title) : null;
+    const groups = text.split("|").map((g) => g.split(/\s+/).filter(Boolean)).filter((g) => g.length);
+    if (!groups.length) return null;
+    const word = (w: string) => new RegExp(w.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, "."), "i");
+    return groups.some((g) => g.every((w) => word(w).test(title)));
+  };
+  return test(rule.must) !== false && test(rule.must_not) !== true;
+}
+function episodeOf(title: string): string | null {
+  const m = /\bS(\d{1,2})[ ._-]?E(\d{1,3})\b/i.exec(title) ?? null;
+  return m ? `S${m[1].padStart(2, "0")}E${m[2].padStart(2, "0")}` : null;
+}
+
 let categories: Category[] = [
   { name: "Films", folder: "/Volumes/Big/Films" },
   { name: "Linux", folder: null },
@@ -328,6 +391,7 @@ export const mock: Api = {
     step();
     const sum = (k: "download_speed" | "upload_speed" | "peers_connected") => torrents.reduce((a, t) => a + t[k], 0);
     return {
+      feeds_unread: feeds.feeds.flatMap((f) => f.items).filter((i) => !i.read).length,
       categories: structuredClone(categories),
       torrents: structuredClone(torrents),
       session: {
@@ -571,6 +635,79 @@ export const mock: Api = {
     if (!known) throw "no such category";
     known.name = to.trim();
     for (const t of torrents) if (t.category === from) t.category = known.name;
+  },
+  async feeds() {
+    return structuredClone(feeds);
+  },
+  async addFeed(url) {
+    if (!/^https?:\/\//.test(url.trim())) throw `a feed is an http or https address: ${url}`;
+    if (feeds.feeds.some((f) => f.url === url.trim())) throw "this feed is in the list already";
+    const feed: Feed = { url: url.trim(), name: new URL(url.trim()).host, named: false, items: [], checked_at: null, error: null };
+    feeds.feeds.push(feed);
+    feeds.checking = [feed.url];
+    await wait(900);
+    feeds.checking = [];
+    Object.assign(feed, { checked_at: Math.floor(Date.now() / 1000), name: "Releases", items: [feedItem("n1", "Spring (2019) Blender Open Movie 4K", 3, 1.4 * GIB, { first_look: true }), feedItem("n2", "Agent 327: Operation Barbershop 1080p", 12, 870 * MIB, { first_look: true })] });
+  },
+  async removeFeed(url) {
+    feeds.feeds = feeds.feeds.filter((f) => f.url !== url);
+  },
+  async renameFeed(url, name) {
+    const feed = feeds.feeds.find((f) => f.url === url);
+    if (!feed) throw "no such feed";
+    feed.named = name != null && name.trim() !== "";
+    if (feed.named) feed.name = name!.trim();
+  },
+  async refreshFeeds(url) {
+    feeds.checking = feeds.feeds.filter((f) => url == null || f.url === url).map((f) => f.url);
+    await wait(1200);
+    for (const f of feeds.feeds) if (feeds.checking.includes(f.url) && !f.error) f.checked_at = Math.floor(Date.now() / 1000);
+    feeds.checking = [];
+  },
+  async markRead(url, ids) {
+    for (const f of feeds.feeds) if (url == null || f.url === url) for (const i of f.items) if (!ids.length || ids.includes(i.id)) i.read = true;
+  },
+  async feedItemAdded(url, id) {
+    const item = feeds.feeds.find((f) => f.url === url)?.items.find((i) => i.id === id);
+    if (item) Object.assign(item, { added: true, read: true });
+  },
+  async setFeedOptions(everyMinutes, auto) {
+    Object.assign(feeds, { every_minutes: everyMinutes, auto });
+  },
+  async saveRule(rule, was) {
+    if (!rule.name.trim()) throw "a name is needed";
+    if (feeds.rules.some((r) => r.name === rule.name.trim() && r.name !== was)) throw `there is a rule called "${rule.name.trim()}" already`;
+    if (rule.regex) {
+      try {
+        new RegExp(rule.must);
+      } catch (e) {
+        throw `what a title must have: ${String(e)}`;
+      }
+    }
+    const old = feeds.rules.find((r) => r.name === was);
+    const saved = { ...structuredClone(rule), name: rule.name.trim(), made_at: old?.made_at ?? Math.floor(Date.now() / 1000), episodes: old?.episodes ?? [] };
+    feeds.rules = old ? feeds.rules.map((r) => (r === old ? saved : r)) : [...feeds.rules, saved];
+  },
+  async removeRule(name) {
+    feeds.rules = feeds.rules.filter((r) => r.name !== name);
+  },
+  async matchRule(rule) {
+    const out = [];
+    for (const f of feeds.feeds) {
+      if (rule.feeds.length && !rule.feeds.includes(f.url)) continue;
+      for (const i of f.items) {
+        let hit = false;
+        try {
+          hit = ruleMatches(rule, i.title);
+        } catch (e) {
+          throw `what a title must have: ${String(e)}`;
+        }
+        if (!hit) continue;
+        const episode = rule.once_per_episode ? episodeOf(i.title) : null;
+        out.push({ feed: f.url, id: i.id, title: i.title, episode, had: episode != null && rule.episodes.includes(episode) });
+      }
+    }
+    return out;
   },
   async forgetFolders(folder) {
     settings.recent_folders = folder == null ? [] : settings.recent_folders.filter((f) => f !== folder);

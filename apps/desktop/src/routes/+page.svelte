@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
-  import { api, inTauri, message, type Category, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
+  import { api, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
   import { switchTime } from "$lib/schedule";
@@ -10,6 +10,8 @@
   import CreateDialog from "$lib/CreateDialog.svelte";
   import ContextMenu, { type MenuGroup, type MenuItem } from "$lib/ContextMenu.svelte";
   import Details, { type Tab } from "$lib/Details.svelte";
+  import FeedView from "$lib/FeedView.svelte";
+  import RulesDialog from "$lib/RulesDialog.svelte";
   import Icon from "$lib/Icon.svelte";
   import PieceMap from "$lib/PieceMap.svelte";
   import { CELLS } from "$lib/PrioritySwitch.svelte";
@@ -45,6 +47,127 @@
     addQueue = [...addQueue, ...sources.map((source) => ({ id: nextAddId++, source }))];
   }
   let settingsOpen = $state(false);
+
+  /** The feeds of torrents, read now and then; and the one shown where the list is
+      (`feed` null for all of them), when one is. */
+  let feeds = $state<FeedsView | null>(null);
+  let showing = $state<{ feed: string | null } | null>(null);
+  let rulesOpen = $state(false);
+  /** A feed's address being typed in the side panel, or a feed being given a name. */
+  let addingFeed = $state<string | null>(null);
+  let renamingFeed = $state<{ url: string; name: string } | null>(null);
+  /** Entries handed to the add dialog, by the dialog's place in the line: marked added
+      when they are. */
+  const fromFeeds = new Map<number, { feed: string; id: string }>();
+  let feedsRead = 0;
+  let feedsTick = 0;
+  async function loadFeeds() {
+    try {
+      feeds = await api.feeds();
+    } catch {
+      // Without them the torrents are still all there.
+    }
+  }
+  const unreadOf = (f: Feed) => f.items.filter((i) => !i.read).length;
+  /** The feed being added: shown while it is asked for the first time, though not yet in
+      the list as last read. */
+  let pendingFeed = $state<string | null>(null);
+  // A feed that is no more is not shown.
+  $effect(() => {
+    if (showing?.feed != null && showing.feed !== pendingFeed && feeds && !feeds.feeds.some((f) => f.url === showing!.feed)) showing = null;
+  });
+  /** Puts the keys in a field that has just come up for typing into. After the click that
+      brought it: a button that was pressed takes the focus back otherwise. */
+  function focusSoon(field: HTMLInputElement) {
+    const timer = setTimeout(() => field.focus());
+    return { destroy: () => clearTimeout(timer) };
+  }
+
+  /** Back to the torrents, narrowed as the side panel says. */
+  function showTorrents() {
+    showing = null;
+  }
+
+  async function addFeed(e: SubmitEvent) {
+    e.preventDefault();
+    const url = addingFeed?.trim() ?? "";
+    addingFeed = null;
+    if (!url) return;
+    pendingFeed = url;
+    showing = { feed: url };
+    const adding = api.addFeed(url);
+    // It is asked at once, which takes as long as the server does: shown meanwhile.
+    setTimeout(() => void loadFeeds(), 150);
+    try {
+      await adding;
+    } catch (err) {
+      say(message(err));
+      showing = null;
+    }
+    await loadFeeds();
+    pendingFeed = null;
+  }
+
+  async function renameFeed(e: SubmitEvent) {
+    e.preventDefault();
+    const r = renamingFeed;
+    renamingFeed = null;
+    if (r) await feedRun(() => api.renameFeed(r.url, r.name.trim() || null));
+  }
+
+  /** Runs something about feeds, says what went wrong, and reads them again. */
+  async function feedRun(action: () => Promise<unknown>) {
+    try {
+      await action();
+    } catch (e) {
+      say(message(e));
+    }
+    await loadFeeds();
+  }
+
+  function downloadEntry(feed: string, item: FeedItem) {
+    if (!item.torrent) return;
+    fromFeeds.set(nextAddId, { feed, id: item.id });
+    queueAdd({ kind: "link", value: item.torrent });
+    if (!item.read) void feedRun(() => api.markRead(feed, [item.id]));
+  }
+
+  /** What can be done with a feed. */
+  function feedMenu(e: MouseEvent, f: Feed) {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: MenuItem[] = [
+      { label: t("feeds.refresh"), icon: "again", onpick: () => void feedRun(() => api.refreshFeeds(f.url)) },
+      { label: t("feeds.readAll"), icon: "check", disabled: unreadOf(f) === 0, onpick: () => void feedRun(() => api.markRead(f.url, [])) },
+      { label: t("feeds.rename"), onpick: () => (renamingFeed = { url: f.url, name: f.name }) },
+    ];
+    if (f.named) items.push({ label: t("feeds.ownName"), onpick: () => void feedRun(() => api.renameFeed(f.url, null)) });
+    items.push({ label: t("feeds.copyAddress"), icon: "copy", onpick: () => void copy(f.url) });
+    menu = {
+      ...menuAt(e),
+      label: f.name,
+      groups: [{ items }, { items: [{ label: t("feeds.remove"), icon: "trash", danger: true, onpick: () => void feedRun(() => api.removeFeed(f.url)) }] }],
+    };
+  }
+
+  /** What can be done with an entry of a feed. */
+  function entryMenu(e: MouseEvent, f: Feed, item: FeedItem) {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: MenuItem[] = [{ label: t("feeds.downloadShort"), icon: "down", disabled: !item.torrent, onpick: () => downloadEntry(f.url, item) }];
+    if (item.torrent) items.push({ label: t(item.torrent.startsWith("magnet:") ? "feeds.copyMagnet" : "feeds.copyLink"), icon: "copy", onpick: () => void copy(item.torrent!) });
+    if (item.page && inTauri) {
+      items.push({
+        label: t("feeds.openPage"),
+        onpick: async () => {
+          const { openUrl } = await import("@tauri-apps/plugin-opener");
+          await openUrl(item.page!).catch((err) => say(message(err)));
+        },
+      });
+    }
+    if (!item.read) items.push({ label: t("feeds.markRead"), icon: "check", onpick: () => void feedRun(() => api.markRead(f.url, [item.id])) });
+    menu = { ...menuAt(e), label: item.title, groups: [{ items }] };
+  }
   let createOpen = $state(false);
   /** The limits for all torrents, set from the status bar without opening the settings. */
   let limitsOpen = $state(false);
@@ -115,7 +238,7 @@
       ],
     };
   }
-  const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || createOpen || removing != null || menu != null);
+  const dialogOpen = $derived(addQueue.length > 0 || settingsOpen || createOpen || rulesOpen || removing != null || menu != null);
 
   /** `sized`: the column whose width the grip at this head's start changes. */
   const COLUMNS: { key: SortKey; label: string; numeric?: boolean; sized?: Sized }[] = [
@@ -219,7 +342,16 @@
     tellOfChecks(snap.torrents);
     // What was done unasked meanwhile: a torrent taken from a watched folder, one that was not.
     for (const n of await api.takeNotices().catch(() => [])) {
-      say(n.kind === "watch_added" ? t("watch.added", { name: n.name }) : t("watch.failed", { file: n.file, why: n.why }));
+      if (n.kind === "watch_added") say(t("watch.added", { name: n.name }));
+      else if (n.kind === "watch_failed") say(t("watch.failed", { file: n.file, why: n.why }));
+      else if (n.kind === "feed_added") say(t("rules.added", { title: n.title, rule: n.rule }));
+      else say(t("rules.failed", { title: n.title, rule: n.rule, why: n.why }));
+    }
+    // The feeds: while one is shown, at every redraw; otherwise when what is unread changes,
+    // and now and then for what else may have.
+    if (showing != null || rulesOpen || feeds == null || snap.feeds_unread !== feedsRead || ++feedsTick % 10 === 0) {
+      feedsRead = snap.feeds_unread;
+      void loadFeeds();
     }
     // Torrents removed since (here or by a finished "remove") drop out of the selection.
     if ([...selected].some((id) => !snap!.torrents.some((x) => x.id === id))) {
@@ -597,6 +729,8 @@
   }
 
   function added(id: string, alreadyPresent: boolean) {
+    const entry = fromFeeds.get(addQueue[0]?.id);
+    if (entry) void feedRun(() => api.feedItemAdded(entry.feed, entry.id));
     addQueue = addQueue.slice(1);
     void refresh().then(() => {
       const name = torrents.find((x) => x.id === id)?.name;
@@ -713,7 +847,7 @@
     <div class="lights" data-tauri-drag-region></div>
     <nav aria-label={t("filter.label")}>
       {#each FILTERS as f}
-        <button class:on={filter === f} aria-pressed={filter === f} onclick={() => (filter = f)}>
+        <button class:on={showing == null && filter === f} aria-pressed={showing == null && filter === f} onclick={() => ((filter = f), showTorrents())}>
           <span class="cell {f}"></span>
           <span class="label">{t(`filter.${f}`)}</span>
           <span class="count figures">{counts[f] || ""}</span>
@@ -729,7 +863,7 @@
         {#if naming?.old === c.name}
           {@render nameField()}
         {:else}
-          <button class:on={category === c.name} aria-pressed={category === c.name} onclick={() => (category = category === c.name ? null : c.name)} oncontextmenu={(e) => categoryMenu(e, c)} title={c.folder ?? undefined}>
+          <button class:on={showing == null && category === c.name} aria-pressed={showing == null && category === c.name} onclick={() => ((category = category === c.name && showing == null ? null : c.name), showTorrents())} oncontextmenu={(e) => categoryMenu(e, c)} title={c.folder ?? undefined}>
             <span class="cell of-category"></span>
             <span class="label">{c.name}</span>
             <span class="count figures">{torrents.filter((x) => x.category === c.name).length || ""}</span>
@@ -742,7 +876,7 @@
       <nav class="labels" aria-label={t("tags.title")}>
         <h2><span>{t("tags.title")}</span></h2>
         {#each tags as name (name)}
-          <button class:on={tag === name} aria-pressed={tag === name} onclick={() => (tag = tag === name ? null : name)}>
+          <button class:on={showing == null && tag === name} aria-pressed={showing == null && tag === name} onclick={() => ((tag = tag === name && showing == null ? null : name), showTorrents())}>
             <span class="cell of-tag"></span>
             <span class="label">{name}</span>
             <span class="count figures">{torrents.filter((x) => x.tags.includes(name)).length || ""}</span>
@@ -750,18 +884,50 @@
         {/each}
       </nav>
     {/if}
+    <nav class="labels feeds" aria-label={t("feeds.title")}>
+      <h2>
+        <span>{t("feeds.title")}</span>
+        <button class="icon-btn" onclick={() => (addingFeed = "")} aria-label={t("feeds.add")} title={t("feeds.add")}><Icon name="plus" size={14} /></button>
+      </h2>
+      {#if feeds && feeds.feeds.length > 1}
+        {@const all = feeds.feeds.reduce((n, f) => n + unreadOf(f), 0)}
+        <button class:on={showing != null && showing.feed == null} aria-pressed={showing != null && showing.feed == null} onclick={() => (showing = { feed: null })}>
+          <span class="cell of-feed all" class:unread={all > 0}></span>
+          <span class="label">{t("feeds.all")}</span>
+          <span class="count figures">{all || ""}</span>
+        </button>
+      {/if}
+      {#each feeds?.feeds ?? [] as f (f.url)}
+        {#if renamingFeed?.url === f.url}
+          <form class="naming" onsubmit={renameFeed}>
+            <input class="field" bind:value={renamingFeed.name} aria-label={t("feeds.rename")} placeholder={f.name} maxlength="80" use:focusSoon onblur={() => (renamingFeed = null)} onkeydown={(e) => e.key === "Escape" && (e.stopPropagation(), (renamingFeed = null))} />
+          </form>
+        {:else}
+          {@const n = unreadOf(f)}
+          <button class:on={showing?.feed === f.url} aria-pressed={showing?.feed === f.url} onclick={() => (showing = { feed: f.url })} oncontextmenu={(e) => feedMenu(e, f)} title={f.error ?? f.url}>
+            <span class="cell of-feed" class:unread={n > 0} class:failed={f.error != null}></span>
+            <span class="label">{f.name}</span>
+            <span class="count figures">{n || ""}</span>
+          </button>
+        {/if}
+      {/each}
+      {#if addingFeed != null}
+        <form class="naming" onsubmit={addFeed}>
+          <input class="field" type="url" bind:value={addingFeed} aria-label={t("feeds.address")} placeholder={t("feeds.address")} spellcheck="false" use:focusSoon onblur={() => (addingFeed = null)} onkeydown={(e) => e.key === "Escape" && (e.stopPropagation(), (addingFeed = null))} />
+        </form>
+      {/if}
+    </nav>
   </aside>
 
   {#snippet nameField()}
     <form class="naming" onsubmit={nameCategory}>
-      <!-- svelte-ignore a11y_autofocus -->
       <input
         class="field"
         bind:value={() => naming?.name ?? "", (v) => naming && (naming.name = v)}
         aria-label={t("category.name")}
         placeholder={t("category.name")}
         maxlength="64"
-        autofocus
+        use:focusSoon
         onblur={() => (naming = null)}
         onkeydown={(e) => {
           if (e.key !== "Escape") return;
@@ -796,6 +962,18 @@
         <h1 class="alarm">{t("engine.failed")}</h1>
         <p class="selectable">{engineError}</p>
       </div>
+    {:else if showing && feeds}
+      <FeedView
+        view={feeds}
+        url={showing.feed}
+        {query}
+        ondownload={(f, item) => downloadEntry(f.url, item)}
+        onread={(url, ids) => void feedRun(() => api.markRead(url, ids))}
+        onrefresh={(url) => void feedRun(() => api.refreshFeeds(url))}
+        onrules={() => (rulesOpen = true)}
+        onfeedmenu={feedMenu}
+        onitemmenu={entryMenu}
+      />
     {:else if snap && torrents.length === 0}
       <div class="notice">
         <div class="blank-map"><PieceMap pieces={Array(120).fill(0)} fraction={0} rows={3} label="" /></div>
@@ -992,6 +1170,19 @@
   />
 {/if}
 
+{#if rulesOpen && feeds}
+  <RulesDialog
+    view={feeds}
+    {categories}
+    onchanged={() => void loadFeeds()}
+    ondownload={(feed, id) => {
+      const item = feeds?.feeds.find((f) => f.url === feed)?.items.find((i) => i.id === id);
+      if (item) downloadEntry(feed, item);
+    }}
+    onclose={() => (rulesOpen = false)}
+  />
+{/if}
+
 {#if settingsOpen}
   <SettingsDialog
     {mobile}
@@ -1159,6 +1350,24 @@
   }
   .naming .field {
     width: 100%;
+  }
+  /* A feed: a quarter of a disc, as feeds are drawn; the colour of what is coming while it
+     has something nobody has looked at, the alarm's when it does not answer. */
+  .cell.of-feed {
+    border-radius: 2px 10px 2px 2px;
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--mist-dim);
+  }
+  .cell.of-feed.all {
+    border-radius: 2px;
+  }
+  .cell.of-feed.unread {
+    background: var(--brass);
+    box-shadow: none;
+  }
+  .cell.of-feed.failed {
+    background: none;
+    box-shadow: inset 0 0 0 1.5px var(--alarm);
   }
   .count {
     color: var(--mist-dim);

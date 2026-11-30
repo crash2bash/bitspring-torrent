@@ -89,3 +89,16 @@ export function typed(text: string): number | null {
 export function times(ratio: number): string {
   return new Intl.NumberFormat(i18n.locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(ratio);
 }
+
+/** How long ago a moment was (seconds since 1970), as the language says it: "5 min ago",
+    "yesterday"; the date itself past a week. */
+export function ago(at: number | null, now = Date.now() / 1000): string {
+  if (at == null) return "";
+  const s = Math.max(0, now - at);
+  const say = new Intl.RelativeTimeFormat(i18n.locale, { numeric: "auto", style: "short" });
+  if (s < 60) return say.format(0, "second");
+  if (s < 3600) return say.format(-Math.floor(s / 60), "minute");
+  if (s < 86400) return say.format(-Math.floor(s / 3600), "hour");
+  if (s < 7 * 86400) return say.format(-Math.floor(s / 86400), "day");
+  return new Intl.DateTimeFormat(i18n.locale, { day: "numeric", month: "short", year: s > 300 * 86400 ? "numeric" : undefined }).format(new Date(at * 1000));
+}

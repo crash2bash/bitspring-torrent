@@ -10,6 +10,7 @@ mod care;
 mod engine;
 pub mod media;
 pub mod model;
+mod rss;
 mod schedule;
 mod settings;
 mod shares;

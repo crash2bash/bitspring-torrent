@@ -24,6 +24,10 @@
     line: "M5 5.5h10M5 10h10M5 14.5h4.5",
     // A speed held at a stop.
     stop: "M3.5 10h8M8.5 6.5L12 10l-3.5 3.5M15.5 4.5v11",
+    // More that can be done: three dots in a row.
+    more: "M4.5 10h1M9.5 10h1M14.5 10h1",
+    // A feed: the source, and what goes out from it in rings.
+    feed: "M5 15.2v.1M5 9.5a5.5 5.5 0 0 1 5.5 5.5M5 4.5A10.5 10.5 0 0 1 15.5 15",
     // Held at the second stop: the other set of limits.
     stop2: "M2.5 10h7M6.5 6.5L10 10l-3.5 3.5M13 4.5v11M16.5 4.5v11",
   } as const;

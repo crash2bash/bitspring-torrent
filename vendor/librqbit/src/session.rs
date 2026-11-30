@@ -1759,6 +1759,12 @@ impl Session {
         moved
     }
 
+    /// Ours. The client for what a person asks for by its address (a .torrent file, a
+    /// feed of torrents): through the proxy, if one is set, and anywhere the address says.
+    pub fn http_client(&self) -> reqwest::Client {
+        self.reqwest_client.clone()
+    }
+
     /// Ours. The client web seeds are asked with, and whether those on this machine
     /// and the local network may be: the trackers' client and the trackers' rule, a web
     /// seed being as much of a stranger's choosing as a tracker is.

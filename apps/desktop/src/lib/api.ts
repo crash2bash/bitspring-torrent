@@ -46,7 +46,87 @@ export interface WatchFolder {
 }
 
 /** Something the engine did by itself that a person will want to know of. */
-export type Notice = { kind: "watch_added"; file: string; name: string } | { kind: "watch_failed"; file: string; why: string };
+export type Notice =
+  | { kind: "watch_added"; file: string; name: string }
+  | { kind: "watch_failed"; file: string; why: string }
+  | { kind: "feed_added"; rule: string; title: string }
+  | { kind: "feed_failed"; rule: string; title: string; why: string };
+
+/** A feed of torrents (RSS or Atom), asked now and then. */
+export interface Feed {
+  /** Its address, which is also what it is known by. */
+  url: string;
+  /** The person's name for it, or the feed's own title. */
+  name: string;
+  /** The name is the person's. */
+  named: boolean;
+  /** Newest first. */
+  items: FeedItem[];
+  /** When it was last asked, seconds since 1970; null before the first time. */
+  checked_at: number | null;
+  /** What went wrong the last time it was asked. */
+  error: string | null;
+}
+
+export interface FeedItem {
+  id: string;
+  title: string;
+  /** A magnet link or the address of a .torrent file; null when the entry gives none. */
+  torrent: string | null;
+  /** The page about it. */
+  page: string | null;
+  /** Seconds since 1970. */
+  published: number | null;
+  size: number | null;
+  seen_at: number;
+  /** It was there the first time the feed was asked: no rule takes it by itself. */
+  first_look: boolean;
+  read: boolean;
+  /** Added to the list, by a rule or by hand. */
+  added: boolean;
+}
+
+/** What is downloaded from feeds by itself. */
+export interface FeedRule {
+  name: string;
+  on: boolean;
+  /** Words a title must have: all of them, any order; `|` is "or", `*` any letters. A regular
+      expression with `regex`. Empty: every title. */
+  must: string;
+  must_not: string;
+  regex: boolean;
+  /** The feeds it looks at, by address; empty: all of them. */
+  feeds: string[];
+  /** Each episode of a series once (S01E05), whichever release comes first. */
+  once_per_episode: boolean;
+  category: string | null;
+  folder: string | null;
+  paused: boolean;
+  /** Seconds since 1970: it takes entries that came after. Kept by the engine. */
+  made_at: number;
+  /** The episodes it has had. Kept by the engine. */
+  episodes: string[];
+}
+
+export interface FeedsView {
+  feeds: Feed[];
+  rules: FeedRule[];
+  /** How often each feed is asked, in minutes. */
+  every_minutes: number;
+  /** Whether rules download anything. */
+  auto: boolean;
+  /** The feeds being asked now, by address. */
+  checking: string[];
+}
+
+export interface RuleMatch {
+  feed: string;
+  id: string;
+  title: string;
+  episode: string | null;
+  /** An episode the rule has had already: passed by. */
+  had: boolean;
+}
 
 /** A torrent to be made of a file or a folder. */
 export interface NewTorrent {
@@ -271,6 +351,8 @@ export interface Snapshot {
   session: SessionSummary;
   /** The categories there are, whether any torrent is in them or not. */
   categories: Category[];
+  /** Entries of feeds nobody has looked at yet. */
+  feeds_unread: number;
 }
 
 export type Source = { kind: "link"; value: string } | { kind: "path"; value: string } | { kind: "previewed"; value: string };
@@ -406,6 +488,24 @@ export interface Api {
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
   /** What the engine did unasked since this was last asked; each thing is told once. */
   takeNotices(): Promise<Notice[]>;
+  feeds(): Promise<FeedsView>;
+  /** Adds a feed and asks it at once; one that does not answer is kept, with why. */
+  addFeed(url: string): Promise<void>;
+  removeFeed(url: string): Promise<void>;
+  /** A name of one's own, or (null) the feed's own title back. */
+  renameFeed(url: string, name: string | null): Promise<void>;
+  /** Asks one feed now, or all of them (null). */
+  refreshFeeds(url: string | null): Promise<void>;
+  /** Marks entries read: these of a feed, all of a feed (ids empty), all of every feed (url null). */
+  markRead(url: string | null, ids: string[]): Promise<void>;
+  /** An entry was added by hand: shown as added from then on. */
+  feedItemAdded(url: string, id: string): Promise<void>;
+  setFeedOptions(everyMinutes: number, auto: boolean): Promise<void>;
+  /** Makes a rule, or changes the one called `was`. */
+  saveRule(rule: FeedRule, was: string | null): Promise<void>;
+  removeRule(name: string): Promise<void>;
+  /** The entries there are now that a rule matches, newest first. */
+  matchRule(rule: FeedRule): Promise<RuleMatch[]>;
   /** What there is to make a torrent of at a path: a file or a folder. */
   measureSource(path: string): Promise<SourceMeasure>;
   /** Makes a torrent: every byte of the files is read, which takes as long as that does. */
@@ -473,6 +573,17 @@ const real: Api = {
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   setAltLimits: (second) => invoke("set_alt_limits", { second }),
   takeNotices: () => invoke("take_notices"),
+  feeds: () => invoke("feeds"),
+  addFeed: (url) => invoke("add_feed", { url }),
+  removeFeed: (url) => invoke("remove_feed", { url }),
+  renameFeed: (url, name) => invoke("rename_feed", { url, name }),
+  refreshFeeds: (url) => invoke("refresh_feeds", { url }),
+  markRead: (url, ids) => invoke("mark_read", { url, ids }),
+  feedItemAdded: (url, id) => invoke("feed_item_added", { url, id }),
+  setFeedOptions: (everyMinutes, auto) => invoke("set_feed_options", { everyMinutes, auto }),
+  saveRule: (rule, was) => invoke("save_rule", { rule, was }),
+  removeRule: (name) => invoke("remove_rule", { name }),
+  matchRule: (rule) => invoke("match_rule", { rule }),
   measureSource: (path) => invoke("measure_source", { path }),
   createTorrent: (torrent) => invoke("create_torrent", { new: torrent }),
   creating: () => invoke("creating"),

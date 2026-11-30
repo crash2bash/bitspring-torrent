@@ -145,6 +145,11 @@ What differs from the published crate:
   checked again; a stopped one; a folder with a file of its name in it; a file moved
   by hand, refused and then taken; after a restart
 
+Feeds of torrents (RSS):
+
+- `src/session.rs`, `Session::http_client`: the client for what a person asks for by its
+  address, through the proxy if one is set; the engine asks feeds with it
+
 Its tests, the published ones and the new ones:
 
 ```
