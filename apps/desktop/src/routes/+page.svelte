@@ -1,11 +1,12 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { api, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type SessionSummary, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
   import { switchTime } from "$lib/schedule";
   import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
   import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
+  import { Rows } from "$lib/rows.svelte";
   import AddDialog from "$lib/AddDialog.svelte";
   import CreateDialog from "$lib/CreateDialog.svelte";
   import ContextMenu, { type MenuGroup, type MenuItem } from "$lib/ContextMenu.svelte";
@@ -23,7 +24,9 @@
   // The Mac window has no title bar of its own: the toolbar is one, with room for its buttons.
   const mac = inTauri && !mobile && /Mac/.test(ua);
 
-  let snap = $state<Snapshot | null>(null);
+  // What the engine says comes whole each time and is never changed here: held as it is,
+  // without a proxy over each of thousands of torrents and their fields.
+  let snap = $state.raw<Snapshot | null>(null);
   let engineError = $state("");
   let filter = $state<Filter>("all");
   let query = $state("");
@@ -34,7 +37,7 @@
   let anchor: string | null = null;
   /** The torrent open in the details panel. */
   let focus = $state<string | null>(null);
-  let details = $state<TorrentDetails | null>(null);
+  let details = $state.raw<TorrentDetails | null>(null);
   let detailsTab = $state<Tab>("overview");
   /** The menu a right click opened, and where. */
   let menu = $state<{ x: number; y: number; label: string; groups: MenuGroup[] } | null>(null);
@@ -50,7 +53,7 @@
 
   /** The feeds of torrents, read now and then; and the one shown where the list is
       (`feed` null for all of them), when one is. */
-  let feeds = $state<FeedsView | null>(null);
+  let feeds = $state.raw<FeedsView | null>(null);
   let showing = $state<{ feed: string | null } | null>(null);
   let rulesOpen = $state(false);
   /** A feed's address being typed in the side panel, or a feed being given a name. */
@@ -185,6 +188,9 @@
     return sorted(list, sortKey, sortDescending, i18n.locale);
   });
   const chosen = $derived(torrents.filter((x) => selected.has(x.id)));
+  /** The rows of the list that are drawn: those in sight (rows.svelte.ts). */
+  const rows = new Rows(() => visible.length, 44);
+  const drawn = $derived(visible.slice(rows.start, rows.end));
 
   /** The category and the tag the list is narrowed to, besides the state. */
   let category = $state<string | null>(null);
@@ -447,7 +453,9 @@
   $effect(() => {
     const id = focus;
     if (!id || mobile) return;
-    void tick().then(() => document.querySelector<HTMLElement>(`[data-id="${id}"]`)?.scrollIntoView({ block: "nearest" }));
+    // Where it is in the list as it is now, not again each time the list is redrawn.
+    const at = untrack(() => visible.findIndex((x) => x.id === id));
+    void tick().then(() => rows.reveal(at, () => document.querySelector<HTMLElement>(`[data-id="${id}"]`)));
   });
 
   function sortBy(key: SortKey) {
@@ -1027,10 +1035,14 @@
           </div>
         {/each}
       </div>
-      <div class="rows" role="listbox" tabindex="-1" aria-multiselectable="true" aria-label={t(`filter.${filter}`)} oncontextmenu={listMenu}>
-        {#each visible as x (x.id)}
+      <div class="rows" role="listbox" tabindex="-1" aria-multiselectable="true" aria-label={t(`filter.${filter}`)} oncontextmenu={listMenu} {@attach rows.attach}>
+        <div class="space" data-space style:height="{rows.before}px" aria-hidden="true"></div>
+        {#each drawn as x, i (x.id)}
           <div
             class="row"
+            data-row
+            aria-setsize={visible.length}
+            aria-posinset={rows.start + i + 1}
             class:selected={selected.has(x.id)}
             class:quiet={!isRunning(x.state)}
             role="option"
@@ -1076,6 +1088,7 @@
             </span>
           </div>
         {/each}
+        <div class="space" style:height="{rows.after}px" aria-hidden="true"></div>
         {#if visible.length === 0}
           <div class="notice small">
             <p>{t("list.noMatch")}</p>

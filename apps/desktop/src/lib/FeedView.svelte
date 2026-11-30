@@ -7,6 +7,7 @@
   import { ago, size } from "./format";
   import { plural, t } from "./i18n.svelte";
   import Icon from "./Icon.svelte";
+  import { Rows } from "./rows.svelte";
 
   let {
     view,
@@ -46,6 +47,9 @@
     if (!feed) all.sort((a, b) => when(b.item) - when(a.item));
     return words.length ? all.filter(({ item }) => words.every((w) => item.title.toLocaleLowerCase().includes(w))) : all;
   });
+  // Only the entries in sight are drawn: all feeds together may have thousands.
+  const sight = new Rows(() => entries.length, 44);
+  const drawn = $derived(entries.slice(sight.start, sight.end));
   const unread = $derived(shown.reduce((n, f) => n + f.items.filter((i) => !i.read).length, 0));
   const ruleCount = $derived(view.rules.length);
 </script>
@@ -80,9 +84,10 @@
   </header>
 
   {#if entries.length > 0}
-    <ul class="items" class:all={!feed}>
-      {#each entries as { feed: f, item } (f.url + "\n" + item.id)}
-        <li class:read={item.read}>
+    <ul class="items" class:all={!feed} {@attach sight.attach}>
+      <li class="space" data-space style:height="{sight.before}px" aria-hidden="true"></li>
+      {#each drawn as { feed: f, item }, i (f.url + "\n" + item.id)}
+        <li data-row aria-setsize={entries.length} aria-posinset={sight.start + i + 1} class:read={item.read}>
           <!-- A press on an entry is a look at it; a double one adds it. -->
           <button
             class="entry"
@@ -104,6 +109,7 @@
           {/if}
         </li>
       {/each}
+      <li class="space" style:height="{sight.after}px" aria-hidden="true"></li>
     </ul>
   {:else}
     <div class="empty">
@@ -227,8 +233,13 @@
     align-items: center;
     margin: 0 var(--inset) 2px;
     border-radius: var(--r-md);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 42px;
+  }
+  li.space {
+    display: block;
+    margin: 0;
+  }
+  li.space:hover {
+    background: none;
   }
   li:hover {
     background: var(--glass);

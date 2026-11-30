@@ -9,6 +9,7 @@
   import { chosenOf, foldersUnder, openAtFirst, rowsOf, type Folder, type Leaf, type Row } from "./filetree";
   import Icon from "./Icon.svelte";
   import { plural, t } from "./i18n.svelte";
+  import { Rows } from "./rows.svelte";
 
   let {
     tree,
@@ -41,12 +42,20 @@
   } = $props();
 
   // Worked out again for other files only: a torrent's details come anew every second, and
-  // the folders opened since are not closed by that.
-  let open = $derived.by(() => {
-    void key;
-    return untrack(() => openAtFirst(tree));
+  // the folders opened since are not closed by that. (A derived of `key` was worked out
+  // anew with them: reading a prop reads what it is made of, the whole details.)
+  let open = $state(untrack(() => openAtFirst(tree)));
+  let openFor = untrack(() => key);
+  $effect.pre(() => {
+    if (key === openFor) return;
+    openFor = key;
+    open = untrack(() => openAtFirst(tree));
   });
   const rows = $derived(rowsOf(tree, open, matches));
+  // Only the rows in sight are drawn: a torrent may have tens of thousands of files, all
+  // of them shown once every folder is open (rows.svelte.ts).
+  const sight = new Rows(() => rows.length, 35);
+  const drawn = $derived(rows.slice(sight.start, sight.end));
 
   /** A folder's files that a click on its box is about: those found, while looking. */
   const inside = (folder: Folder<F>) => (matches ? folder.all.filter((f) => matches!.has(f)) : folder.all);
@@ -64,9 +73,13 @@
   const rowKey = (row: Row<F>) => (row.kind === "folder" ? `d:${row.folder.path}` : `f:${row.file.index}`);
 </script>
 
-<ul class="tree" aria-label={label} style:--cells={cells ?? null}>
-  {#each rows as row (rowKey(row))}
+<ul class="tree" aria-label={label} style:--cells={cells ?? null} {@attach sight.attach}>
+  <li class="space" data-space style:height="{sight.before}px" aria-hidden="true"></li>
+  {#each drawn as row, i (rowKey(row))}
     <li
+      data-row
+      aria-setsize={rows.length}
+      aria-posinset={sight.start + i + 1}
       class:folder={row.kind === "folder"}
       class:off={row.kind === "file" && !chosen(row.file)}
       oncontextmenu={onmenu ? (e) => onmenu(e, row, row.kind === "folder" ? inside(row.folder) : [row.file]) : undefined}
@@ -102,6 +115,7 @@
       {@render after(row)}
     </li>
   {/each}
+  <li class="space" style:height="{sight.after}px" aria-hidden="true"></li>
 </ul>
 
 <style>
@@ -117,8 +131,11 @@
     gap: 10px;
     min-height: 34px;
     border-bottom: 1px solid var(--hairline);
-    content-visibility: auto;
-    contain-intrinsic-size: auto 34px;
+  }
+  li.space {
+    display: block;
+    min-height: 0;
+    border: 0;
   }
   /* Each level in by the width of an arrow, so a file sits under its folder's name. */
   .lead {

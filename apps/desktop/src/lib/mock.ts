@@ -68,7 +68,42 @@ let torrents: TorrentSummary[] = [
   torrent(7, "archlinux-2026.11.01-x86_64.iso", "error", 1.3 * GIB, 0.18, { error: "No space left on device (os error 28)" }),
 ];
 
-const files = (name: string, total: number): FileEntry[] => [
+/** For trying the interface on lists as long as real ones get: `?torrents=5000` adds so
+    many torrents, `?files=20000` a torrent of so many files in folders. */
+const asked = (key: string) => Math.max(0, Number(new URLSearchParams(globalThis.location?.search ?? "").get(key)) || 0);
+const STATES: TorrentSummary["state"][] = ["downloading", "seeding", "paused", "completed", "queued"];
+for (let i = 0; i < asked("torrents"); i++) {
+  const state = STATES[i % STATES.length];
+  const done = state === "downloading" || state === "paused" || state === "queued" ? ((i * 37) % 100) / 100 : 1;
+  torrents.push(
+    torrent(100 + i, `Generated torrent ${String(i + 1).padStart(5, "0")} [${["1080p", "FLAC", "ISO", "EPUB"][i % 4]}]`, state, (1 + ((i * 13) % 40)) * 97 * MIB, done, {
+      id: (0x100000 + i).toString(16).padStart(40, "c"),
+      download_speed: state === "downloading" ? ((i * 31) % 900) * 1024 : 0,
+      upload_speed: state === "seeding" ? ((i * 17) % 300) * 1024 : 0,
+      peers_connected: state === "downloading" || state === "seeding" ? i % 23 : 0,
+    }),
+  );
+}
+const HUGE = "Generated pack of many files";
+if (asked("files") > 0) torrents.push(torrent(99, HUGE, "downloading", 80 * GIB, 0.3, { id: "d".repeat(40), download_speed: 4 * MIB, peers_connected: 20 }));
+
+/** A torrent of `n` files: a hundred to a folder, folders inside folders. */
+function many(n: number): FileEntry[] {
+  return Array.from({ length: n }, (_, i) => {
+    const length = (1 + ((i * 7) % 50)) * MIB;
+    return {
+      index: i,
+      path: `Part ${String(Math.floor(i / 1000) + 1).padStart(2, "0")}/Folder ${String(Math.floor(i / 100) + 1).padStart(3, "0")}/File ${String(i + 1).padStart(6, "0")}.mkv`,
+      length,
+      progress_bytes: i % 3 === 0 ? length : 0,
+      included: true,
+      priority: "normal",
+      kind: "video",
+    };
+  });
+}
+
+const files = (name: string, total: number): FileEntry[] => name === HUGE ? many(asked("files")) : [
   { index: 0, path: `${name}.mkv`, length: Math.round(total * 0.985), progress_bytes: Math.round(total * 0.4), included: true, priority: "normal", kind: "video" },
   { index: 1, path: `${name}.en.srt`, length: 48_000, progress_bytes: 48_000, included: true, priority: "normal", kind: null },
   { index: 2, path: `${name}.ru.srt`, length: 52_000, progress_bytes: 52_000, included: true, priority: "normal", kind: null },

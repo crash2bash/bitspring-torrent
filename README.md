@@ -141,6 +141,9 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 - Every torrent drawn as its piece map: which parts of it are on disk. In the list that
   is a map of the files chosen for download, full when all of them are there; a torrent's
   panel has the map of the whole torrent, with what was not chosen drawn as a thin line
+- Lists as long as they get: only the rows in sight are drawn, so five thousand torrents,
+  or a torrent of twenty thousand files with every folder open, scroll and update as a
+  few dozen do
 - The list's columns are as wide as they are dragged to be (by the edge between two heads;
   a double click puts a column back), and stay so after a restart
 - A stream of any file over HTTP on this machine, with range requests: a player opens the
