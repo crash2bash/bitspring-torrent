@@ -3,6 +3,7 @@
   import { api, inTauri, message, type Priority, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
+  import { switchTime } from "$lib/schedule";
   import { FILTERS, isRunning, matches, sorted, tone, type Filter, type SortKey } from "$lib/state";
   import { columns, NAME_LEAST, type Sized } from "$lib/columns.svelte";
   import AddDialog from "$lib/AddDialog.svelte";
@@ -135,6 +136,16 @@
   function ownLimits(x: TorrentSummary): string {
     const parts = [x.download_limit ? `↓ ${rate(x.download_limit)}` : "", x.upload_limit ? `↑ ${rate(x.upload_limit)}` : ""];
     return parts.filter(Boolean).join("  ");
+  }
+
+  /** The limits of one of the two sets, as its place on the switch between them says them. */
+  function setFigures(download: number | null, upload: number | null): string {
+    return `↓ ${download ? rate(download) : "∞"}  ↑ ${upload ? rate(upload) : "∞"}`;
+  }
+
+  /** The second set of limits, or the usual one again, by hand. */
+  function setAlt(second: boolean) {
+    void run(() => api.setAltLimits(second));
   }
 
   function setLimits(download: number | null, upload: number | null) {
@@ -443,7 +454,13 @@
             { label: t("menu.selectAll"), disabled: visible.length === 0, onpick: () => (selected = new Set(visible.map((y) => y.id))) },
           ],
         },
-        { items: [{ label: t("limit.quick"), icon: "stop", onpick: () => (limitsOpen = true) }, { label: t("action.settings"), icon: "gear", onpick: () => (settingsOpen = true) }] },
+        {
+          items: [
+            { label: t("limit.quick"), icon: "stop", onpick: () => (limitsOpen = true) },
+            { label: t(snap?.session.alt_limits ? "limit.toUsual" : "limit.toSecond"), icon: snap?.session.alt_limits ? "stop" : "stop2", onpick: () => setAlt(!snap?.session.alt_limits) },
+            { label: t("action.settings"), icon: "gear", onpick: () => (settingsOpen = true) },
+          ],
+        },
       ],
     };
   }
@@ -770,10 +787,10 @@
     {#if snap}
       {@const queued = torrents.filter((x) => x.state === "queued").length}
       <!-- The speeds are also where their limits are set: the nearest place to the figures. -->
-      <button class="speeds" class:on={limitsOpen} onclick={() => (limitsOpen = !limitsOpen)} aria-expanded={limitsOpen} aria-controls="quick-limits" title={t("limit.quick")}>
+      <button class="speeds" class:on={limitsOpen} onclick={() => (limitsOpen = !limitsOpen)} aria-expanded={limitsOpen} aria-controls="quick-limits" title={t(snap.session.alt_limits ? "limit.quickSecond" : "limit.quick")}>
         <span class="down">↓ {speed(snap.session.download_speed) || "0"}{#if snap.session.download_limit}<span class="of"> / {rate(snap.session.download_limit)}</span>{/if}</span>
         <span class="up">↑ {speed(snap.session.upload_speed) || "0"}{#if snap.session.upload_limit}<span class="of"> / {rate(snap.session.upload_limit)}</span>{/if}</span>
-        <Icon name="stop" size={14} />
+        <Icon name={snap.session.alt_limits ? "stop2" : "stop"} size={14} />
       </button>
       <span>{plural("status.peers", snap.session.peers_connected)}</span>
       {#if queued > 0}<span>{t("status.queued", { n: queued })}</span>{/if}
@@ -784,12 +801,26 @@
 </div>
 
 {#if limitsOpen && snap}
+  {@const s = snap.session}
   <!-- Under the panel: a press anywhere else puts it away. -->
   <div class="quick-away" role="presentation" onclick={() => (limitsOpen = false)}></div>
   <section class="quick" id="quick-limits" aria-label={t("limit.quick")}>
     <h2>{t("limit.quick")}</h2>
-    <SpeedScale label={t("limit.down")} tone="have" speed={snap.session.download_speed} limit={snap.session.download_limit} onchange={(limit) => setLimits(limit, snap!.session.upload_limit)} />
-    <SpeedScale label={t("limit.up")} tone="give" speed={snap.session.upload_speed} limit={snap.session.upload_limit} onchange={(limit) => setLimits(snap!.session.download_limit, limit)} />
+    <!-- Two sets of limits, and which of them holds: each says what it is set to. -->
+    <div class="sets" role="radiogroup" aria-label={t("limit.sets")}>
+      {#each [false, true] as second (second)}
+        {@const on = s.alt_limits === second}
+        <button role="radio" aria-checked={on} class:on tabindex={on ? 0 : -1} onclick={() => !on && setAlt(second)}>
+          <span>{t(second ? "limit.second" : "limit.usual")}</span>
+          <small class="figures">{on ? setFigures(s.download_limit, s.upload_limit) : setFigures(s.other_download_limit, s.other_upload_limit)}</small>
+        </button>
+      {/each}
+    </div>
+    <SpeedScale label={t("limit.down")} tone="have" speed={s.download_speed} limit={s.download_limit} onchange={(limit) => setLimits(limit, snap!.session.upload_limit)} />
+    <SpeedScale label={t("limit.up")} tone="give" speed={s.upload_speed} limit={s.upload_limit} onchange={(limit) => setLimits(snap!.session.download_limit, limit)} />
+    {#if s.alt_switch_at != null}
+      <p class="by-clock">{t(s.alt_limits ? "limit.clockUsual" : "limit.clockSecond", { time: switchTime(i18n.locale, s.alt_switch_at) })}</p>
+    {/if}
   </section>
 {/if}
 
@@ -1356,6 +1387,43 @@
     font-size: var(--t-sm);
     font-weight: 500;
     color: var(--mist);
+  }
+  /* The two sets of limits: a switch with two positions, each with what it is set to. */
+  .sets {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-md, 10px);
+    background: var(--well);
+  }
+  .sets button {
+    display: grid;
+    gap: 1px;
+    padding: 5px 12px 6px;
+    border-radius: calc(var(--r-md, 10px) - 3px);
+    color: var(--mist);
+    font-weight: 500;
+    text-align: start;
+  }
+  .sets button:hover {
+    color: var(--porcelain);
+  }
+  .sets button.on {
+    color: var(--porcelain);
+    background: var(--glass-on);
+    box-shadow: var(--rim);
+  }
+  .sets small {
+    color: var(--mist);
+    font-size: var(--t-sm);
+    font-weight: 400;
+    white-space: pre;
+  }
+  .by-clock {
+    margin: -4px 0 2px;
+    color: var(--mist);
+    font-size: var(--t-sm);
   }
 
   .remove {

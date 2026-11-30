@@ -267,6 +267,12 @@ fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: 
     backend.engine()?.set_speed_limits(download, upload).map_err(text)
 }
 
+/// Switches to the second set of speed limits, or back to the usual one, by hand.
+#[tauri::command(async)]
+fn set_alt_limits(backend: State<'_, Backend>, second: bool) -> Cmd<()> {
+    backend.engine()?.set_alt_limits(second).map_err(text)
+}
+
 #[tauri::command(async)]
 fn stream_url(backend: State<'_, Backend>, id: String, file: usize) -> Cmd<String> {
     backend
@@ -394,6 +400,7 @@ pub fn run() {
             set_in_order,
             set_seeding,
             set_speed_limits,
+            set_alt_limits,
             take_incoming,
             stream_url,
             play,
@@ -490,6 +497,20 @@ mod tests {
         // Nor any word on trackers at home: none is asked.
         assert!(!settings.local_trackers);
         assert_eq!((settings.seed_ratio, settings.seed_minutes), (None, None));
+        // Nor a second set of speed limits: there is none, and no clock switches to it.
+        assert_eq!((settings.alt_download_limit, settings.alt_limits, settings.alt_schedule.on), (None, false, false));
+        // The second set and its schedule, as the dialog saves them: times in minutes
+        // from midnight, the days from Monday.
+        let scheduled: Settings = serde_json::from_str(
+            r#"{"download_folder":"/d","alt_download_limit":307200,"alt_upload_limit":null,
+                "alt_schedule":{"on":true,"spans":[{"days":[true,true,true,true,true,false,false],"from":1380,"to":420}]}}"#,
+        )
+        .unwrap();
+        assert_eq!(scheduled.alt_download_limit, Some(307200));
+        // Friday at 23:30 it holds, and on Saturday morning still; on Saturday night it does not.
+        let at = |day: u32, hour: u32, minute: u32| day * 1440 + hour * 60 + minute;
+        assert!(scheduled.alt_schedule.holds(at(4, 23, 30)) && scheduled.alt_schedule.holds(at(5, 6, 0)));
+        assert!(!scheduled.alt_schedule.holds(at(5, 23, 30)));
         let queued: Settings = serde_json::from_str(r#"{"download_folder":"/d","active_downloads":3}"#).unwrap();
         assert_eq!(queued.active_downloads, Some(3));
 

@@ -1,6 +1,7 @@
 //! `bst`: the engine from a terminal, for testing it without the app.
 //!
 //!     bst [--state DIR] [--downloads DIR] [--limit KIB] [--up-limit KIB] [--active N]
+//!         [--alt-limit KIB] [--alt-up-limit KIB] [--alt on|off] [--alt-at HH:MM-HH:MM | off]...
 //!         [--seed-ratio R] [--seed-minutes M] [--trackers] [--announce SECS]
 //!         [[--priority low|normal|high] [--own-limit KIB] [--in-order] [--check]
 //!          [--files N,N,...] [--tracker URL]... [--move-to DIR [--take-found]]
@@ -12,6 +13,10 @@
 //! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
 //! `--check` are for the torrent that follows them. `--in-order` downloads it from each
 //! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--alt-limit` and `--alt-up-limit` are the second set of speed limits; `--alt on` and
+//! `--alt off` switch to it and back by hand; `--alt-at 23:00-07:00` has the clock switch to
+//! it for that stretch of every day (several can be given; `--alt-at off` stops following
+//! the clock). Which set holds is printed whenever it changes.
 //! `--seed-ratio` and `--seed-minutes` are when a torrent that has everything stops seeding:
 //! having given so many times its size, or seeded for so long (0 for no such limit; saved).
 //! `--check` reads the files of a torrent that is in the list already and checks them
@@ -31,7 +36,7 @@
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, TorrentState, TrackerEntry, TrackerStatus};
+use torrent_engine::{AddOptions, AddSource, Engine, Paths, Priority, Span, TorrentState, TrackerEntry, TrackerStatus};
 
 /// A torrent to add or to find in the list, with what was asked for it.
 struct Source {
@@ -65,6 +70,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut show_trackers, mut announce_after) = (false, None);
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
+    let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
     };
@@ -75,6 +81,19 @@ async fn main() -> anyhow::Result<()> {
             "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
             "--limit" => limit = Some(kib(args.next(), "--limit")?),
             "--up-limit" => up_limit = Some(kib(args.next(), "--up-limit")?),
+            "--alt-limit" => alt_limit = Some(kib(args.next(), "--alt-limit")?),
+            "--alt-up-limit" => alt_up_limit = Some(kib(args.next(), "--alt-up-limit")?),
+            "--alt" => {
+                alt = Some(match args.next().as_deref() {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => anyhow::bail!("--alt needs on or off"),
+                })
+            }
+            "--alt-at" => match args.next().context("--alt-at needs a stretch of the day, as 23:00-07:00, or off")?.as_str() {
+                "off" => alt_at = Some(Vec::new()),
+                stretch => alt_at.get_or_insert_default().push(span(stretch)?),
+            },
             "--active" => active = Some(args.next().context("--active needs a number")?.parse::<usize>().context("--active needs a number")?),
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
@@ -122,7 +141,19 @@ async fn main() -> anyhow::Result<()> {
     let engine = Engine::start(Paths { state, default_downloads: downloads }).await?;
     let mut settings = engine.settings();
     println!("saving to {}", settings.download_folder.display());
-    if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() {
+    if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() || alt_limit.is_some() || alt_up_limit.is_some() || alt_at.is_some() {
+        if let Some(l) = alt_limit {
+            settings.alt_download_limit = Some(l).filter(|&l| l > 0);
+        }
+        if let Some(l) = alt_up_limit {
+            settings.alt_upload_limit = Some(l).filter(|&l| l > 0);
+        }
+        if let Some(spans) = alt_at {
+            settings.alt_schedule.on = !spans.is_empty();
+            if !spans.is_empty() {
+                settings.alt_schedule.spans = spans;
+            }
+        }
         if let Some(r) = seed_ratio {
             settings.seed_ratio = Some(r).filter(|&r| r > 0.0);
         }
@@ -139,6 +170,9 @@ async fn main() -> anyhow::Result<()> {
             settings.active_downloads = Some(n).filter(|&n| n > 0);
         }
         engine.update_settings(settings)?;
+    }
+    if let Some(second) = alt {
+        engine.set_alt_limits(second)?;
     }
 
     for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files } in sources {
@@ -213,6 +247,8 @@ async fn main() -> anyhow::Result<()> {
     let mut told: HashMap<String, u64> = HashMap::new();
     // The trackers as they were last printed, torrent by torrent.
     let mut trackers_told: HashMap<String, Vec<TrackerEntry>> = HashMap::new();
+    // Which set of speed limits held when that was last printed.
+    let mut set_told: Option<bool> = None;
     // The maps as they were last printed.
     let mut maps_told: HashMap<String, (String, String)> = HashMap::new();
     let started = std::time::Instant::now();
@@ -227,6 +263,19 @@ async fn main() -> anyhow::Result<()> {
             for t in &snap.torrents {
                 println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None)?, t.name);
             }
+        }
+        let s = &snap.session;
+        if (s.alt_limits || s.alt_switch_at.is_some() || set_told.is_some()) && set_told != Some(s.alt_limits) {
+            set_told = Some(s.alt_limits);
+            let limit = |l: Option<u32>| l.map_or("no limit".to_owned(), |l| format!("{}/s", size(l.into())));
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            println!(
+                "the {} set of speed limits holds: ↓ {}, ↑ {}{}",
+                if s.alt_limits { "second" } else { "usual" },
+                limit(s.download_limit),
+                limit(s.upload_limit),
+                s.alt_switch_at.map(|at| format!("; the clock switches in {} min", at.saturating_sub(now).div_ceil(60))).unwrap_or_default(),
+            );
         }
         for t in &snap.torrents {
             if show_trackers && let Ok(details) = engine.details(&t.id) {
@@ -351,6 +400,17 @@ async fn move_files(engine: &Engine, id: &str, folder: &str, take_found: bool) {
         ),
         Err(e) => println!("not moved: {e:#}"),
     }
+}
+
+/// A stretch of every day, as `23:00-07:00`.
+fn span(stretch: &str) -> anyhow::Result<Span> {
+    let minute = |time: &str| -> Option<u16> {
+        let (h, m) = time.trim().split_once(':')?;
+        let (h, m): (u16, u16) = (h.parse().ok()?, m.parse().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    };
+    let (from, to) = stretch.split_once('-').context("--alt-at needs a stretch of the day, as 23:00-07:00")?;
+    Ok(Span { days: [true; 7], from: minute(from).context("--alt-at: not a time of the day")?, to: minute(to).context("--alt-at: not a time of the day")? })
 }
 
 /// A piece map on one line, `by` stretches to a character: all there, some, none, and a

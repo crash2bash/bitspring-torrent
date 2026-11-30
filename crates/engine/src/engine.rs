@@ -30,6 +30,7 @@ use crate::{
     care::{Book, Care, Priority, SeedRule, seeded_enough},
     media,
     model::*,
+    schedule::{self, Followed},
     settings::Settings,
     shares::{self, Capacity, Claim, InLine},
     stream::{self, StreamServer},
@@ -138,6 +139,8 @@ pub struct Engine {
     /// The torrents whose files are being moved, each with how far that has got. They
     /// are stopped for it, and nothing starts, stops, checks or removes them meanwhile.
     moving: Mutex<HashMap<String, Arc<librqbit::MoveProgress>>>,
+    /// The clock that switches the sets of speed limits, as it was last looked at, and when.
+    clock: Mutex<(Followed, Instant)>,
     /// One round of keeping order at a time.
     keeping: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
@@ -149,9 +152,13 @@ impl Engine {
     pub async fn start(paths: Paths) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&paths.state).with_context(|| format!("creating {}", paths.state.display()))?;
         let settings_file = paths.state.join("settings.json");
-        let settings = Settings::load(&settings_file, &paths.default_downloads);
+        let mut settings = Settings::load(&settings_file, &paths.default_downloads);
+        // The set of speed limits the clock says holds now is the one to start with.
+        let mut clock = Followed::default();
+        let by_the_clock = settings.alt_schedule.on.then(|| settings.alt_schedule.holds(schedule::now().0)).and_then(|says| clock.look(says, false));
+        let switched = by_the_clock.is_some_and(|second| std::mem::replace(&mut settings.alt_limits, second) != second);
         // The first start chose a port: keep it.
-        if !settings_file.exists() {
+        if switched || !settings_file.exists() {
             settings.save(&settings_file)?;
         }
 
@@ -192,6 +199,7 @@ impl Engine {
             counts: Mutex::new(Counts { of: HashMap::new(), looked: Instant::now(), saved: Instant::now() }),
             rechecking: Mutex::default(),
             moving: Mutex::default(),
+            clock: Mutex::new((clock, Instant::now())),
             keeping: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
         });
@@ -252,6 +260,12 @@ impl Engine {
         let stats = self.session.stats_snapshot();
         let dht = self.session.get_dht().map(|d| d.stats());
         let settings = self.settings.read().unwrap();
+        let [download_limit, upload_limit] = settings.speed_limits();
+        let (minute, second) = schedule::now();
+        let alt_switch_at = settings.alt_schedule.next_switch(minute, settings.alt_limits).map(|minutes| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+            now - u64::from(second) + u64::from(minutes) * 60
+        });
         Snapshot {
             torrents,
             session: SessionSummary {
@@ -262,8 +276,12 @@ impl Engine {
                 peers_connected: stats.peers.live,
                 listen_port: self.session.announce_port(),
                 dht_nodes: dht.map(|d| d.routing_table_size + d.routing_table_size_v6),
-                download_limit: settings.download_limit,
-                upload_limit: settings.upload_limit,
+                download_limit,
+                upload_limit,
+                alt_limits: settings.alt_limits,
+                other_download_limit: if settings.alt_limits { settings.download_limit } else { settings.alt_download_limit },
+                other_upload_limit: if settings.alt_limits { settings.upload_limit } else { settings.alt_upload_limit },
+                alt_switch_at,
                 active_downloads: settings.active_downloads,
             },
         }
@@ -781,12 +799,54 @@ impl Engine {
         order_files(&t, &care)
     }
 
-    /// The speed limits over all torrents, without the rest of the settings.
+    /// The speed limits over all torrents, without the rest of the settings: those of
+    /// the set that holds now, the usual one or the second.
     pub fn set_speed_limits(&self, download: Option<u32>, upload: Option<u32>) -> anyhow::Result<()> {
         let mut settings = self.settings();
-        settings.download_limit = download.filter(|&l| l > 0);
-        settings.upload_limit = upload.filter(|&l| l > 0);
+        let (download, upload) = (download.filter(|&l| l > 0), upload.filter(|&l| l > 0));
+        if settings.alt_limits {
+            (settings.alt_download_limit, settings.alt_upload_limit) = (download, upload);
+        } else {
+            (settings.download_limit, settings.upload_limit) = (download, upload);
+        }
         self.update_settings(settings).map(|_| ())
+    }
+
+    /// Switches to the second set of speed limits, or back to the usual one, by hand. It
+    /// holds until it is switched again, by hand or by the clock at the next moment its
+    /// schedule begins or ends a stretch.
+    pub fn set_alt_limits(&self, second: bool) -> anyhow::Result<()> {
+        let mut settings = self.settings();
+        if settings.alt_limits == second {
+            return Ok(());
+        }
+        settings.alt_limits = second;
+        self.apply_settings(settings).map(|_| ())
+    }
+
+    /// Looks at the clock, and switches the set of speed limits if this is a moment its
+    /// schedule does.
+    fn follow_the_clock(&self) {
+        let (on, says, second) = {
+            let settings = self.settings.read().unwrap();
+            (settings.alt_schedule.on, settings.alt_schedule.holds(schedule::now().0), settings.alt_limits)
+        };
+        let switch = {
+            let mut clock = self.clock.lock().unwrap();
+            let slept = std::mem::replace(&mut clock.1, Instant::now()).elapsed() > LONGEST_ROUND;
+            if on {
+                clock.0.look(says, slept)
+            } else {
+                clock.0.forget();
+                None
+            }
+        };
+        if let Some(to) = switch.filter(|&to| to != second) {
+            tracing::info!("by the clock: the {} set of speed limits holds now", if to { "second" } else { "usual" });
+            if let Err(e) = self.set_alt_limits(to) {
+                tracing::warn!("switching the speed limits by the clock: {e:#}");
+            }
+        }
     }
 
     /// One round of keeping order: who downloads and who waits, then who may use how much.
@@ -795,6 +855,7 @@ impl Engine {
         if self.stopped.load(Ordering::Relaxed) {
             return;
         }
+        self.follow_the_clock();
         self.line_up().await;
         self.count(false);
         self.stop_seeding().await;
@@ -964,7 +1025,8 @@ impl Engine {
 
         let mut order = self.order.lock().unwrap();
         let mut shares: HashMap<String, [Option<u64>; 2]> = HashMap::new();
-        for (way, limit) in [(DOWN, settings.download_limit), (UP, settings.upload_limit)] {
+        let limits = settings.speed_limits();
+        for (way, limit) in [(DOWN, limits[DOWN]), (UP, limits[UP])] {
             let claimants: Vec<&Moving> = moving.iter().filter(|m| way == UP || m.downloading).collect();
             let claims: Vec<Claim> = claimants
                 .iter()
@@ -1038,7 +1100,25 @@ impl Engine {
 
     /// Saves the settings and applies what can be applied to a running session (speed limits,
     /// the queue, the download folder of new torrents). Returns whether the rest needs a restart.
-    pub fn update_settings(&self, new: Settings) -> anyhow::Result<bool> {
+    pub fn update_settings(&self, mut new: Settings) -> anyhow::Result<bool> {
+        new.alt_schedule.check()?;
+        {
+            // Which set of speed limits holds is not a setting among the others (see
+            // [`Settings::alt_limits`]). A schedule that is new or changed is followed from
+            // this moment: what it says holds now.
+            let now = self.settings.read().unwrap();
+            new.alt_limits = now.alt_limits;
+            if new.alt_schedule.on && new.alt_schedule != now.alt_schedule {
+                let says = new.alt_schedule.holds(schedule::now().0);
+                self.clock.lock().unwrap().0.look(says, false);
+                new.alt_limits = says;
+            }
+        }
+        self.apply_settings(new)
+    }
+
+    /// [`Engine::update_settings`], with which set of speed limits holds taken from `new` too.
+    fn apply_settings(&self, new: Settings) -> anyhow::Result<bool> {
         if new.download_folder.as_os_str().is_empty() {
             bail!("the download folder is empty");
         }
@@ -1046,8 +1126,9 @@ impl Engine {
             bail!("a ratio is a number, zero or more");
         }
         new.save(&self.settings_file)?;
-        self.session.ratelimits.set_download_bps(new.download_limit.and_then(NonZeroU32::new));
-        self.session.ratelimits.set_upload_bps(new.upload_limit.and_then(NonZeroU32::new));
+        let limits = new.speed_limits();
+        self.session.ratelimits.set_download_bps(limits[DOWN].and_then(NonZeroU32::new));
+        self.session.ratelimits.set_upload_bps(limits[UP].and_then(NonZeroU32::new));
         let restart = self.started_with.needs_restart(&new);
         *self.settings.write().unwrap() = new;
         self.share_out();
@@ -1221,8 +1302,8 @@ fn session_options(s: &Settings, state: &Path, port: u16) -> SessionOptions {
         }),
         connect: Some(ConnectionOptions { proxy_url: s.proxy.clone().filter(|p| !p.trim().is_empty()), enable_tcp: true, peer_opts: None }),
         ratelimits: LimitsConfig {
-            download_bps: s.download_limit.and_then(NonZeroU32::new),
-            upload_bps: s.upload_limit.and_then(NonZeroU32::new),
+            download_bps: s.speed_limits()[DOWN].and_then(NonZeroU32::new),
+            upload_bps: s.speed_limits()[UP].and_then(NonZeroU32::new),
         },
         peer_limit: s.peers_per_torrent,
         disable_local_service_discovery: !s.local_discovery,

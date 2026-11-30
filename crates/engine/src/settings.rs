@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::schedule::Schedule;
+
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +30,16 @@ pub struct Settings {
     /// Bytes per second; `None` for no limit.
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
+    /// A second set of speed limits, for the hours the line is wanted for something else,
+    /// or is nobody's: bytes per second, `None` for no limit in those hours.
+    pub alt_download_limit: Option<u32>,
+    pub alt_upload_limit: Option<u32>,
+    /// The second set holds now, not the usual one. Switched by hand
+    /// ([`crate::Engine::set_alt_limits`]) and by the clock, not with the other settings:
+    /// a settings dialog left open over a switch does not undo it when it is saved.
+    pub alt_limits: bool,
+    /// When the clock switches to the second set and back.
+    pub alt_schedule: Schedule,
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
@@ -58,6 +70,10 @@ impl Default for Settings {
             local_trackers: false,
             download_limit: None,
             upload_limit: None,
+            alt_download_limit: None,
+            alt_upload_limit: None,
+            alt_limits: false,
+            alt_schedule: Schedule::default(),
             active_downloads: None,
             seed_ratio: None,
             seed_minutes: None,
@@ -97,6 +113,11 @@ impl Settings {
         std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, file).with_context(|| format!("replacing {}", file.display()))
+    }
+
+    /// The speed limits that hold now, down and up: the usual set's, or the second's.
+    pub fn speed_limits(&self) -> [Option<u32>; 2] {
+        if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
     }
 
     /// Whether going from `self` to `new` needs the engine started again. Speed limits, the queue and

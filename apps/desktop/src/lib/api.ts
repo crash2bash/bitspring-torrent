@@ -171,9 +171,18 @@ export interface SessionSummary {
   peers_connected: number;
   listen_port: number | null;
   dht_nodes: number | null;
-  /** The speed limits over all torrents, bytes per second; null for none. */
+  /** The speed limits that hold over all torrents now, bytes per second; null for none.
+      They are of the usual set or of the second one, whichever holds. */
   download_limit: number | null;
   upload_limit: number | null;
+  /** The second set of limits holds, not the usual one. */
+  alt_limits: boolean;
+  /** The limits of the set that does not hold now. */
+  other_download_limit: number | null;
+  other_upload_limit: number | null;
+  /** When the clock next switches to the other set, in seconds since 1970; null when it
+      is not followed, or has nothing to switch. */
+  alt_switch_at: number | null;
   /** How many torrents may download at once; null for all of them. */
   active_downloads: number | null;
 }
@@ -207,6 +216,23 @@ export interface AddOptions {
   in_order: boolean;
 }
 
+/** A stretch of the day on some days of the week. One that ends before it begins ends the
+    next morning; one that ends when it begins is the whole day and night. */
+export interface Span {
+  /** Monday first. */
+  days: boolean[];
+  /** Minutes from midnight, 0 to 1439. */
+  from: number;
+  to: number;
+}
+
+/** The stretches of the week in which the second set of speed limits holds. */
+export interface Schedule {
+  /** The sets are switched by the clock. */
+  on: boolean;
+  spans: Span[];
+}
+
 export interface Settings {
   download_folder: string;
   listen_port: number;
@@ -219,6 +245,14 @@ export interface Settings {
   /** Bytes per second; null for no limit. */
   download_limit: number | null;
   upload_limit: number | null;
+  /** A second set of speed limits; null for no limit while it holds. */
+  alt_download_limit: number | null;
+  alt_upload_limit: number | null;
+  /** The second set holds now. Not saved with the settings: switched with `setAltLimits`,
+      and by the clock. */
+  alt_limits: boolean;
+  /** When the clock switches to the second set and back. */
+  alt_schedule: Schedule;
   /** How many torrents download at once, the rest waiting their turn; null for all. */
   active_downloads: number | null;
   /** A torrent that has everything stops seeding at this many times its size given, or
@@ -280,8 +314,12 @@ export interface Api {
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
   /** For how long torrents seed once they have everything. */
   setSeeding(ids: string[], rule: SeedRule): Promise<void>;
-  /** The speed limits over all torrents, without the rest of the settings. */
+  /** The speed limits over all torrents, without the rest of the settings: those of the
+      set that holds now. */
   setSpeedLimits(download: number | null, upload: number | null): Promise<void>;
+  /** Switches to the second set of speed limits, or back to the usual one, by hand: until
+      the next switch, by hand or by the clock. */
+  setAltLimits(second: boolean): Promise<void>;
   /** Magnet links and .torrent files the system asked the app to open since the last call. */
   takeIncoming(): Promise<Source[]>;
   streamUrl(id: string, file: number): Promise<string>;
@@ -319,6 +357,7 @@ const real: Api = {
   setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
+  setAltLimits: (second) => invoke("set_alt_limits", { second }),
   takeIncoming: () => invoke("take_incoming"),
   streamUrl: (id, file) => invoke("stream_url", { id, file }),
   play: (id, file) => invoke("play", { id, file }),

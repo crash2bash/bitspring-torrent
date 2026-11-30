@@ -4,6 +4,7 @@
   import { i18n, LOCALES, t } from "./i18n.svelte";
   import Combo from "./Combo.svelte";
   import Icon from "./Icon.svelte";
+  import ScheduleEditor from "./ScheduleEditor.svelte";
   import SpeedScale from "./SpeedScale.svelte";
   import { slide } from "./slide";
   import { typed } from "./format";
@@ -83,7 +84,8 @@
     error = "";
     try {
       const restart = await api.updateSettings({
-        ...s,
+        // As plain data: the schedule is a list inside, which is not copied by spreading.
+        ...$state.snapshot(s),
         listen_port: port,
         active_downloads: count(active, 99),
         seed_ratio: typed(seedRatio),
@@ -166,6 +168,14 @@
             <SpeedScale label={t("limit.up")} tone="give" speed={session?.upload_speed ?? 0} bind:limit={s.upload_limit} />
           </div>
           <p class="note after">{t("settings.shareNote")}</p>
+
+          <h3>{t("settings.second")}</h3>
+          <p class="note">{t("settings.secondNote")}</p>
+          <div class="scales">
+            <SpeedScale label={t("limit.down")} tone="have" speed={session?.download_speed ?? 0} bind:limit={s.alt_download_limit} />
+            <SpeedScale label={t("limit.up")} tone="give" speed={session?.upload_speed ?? 0} bind:limit={s.alt_upload_limit} />
+          </div>
+          <div class="schedule"><ScheduleEditor bind:schedule={s.alt_schedule} /></div>
 
           <h3>{t("settings.queue")}</h3>
           <div class="row inline">
@@ -301,6 +311,9 @@
     display: grid;
     gap: 8px;
     margin-top: 14px;
+  }
+  .schedule {
+    margin-top: 10px;
   }
   .note {
     margin: -4px 0 12px;

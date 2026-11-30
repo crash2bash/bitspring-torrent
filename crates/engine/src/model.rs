@@ -257,9 +257,18 @@ pub struct SessionSummary {
     /// The port other peers reach us on, if we are listening.
     pub listen_port: Option<u16>,
     pub dht_nodes: Option<usize>,
-    /// The speed limits over all torrents, bytes per second; `None` for none.
+    /// The speed limits that hold over all torrents now, bytes per second; `None` for
+    /// none. They are of the usual set or of the second one, whichever holds.
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
+    /// The second set of limits holds, not the usual one.
+    pub alt_limits: bool,
+    /// The limits of the set that does not hold now.
+    pub other_download_limit: Option<u32>,
+    pub other_upload_limit: Option<u32>,
+    /// When the clock next switches to the other set, in seconds since 1970; `None` when
+    /// it is not followed, or has nothing to switch.
+    pub alt_switch_at: Option<u64>,
     /// How many torrents may download at once; `None` for all of them.
     pub active_downloads: Option<usize>,
 }

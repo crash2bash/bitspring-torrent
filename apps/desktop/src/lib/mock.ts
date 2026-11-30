@@ -2,6 +2,7 @@
 // A handful of torrents in every state, moving a little each second.
 
 import type { Api, FileEntry, Priority, Settings, TorrentDetails, TorrentSummary, TrackerEntry } from "./api";
+import { holds, minuteOfWeekNow, nextSwitch } from "./schedule";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -82,7 +83,7 @@ const WEIGHT: Record<Priority, number> = { low: 1, normal: 2, high: 4 };
     rule, without its care for who can use how much. */
 function shareOut() {
   for (const way of ["download", "upload"] as const) {
-    const limit = settings[`${way}_limit`];
+    const limit = inForce()[`${way}_limit`];
     const moving = torrents.filter((t) => (way === "download" ? t.state === "downloading" : t.state === "downloading" || t.state === "seeding"));
     const parts = moving.reduce((a, t) => a + WEIGHT[t.priority], 0);
     for (const t of torrents) {
@@ -96,6 +97,18 @@ function shareOut() {
   }
 }
 
+/** The speed limits that hold now: the usual set's, or the second's. */
+function inForce(): { download_limit: number | null; upload_limit: number | null } {
+  return settings.alt_limits ? { download_limit: settings.alt_download_limit, upload_limit: settings.alt_upload_limit } : { download_limit: settings.download_limit, upload_limit: settings.upload_limit };
+}
+
+/** When the clock next switches the set, as the engine says it: seconds since 1970. */
+function switchAt(): number | null {
+  const ahead = nextSwitch(settings.alt_schedule, minuteOfWeekNow(), settings.alt_limits);
+  const now = new Date();
+  return ahead == null ? null : Math.floor(now.getTime() / 1000) - now.getSeconds() + ahead * 60;
+}
+
 let settings: Settings = {
   download_folder: "/Users/me/Downloads",
   listen_port: 58342,
@@ -106,6 +119,10 @@ let settings: Settings = {
   local_trackers: false,
   download_limit: null,
   upload_limit: 512 * 1024,
+  alt_download_limit: 2 * MIB,
+  alt_upload_limit: 100 * 1024,
+  alt_limits: false,
+  alt_schedule: { on: true, spans: [{ days: [true, true, true, true, true, false, false], from: 9 * 60, to: 18 * 60 }] },
   active_downloads: 2,
   seed_ratio: 6,
   seed_minutes: null,
@@ -251,8 +268,11 @@ export const mock: Api = {
         peers_connected: sum("peers_connected"),
         listen_port: settings.listen_port,
         dht_nodes: 384,
-        download_limit: settings.download_limit,
-        upload_limit: settings.upload_limit,
+        ...inForce(),
+        alt_limits: settings.alt_limits,
+        other_download_limit: settings.alt_limits ? settings.download_limit : settings.alt_download_limit,
+        other_upload_limit: settings.alt_limits ? settings.upload_limit : settings.alt_upload_limit,
+        alt_switch_at: switchAt(),
         active_downloads: settings.active_downloads,
       },
     };
@@ -403,7 +423,11 @@ export const mock: Api = {
     for (const t of ids.map(find)) t.in_order = inOrder;
   },
   async setSpeedLimits(download, upload) {
-    settings = { ...settings, download_limit: download, upload_limit: upload };
+    settings = settings.alt_limits ? { ...settings, alt_download_limit: download, alt_upload_limit: upload } : { ...settings, download_limit: download, upload_limit: upload };
+    shareOut();
+  },
+  async setAltLimits(second) {
+    settings = { ...settings, alt_limits: second };
     shareOut();
   },
   async takeIncoming() {
@@ -420,7 +444,10 @@ export const mock: Api = {
   },
   async updateSettings(s) {
     const restart = s.listen_port !== settings.listen_port || s.dht !== settings.dht || s.utp !== settings.utp || s.upnp !== settings.upnp;
-    settings = structuredClone(s);
+    // Which set holds is not saved with the rest; a schedule that is new is followed at once.
+    const follow = s.alt_schedule.on && JSON.stringify(s.alt_schedule) !== JSON.stringify(settings.alt_schedule);
+    settings = { ...structuredClone(s), alt_limits: follow ? holds(s.alt_schedule, minuteOfWeekNow()) : settings.alt_limits };
+    shareOut();
     return restart;
   },
   async systemLocales() {

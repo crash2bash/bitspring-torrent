@@ -43,6 +43,11 @@ middle of a file as it arrived); the app's windows have so far been exercised on
   and continued, not downloaded again
 - Speed limits over all torrents and for each torrent, set on a scale that shows the speed
   it is limiting, and applied at once; the ones over all torrents also from the status bar
+- A second set of speed limits, for the hours the line is wanted for something else, or
+  is free. It is switched to by hand, where the speeds are shown, or by the clock: in
+  stretches of the day (over midnight too), each on the days of the week chosen for it,
+  as many of them as are wanted. A switch made by hand holds until the clock next has
+  something to say, and the app says when that is
 - A priority for each torrent (low, normal, high). A speed limit shared by several torrents
   is divided between them by it, two parts to one from each level to the next, and what a
   torrent does not use goes to the others. With no limit set and torrents of different
@@ -98,7 +103,7 @@ middle of a file as it arrived); the app's windows have so far been exercised on
 
 Not there yet, next to qBittorrent: a switch to require encryption or turn it off,
 BitTorrent v2, web seeds, a queue that passes over torrents nobody is seeding, tracker
-tiers (every tracker of a torrent is asked), categories and tags, RSS, search, a second set of speed limits and a schedule for it, creating torrents,
+tiers (every tracker of a torrent is asked), categories and tags, RSS, search, creating torrents,
 an IP filter in the interface, a remote (web) interface, a switch to make the app the
 default for magnet links, a background service on Android.
 
@@ -140,7 +145,8 @@ The second line is the limits at work: 2000 KiB/s over both torrents, divided fo
 one. `--active N` is the queue, `--own-limit KIB` one torrent's own limit. `--trackers`
 prints each torrent's trackers as they answer or fail, `--tracker URL` adds one,
 `--move-to DIR` moves a torrent's files, `--files 0,2` chooses which of them to download,
-`--map` prints the piece maps.
+`--map` prints the piece maps. `--alt-limit KIB` is the second set of limits, `--alt on`
+switches to it, `--alt-at 23:00-07:00` has the clock do that.
 
 ## For players
 
