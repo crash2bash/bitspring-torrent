@@ -1,4 +1,5 @@
 //! What "Open" opens of a torrent's files: only what is looked at, listened to or read.
+//! Shared by the apps (the Tauri one, and the native ones through crates/door's `open_place`).
 //!
 //! "Open" hands a file to the system, which opens it with what is set for its kind. For a
 //! program, a script, a shortcut to one or a bundle that is one, that is running it, and a

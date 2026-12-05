@@ -12,7 +12,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_fs::{FilePath, FsExt};
-use torrent_engine::may_open;
 use torrent_engine::{AddOptions, AddOutcome, AddSource, Engine, Paths, Preview, Priority, SeedRule, Settings, Snapshot, TorrentDetails};
 
 /// The engine, or why it did not start. The interface shows the reason instead of a list.
@@ -514,8 +513,8 @@ fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: Str
     }
     let to_open = path
         .split('/')
-        .all(may_open::plain)
-        .then(|| may_open::to_open(&place))
+        .all(torrent_engine::may_open::plain)
+        .then(|| torrent_engine::may_open::to_open(&place))
         .flatten()
         .ok_or("it is not of a kind that is opened from here (it may be a program): show it in its folder")?;
     app.opener().open_path(to_open.to_string_lossy(), None::<&str>).map_err(text)
@@ -652,7 +651,7 @@ pub fn run() {
             // A phone stops an app it cannot see, unless a service of it is at work.
             #[cfg(target_os = "android")]
             background::keep(app.handle());
-            // Windows and Linux start the program with the link or the file as its argument.
+            // Linux starts the program with the link or the file as its argument.
             #[cfg(desktop)]
             incoming::deliver(app.handle(), std::env::args().skip(1), std::env::current_dir().ok().as_deref());
             Ok(())

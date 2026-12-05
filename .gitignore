@@ -13,3 +13,7 @@ vendor/*/Cargo.lock
 apps/apple/TorrentKit/Frameworks/
 apps/apple/*.xcodeproj/
 apps/apple/TorrentKit/.build/
+
+# The Windows app: what dotnet build writes.
+apps/windows/**/bin/
+apps/windows/**/obj/

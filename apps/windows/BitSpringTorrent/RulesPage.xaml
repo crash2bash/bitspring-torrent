@@ -1,0 +1,155 @@
+<UserControl
+    x:Class="BitSpringTorrent.RulesPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:BitSpringTorrent"
+    xmlns:core="using:BitSpringTorrent.Core">
+
+    <!-- The design canvas's "Download rules": a page of the window. The rules at the left with
+         their switches, how often the feeds are asked; the rule picked at the right, with what
+         in the feeds it matches now. -->
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="300" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+
+        <Grid Padding="16,4,12,20" RowSpacing="12">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button x:Name="BackButton" Width="40" Height="32" Padding="0" Background="Transparent" BorderThickness="0" Click="OnBack">
+                    <FontIcon Glyph="&#xE72B;" FontSize="14" />
+                </Button>
+                <TextBlock x:Name="TitleWord" FontFamily="{StaticResource FiguresBold}" FontSize="28" VerticalAlignment="Center" />
+            </StackPanel>
+            <Button x:Name="NewButton" Grid.Row="1" Margin="12,0,0,0" Click="OnNew">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <FontIcon Glyph="&#xE710;" FontSize="14" />
+                    <TextBlock x:Name="NewWord" />
+                </StackPanel>
+            </Button>
+            <ListView x:Name="RuleList" Grid.Row="2" ItemsSource="{x:Bind Feeds.Rules}" SelectionMode="Single" SelectionChanged="OnRule">
+                <ListView.ItemContainerStyle>
+                    <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
+                        <Setter Property="MinHeight" Value="40" />
+                        <Setter Property="Height" Value="40" />
+                        <Setter Property="CornerRadius" Value="4" />
+                        <Setter Property="Margin" Value="0,1" />
+                        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                    </Style>
+                </ListView.ItemContainerStyle>
+                <ListView.ItemTemplate>
+                    <DataTemplate x:DataType="core:RuleLine">
+                        <Grid ColumnSpacing="10" Background="Transparent">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="{x:Bind Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{x:Bind local:Look.NameBrush(Off), Mode=OneWay}" />
+                            <ToggleSwitch Grid.Column="1" IsOn="{x:Bind On, Mode=OneWay}" OnContent="" OffContent="" MinWidth="0" Width="44" Tag="{x:Bind Name}" Toggled="OnSwitch" />
+                        </Grid>
+                    </DataTemplate>
+                </ListView.ItemTemplate>
+            </ListView>
+            <StackPanel Grid.Row="3" Spacing="10" Padding="12,12,0,0" BorderBrush="#12FFFFFF" BorderThickness="0,1,0,0">
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <TextBlock x:Name="EveryWord" Style="{StaticResource Quiet}" />
+                    <NumberBox x:Name="EveryBox" Width="70" Minimum="5" Maximum="1440" SpinButtonPlacementMode="Hidden" ValueChanged="OnEvery" />
+                    <TextBlock x:Name="MinutesWord" Style="{StaticResource Quiet}" />
+                </StackPanel>
+                <CheckBox x:Name="AutoBox" Click="OnAuto" />
+            </StackPanel>
+        </Grid>
+
+        <ScrollViewer Grid.Column="1" Padding="28,8,40,24">
+            <StackPanel Spacing="16" MaxWidth="900">
+                <Grid ColumnSpacing="8" Margin="0,6,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="RuleTitle" FontFamily="{StaticResource FiguresBold}" FontSize="28" TextTrimming="CharacterEllipsis" />
+                    <Button x:Name="RemoveButton" Grid.Column="1" Foreground="{StaticResource AlarmBrush}" Background="Transparent" BorderThickness="0" Click="OnRemove" />
+                    <Button x:Name="DiscardButton" Grid.Column="2" Click="OnDiscard" />
+                    <Button x:Name="SaveButton" Grid.Column="3" MinWidth="96" Style="{StaticResource AccentButtonStyle}" Click="OnSave" />
+                </Grid>
+
+                <Grid ColumnSpacing="16" RowSpacing="14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <TextBox x:Name="NameBox" Grid.ColumnSpan="2" TextChanged="OnText" />
+                    <TextBox x:Name="MustBox" Grid.Row="1" FontFamily="{StaticResource Figures}" TextChanged="OnText" />
+                    <TextBox x:Name="MustNotBox" Grid.Row="1" Grid.Column="1" FontFamily="{StaticResource Figures}" TextChanged="OnText" />
+                    <TextBlock x:Name="WordsHint" Grid.Row="2" Grid.ColumnSpan="2" Style="{StaticResource Quiet}" FontSize="12.5" TextWrapping="Wrap" Margin="0,-6,0,0" />
+                    <StackPanel Grid.Row="3" Grid.ColumnSpan="2" Orientation="Horizontal" Spacing="28">
+                        <CheckBox x:Name="RegexBox" Click="OnChecks" />
+                        <CheckBox x:Name="EpisodesBox" Click="OnChecks" />
+                        <CheckBox x:Name="PausedBox" Click="OnChecks" />
+                    </StackPanel>
+                    <!-- The feeds it looks at: all of them, or any several (the web interface's checkboxes). -->
+                    <StackPanel Grid.Row="4" Spacing="8">
+                        <TextBlock x:Name="FeedWord" />
+                        <DropDownButton x:Name="FeedBox" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+                    </StackPanel>
+                    <ComboBox x:Name="CategoryBox" Grid.Row="4" Grid.Column="1" HorizontalAlignment="Stretch" SelectionChanged="OnCategoryPicked" />
+                    <Grid Grid.Row="5" Grid.ColumnSpan="2" ColumnSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox x:Name="FolderBox" IsReadOnly="True" />
+                        <Button x:Name="FolderButton" Grid.Column="1" VerticalAlignment="Bottom" Height="32" Click="OnFolder">
+                            <FontIcon Glyph="&#xE8B7;" FontSize="14" />
+                        </Button>
+                        <Button x:Name="FolderClear" Grid.Column="2" VerticalAlignment="Bottom" Height="32" Click="OnFolderClear">
+                            <FontIcon Glyph="&#xE711;" FontSize="12" />
+                        </Button>
+                    </Grid>
+                </Grid>
+
+                <Border Background="#09FFFFFF" BorderBrush="#12FFFFFF" BorderThickness="1" CornerRadius="6">
+                    <StackPanel>
+                        <Grid Height="36" Padding="12,0" BorderBrush="#0FFFFFFF" BorderThickness="0,0,0,1">
+                            <TextBlock x:Name="MatchesWord" Style="{StaticResource Head}" HorizontalAlignment="Left" />
+                            <TextBlock Text="{x:Bind Feeds.MatchCount, Mode=OneWay}" Style="{StaticResource Head}" />
+                        </Grid>
+                        <ItemsControl ItemsSource="{x:Bind Feeds.Matches}" IsTabStop="False">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="core:RuleMatch">
+                                    <Grid Height="34" Padding="12,0" ColumnSpacing="10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="Auto" />
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Text="{x:Bind Title}" FontSize="13.5" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{x:Bind local:Look.NameBrush(Had)}" />
+                                        <Button Grid.Column="1" Height="26" Padding="10,0" FontSize="12.5" Content="{x:Bind local:RulesPage.TakeWord}" Tag="{x:Bind}" Click="OnTake" Visibility="{x:Bind local:Look.Hidden(Had)}" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind local:RulesPage.HadWord}" FontSize="12" VerticalAlignment="Center" Foreground="{StaticResource MistDimBrush}" Visibility="{x:Bind Had}" />
+                                    </Grid>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Text="{x:Bind Feeds.MatchNote, Mode=OneWay}" Style="{StaticResource Quiet}" FontSize="12.5" TextWrapping="Wrap" Margin="12,8,12,12" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+        </ScrollViewer>
+    </Grid>
+</UserControl>

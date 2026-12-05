@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>A torrent's own limits, seeding and folder</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.sec{display:flex;flex-direction:column;gap:10px}
+.sec + .sec{padding-top:16px;border-top:1px solid rgba(255,255,255,.06)}
+.sec h3{margin:0;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:15px}
+.lim{display:grid;grid-template-columns:150px minmax(0,1fr) 92px;gap:14px;align-items:center;font-size:14px}
+.lim .val{text-align:right;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:15px}
+.lim.off .slider{opacity:.35}
+.lim.off .val{color:#7f9197;font-weight:500}
+.seeds{display:flex;flex-direction:column;gap:10px}
+.own{display:flex;align-items:center;gap:10px;margin-left:30px}
+.own .field{width:84px}
+.own span{font-size:13px;color:#b2bfc3}
+.folder{display:flex;gap:8px;align-items:center}
+</style>
+</helmet>
+<div class="w">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="smoke"></div>
+  <section class="dlg" role="dialog" aria-modal="true" aria-labelledby="opt-title" style="width:600px">
+    <div class="body" style="gap:18px">
+      <div>
+        <h2 id="opt-title">Big Buck Bunny 4K 60 fps</h2>
+        <p class="lead" style="margin:4px 0 0">Its own limits, priority, seeding and folder. The rest of the torrents are not touched.</p>
+      </div>
+
+      <div class="sec">
+        <h3>Speed</h3>
+        <div class="lim">
+          <span class="swline"><span class="sw on" role="switch" aria-checked="true" aria-label="Limit its download"></span>Download</span>
+          <div class="slider" role="slider" aria-label="Its download limit" aria-valuetext="5 MB/s"><span class="rail"></span><span class="fill" style="width:44%"></span><span class="thumb" style="left:44%"></span></div>
+          <span class="val brass">5 MB/s</span>
+        </div>
+        <div class="lim off">
+          <span class="swline"><span class="sw" role="switch" aria-checked="false" aria-label="Limit its upload"></span>Upload</span>
+          <div class="slider u" role="slider" aria-label="Its upload limit" aria-valuetext="No limit"><span class="rail"></span><span class="fill" style="width:100%"></span><span class="thumb" style="left:100%"></span></div>
+          <span class="val">No limit</span>
+        </div>
+        <p class="hint" style="margin:0">This torrent's share right now: up to <b class="fig" style="color:#e8edea">6.1 MB/s</b> of the 25 MB/s for all.</p>
+      </div>
+
+      <div class="sec">
+        <h3>Priority</h3>
+        <div class="seg" role="radiogroup" aria-label="Priority" style="align-self:flex-start">
+          <button role="radio" aria-checked="false">Low</button>
+          <button role="radio" aria-checked="false">Normal</button>
+          <button class="on" role="radio" aria-checked="true">High</button>
+        </div>
+        <p class="hint" style="margin:0">The higher the priority, the larger its share of the speed when several are sharing it, and the sooner its turn in the queue.</p>
+      </div>
+
+      <div class="sec">
+        <h3>Seeding</h3>
+        <div class="seeds" role="radiogroup" aria-label="When seeding stops">
+          <div class="choice"><span class="rb on" role="radio" aria-checked="true" aria-label="As the settings say"></span>As the settings say <span class="dim" style="font-size:13px">(ratio 2)</span></div>
+          <div class="choice"><span class="rb" role="radio" aria-checked="false" aria-label="Until I stop it"></span>Until I stop it</div>
+          <div class="choice"><span class="rb" role="radio" aria-checked="false" aria-label="By its own limit"></span>By its own limit</div>
+          <div class="own">
+            <span>Ratio</span><div class="field"><span class="grow fig">3.0</span></div>
+            <span>or minutes</span><div class="field"><span class="grow ph">none</span></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sec">
+        <h3>Folder</h3>
+        <div class="folder">
+          <div class="field" style="flex:1"><span class="grow">D:\Media\Films\Big Buck Bunny</span></div>
+          <button class="btn">Move…</button>
+        </div>
+        <div class="opt" style="display:flex;align-items:center;gap:14px">
+          <div style="flex:1;display:flex;flex-direction:column;gap:2px"><b style="font-weight:400">Download in order</b><span style="font-size:12.5px;color:#b2bfc3">A file can be opened before it is all there. Off, the rarest pieces come first.</span></div>
+          <span class="sw on" role="switch" aria-checked="true" aria-label="Download in order"></span>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <span class="note">Changes hold at once.</span>
+      <button class="btn acc">Done</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return { off: false }; }
+}
+</script>
+</body>
+</html>

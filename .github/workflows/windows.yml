@@ -1,0 +1,156 @@
+# The native Windows app: built, tested, started and photographed.
+#
+#   engine  bitspring_torrent.dll, the engine's C door (crates/door)
+#   app     the Core's tests against that DLL, the WinUI app around it, started on the design's
+#           data and on the real engine, photographed, and measured (first frame, memory, size)
+#
+# The machine has no graphics card: the window is drawn in software, so its times are the slow
+# end of what a real machine shows.
+name: Windows app
+
+on:
+  push:
+    branches: [main, feat/windows-native-rewrite-53c265]
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "apps/windows/**"
+      - "apps/desktop/src/lib/locales/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: door-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: door-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release -p torrent-door
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: target/release/bitspring_torrent.dll
+          retention-days: 3
+
+  app:
+    needs: engine
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      APP: apps/windows/BitSpringTorrent/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: engine
+
+      - name: The Core's tests, on the real engine
+        shell: pwsh
+        run: |
+          $env:BITSPRING_TORRENT_LIBRARY = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet test apps/windows/BitSpringTorrent.Core.Tests --logger "console;verbosity=normal"
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet build apps/windows/BitSpringTorrent/BitSpringTorrent.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 "-p:EngineDll=$dll"
+          if (-not (Test-Path "$env:APP/bitspring_torrent.dll")) { throw "The engine is not beside the program" }
+
+      - name: Start it, photograph it, measure it
+        shell: powershell
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null } catch { "The screen stays as it is: $_" }
+          Start-Sleep -Seconds 5
+          $exe = Resolve-Path "$env:APP/BitSpringTorrent.exe"
+          $shoot = "apps/windows/ci/shoot.ps1"
+          & $shoot $exe 1-main --demo
+          & $shoot $exe 2-film --demo,--select,"Big Buck Bunny"
+          & $shoot $exe 3-trackers --demo,--select,Ubuntu,--show,trackers
+          & $shoot $exe 4-russian --demo,--lang,ru,--select,"Big Buck Bunny"
+          & $shoot $exe 5-narrow --demo,--size,1000x700,--select,Tears
+          New-Item -ItemType Directory scratch/state, scratch/downloads -Force | Out-Null
+          & $shoot $exe 6-real-engine --state,(Resolve-Path scratch/state),--downloads,(Resolve-Path scratch/downloads)
+          # Adding: a link handed over at the start, the dialog asking for one, and Sintel
+          # (CC-BY, a few seconds' download) looked at and added on the real engine.
+          & $shoot $exe 9-add --demo,"magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4"
+          & $shoot $exe 10-magnet --demo,--show,magnet
+          & $shoot $exe 13-limits --demo,--show,limits
+          & $shoot $exe 14-options --demo,--select,"Big Buck Bunny",--show,options
+          & $shoot $exe 15-options-ru --demo,--lang,ru,--select,"Big Buck Bunny",--show,options
+          & $shoot $exe 16-settings --demo,--show,settings:network
+          & $shoot $exe 17-settings-speed --demo,--lang,ru,--show,settings:speed
+          & $shoot $exe 18-settings-categories --demo,--show,settings:categories
+          & $shoot $exe 19-feeds --demo,--show,feeds
+          & $shoot $exe 20-rules --demo,--show,rules
+          & $shoot $exe 21-feeds-ru --demo,--lang,ru,--show,feeds
+          & $shoot $exe 22-create --demo,--show,create
+          & $shoot $exe 23-trackers-edit --demo,--select,"Big Buck Bunny",--show,trackers
+          & $shoot $exe 24-info-tags --demo,--select,"Big Buck Bunny",--show,info
+          $sintel = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969"
+          New-Item -ItemType Directory scratch/a/state, scratch/a/downloads, scratch/b/state, scratch/b/downloads -Force | Out-Null
+          & $shoot $exe 11-add-real --state,(Resolve-Path scratch/a/state),--downloads,(Resolve-Path scratch/a/downloads),$sintel -Seconds 20
+          & $shoot $exe 12-added-real --state,(Resolve-Path scratch/b/state),--downloads,(Resolve-Path scratch/b/downloads),--commit,--select,Sintel,$sintel -Seconds 45
+          Get-ChildItem scratch/b/downloads -Recurse -File | Select-Object -First 15 @{n="MB";e={[math]::Round($_.Length/1MB,1)}}, Name | Format-Table | Out-String
+
+      # The same app compiled ahead of time and trimmed, into a folder of its own: what it
+      # saves in size, memory and start decides whether it ships so. Not yet required to pass.
+      - name: Native AOT
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet publish apps/windows/BitSpringTorrent/BitSpringTorrent.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:PublishAot=true "-p:EngineDll=$dll" -o aot
+          if (-not (Test-Path aot/BitSpringTorrent.exe)) { throw "No program was published" }
+          $exe = Resolve-Path aot/BitSpringTorrent.exe
+          & apps/windows/ci/shoot.ps1 $exe 7-aot --demo,--select,"Big Buck Bunny"
+          & apps/windows/ci/shoot.ps1 $exe 8-aot-narrow --demo,--size,1000x700
+          # What the folder is made of: the largest files, and the language folders.
+          Get-ChildItem aot -Recurse -File | Sort-Object Length -Descending | Select-Object -First 25 @{n="MB";e={[math]::Round($_.Length/1MB,1)}}, @{n="File";e={$_.FullName.Substring((Resolve-Path aot).Path.Length+1)}} | Format-Table -AutoSize | Out-String -Width 200
+          Get-ChildItem aot -Directory | ForEach-Object { $m = Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum; "{0,-24} {1,4} files {2,8:N1} MB" -f $_.Name, $m.Count, ($m.Sum/1MB) } | Out-String -Width 200
+
+      - name: Measurements
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = @("| | window | first frame | working set | private |", "|---|---|---|---|---|")
+          if (Test-Path shots/rows.jsonl) {
+            foreach ($r in Get-Content shots/rows.jsonl | ConvertFrom-Json) { $summary += "| $($r.name) | $($r.window) | $($r.ready_ms) ms | $($r.working_set_mb) MB | $($r.private_mb) MB |" }
+          }
+          foreach ($folder in @($env:APP, "aot")) {
+            if (Test-Path $folder) {
+              $size = Get-ChildItem $folder -Recurse -File | Measure-Object Length -Sum
+              $summary += ""
+              $summary += "What ships ($folder): $($size.Count) files, {0:N1} MB" -f ($size.Sum / 1MB)
+            }
+          }
+          New-Item -ItemType Directory shots -Force | Out-Null
+          $summary | Set-Content shots/summary.md
+          $summary | Add-Content $env:GITHUB_STEP_SUMMARY
+          $summary
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
+          retention-days: 14

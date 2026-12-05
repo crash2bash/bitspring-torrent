@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- The Core's tests: words and numbers, and the wire against the real engine through its
+       door (on a Mac libbitspring_torrent.dylib from crates/door/build.sh, on Windows the DLL).
+       dotnet test apps/windows/BitSpringTorrent.Core.Tests -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <IsPackable>false</IsPackable>
+    <!-- Run on a newer runtime where only that one is installed (a Mac with .NET 11). -->
+    <RollForward>LatestMajor</RollForward>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.0" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.4" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\BitSpringTorrent.Core\BitSpringTorrent.Core.csproj" />
+  </ItemGroup>
+</Project>

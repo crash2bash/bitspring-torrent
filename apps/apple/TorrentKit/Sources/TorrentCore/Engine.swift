@@ -8,7 +8,7 @@ public struct EngineError: Error, Sendable, CustomStringConvertible {
     public var description: String { message }
 }
 
-/// The engine, by the commands crates/apple/src/commands.rs answers: the real one
+/// The engine, by the commands crates/door/src/commands.rs answers: the real one
 /// (``RustBackend``) or the stand-in (``DemoBackend``).
 public protocol Backend: Sendable {
     /// Runs a command with its arguments as JSON; the answer as JSON.

@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Everything of the Windows app that is not its window: the engine's types and its C door,
+       the window's model, numbers and words. Plain .NET, so it builds and its tests run on any
+       system (on a Mac against libbitspring_torrent.dylib); the WinUI app (../BitSpringTorrent)
+       is the only part that needs Windows. Native AOT-ready: JSON through source generation,
+       the door through LibraryImport, no reflection. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>BitSpringTorrent.Core</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsAotCompatible>true</IsAotCompatible>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+  </PropertyGroup>
+</Project>

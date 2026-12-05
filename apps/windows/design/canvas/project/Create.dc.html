@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Make a torrent</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px}
+.full{grid-column:1 / span 2}
+.measured{display:flex;align-items:center;gap:10px;margin-top:6px;font-size:13px;color:#b2bfc3}
+.measured b{font-weight:500;color:#e8edea}
+.progress{display:flex;flex-direction:column;gap:6px}
+.bar{height:4px;border-radius:2px;background:rgba(255,255,255,.12);overflow:hidden}
+.bar i{display:block;height:100%;width:42%;border-radius:2px;background:#c9a45c}
+.progress span{font-size:13px;color:#b2bfc3}
+.opt{display:flex;align-items:center;gap:14px}
+.opt div{flex:1;display:flex;flex-direction:column;gap:2px}
+.opt b{font-weight:400;font-size:14px}
+.opt span{font-size:12.5px;color:#b2bfc3;line-height:1.4}
+</style>
+</helmet>
+<div class="w">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="smoke"></div>
+  <section class="dlg" role="dialog" aria-modal="true" aria-labelledby="mk-title" style="width:680px">
+    <div class="body">
+      <h2 id="mk-title">Make a torrent</h2>
+      <div class="grid">
+        <div class="full">
+          <span class="lbl">Of what</span>
+          <div style="display:flex;gap:8px">
+            <div class="field" style="flex:1"><span class="grow">D:\Media\Films\Sintel</span></div>
+            <button class="btn">File…</button>
+            <button class="btn">Folder…</button>
+          </div>
+          <div class="measured"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="color:#5fb3a3"><path d="M3 8.4l3.2 3.1L13 4.6"></path></svg><span><b>“Sintel”</b>, 1.1 GB, 11 files</span></div>
+        </div>
+        <div>
+          <span class="lbl">Piece size</span>
+          <div class="field combo"><span class="grow">By the size: 1 MiB</span><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="width:12px;height:12px"><path d="M4 6l4 4 4-4"></path></svg></div>
+          <p class="hint">1 128 pieces</p>
+        </div>
+        <div>
+          <span class="lbl">Comment</span>
+          <div class="field"><span class="grow ph">Shown to whoever opens it</span></div>
+        </div>
+        <div>
+          <span class="lbl">Trackers</span>
+          <div class="field area" style="height:96px">udp://tracker.opentrackr.org:1337/announce
+udp://explodie.org:6969/announce
+
+wss://tracker.webtorrent.dev</div>
+          <p class="hint">An address to a line. An empty line begins the next tier.</p>
+        </div>
+        <div>
+          <span class="lbl">Web seeds</span>
+          <div class="field area" style="height:96px"><span class="ph" style="font-family:Barlow,sans-serif">https://example.org/films/</span></div>
+          <p class="hint">Addresses the files can be downloaded from as well.</p>
+        </div>
+        <div class="full opt"><div><b>Private torrent</b><span>Peers come from its trackers alone: no DHT, no peer exchange.</span></div><span class="sw" role="switch" aria-checked="false" aria-label="Private torrent"></span></div>
+        <div class="full opt"><div><b>Seed it at once</b><span>Added to the list and given from where the files are; they stay where they are.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Seed it at once"></span></div>
+        <div class="full progress" role="status">
+          <div class="bar" role="progressbar" aria-valuenow="42" aria-valuemin="0" aria-valuemax="100" aria-label="Reading the files"><i></i></div>
+          <span>Reading the files: <b class="fig" style="color:#e8edea">42 %</b>, 470 MB of 1.1 GB</span>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <span class="note"></span>
+      <button class="btn">Cancel</button>
+      <button class="btn">Make and save as…</button>
+      <button class="btn acc">Make the torrent</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return { off: false }; }
+}
+</script>
+</body>
+</html>

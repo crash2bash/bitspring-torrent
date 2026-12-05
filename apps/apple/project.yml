@@ -1,7 +1,7 @@
 # The native Mac app (SwiftUI over the Rust engine), for xcodegen: `xcodegen` in this folder
 # writes BitSpringTorrent.xcodeproj (not committed). A thin app target that starts the engine
 # and shows TorrentUI's window; everything else is the TorrentKit package beside this file.
-# The Rust library must be built first: crates/apple/build.sh (see README.md).
+# The Rust library must be built first: crates/door/build.sh (see README.md).
 name: BitSpringTorrent
 options:
   createIntermediateGroups: true

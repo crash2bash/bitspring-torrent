@@ -1,0 +1,24 @@
+[package]
+name = "torrent-door"
+description = "The C door between the native apps and the engine: libbitspring_torrent.a for the SwiftUI Mac app, bitspring_torrent.dll for the WinUI Windows app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The static library the Swift package apps/apple/TorrentKit links (through
+# TorrentCore.xcframework, which build.sh makes), and the DLL the Windows app apps/windows
+# loads (build-windows.sh, or cargo build on Windows). Both answer the commands the web
+# interface called through Tauri, by the same names and with the same answers.
+[lib]
+name = "bitspring_torrent"
+crate-type = ["staticlib", "cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+torrent-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

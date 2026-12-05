@@ -1,7 +1,7 @@
 //! Links that come from outside, written by a stranger: a magnet link clicked in a browser.
-//! What such a link may make the engine ask, and of whom. Shared by the apps (the Tauri app's
-//! incoming.rs, the Mac app's C door), so that every front end reads a stranger's link the same
-//! way, by the parser the engine itself reads links with.
+//! What such a link may make the engine ask, and of whom. Shared by the apps (through
+//! [`crate::incoming`], and the C door's `outside_link`), so that every front end reads a
+//! stranger's link the same way, by the parser the engine itself reads links with.
 
 /// A magnet link without the trackers that are on this machine or on the network around it.
 ///

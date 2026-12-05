@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Add a torrent</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.top{display:flex;gap:14px;align-items:flex-start}
+.badge{flex:none;width:44px;height:44px;border-radius:8px;display:grid;place-items:center;background:rgba(201,164,92,.12);color:#c9a45c;border:1px solid rgba(201,164,92,.35)}
+.badge svg{width:22px;height:22px}
+.where{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:16px}
+.row2{display:flex;gap:8px}
+.free{font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:500;font-size:13px;color:#7f9197;white-space:nowrap}
+.f{display:grid;grid-template-columns:18px 14px 16px minmax(0,1fr) 70px 26px;gap:10px;align-items:center;height:34px;padding:0 12px;font-size:13.5px}
+.f+.f{border-top:1px solid rgba(255,255,255,.045)}
+.f .tw{width:10px;height:10px;color:#b2bfc3}
+.f .kind{width:16px;height:16px;color:#7f9197}
+.f .nm{display:flex;align-items:baseline;gap:8px;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f .nm small{font-size:12px;color:#7f9197}
+.f .sz{text-align:right;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:500;color:#b2bfc3}
+.f.in1 .cb{margin-left:24px}
+.f.in1{grid-template-columns:42px 14px 16px minmax(0,1fr) 70px 26px}
+.f.off .nm{color:#7f9197;text-decoration:line-through;text-decoration-color:rgba(255,255,255,.25)}
+.opts{display:flex;flex-direction:column;gap:12px}
+.opt{display:flex;align-items:center;gap:14px}
+.opt div{flex:1;display:flex;flex-direction:column;gap:2px}
+.opt b{font-weight:400;font-size:14px}
+.opt span{font-size:12.5px;color:#b2bfc3}
+.opt.na b,.opt.na span{color:#7f9197}
+</style>
+</helmet>
+<div class="w">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="smoke"></div>
+  <section class="dlg" role="dialog" aria-modal="true" aria-labelledby="add-title" style="width:640px">
+    <div class="body">
+      <div class="top">
+        <div class="badge"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5v5a4 4 0 0 0 8 0v-5M4 2.5h2.6v5a1.4 1.4 0 0 0 2.8 0v-5H12M4 5.5h2.6M9.4 5.5H12"></path></svg></div>
+        <div>
+          <h2 id="add-title">Sintel, 4K master</h2>
+          <p class="lead" style="margin:4px 0 0">From a magnet link. The list of files came from <b style="color:#e8edea;font-weight:500">312 peers</b> in 2 seconds.</p>
+        </div>
+      </div>
+
+      <div class="where">
+        <div>
+          <span class="lbl">Save to</span>
+          <div class="row2">
+            <div class="field" style="flex:1"><span class="grow">D:\Media\Films</span><span class="free">1.2 TB free</span></div>
+            <button class="btn sq" aria-label="Choose a folder"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.6 3.5H3a1 1 0 0 0-1 1z"></path></svg></button>
+          </div>
+        </div>
+        <div>
+          <span class="lbl">Category</span>
+          <div class="field combo"><span class="grow">Films</span><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="width:12px;height:12px"><path d="M4 6l4 4 4-4"></path></svg></div>
+        </div>
+      </div>
+
+      <div class="box">
+        <div class="boxhead"><span>Files</span><span><b>4.6 GB</b> of 5.3 GB chosen</span></div>
+        <div class="f">
+          <span class="cb mid" role="checkbox" aria-checked="mixed" aria-label="Sintel 4K"></span>
+          <svg class="tw" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.3"></path></svg>
+          <svg class="kind ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.6 3.5H3a1 1 0 0 0-1 1z"></path></svg>
+          <span class="nm">Sintel 4K<small>5 items</small></span><span class="sz">5.3 GB</span><span></span>
+        </div>
+        <div class="f in1">
+          <span class="cb on" role="checkbox" aria-checked="true" aria-label="sintel_4096x1744.mkv"></span><span></span>
+          <svg class="kind ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5"></rect><path d="M6.8 6.2v3.6L9.8 8z"></path></svg>
+          <span class="nm">sintel_4096x1744.mkv</span><span class="sz">4.6 GB</span>
+          <span class="prio" aria-label="High priority"><i class="on"></i><i class="on"></i><i class="on"></i></span>
+        </div>
+        <div class="f in1 off">
+          <span class="cb" role="checkbox" aria-checked="false" aria-label="sintel_1080p.mkv"></span><span></span>
+          <svg class="kind ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.5"></rect><path d="M6.8 6.2v3.6L9.8 8z"></path></svg>
+          <span class="nm">sintel_1080p.mkv</span><span class="sz">640 MB</span>
+          <span class="prio" aria-label="Skipped"><i></i><i></i><i></i></span>
+        </div>
+        <div class="f in1">
+          <span class="cb on" role="checkbox" aria-checked="true" aria-label="Subtitles"></span>
+          <svg class="tw" viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 2l3 3-3 3" fill="none" stroke="currentColor" stroke-width="1.3"></path></svg>
+          <svg class="kind ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.6 3.5H3a1 1 0 0 0-1 1z"></path></svg>
+          <span class="nm">Subtitles<small>12 languages</small></span><span class="sz">84 KB</span>
+          <span class="prio" aria-label="Normal priority"><i class="on"></i><i></i><i></i></span>
+        </div>
+        <div class="f in1">
+          <span class="cb on" role="checkbox" aria-checked="true" aria-label="poster_4k.png"></span><span></span>
+          <svg class="kind ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2h5.5L12 4.5V14H4zM6 8h4M6 10.5h4"></path></svg>
+          <span class="nm">poster_4k.png</span><span class="sz">6.2 MB</span>
+          <span class="prio" aria-label="Normal priority"><i class="on"></i><i></i><i></i></span>
+        </div>
+      </div>
+
+      <div class="opts">
+        <div class="opt"><div><b>Download in order</b><span>From the first minute on, so the film can be watched while it arrives.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Download in order"></span></div>
+        <div class="opt"><div><b>Start right away</b><span>Otherwise it waits in the list, paused.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Start right away"></span></div>
+      </div>
+    </div>
+    <div class="foot">
+      <span class="note">After adding, <b style="color:#e8edea;font-weight:500">1.2 TB</b> stays free on drive D:</span>
+      <button class="btn">Cancel</button>
+      <button class="btn brass"><svg viewBox="0 0 12 12" aria-hidden="true" style="width:11px;height:11px;fill:currentColor"><path d="M3 1.8v8.4L10 6z"></path></svg>Add and watch</button>
+      <button class="btn acc">Add</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return { off: false }; }
+}
+</script>
+</body>
+</html>

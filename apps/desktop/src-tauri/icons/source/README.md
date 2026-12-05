@@ -18,9 +18,9 @@ macOS, needs swift, sips and npx tauri). It:
 
 1. draws the four masters;
 2. runs `tauri icon` on the mac, windows and full-bleed masters, then takes 32x32, 64x64, 128x128,
-   128x128@2x, icon.png and icon.icns from the Mac set; icon.ico from the Windows set;
-   Square*Logo.png, StoreLogo.png, the Android ic_launcher and ic_launcher_round PNGs, and the
-   iPhone AppIcon PNGs from the full-bleed set;
+   128x128@2x, icon.png and icon.icns from the Mac set; icon.ico from the Windows set (into
+   `apps/windows/BitSpringTorrent/Assets`, for the native Windows app); the Android ic_launcher
+   and ic_launcher_round PNGs, and the iPhone AppIcon PNGs from the full-bleed set;
 3. re-encodes the iPhone PNGs without alpha (the App Store refuses an icon with an alpha channel);
 4. resizes android-foreground.png to 108/162/216/324/432 px as `ic_launcher_foreground.png`;
 5. puts the Android files both in `src-tauri/icons/android` and in

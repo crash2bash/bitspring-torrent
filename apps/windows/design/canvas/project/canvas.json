@@ -1,0 +1,33 @@
+{
+  "v": 3,
+  "createdOnFiles": { "v": 1, "at": "2026-12-05T09:16:00+04:00" },
+  "title": "BitSpring Torrent for Windows",
+  "launch": { "view": "canvas", "page": "screens" },
+  "pages": [
+    { "id": "screens", "name": "Windows screens" },
+    { "id": "compare", "name": "WinUI vs Rust" }
+  ],
+  "boards": {
+    "Main.dc.html": { "x": 0, "y": 0, "w": 1280, "h": 800, "title": "1 · WinUI 3 (C#): Fluent, the system's controls", "radius": 8, "is_interactive": true, "page": "compare" },
+    "RustDirect2D.dc.html": { "x": 1360, "y": 0, "w": 1280, "h": 800, "title": "3a · Pure Rust, drawn by hand (Direct2D + DirectWrite)", "radius": 8, "is_interactive": true, "page": "compare" },
+    "RustWin32.dc.html": { "x": 2720, "y": 0, "w": 1280, "h": 800, "title": "3b · Pure Rust on Win32 common controls (windows-rs)", "radius": 8, "page": "compare" },
+    "RealWindows.dc.html": { "x": 0, "y": 1900, "w": 2680, "h": 1120, "title": "1 and 3a built for real: screenshots and measurements from Windows", "page": "compare" },
+    "Add.dc.html": { "x": 0, "y": 0, "w": 1280, "h": 800, "title": "Add a torrent (a dialog)", "radius": 8, "page": "screens" },
+    "Limits.dc.html": { "x": 1360, "y": 0, "w": 1280, "h": 800, "title": "Speed limits (a flyout from the session's bar)", "radius": 8, "page": "screens" },
+    "Options.dc.html": { "x": 2720, "y": 0, "w": 1280, "h": 800, "title": "A torrent's own limits, seeding and folder", "radius": 8, "page": "screens" },
+    "Settings.dc.html": { "x": 0, "y": 920, "w": 1280, "h": 800, "title": "Settings (a page of the window)", "radius": 8, "page": "screens" },
+    "Feeds.dc.html": { "x": 1360, "y": 920, "w": 1280, "h": 800, "title": "Feeds (the window's second tab)", "radius": 8, "page": "screens" },
+    "Rules.dc.html": { "x": 2720, "y": 920, "w": 1280, "h": 800, "title": "Download rules", "radius": 8, "page": "screens" },
+    "Create.dc.html": { "x": 0, "y": 1840, "w": 1280, "h": 800, "title": "Make a torrent", "radius": 8, "page": "screens" }
+  },
+  "order": ["Main.dc.html", "RustDirect2D.dc.html", "RustWin32.dc.html", "RealWindows.dc.html", "Add.dc.html", "Limits.dc.html", "Options.dc.html", "Settings.dc.html", "Feeds.dc.html", "Rules.dc.html", "Create.dc.html"],
+  "notes": {
+    "title": { "x": 0, "y": -300, "text": "BitSpring Torrent for Windows: the main screen three ways", "kind": "title1", "maxW": 4000, "page": "compare" },
+    "winui": { "x": 0, "y": 920, "w": 620, "fill": "teal", "size": "m", "page": "compare", "text": "WinUI 3 (как BitSpring Video)\n\n+ Родные контролы Windows 11: ListView, поиск, ComboBox, меню, диалоги, кнопки окна со Snap Layouts, акрил/Mica, анимации, тёмная тема, экранный диктор, IME, масштаб — всё даром.\n+ Фирменный вид (slate / brass / patina, Barlow) ложится поверх через ресурсы — видно на макете.\n+ Тот же приём, что у Video: Rust-ядро в .dll через C-дверь (как crates/apple у Mac).\n− Идиомы Windows, а не Mac: сегменты вместо стеклянных пилюль, строка состояния вместо плавающей панели.\n− .NET + Windows App SDK в поставке: замерено 209 МБ папка, 206 МБ памяти, первый кадр 0.5–0.6 с (в CI, без видеокарты).\n− XAML собирается только на Windows: проверка через CI." },
+    "d2d": { "x": 1360, "y": 920, "w": 620, "fill": "orange", "size": "m", "page": "compare", "text": "Rust + Direct2D (рисуем сами)\n\n+ Может совпасть с Mac-дизайном пиксель в пиксель: стеклянные пилюли, плавающая панель сессии.\n+ Один .exe 0.7 МБ, 38 МБ памяти, первый кадр 80–110 мс, без .NET (замерено в CI).\n+ Собирается здесь, на Mac (cargo xwin).\n− Каждый контрол — картинка + свой hit-test: ввод текста, выделение, IME, буфер обмена, прокрутка, фокус и Tab, экранный диктор (UI Automation), контекстные меню, диалоги, перетаскивание — всё писать вручную.\n− Стекло без настоящего размытия (Direct2D умеет, но это ещё работа).\n− Это в разы дольше WinUI ради того же паритета с Tauri." },
+    "win32": { "x": 2720, "y": 920, "w": 620, "fill": "gray", "size": "m", "page": "compare", "text": "Rust + стандартные контролы Win32\n\n+ Настоящие системные ListView, поле, кнопки, вкладки: доступность и ввод работают сами.\n+ Маленький .exe, мгновенный старт, без .NET.\n− Вид Windows XP–10: тёмная тема у этих контролов недокументированная и неполная (шапки, вкладки, полосы прокрутки светлеют), без скруглений, акрила и анимаций.\n− Фирменный вид почти не ложится: только owner-draw отдельных частей.\n− Так выглядели µTorrent и qBittorrent — не то, к чему мы идём." },
+    "screensTitle": { "x": 0, "y": -300, "text": "BitSpring Torrent for Windows: the screens after the main one", "kind": "title1", "maxW": 4000, "page": "screens" },
+    "screensNote": { "x": 1360, "y": 1840, "w": 620, "fill": "teal", "size": "m", "page": "screens", "text": "Экраны для полного паритета с Tauri, в виде главного экрана WinUI (страница «WinUI vs Rust», артборд 1).\n\nДиалоги — стандартные ContentDialog Windows поверх затемнённого окна; лимиты — flyout от кнопки в строке состояния; настройки и ленты — страницы самого окна.\n\nСлова — из словарей веб-интерфейса, как у Mac.\n\nУдаление торрента — стандартный диалог Windows, отдельного дизайна не нужно." }
+  },
+  "designSystems": []
+}

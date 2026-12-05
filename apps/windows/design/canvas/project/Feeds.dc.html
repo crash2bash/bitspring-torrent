@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Feeds</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.glow{position:absolute;inset:0;pointer-events:none;background:radial-gradient(620px 460px at 240px 300px,rgba(201,164,92,.13),transparent 70%),radial-gradient(760px 520px at 1120px 160px,rgba(34,58,96,.34),transparent 72%)}
+.search{width:420px;height:32px;display:flex;align-items:center;gap:8px;padding:0 12px;margin:0 auto;font-size:13.5px;color:#7f9197}
+.cmd{position:absolute;left:0;right:0;top:48px;height:52px;display:flex;align-items:center;gap:6px;padding:0 16px 0 14px}
+.tab{position:relative;display:flex;align-items:center;gap:8px;height:40px;padding:0 12px;font-size:14px;font-weight:500;color:#b2bfc3}
+.tab.on{color:#e8edea;font-weight:600}
+.tab.on::after{content:"";position:absolute;left:50%;bottom:4px;width:16px;height:3px;margin-left:-8px;border-radius:2px;background:#c9a45c}
+.badge{min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:#c9a45c;color:#121d23;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:11px;line-height:16px;text-align:center}
+.spacer{flex:1}
+.abb{height:34px;display:flex;align-items:center;gap:8px;padding:0 11px;border-radius:4px;font-size:13.5px}
+.abb.acc{background:#e8edea;color:#121d23;font-weight:500}
+.div{width:1px;height:22px;background:rgba(255,255,255,.1);margin:0 4px}
+.body{position:absolute;left:0;right:0;top:100px;bottom:40px;display:grid;grid-template-columns:240px minmax(0,1fr) 372px;gap:24px;padding:4px 24px 20px 16px}
+.feeds{display:flex;flex-direction:column;gap:3px}
+.feeds .when{margin:10px 12px 0;font-size:12px;color:#7f9197;line-height:1.5}
+.thead,.e{display:grid;grid-template-columns:12px minmax(0,1fr) 130px 70px 74px;column-gap:12px;align-items:center}
+.thead{height:30px;padding:0 12px 0 14px;font-size:12px;color:#7f9197;border-bottom:1px solid rgba(255,255,255,.07)}
+.thead .r,.e .r{text-align:right}
+.e{position:relative;height:38px;padding:0 12px 0 14px;border-radius:4px;font-size:14px;margin-top:2px}
+.e.on{background:rgba(255,255,255,.065)}
+.e.on::before{content:"";position:absolute;left:0;top:11px;width:3px;height:16px;border-radius:2px;background:#c9a45c}
+.e .dot{width:7px;height:7px;border-radius:50%;background:#c9a45c}
+.e .dot.read{background:transparent;box-shadow:inset 0 0 0 1px rgba(255,255,255,.25)}
+.e .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.e.read .t{color:#b2bfc3}
+.e .from{font-size:12.5px;color:#7f9197;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.e .added{font-size:12.5px;color:#5fb3a3}
+.insp{padding:18px 20px;display:flex;flex-direction:column;gap:12px;background:rgba(26,36,44,.62);border:1px solid rgba(255,255,255,.075);border-radius:8px}
+.insp h1{margin:0;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:24px;line-height:1.12}
+.facts{display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 14px;font-size:13px}
+.facts span:nth-child(odd){color:#7f9197}
+.desc{font-size:13px;color:#b2bfc3;line-height:1.5}
+.acts{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+.match{display:flex;align-items:center;gap:10px;padding:10px 12px;border-radius:6px;background:rgba(201,164,92,.08);border:1px solid rgba(201,164,92,.25);font-size:13px}
+.status{position:absolute;left:0;right:0;bottom:0;height:40px;display:flex;align-items:center;gap:16px;padding:0 12px 0 24px;background:rgba(8,13,17,.55);border-top:1px solid rgba(255,255,255,.06);font-size:13px;color:#b2bfc3}
+</style>
+</helmet>
+<div class="w">
+  <div class="glow"></div>
+  <header class="tbar">
+    <div class="app" style="padding-left:16px;width:330px"><i aria-hidden="true"></i>BitSpring Torrent</div>
+    <div class="search field" role="search"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="width:14px;height:14px"><circle cx="7" cy="7" r="4.6"></circle><path d="M10.4 10.4L14 14"></path></svg><span style="flex:1">Search the feeds</span></div>
+    <div class="caps" style="width:330px;justify-content:flex-end" aria-hidden="true">
+      <span><svg viewBox="0 0 10 10"><path d="M0 5.5h10"></path></svg></span>
+      <span><svg viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="1.5"></rect></svg></span>
+      <span><svg viewBox="0 0 10 10"><path d="M0.5 0.5l9 9M9.5 0.5l-9 9"></path></svg></span>
+    </div>
+  </header>
+
+  <div class="cmd">
+    <button class="tab">Transfers</button>
+    <button class="tab on">Feeds<span class="badge">3</span></button>
+    <div class="spacer"></div>
+    <button class="abb acc"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"></path></svg>Add a feed</button>
+    <button class="abb"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M3 8h7M3 12h4"></path></svg>Download rules</button>
+    <i class="div"></i>
+    <button class="abb"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 3v2.5h-2.5"></path></svg>Ask again now</button>
+    <button class="abb"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5l3 3 5-6M8.5 11.5l5-6"></path></svg>Mark all as read</button>
+  </div>
+
+  <section class="body">
+    <nav class="feeds nav" aria-label="Feeds">
+      <button class="on"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3a10 10 0 0 1 10 10M3 7a6 6 0 0 1 6 6"></path><circle cx="3.8" cy="12.2" r="1"></circle></svg>All feeds<small class="brass">3 new</small></button>
+      <button><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3a10 10 0 0 1 10 10M3 7a6 6 0 0 1 6 6"></path><circle cx="3.8" cy="12.2" r="1"></circle></svg>DistroWatch torrents<small class="brass">2</small></button>
+      <button><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3a10 10 0 0 1 10 10M3 7a6 6 0 0 1 6 6"></path><circle cx="3.8" cy="12.2" r="1"></circle></svg>Internet Archive: films<small class="brass">1</small></button>
+      <button><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 3a10 10 0 0 1 10 10M3 7a6 6 0 0 1 6 6"></path><circle cx="3.8" cy="12.2" r="1"></circle></svg>Blender open movies</button>
+      <p class="when">3 feeds · asked 4 min ago · asked every 15 min</p>
+    </nav>
+
+    <div style="display:flex;flex-direction:column;min-width:0">
+      <div class="thead"><span></span><span>Title</span><span>Feed</span><span class="r">Size</span><span class="r">When</span></div>
+      <div role="listbox" aria-label="Entries">
+        <div class="e on" role="option"><i class="dot"></i><span class="t">Fedora Workstation 43 Live x86_64</span><span class="from">DistroWatch torrents</span><span class="fig r mist">2.4 GB</span><span class="fig r dim">09:12</span></div>
+        <div class="e" role="option"><i class="dot"></i><span class="t">Linux Mint 22.3 Xfce</span><span class="from">DistroWatch torrents</span><span class="fig r mist">2.8 GB</span><span class="fig r dim">08:40</span></div>
+        <div class="e" role="option"><i class="dot"></i><span class="t">Night of the Living Dead (1968), 1080p</span><span class="from">Internet Archive: films</span><span class="fig r mist">3.1 GB</span><span class="fig r dim">07:55</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">Debian 13.2 netinst amd64</span><span class="from">DistroWatch torrents</span><span class="fig r mist">736 MB</span><span class="added r">Added</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">Arch Linux 2026.12.01</span><span class="from">DistroWatch torrents</span><span class="fig r mist">1.4 GB</span><span class="added r">Added</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">Sprite Fright, 4K</span><span class="from">Blender open movies</span><span class="fig r mist">6.8 GB</span><span class="fig r dim">Dec 3</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">His Girl Friday (1940)</span><span class="from">Internet Archive: films</span><span class="fig r mist">1.6 GB</span><span class="fig r dim">Dec 2</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">openSUSE Tumbleweed 20261201</span><span class="from">DistroWatch torrents</span><span class="fig r mist">4.4 GB</span><span class="fig r dim">Dec 1</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">Charge, 4K</span><span class="from">Blender open movies</span><span class="fig r mist">3.9 GB</span><span class="fig r dim">Nov 30</span></div>
+        <div class="e read" role="option"><i class="dot read"></i><span class="t">Kali Linux 2026.4 Installer</span><span class="from">DistroWatch torrents</span><span class="fig r mist">4.1 GB</span><span class="fig r dim">Nov 29</span></div>
+      </div>
+    </div>
+
+    <aside class="insp" aria-label="Fedora Workstation 43 Live x86_64">
+      <span style="font-size:13px;color:#c9a45c;display:flex;align-items:center;gap:8px"><i class="dot" style="width:7px;height:7px;border-radius:50%;background:#c9a45c;display:inline-block"></i>New</span>
+      <h1>Fedora Workstation 43 Live x86_64</h1>
+      <div class="facts"><span>Feed</span><span>DistroWatch torrents</span><span>Published</span><span>today at 09:12</span><span>Size</span><span class="fig">2.4 GB</span><span>Gives</span><span>a magnet link</span></div>
+      <p class="desc">The Workstation edition of Fedora 43 with GNOME 49, for 64-bit PCs. Live image: try it before installing.</p>
+      <div class="match"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="color:#c9a45c"><path d="M3 4h10M3 8h7M3 12h4"></path></svg>The rule “Fedora releases” would take it.</div>
+      <div class="acts">
+        <button class="btn acc">Download…</button>
+        <button class="btn">Copy the magnet link</button>
+        <button class="btn sub">Open its page</button>
+      </div>
+    </aside>
+  </section>
+
+  <footer class="status">
+    <span class="fig brass" style="font-size:15px;font-weight:600">↓ 18.1 <small class="mist" style="font-size:12.5px;font-weight:500">MiB/s</small></span>
+    <span class="fig patina" style="font-size:15px;font-weight:600">↑ 2.4 <small class="mist" style="font-size:12.5px;font-weight:500">MiB/s</small></span>
+    <span style="width:1px;height:18px;background:rgba(255,255,255,.12)"></span>
+    <span>Port 51413</span><span>DHT: 1 284 nodes</span><span>142 peers</span>
+    <span style="flex:1"></span>
+    <span class="btn" style="height:28px;font-size:13px">Usual limits</span>
+  </footer>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
