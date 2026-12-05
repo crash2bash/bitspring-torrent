@@ -25,7 +25,9 @@ internal static class FileTypes
         {
             var program = Environment.ProcessPath;
             if (program == null) return;
-            var open = $"\"{program}\" \"%1\"";
+            // "--" ends the options: whatever a link or a file name holds (a quote that splits
+            // it, a word that looks like an option) is read as something to open, never as one.
+            var open = $"\"{program}\" -- \"%1\"";
             var picture = $"\"{program}\",0";
             var changed = false;
 

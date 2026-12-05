@@ -21,6 +21,13 @@ public sealed record Launch(
         for (var i = 0; i < args.Length; i++)
         {
             string? Next() => i + 1 < args.Length ? args[++i] : null;
+            // Everything after "--" is something to open (how Windows starts the program for a
+            // magnet link or a .torrent file): never an option, whatever it looks like.
+            if (args[i] == "--")
+            {
+                items.AddRange(args[(i + 1)..]);
+                break;
+            }
             switch (args[i])
             {
                 // The design's torrents, no engine: for screenshots.
