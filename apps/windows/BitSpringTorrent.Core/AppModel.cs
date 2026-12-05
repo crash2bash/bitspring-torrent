@@ -12,6 +12,13 @@ public interface IShell
 
     /// <summary>Starts BitSpring Video (or the player the settings name) on a stream.</summary>
     void Play(string address, string? player);
+
+    /// <summary>Opens a file or a folder with what the system opens it with. The engine has
+    /// already said it may be (open_place).</summary>
+    void Open(string path);
+
+    /// <summary>Puts text on the clipboard.</summary>
+    void Copy(string text);
 }
 
 /// <summary>What the window shows and does: the list, the torrent in the inspector, the
@@ -329,6 +336,83 @@ public sealed class AppModel : Observable
             await Refresh();
         }
     }
+
+    // --- Trackers, web seeds, tags ------------------------------------------------------------
+
+    /// <summary>Trackers as typed, an address to a line, an empty line before the next tier.</summary>
+    public void AddTrackers(string id, string typed) => _ = Do(async () =>
+    {
+        var added = await Backend.Call<int>("add_trackers", Wire.Args(("id", id), ("trackers", Wire.List([typed]))));
+        Say(added > 0 ? S.Plural("trackers.added", added) : S.T("trackers.addedNone"));
+        await Refresh();
+    });
+
+    public void RemoveTracker(string id, string url) =>
+        Run(() => Backend.Call<int>("remove_trackers", Wire.Args(("id", id), ("trackers", Wire.List([url])))));
+
+    public void SetTrackerTier(string id, string url, uint tier) =>
+        Run(() => Backend.Send("set_tracker_tier", Wire.Args(("id", id), ("tracker", url), ("tier", tier))));
+
+    /// <summary>Asks the torrents' trackers for peers now (or the one tracker), and says what
+    /// will come of it.</summary>
+    public void Announce(List<string> ids, string? tracker = null) => _ = Do(async () =>
+    {
+        var asked = await Backend.Call<int>("announce", Wire.Args(("ids", Wire.List(ids)), ("tracker", tracker)));
+        Say(asked > 0 ? S.Plural("trackers.asked", asked) : S.T("trackers.askedNone"));
+        await Refresh();
+    });
+
+    public void AddWebSeeds(string id, IEnumerable<string> seeds) => _ = Do(async () =>
+    {
+        var list = seeds.Select(x => x.Trim()).Where(x => x.Length > 0).ToList();
+        var added = await Backend.Call<int>("add_web_seeds", Wire.Args(("id", id), ("web_seeds", Wire.List(list))));
+        Say(added > 0 ? S.Plural("webseeds.added", added) : S.T("webseeds.addedNone"));
+        await Refresh();
+    });
+
+    public void RemoveWebSeed(string id, string url) =>
+        Run(() => Backend.Call<int>("remove_web_seeds", Wire.Args(("id", id), ("web_seeds", Wire.List([url])))));
+
+    public void SetTags(List<string> ids, IEnumerable<string> add, IEnumerable<string> remove) =>
+        Run(() => Backend.Send("set_tags", Wire.Args(("ids", Wire.List(ids)), ("add", Wire.List(add)), ("remove", Wire.List(remove)))));
+
+    /// <summary>Opens a file or a folder of a torrent (its path in the torrent; "" for its own),
+    /// if the engine says it may be: what would run is shown in its folder instead.</summary>
+    public void OpenPlace(string id, string path) => _ = Do(async () =>
+    {
+        try { shell.Open(await Backend.Call<string>("open_place", Wire.Args(("id", id), ("path", path)))); }
+        catch (EngineError e)
+        {
+            Say(e.Message);
+            Reveal(id, path);
+        }
+    });
+
+    /// <summary>The address a player opens to play a file while it downloads, on the clipboard.</summary>
+    public void CopyStream(string id, int file) => _ = Do(async () =>
+    {
+        await Backend.Send("start_now", Wire.Args(("ids", Wire.List([id]))));
+        var url = await Backend.Call<string>("stream_url", Wire.Args(("id", id), ("file", file)));
+        shell.Copy(url);
+        Say(S.T("toast.streamCopied"));
+    });
+
+    /// <summary>Magnet links of the torrents, with their trackers, one to a line, on the clipboard.</summary>
+    public void CopyMagnets(List<string> ids) => _ = Do(async () =>
+    {
+        var links = new List<string>();
+        foreach (var id in ids)
+        {
+            var d = await Backend.Call<TorrentDetails>("details", Wire.Args(("id", id)));
+            var trackers = string.Concat(d.Trackers.Select(t => "&tr=" + Uri.EscapeDataString(t.Url)));
+            links.Add($"magnet:?xt=urn:btih:{id}&dn={Uri.EscapeDataString(d.Summary.Name)}{trackers}");
+        }
+        shell.Copy(string.Join("\n", links));
+        Say(S.T("toast.copied"));
+    });
+
+    /// <summary>A move under way is called off; what was copied is cleaned up by the engine.</summary>
+    public void CancelMove(string id) => Run(() => Backend.Send("cancel_move", Wire.Args(("id", id))));
 
     // --- Limits --------------------------------------------------------------------------
 

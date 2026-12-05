@@ -42,6 +42,18 @@ public sealed class Shell : IShell
         Process.Start(new ProcessStartInfo(player) { ArgumentList = { address }, UseShellExecute = false })?.Dispose();
     }
 
+    /// <summary>Opens what the engine said may be opened (open_place: a film, a picture, a
+    /// book, a folder; never a program) with what Windows opens it with.</summary>
+    public void Open(string path) =>
+        Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose();
+
+    public void Copy(string text)
+    {
+        var data = new Windows.ApplicationModel.DataTransfer.DataPackage();
+        data.SetText(text);
+        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(data);
+    }
+
     /// <summary>The player's program files, as BitSpring Video's own builds name them: the
     /// bare player first (it takes an address), then the Windows app.</summary>
     private static readonly string[] Programs = ["bitspring-video.exe", "BitSpringVideo.exe"];

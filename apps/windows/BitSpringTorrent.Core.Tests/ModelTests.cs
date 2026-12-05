@@ -10,6 +10,8 @@ public sealed class ModelTests
         public string? Revealed, Played;
         public void Reveal(string path) => Revealed = path;
         public void Play(string address, string? player) => Played = address;
+        public void Open(string path) { }
+        public void Copy(string text) { }
     }
 
     private static readonly Strings En = new(Repo.Locales, "en");
@@ -98,6 +100,8 @@ public sealed class AddFlowTests
         public string? Played;
         public void Reveal(string path) { }
         public void Play(string address, string? player) => Played = address;
+        public void Open(string path) { }
+        public void Copy(string text) { }
     }
 
     [Fact]
@@ -135,6 +139,8 @@ public sealed class FeedsTests
     {
         public void Reveal(string path) { }
         public void Play(string address, string? player) { }
+        public void Open(string path) { }
+        public void Copy(string text) { }
     }
 
     [Fact]

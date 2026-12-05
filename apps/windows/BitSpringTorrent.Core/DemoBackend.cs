@@ -33,7 +33,7 @@ public sealed class DemoBackend : IBackend
         torrents =
         [
             T("6a9b3c5f1e2d4a8b9c0d1e2f3a4b5c6d7e8f9a0b", 0, "Ubuntu 25.10 Desktop amd64", "Linux", TorrentState.Downloading, 5.9, 0.53, 8.6, 1.1, 48),
-            T("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c", 1, "Big Buck Bunny 4K 60 fps", "Films", TorrentState.Downloading, 10.3, 0.214, 6.1, 0.47, 37, inOrder: true),
+            T("dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c", 1, "Big Buck Bunny 4K 60 fps", "Films", TorrentState.Downloading, 10.3, 0.214, 6.1, 0.47, 37, inOrder: true) with { Tags = ["4K", "Blender"] },
             T("1f2e3d4c5b6a79880a1b2c3d4e5f60718293a4b5", 2, "Prelinger Archives: 1950s Industrial Films", "Archive", TorrentState.Downloading, 38.2, 0.07, 2.1, 0.09, 22),
             T("2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d", 3, "NASA Apollo 11 Mission Audio", "Archive", TorrentState.Downloading, 26.0, 0.81, 1.3, 0.3, 15),
             T("3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e", 4, "Fedora Workstation 43 Live x86_64", "Linux", TorrentState.Seeding, 2.4, 1, up: 1.2, peers: 9),
@@ -170,6 +170,13 @@ public sealed class DemoBackend : IBackend
             case "set_in_order":
                 Each(a, t => t with { InOrder = a["in_order"]?.GetValue<bool>() ?? false });
                 return "null";
+            case "set_tags":
+            {
+                var add = a["add"] is JsonArray ad ? ad.Select(x => x!.GetValue<string>()).ToList() : [];
+                var remove = a["remove"] is JsonArray rm ? rm.Select(x => x!.GetValue<string>()).ToList() : [];
+                Each(a, t => t with { Tags = [.. t.Tags.Except(remove).Concat(add.Except(t.Tags))] });
+                return "null";
+            }
             case "set_category":
                 Each(a, t => t with { Category = a["category"]?.GetValue<string>() });
                 return "null";
@@ -325,9 +332,12 @@ public sealed class DemoBackend : IBackend
             new() { Url = "wss://tracker.webtorrent.dev", Tier = 2, Status = TrackerStatus.Unsupported },
             new() { Url = "http://tracker.example.org/announce", Tier = 3, Status = TrackerStatus.Failed, Message = "connection timed out", LastAt = now - 60, NextInSecs = 300 },
         ];
+        List<WebSeedEntry> seeds = x.Name.StartsWith("Big Buck Bunny")
+            ? [new() { Url = "https://download.blender.org/demo/movies/BBB/", Status = WebSeedStatus.Working, DownloadedBytes = 412 * MiB }]
+            : [];
         return new TorrentDetails
         {
-            Summary = x, Files = files, Trackers = trackers, Peers = peers, TotalPieces = 2621, PieceLength = 4_194_304,
+            Summary = x, Files = files, Trackers = trackers, Peers = peers, WebSeeds = seeds, TotalPieces = 2621, PieceLength = 4_194_304,
             Pieces = pieces, PlayFile = files.FirstOrDefault(f => f.Kind == MediaKind.Video && f.Included)?.Index,
         };
     }

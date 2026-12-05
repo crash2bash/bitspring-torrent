@@ -51,9 +51,15 @@ public sealed class InspectorPanel : Observable
     public int? PlayFile { get => playFile; private set => Set(ref playFile, value); }
     public TorrentState State { get; private set; }
 
+    private bool moving;
+    /// <summary>Its files are being moved: the move can be called off.</summary>
+    public bool Moving { get => moving; private set => Set(ref moving, value); }
+
     public ObservableCollection<FileRow> FileRows { get; } = [];
     public ObservableCollection<PeerRow> PeerRows { get; } = [];
     public ObservableCollection<TrackerRow> TrackerRows { get; } = [];
+    public ObservableCollection<WebSeedRow> WebSeedRows { get; } = [];
+    public ObservableCollection<string> Tags { get; } = [];
 
     private string filesCount = "", peersCount = "", trackersCount = "";
     public string FilesCount { get => filesCount; private set => Set(ref filesCount, value); }
@@ -62,14 +68,23 @@ public sealed class InspectorPanel : Observable
 
     public void Clear() => Shown = false;
 
+    private Strings S = null!;
+
     public void Update(TorrentSummary t, TorrentDetails? d, Strings s)
     {
+        S = s;
         if (d != null && d.Summary.Id != t.Id) d = null;
         if (Id != t.Id)
         {
             FileRows.Clear();
             PeerRows.Clear();
             TrackerRows.Clear();
+            WebSeedRows.Clear();
+        }
+        if (!Tags.SequenceEqual(t.Tags))
+        {
+            Tags.Clear();
+            foreach (var tag in t.Tags) Tags.Add(tag);
         }
         Id = t.Id;
         Shown = true;
@@ -117,6 +132,7 @@ public sealed class InspectorPanel : Observable
         FilesCount = d != null ? d.Files.Count.ToString() : "";
         PeersCount = t.PeersConnected > 0 ? t.PeersConnected.ToString() : "";
         TrackersCount = d is { Trackers.Count: > 0 } ? d.Trackers.Count.ToString() : "";
+        Moving = t.State == TorrentState.Moving;
         if (d != null)
         {
             Sync(FileRows, d.Files, f => f.Index, (r, f) => r.Index == f.Index, f => new FileRow(f.Index), (r, f) => r.Update(f, s));
@@ -126,7 +142,14 @@ public sealed class InspectorPanel : Observable
                 s.T("trackers.is." + TrackerKey(tr.Status)),
                 tr.Seeders is { } seeds && tr.Leechers is { } leeches ? $"{seeds} / {leeches}" : "",
                 tr.Status == TrackerStatus.Working,
-                tr.Status is TrackerStatus.Failed)).ToList());
+                tr.Status is TrackerStatus.Failed,
+                tr.Tier)).ToList());
+            Replace(WebSeedRows, d.WebSeeds.Select(w => new WebSeedRow(
+                w.Url,
+                S.T("webseeds.is." + w.Status.ToString().ToLowerInvariant()),
+                w.DownloadedBytes > 0 ? Format.Size(w.DownloadedBytes, S) : "",
+                w.Status == WebSeedStatus.Working,
+                w.Status == WebSeedStatus.Failed)).ToList());
         }
     }
 

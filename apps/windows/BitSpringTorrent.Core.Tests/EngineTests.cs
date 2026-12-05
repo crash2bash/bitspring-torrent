@@ -79,6 +79,8 @@ public sealed class EngineTests(EngineFixture engine)
     {
         public void Reveal(string path) { }
         public void Play(string address, string? player) { }
+        public void Open(string path) { }
+        public void Copy(string text) { }
     }
 
     [Fact]
@@ -109,5 +111,7 @@ public sealed class EngineTests(EngineFixture engine)
         Assert.False(string.IsNullOrWhiteSpace(error.Message));
         Assert.DoesNotContain("\"", error.Message[..1]);
         await Assert.ThrowsAsync<EngineError>(() => e.Send("no_such_thing"));
+        // Nothing is opened of a torrent that is not there.
+        await Assert.ThrowsAsync<EngineError>(() => e.Call<string>("open_place", Wire.Args(("id", "0000000000000000000000000000000000000000"), ("path", "a.mkv"))));
     }
 }

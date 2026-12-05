@@ -147,4 +147,7 @@ public sealed class FileRow(int index) : Observable
 public sealed record PeerRow(string Address, string Client, string Connection, string Down, string Up);
 
 /// <summary>A tracker in the inspector.</summary>
-public sealed record TrackerRow(string Url, string Status, string Counts, bool Working, bool Failed);
+public sealed record TrackerRow(string Url, string Status, string Counts, bool Working, bool Failed, uint Tier);
+
+/// <summary>A web seed in the inspector.</summary>
+public sealed record WebSeedRow(string Url, string Status, string Down, bool Working, bool Failed);

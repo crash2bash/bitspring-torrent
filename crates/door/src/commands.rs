@@ -545,6 +545,31 @@ pub fn run(
                     .collect::<Vec<_>>(),
             )
         }
+        "open_place" => {
+            /// What of a torrent may be opened (a file or a folder, by its path in the
+            /// torrent; "" for its own), as the Tauri app's open_place: only once it is on
+            /// disk, and only what is looked at, listened to or read (torrent_engine::may_open).
+            /// The answer is the path to hand to the system; anything else is an error saying
+            /// to show it in its folder.
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+                path: String,
+            }
+            let A { id, path } = args(command, a)?;
+            let place = e.place_of(&id, &path).map_err(text)?;
+            if !place.exists() {
+                return Err("it is not on disk yet".to_owned());
+            }
+            let to_open = path
+                .split('/')
+                .filter(|p| !p.is_empty())
+                .all(torrent_engine::may_open::plain)
+                .then(|| torrent_engine::may_open::to_open(&place))
+                .flatten()
+                .ok_or("it is not of a kind that is opened from here (it may be a program): show it in its folder")?;
+            answer(to_open.to_string_lossy())
+        }
         "get_settings" => answer(SettingsView {
             settings: e.settings(),
             restart_pending: e.restart_pending(),

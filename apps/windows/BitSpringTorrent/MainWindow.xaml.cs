@@ -147,6 +147,12 @@ public sealed partial class MainWindow : Window
         TrackersTab.Content = S.T("details.trackers");
         InfoTab.Content = S.T("mac.info");
         InfoHashWord.Text = S.T("details.hash");
+        InfoTagsWord.Text = S.T("tags.title");
+        TagBox.PlaceholderText = S.T("tags.add");
+        AddTrackersButton.Content = S.T("trackers.add");
+        AnnounceButton.Content = S.T("trackers.askAll");
+        AddSeedsButton.Content = S.T("webseeds.add");
+        SeedsWord.Text = S.T("webseeds.address");
         InfoFolderWord.Text = S.T("details.folder");
 
         MoreMenu.Items.Add(Item(S.T("action.resume"), "", () => Model.Resume(Model.Chosen)));
@@ -184,7 +190,10 @@ public sealed partial class MainWindow : Window
     private void OnSession(object? sender, PropertyChangedEventArgs e)
     {
         if (e.PropertyName is nameof(SessionPanel.DownGraph) or nameof(SessionPanel.UpGraph))
+        {
             Spark.Show(Model.Session.DownGraph, Model.Session.UpGraph);
+            ShowSpeedInTitle();
+        }
         if (e.PropertyName == nameof(SessionPanel.Limits)) FeedsBadgeCount();
     }
 
@@ -213,9 +222,11 @@ public sealed partial class MainWindow : Window
             case nameof(InspectorPanel.Id):
                 InfoFolder.Text = Model.Focused?.OutputFolder ?? "";
                 break;
+            case nameof(InspectorPanel.TrackersCount):
+                SeedsWord.Visibility = i.WebSeedRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                goto case nameof(InspectorPanel.FilesCount);
             case nameof(InspectorPanel.FilesCount):
             case nameof(InspectorPanel.PeersCount):
-            case nameof(InspectorPanel.TrackersCount):
                 FilesTab.Content = Counted(S.T("details.files"), i.FilesCount);
                 PeersTab.Content = Counted(S.T("details.peers"), i.PeersCount);
                 TrackersTab.Content = Counted(S.T("details.trackers"), i.TrackersCount);
@@ -354,6 +365,9 @@ public sealed partial class MainWindow : Window
             menu.Items.Add(category);
         }
         menu.Items.Add(Item(S.T("mac.recheck"), "", () => Model.Recheck(ids)));
+        menu.Items.Add(Item(S.T("menu.copyMagnet"), "\uE8C8", () => Model.CopyMagnets(ids)));
+        if (torrents.Any(t => t.State == TorrentState.Moving))
+            menu.Items.Add(Item(S.T("win.cancelMove"), "\uE711", () => { foreach (var t in torrents.Where(t => t.State == TorrentState.Moving)) Model.CancelMove(t.Id); }));
         menu.Items.Add(new MenuFlyoutSeparator());
         if (ids.Count == 1)
         {
@@ -432,13 +446,93 @@ public sealed partial class MainWindow : Window
         if (Model.Focus is not { } id) return;
         var menu = new MenuFlyout();
         menu.Items.Add(Item(S.T("win.options"), "\uE713", () => _ = ShowOptions(id)));
-        menu.Items.Add(Item(S.T("move.do"), "\uE8DE", () => _ = PickAndMove(id)));
+        menu.Items.Add(Item(S.T("files.openFolder"), "\uE8E5", () => Model.OpenPlace(id, "")));
+        if (Model.Inspector.PlayFile is { } play) menu.Items.Add(Item(S.T("action.stream"), "\uE8C8", () => Model.CopyStream(id, play)));
+        menu.Items.Add(Item(S.T("menu.copyMagnet"), "\uE8C8", () => Model.CopyMagnets([id])));
+        if (Model.Inspector.Moving) menu.Items.Add(Item(S.T("win.cancelMove"), "\uE711", () => Model.CancelMove(id)));
+        else menu.Items.Add(Item(S.T("move.do"), "\uE8DE", () => _ = PickAndMove(id)));
         menu.Items.Add(Item(S.T("action.startNow"), "\uE7C8", () => Model.StartNow([id])));
         menu.Items.Add(Item(S.T("mac.recheck"), "\uE721", () => Model.Recheck([id])));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(Item(S.T("menu.copyHash"), "\uE8C8", () => Copy(id)));
         menu.Items.Add(Item(S.T("menu.remove"), "\uE74D", () => _ = ConfirmRemove([id])));
         menu.ShowAt(InspectorMore);
+    }
+
+    // --- Trackers, web seeds, tags ------------------------------------------------------------------
+
+    private async void OnAddTrackers(object sender, RoutedEventArgs e)
+    {
+        if (Model.Focus is not { } id) return;
+        if (await AskText(S.T("trackers.add"), "", S.T("trackers.addLabel"), lines: true) is { Length: > 0 } typed) Model.AddTrackers(id, typed);
+    }
+
+    private void OnAnnounce(object sender, RoutedEventArgs e)
+    {
+        if (Model.Focus is { } id) Model.Announce([id]);
+    }
+
+    private async void OnAddSeeds(object sender, RoutedEventArgs e)
+    {
+        if (Model.Focus is not { } id) return;
+        if (await AskText(S.T("webseeds.add"), "", S.T("webseeds.addLabel"), lines: true) is { Length: > 0 } typed)
+            Model.AddWebSeeds(id, typed.Split('\n', '\r'));
+    }
+
+    /// <summary>A tracker's menu: asked now, moved to another tier, removed.</summary>
+    private void OnTrackerMenu(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: TrackerRow tracker } at || Model.Focus is not { } id) return;
+        var menu = new MenuFlyout();
+        menu.Items.Add(Item(S.T("trackers.ask"), "\uE72C", () => Model.Announce([id], tracker.Url)));
+        var tiers = new MenuFlyoutSubItem { Text = S.T("trackers.tier") };
+        var last = Model.Inspector.TrackerRows.Select(r => r.Tier).DefaultIfEmpty(0u).Max();
+        for (var tier = 0u; tier <= last; tier++)
+        {
+            var t = tier;
+            var item = new RadioMenuFlyoutItem { Text = (t + 1).ToString(), GroupName = "tier", IsChecked = tracker.Tier == t };
+            item.Click += (_, _) => Model.SetTrackerTier(id, tracker.Url, t);
+            tiers.Items.Add(item);
+        }
+        var fresh = new MenuFlyoutItem { Text = S.T("trackers.tierNew") };
+        fresh.Click += (_, _) => Model.SetTrackerTier(id, tracker.Url, last + 1);
+        tiers.Items.Add(fresh);
+        menu.Items.Add(tiers);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(Item(S.T("trackers.remove"), "\uE74D", () => Model.RemoveTracker(id, tracker.Url)));
+        menu.ShowAt(at, e.GetPosition(at));
+    }
+
+    private void OnSeedMenu(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: WebSeedRow seed } at || Model.Focus is not { } id) return;
+        var menu = new MenuFlyout();
+        menu.Items.Add(Item(S.T("webseeds.remove"), "\uE74D", () => Model.RemoveWebSeed(id, seed.Url)));
+        menu.ShowAt(at, e.GetPosition(at));
+    }
+
+    private void OnTagOff(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button { Tag: string tag } && Model.Focus is { } id) Model.SetTags([id], [], [tag]);
+    }
+
+    private void OnTagKey(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != Windows.System.VirtualKey.Enter || Model.Focus is not { } id) return;
+        var tag = TagBox.Text.Trim();
+        if (tag.Length == 0) return;
+        Model.SetTags(Model.Chosen.Count > 0 ? Model.Chosen : [id], [tag], []);
+        TagBox.Text = "";
+        e.Handled = true;
+    }
+
+    /// <summary>The download speed where it shows without the window: in its title, which the
+    /// taskbar shows (as the Tauri app's speed.rs did). Nothing at all when nothing comes.</summary>
+    private void ShowSpeedInTitle()
+    {
+        var speed = Format.Speed(Model.Snapshot?.Session.DownloadSpeed ?? 0, S);
+        var title = speed.Length > 0 ? $"{speed} · BitSpring Torrent" : "BitSpring Torrent";
+        if (Title != title) Title = title;
     }
 
     // --- Making a torrent -------------------------------------------------------------------------
@@ -591,13 +685,13 @@ public sealed partial class MainWindow : Window
     private void OnFeedsRead(object sender, RoutedEventArgs e) => _ = feeds?.ReadAll();
 
     /// <summary>A line of text typed in Windows' dialog; null when it was let be.</summary>
-    public async Task<string?> AskText(string title, string start, string? label = null)
+    public async Task<string?> AskText(string title, string start, string? label = null, bool lines = false)
     {
         await loaded.Task;
         await dialogs.WaitAsync();
         try
         {
-            var box = new TextBox { Text = start, Width = 400, Header = label };
+            var box = new TextBox { Text = start, Width = 400, Header = label, AcceptsReturn = lines, Height = lines ? 160 : double.NaN, TextWrapping = TextWrapping.NoWrap };
             var dialog = new ContentDialog
             {
                 XamlRoot = Root.XamlRoot, Title = title, Content = box, RequestedTheme = ElementTheme.Dark,
@@ -717,6 +811,12 @@ public sealed partial class MainWindow : Window
         else chosen.Loaded += (_, _) => Place();
     }
 
+    /// <summary>A file opened with a double click, if it is of a kind that is opened from here.</summary>
+    private void OnFileOpen(object sender, DoubleTappedRoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: FileRow file } && Model.Focus is { } id) Model.OpenPlace(id, file.Path);
+    }
+
     /// <summary>A file's priority from its context menu.</summary>
     private void OnFileMenu(object sender, RightTappedRoutedEventArgs e)
     {
@@ -734,6 +834,9 @@ public sealed partial class MainWindow : Window
             menu.Items.Add(item);
         }
         menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(Item(S.T("files.open"), "\uE8E5", () => Model.OpenPlace(id, file.Path)));
+        if (file.Entry.Kind != null) menu.Items.Add(Item(S.T("action.streamFile", ("name", file.Name)), "\uE8C8", () => Model.CopyStream(id, file.Index)));
+        
         menu.Items.Add(Item(S.T("action.reveal"), "", () => Model.Reveal(id, file.Path)));
         menu.Items.Add(Item(S.T("files.copyName"), "", () => Copy(file.Name)));
         menu.ShowAt(at, e.GetPosition(at));

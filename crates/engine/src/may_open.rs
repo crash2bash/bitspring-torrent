@@ -1,4 +1,5 @@
 //! What "Open" opens of a torrent's files: only what is looked at, listened to or read.
+//! Shared by the apps (the Tauri one, and the native ones through crates/door's `open_place`).
 //!
 //! "Open" hands a file to the system, which opens it with what is set for its kind. For a
 //! program, a script, a shortcut to one or a bundle that is one, that is running it, and a
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn the_interface_keeps_the_same_kinds() {
-        let ts = include_str!("../../src/lib/may-open.ts");
+        let ts = include_str!("../../../apps/desktop/src/lib/may-open.ts");
         let list = &ts[ts.find("new Set([").unwrap()..ts.find("]);").unwrap()];
         let mut theirs: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         let mut ours = PASSIVE.to_vec();

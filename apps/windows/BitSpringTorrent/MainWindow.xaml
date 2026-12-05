@@ -461,7 +461,7 @@
                                 <ItemsControl x:Name="FilesPage" ItemsSource="{x:Bind Model.Inspector.FileRows}" IsTabStop="False">
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate x:DataType="core:FileRow">
-                                            <Grid Height="36" ColumnSpacing="10" Padding="6,0,4,0" Background="Transparent" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1" Tag="{x:Bind}" RightTapped="OnFileMenu">
+                                            <Grid Height="36" ColumnSpacing="10" Padding="6,0,4,0" Background="Transparent" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1" Tag="{x:Bind}" RightTapped="OnFileMenu" DoubleTapped="OnFileOpen">
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="16" />
                                                     <ColumnDefinition Width="*" />
@@ -505,28 +505,74 @@
                                         </DataTemplate>
                                     </ItemsControl.ItemTemplate>
                                 </ItemsControl>
-                                <ItemsControl x:Name="TrackersPage" ItemsSource="{x:Bind Model.Inspector.TrackerRows}" IsTabStop="False" Visibility="Collapsed">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate x:DataType="core:TrackerRow">
-                                            <Grid Height="40" ColumnSpacing="10" Padding="6,0,4,0" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*" />
-                                                    <ColumnDefinition Width="Auto" />
-                                                </Grid.ColumnDefinitions>
-                                                <StackPanel VerticalAlignment="Center">
-                                                    <TextBlock Text="{x:Bind Url}" FontFamily="{StaticResource Text}" FontSize="13" Foreground="{StaticResource PorcelainBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Url}" />
-                                                    <TextBlock Text="{x:Bind Status}" FontFamily="{StaticResource TextMedium}" FontSize="12" Foreground="{x:Bind local:MainWindow.TrackerBrush(Working, Failed)}" />
-                                                </StackPanel>
-                                                <TextBlock Grid.Column="1" Text="{x:Bind Counts}" Style="{StaticResource Fig}" FontSize="12" Foreground="{StaticResource MistDimBrush}" />
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <StackPanel x:Name="TrackersPage" Visibility="Collapsed">
+                                    <!-- What can be done to the trackers and the web seeds. -->
+                                    <StackPanel Orientation="Horizontal" Spacing="4" Margin="0,6,0,4">
+                                        <HyperlinkButton x:Name="AddTrackersButton" Padding="6,4" FontSize="13" Click="OnAddTrackers" />
+                                        <HyperlinkButton x:Name="AnnounceButton" Padding="6,4" FontSize="13" Click="OnAnnounce" />
+                                        <HyperlinkButton x:Name="AddSeedsButton" Padding="6,4" FontSize="13" Click="OnAddSeeds" />
+                                    </StackPanel>
+                                    <ItemsControl ItemsSource="{x:Bind Model.Inspector.TrackerRows}" IsTabStop="False">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="core:TrackerRow">
+                                                <Grid Height="40" ColumnSpacing="10" Padding="6,0,4,0" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1" Background="Transparent" Tag="{x:Bind}" RightTapped="OnTrackerMenu">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{x:Bind Url}" FontFamily="{StaticResource Text}" FontSize="13" Foreground="{StaticResource PorcelainBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Url}" />
+                                                        <TextBlock Text="{x:Bind Status}" FontFamily="{StaticResource TextMedium}" FontSize="12" Foreground="{x:Bind local:MainWindow.TrackerBrush(Working, Failed)}" />
+                                                    </StackPanel>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind Counts}" Style="{StaticResource Fig}" FontSize="12" Foreground="{StaticResource MistDimBrush}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBlock x:Name="SeedsWord" Style="{StaticResource Head}" HorizontalAlignment="Left" Margin="6,14,0,4" Visibility="Collapsed" />
+                                    <ItemsControl ItemsSource="{x:Bind Model.Inspector.WebSeedRows}" IsTabStop="False">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="core:WebSeedRow">
+                                                <Grid Height="40" ColumnSpacing="10" Padding="6,0,4,0" BorderBrush="{StaticResource RuleBrush}" BorderThickness="0,0,0,1" Background="Transparent" Tag="{x:Bind}" RightTapped="OnSeedMenu">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*" />
+                                                        <ColumnDefinition Width="Auto" />
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{x:Bind Url}" FontFamily="{StaticResource Text}" FontSize="13" Foreground="{StaticResource PorcelainBrush}" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Url}" />
+                                                        <TextBlock Text="{x:Bind Status}" FontFamily="{StaticResource TextMedium}" FontSize="12" Foreground="{x:Bind local:MainWindow.TrackerBrush(Working, Failed)}" />
+                                                    </StackPanel>
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind Down}" Style="{StaticResource Fig}" FontSize="12" Foreground="{StaticResource BrassBrush}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
                                 <StackPanel x:Name="InfoPage" Visibility="Collapsed" Spacing="10" Padding="6,8,4,0">
                                     <TextBlock x:Name="InfoHashWord" Style="{StaticResource Head}" HorizontalAlignment="Left" />
                                     <TextBlock Text="{x:Bind Model.Inspector.Id, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource PorcelainBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
                                     <TextBlock x:Name="InfoFolderWord" Style="{StaticResource Head}" HorizontalAlignment="Left" />
                                     <TextBlock x:Name="InfoFolder" FontFamily="{StaticResource Text}" FontSize="13" Foreground="{StaticResource PorcelainBrush}" IsTextSelectionEnabled="True" TextWrapping="Wrap" />
+                                    <TextBlock x:Name="InfoTagsWord" Style="{StaticResource Head}" HorizontalAlignment="Left" />
+                                    <!-- The tags, each taken off by its cross; a new one typed below. -->
+                                    <ItemsControl ItemsSource="{x:Bind Model.Inspector.Tags}" IsTabStop="False">
+                                        <ItemsControl.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <StackPanel Orientation="Horizontal" Spacing="6" />
+                                            </ItemsPanelTemplate>
+                                        </ItemsControl.ItemsPanel>
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate x:DataType="x:String">
+                                                <Button Height="26" Padding="10,0,6,0" CornerRadius="13" Tag="{x:Bind}" Click="OnTagOff">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <TextBlock Text="{x:Bind}" FontSize="12.5" />
+                                                        <FontIcon Glyph="&#xE711;" FontSize="9" />
+                                                    </StackPanel>
+                                                </Button>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                    <TextBox x:Name="TagBox" Width="200" HorizontalAlignment="Left" KeyDown="OnTagKey" />
                                 </StackPanel>
                             </Grid>
                         </ScrollViewer>

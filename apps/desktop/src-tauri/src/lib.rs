@@ -5,7 +5,6 @@ mod background;
 mod incoming;
 #[cfg(desktop)]
 mod player;
-mod may_open;
 mod speed;
 
 use std::sync::Arc;
@@ -514,8 +513,8 @@ fn open_place(app: AppHandle, backend: State<'_, Backend>, id: String, path: Str
     }
     let to_open = path
         .split('/')
-        .all(may_open::plain)
-        .then(|| may_open::to_open(&place))
+        .all(torrent_engine::may_open::plain)
+        .then(|| torrent_engine::may_open::to_open(&place))
         .flatten()
         .ok_or("it is not of a kind that is opened from here (it may be a program): show it in its folder")?;
     app.opener().open_path(to_open.to_string_lossy(), None::<&str>).map_err(text)
