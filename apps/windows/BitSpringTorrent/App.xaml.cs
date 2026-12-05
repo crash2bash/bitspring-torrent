@@ -23,6 +23,8 @@ public partial class App : Application
         var launch = Program.Launch;
         // The language chosen in the settings is kept beside the engine's state.
         if (!launch.Demo) AppPreferences.Folder = StateFolder(launch);
+        // What Windows offers it for; not from a scratch start (CI, a try-out).
+        if (!launch.Demo && launch.State == null) Task.Run(FileTypes.Register);
         var strings = new Strings(Path.Combine(AppContext.BaseDirectory, "locales"), launch.Language ?? AppPreferences.Language);
         string? failed = null;
         try

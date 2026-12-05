@@ -591,5 +591,8 @@
   "win.take": "Take",
   "win.passedBy": "passed by",
   "win.searchFeeds": "Search the feeds",
-  "win.makeIt": "Make it"
+  "win.makeIt": "Make it",
+  "win.openWith": "Magnet links and .torrent files",
+  "win.openWithHint": "Which program opens them is chosen in Windows' Default apps, where BitSpring Torrent is listed.",
+  "win.openWithDo": "Choose in Windows"
 }

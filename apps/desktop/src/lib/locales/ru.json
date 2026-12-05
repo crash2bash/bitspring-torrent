@@ -639,5 +639,8 @@
   "win.take": "Взять",
   "win.passedBy": "пропущено",
   "win.searchFeeds": "Поиск по лентам",
-  "win.makeIt": "Создать"
+  "win.makeIt": "Создать",
+  "win.openWith": "Magnet-ссылки и файлы .torrent",
+  "win.openWithHint": "Какая программа их открывает, выбирается в «Приложениях по умолчанию» Windows, где есть BitSpring Torrent.",
+  "win.openWithDo": "Выбрать в Windows"
 }

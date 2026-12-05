@@ -215,6 +215,9 @@ public sealed partial class SettingsPage : UserControl
         }));
         if (s.VideoPlayer != null) player.Children.Add(Button(S.T("settings.auto"), () => model.Change(st => st with { VideoPlayer = null })));
         Add(Card("", S.T("settings.player"), s.VideoPlayer ?? S.T("settings.playerAuto"), player));
+        // Which program opens magnet links and .torrent files is the person's to choose, in Windows.
+        Add(Card("\uE71B", S.T("win.openWith"), S.T("win.openWithHint"),
+            Button(S.T("win.openWithDo"), async () => await Windows.System.Launcher.LaunchUriAsync(FileTypes.DefaultAppsPage))));
     }
 
     private void Downloads(Settings s)
