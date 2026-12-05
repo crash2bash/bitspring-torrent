@@ -33,7 +33,7 @@
                                 <ColumnDefinition Width="*" />
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
-                            <FontIcon Glyph="&#xE7F5;" FontSize="14" Foreground="{x:Bind local:FeedsView.FeedBrush(Failed), Mode=OneWay}" />
+                            <FontIcon Glyph="&#xE774;" FontSize="14" Foreground="{x:Bind local:FeedsView.FeedBrush(Failed), Mode=OneWay}" />
                             <TextBlock Grid.Column="1" Text="{x:Bind Name, Mode=OneWay}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTipService.ToolTip="{x:Bind Error, Mode=OneWay}" />
                             <TextBlock Grid.Column="2" Text="{x:Bind Unread, Mode=OneWay}" Style="{StaticResource Fig}" FontSize="12.5" Foreground="{StaticResource BrassBrush}" />
                         </Grid>

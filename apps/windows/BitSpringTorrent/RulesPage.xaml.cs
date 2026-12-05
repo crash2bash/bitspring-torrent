@@ -35,7 +35,6 @@ public sealed partial class RulesPage : UserControl
         RemoveButton.Content = S.T("rules.remove");
         DiscardButton.Content = S.T("rules.discard");
         SaveButton.Content = S.T("rules.save");
-        LeadText.Text = S.T("rules.matchesNote");
         NameBox.Header = S.T("rules.name");
         NameBox.PlaceholderText = S.T("rules.namePlaceholder");
         MustBox.Header = S.T("rules.must");
