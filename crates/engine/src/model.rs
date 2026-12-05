@@ -111,6 +111,10 @@ pub struct NewTorrent {
     pub source: Option<String>,
     /// Where to write the .torrent file; `None` to write none.
     pub save_to: Option<String>,
+    /// A file there already is not written over: the next free name is taken ("Name 2.torrent").
+    /// For a place nobody confirmed replacing (a save dialog asks; a folder picked for the
+    /// file by default does not).
+    pub keep_existing: bool,
     /// Add it to the list and seed it from where the files are.
     pub seed: bool,
 }

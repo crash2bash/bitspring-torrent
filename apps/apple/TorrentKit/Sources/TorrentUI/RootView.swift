@@ -374,3 +374,49 @@ struct WindowDragArea: NSViewRepresentable {
     func makeNSView(context: Context) -> DragView { DragView() }
     func updateNSView(_ nsView: DragView, context: Context) {}
 }
+
+/// The window while the engine picks up the torrents of the last run: the ground, the
+/// wordmark, a strip of cells lit one after another.
+public struct Opening: View {
+    let strings: Strings
+
+    public init(strings: Strings) {
+        self.strings = strings
+        BrandFonts.register()
+    }
+
+    public var body: some View {
+        ZStack {
+            Backdrop(downloading: false, seeding: false)
+            VStack(spacing: 18) {
+                Text(verbatim: "BitSpring Torrent").font(Look.font(.figuresBold, 26))
+                OpeningStrip().frame(width: 240, height: 8)
+                Text(strings.t("mac.opening")).font(Look.font(.regular, 13.5)).foregroundStyle(Look.mist)
+            }
+        }
+        .foregroundStyle(Look.porcelain)
+        .preferredColorScheme(.dark)
+        .ignoresSafeArea()
+        .background(WindowSetup())
+    }
+}
+
+private struct OpeningStrip: View {
+    var body: some View {
+        TimelineView(.animation) { time in
+            let t = time.date.timeIntervalSinceReferenceDate
+            Canvas { ctx, size in
+                let n = 32, gap: CGFloat = 1.5
+                let w = (size.width - gap * CGFloat(n - 1)) / CGFloat(n)
+                let head = Int(t * 14) % (n + 8)
+                for i in 0..<n {
+                    let d = head - i
+                    let lit = d >= 0 && d < 8 ? 1 - Double(d) / 8 : 0
+                    ctx.fill(Path(roundedRect: CGRect(x: CGFloat(i) * (w + gap), y: 0, width: w, height: size.height), cornerRadius: 1),
+                             with: .color(lit > 0 ? Look.brass.opacity(0.2 + 0.8 * lit) : Color.white.opacity(0.085)))
+                }
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}

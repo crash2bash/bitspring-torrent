@@ -1421,11 +1421,16 @@ impl Engine {
         let id = made.info_hash.as_string();
         tracing::info!("made {id}: {}, {} piece(s) of {} bytes", made.name, made.pieces, made.piece_length);
 
-        if let Some(file) = &save_to {
-            // Written beside and renamed over, as everything that is kept.
-            let tmp = file.with_extension("torrent.tmp");
-            std::fs::write(&tmp, &made.bytes).and_then(|()| std::fs::rename(&tmp, file)).with_context(|| format!("writing {}", file.display()))?;
-        }
+        let save_to = match &save_to {
+            Some(file) if new.keep_existing => Some(write_new(file, &made.bytes).with_context(|| format!("writing {}", file.display()))?),
+            Some(file) => {
+                // Written beside and renamed over, as everything that is kept.
+                let tmp = file.with_extension("torrent.tmp");
+                std::fs::write(&tmp, &made.bytes).and_then(|()| std::fs::rename(&tmp, file)).with_context(|| format!("writing {}", file.display()))?;
+                Some(file.clone())
+            }
+            None => None,
+        };
         let seeding = if new.seed {
             // The files are where they were read: the folder of a torrent of several is
             // the folder it was made of, which has its name.
@@ -2367,8 +2372,51 @@ fn normalize_link(link: &str) -> anyhow::Result<String> {
     bail!("not a magnet link, a .torrent address or an info hash")
 }
 
+/// Writes `bytes` to `file`, or, if something is there, to the first free name after it
+/// ("Name 2.torrent", "Name 3.torrent"): made new, never over what is there, the check and the
+/// making being one step of the file system's, so that nothing written meanwhile is replaced.
+fn write_new(file: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = file.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut place = file.to_path_buf();
+    for n in 2.. {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&place) {
+            Ok(mut out) => {
+                let written = out.write_all(bytes).and_then(|()| out.sync_all());
+                if let Err(e) = written {
+                    let _ = std::fs::remove_file(&place);
+                    return Err(e);
+                }
+                return Ok(place);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 10_000 => {
+                place = file.with_file_name(format!("{stem} {n}{ext}"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_made_torrent_does_not_write_over_one_that_is_there() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-write-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Sintel.torrent");
+        std::fs::write(&file, b"theirs").unwrap();
+        let first = write_new(&file, b"ours").unwrap();
+        let second = write_new(&file, b"ours again").unwrap();
+        assert_eq!(first, dir.join("Sintel 2.torrent"));
+        assert_eq!(second, dir.join("Sintel 3.torrent"));
+        assert_eq!(std::fs::read(&file).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(&second).unwrap(), b"ours again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use super::*;
 
     #[test]

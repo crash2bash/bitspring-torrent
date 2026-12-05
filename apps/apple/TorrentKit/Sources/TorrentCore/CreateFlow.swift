@@ -47,6 +47,8 @@ public struct NewTorrent: Codable, Sendable, Hashable {
     public var saveTo: String?
     /// Added to the list and seeded from where the files are.
     public var seed: Bool
+    /// A file at `saveTo` already is not written over: the engine takes the next free name.
+    public var keepExisting = false
 }
 
 /// The torrent made.
@@ -248,7 +250,9 @@ public final class CreateFlow: Identifiable {
             trackers: [trackers], webSeeds: [webSeeds],
             comment: note.isEmpty ? nil : note,
             source: isPrivate && !word.isEmpty ? word : nil,
-            saveTo: file?.path(percentEncoded: false), seed: seed
+            saveTo: file?.path(percentEncoded: false), seed: seed,
+            // Only a file chosen in a save panel, which asked, may replace one that is there.
+            keepExisting: { if case .chosen = place { return false } else { return true } }()
         )
     }
 

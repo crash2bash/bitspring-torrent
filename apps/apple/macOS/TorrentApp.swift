@@ -3,48 +3,14 @@ import SwiftUI
 import TorrentCore
 import TorrentUI
 
-/// The Mac app: starts the engine (or, with `-demo YES`, the stand-in) and shows the window.
-/// Magnet links and .torrent files the system hands over open the add sheet.
+/// The Mac app: shows its window at once and starts the engine (or, with `-demo YES`, the
+/// stand-in) off the main thread meanwhile: picking up a long list of torrents from the last
+/// run, on a slow disk, does not hold the app up. Magnet links and .torrent files the system
+/// hands over wait for it, then open the add sheet.
 @main
 struct TorrentApp: App {
     @NSApplicationDelegateAdaptor private var delegate: AppDelegate
-    private let started: Started
-
-    enum Started {
-        case ready(AppModel, any Backend)
-        case failed(String)
-    }
-
-    init() {
-        let strings = Strings.app
-        let defaults = UserDefaults.standard
-        do {
-            let backend: any Backend
-            if defaults.bool(forKey: "demo") {
-                backend = DemoBackend()
-            } else {
-                let fm = FileManager.default
-                // The Tauri app's folder for the shipping identifier, so nobody loses their
-                // torrents; a debug build keeps its own (its identifier differs).
-                let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-                let state = defaults.string(forKey: "state").map { URL(filePath: $0) } ?? support.appending(path: Bundle.main.bundleIdentifier ?? "dev.bitspring.torrent")
-                let downloads = defaults.string(forKey: "downloads").map { URL(filePath: $0) } ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                backend = try RustBackend.start(state: state, downloads: downloads)
-            }
-            let model = AppModel(backend: backend, strings: strings)
-            started = .ready(model, backend)
-            AppDelegate.receive { urls in
-                for url in urls {
-                    model.receive(url.isFileURL ? .path(url.path(percentEncoded: false)) : .link(url.absoluteString))
-                }
-            }
-            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
-                backend.shutdown()
-            }
-        } catch {
-            started = .failed((error as? EngineError)?.message ?? error.localizedDescription)
-        }
-    }
+    @State private var launch = Launch()
 
     /// 1280 × 800, as the design; `-windowSize 1040x660` for screenshots of other sizes.
     static var size: CGSize {
@@ -54,8 +20,10 @@ struct TorrentApp: App {
 
     var body: some Scene {
         Window("BitSpring Torrent", id: "main") {
-            switch started {
-            case .ready(let model, _):
+            switch launch.state {
+            case .starting:
+                Opening(strings: Strings.app)
+            case .ready(let model):
                 RootView(model: model)
                     .onChange(of: model.snapshot?.session.downloadSpeed) { _, speed in
                         DockSpeed.show(speed ?? 0, model.strings)
@@ -67,22 +35,84 @@ struct TorrentApp: App {
         .defaultSize(Self.size)
         .windowStyle(.hiddenTitleBar)
         .commands {
-            if case .ready(let model, _) = started {
-                CommandGroup(replacing: .newItem) {
-                    Button(model.strings.t("add.title") + "…") { model.openAdd() }
-                        .keyboardShortcut("o")
-                    Button(model.strings.t("mac.magnetHint")) { model.openAdd(clipboard: NSPasteboard.general.string(forType: .string)) }
-                        .keyboardShortcut("v", modifiers: [.command, .shift])
-                    Divider()
-                    Button(Strings.app.t("create.open")) { model.openCreate() }
-                        .keyboardShortcut("n")
-                }
+            CommandGroup(replacing: .newItem) {
+                let s = Strings.app
+                Button(s.t("add.title") + "…") { launch.model?.openAdd() }
+                    .keyboardShortcut("o")
+                    .disabled(launch.model == nil)
+                Button(s.t("mac.magnetHint")) { launch.model?.openAdd(clipboard: NSPasteboard.general.string(forType: .string)) }
+                    .keyboardShortcut("v", modifiers: [.command, .shift])
+                    .disabled(launch.model == nil)
+                Divider()
+                Button(s.t("create.open")) { launch.model?.openCreate() }
+                    .keyboardShortcut("n")
+                    .disabled(launch.model == nil)
             }
         }
         SwiftUI.Settings {
-            if case .ready(let model, _) = started {
+            if let model = launch.model {
                 SettingsView(model: model)
             }
+        }
+    }
+}
+
+/// The engine being started, and then the app's model over it, or why it did not start.
+@MainActor
+@Observable
+final class Launch {
+    enum State {
+        case starting
+        case ready(AppModel)
+        case failed(String)
+    }
+
+    private(set) var state: State = .starting
+
+    var model: AppModel? {
+        if case .ready(let model) = state { return model }
+        return nil
+    }
+
+    init() {
+        let defaults = UserDefaults.standard
+        if defaults.bool(forKey: "demo") {
+            finish(.success(DemoBackend()))
+            return
+        }
+        let state = defaults.string(forKey: "state")
+        let downloads = defaults.string(forKey: "downloads")
+        let identifier = Bundle.main.bundleIdentifier ?? "dev.bitspring.torrent"
+        Task.detached(priority: .userInitiated) {
+            let result = Result<any Backend, Error> {
+                let fm = FileManager.default
+                // The Tauri app's folder for the shipping identifier, so nobody loses their
+                // torrents; a debug build keeps its own (its identifier differs).
+                let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+                return try RustBackend.start(
+                    state: state.map { URL(filePath: $0) } ?? support.appending(path: identifier),
+                    downloads: downloads.map { URL(filePath: $0) } ?? fm.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                )
+            }
+            await self.finish(result)
+        }
+    }
+
+    private func finish(_ result: Result<any Backend, Error>) {
+        switch result {
+        case .success(let backend):
+            let model = AppModel(backend: backend, strings: Strings.app)
+            AppDelegate.receive { urls in
+                for url in urls {
+                    model.receive(url.isFileURL ? .path(url.path(percentEncoded: false)) : .link(url.absoluteString))
+                }
+            }
+            NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+                backend.shutdown()
+            }
+            state = .ready(model)
+        case .failure(let error):
+            state = .failed((error as? EngineError)?.message ?? error.localizedDescription)
         }
     }
 }

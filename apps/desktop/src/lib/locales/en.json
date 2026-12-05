@@ -659,5 +659,6 @@
   "mac.forget": "Forget",
   "mac.forgetFolder": "Forget {folder}",
   "mac.recentNote": "The add sheet offers these as places to save to. Forgetting one only takes it off this list: the folder stays as it is.",
-  "mac.recentNone": "None yet: a folder shows up here once a torrent is saved to it instead of the usual one."
+  "mac.recentNone": "None yet: a folder shows up here once a torrent is saved to it instead of the usual one.",
+  "mac.opening": "Picking up your torrents…"
 }
