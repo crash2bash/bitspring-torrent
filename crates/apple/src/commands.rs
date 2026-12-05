@@ -527,6 +527,39 @@ pub fn run(
                     .into_owned(),
             )
         }
+        "outside_link" => {
+            // A link the system handed over (a browser's magnet link): without the trackers
+            // and web seeds a stranger may not make this machine ask (outside.rs).
+            #[derive(Deserialize)]
+            struct A {
+                link: String,
+            }
+            let A { link } = args(command, a)?;
+            let lower = link.trim().to_ascii_lowercase();
+            answer(if lower.starts_with("magnet:") { torrent_engine::outside::without_local_trackers(link.trim()) } else { link })
+        }
+        "to_open" => {
+            // What "Open" hands the system for a file or folder of a torrent: only the
+            // torrent's own, once on disk, only what is looked at, listened to or read, never
+            // a link elsewhere (may_open.rs, as the Tauri app's open_place); null for nothing.
+            #[derive(Deserialize)]
+            struct A {
+                id: String,
+                path: String,
+            }
+            let A { id, path } = args(command, a)?;
+            let place = e.place_of(&id, &path).map_err(text)?;
+            if !place.exists() {
+                return Err("it is not on disk yet".to_owned());
+            }
+            let plain = path.split('/').all(torrent_engine::may_open::plain);
+            let target = plain.then(|| torrent_engine::may_open::to_open(&place)).flatten();
+            // Inside the torrent's own folder as the disk has it: a folder of it swapped for a
+            // link to elsewhere does not take "Open" there.
+            let root = e.place_of(&id, "").ok().and_then(|r| std::fs::canonicalize(r).ok());
+            let inside = |p: &std::path::Path| root.as_ref().is_some_and(|r| p.starts_with(r));
+            answer(target.filter(|p| inside(p)).map(|p| p.to_string_lossy().into_owned()))
+        }
         "get_settings" => answer(SettingsView {
             settings: e.settings(),
             restart_pending: e.restart_pending(),

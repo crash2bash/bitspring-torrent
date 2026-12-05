@@ -5,7 +5,6 @@ mod background;
 mod incoming;
 #[cfg(desktop)]
 mod player;
-mod may_open;
 mod speed;
 
 use std::sync::Arc;
@@ -13,6 +12,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_fs::{FilePath, FsExt};
+use torrent_engine::may_open;
 use torrent_engine::{AddOptions, AddOutcome, AddSource, Engine, Paths, Preview, Priority, SeedRule, Settings, Snapshot, TorrentDetails};
 
 /// The engine, or why it did not start. The interface shows the reason instead of a list.

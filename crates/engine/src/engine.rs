@@ -139,6 +139,9 @@ struct Order {
 }
 
 pub struct Engine {
+    /// The state folder is this engine's alone while it runs (see [`Engine::start`]): held
+    /// open and locked for as long as the engine lives.
+    _owner: std::fs::File,
     session: Arc<Session>,
     api: Api,
     settings_file: PathBuf,
@@ -191,6 +194,24 @@ impl Engine {
     /// Call it inside a Tokio runtime.
     pub async fn start(paths: Paths) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&paths.state).with_context(|| format!("creating {}", paths.state.display()))?;
+        // One engine to a state folder: two (a second copy of an app, or two apps sharing the
+        // folder, as the Tauri and the native Mac app do) would each keep a list of torrents of
+        // their own and write it to the same files, the one saved last erasing the other's.
+        // The lock goes with the process, however it ends.
+        let lock_file = paths.state.join("engine.lock");
+        let owner = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_file)
+            .with_context(|| format!("opening {}", lock_file.display()))?;
+        match owner.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("another copy of BitSpring Torrent is running with {}: quit it first", paths.state.display())
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("locking {}", lock_file.display())),
+        }
         let settings_file = paths.state.join("settings.json");
         let mut settings = Settings::load(&settings_file, &paths.default_downloads);
         // The set of speed limits the clock says holds now is the one to start with.
@@ -225,6 +246,7 @@ impl Engine {
         };
 
         let engine = Arc::new(Self {
+            _owner: owner,
             session,
             api,
             settings_file,

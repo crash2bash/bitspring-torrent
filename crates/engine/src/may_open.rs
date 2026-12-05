@@ -16,7 +16,8 @@
 //! folder is opened only when its name has no ending after a dot but figures ("Season.1",
 //! "Movie.2010"): macOS takes a folder ending as "Extras.app" does for a program, and
 //! Windows one ending as "Extras.{21EC2020-...}" does for whatever that number names.
-//! Nothing that is a link to elsewhere is opened. The interface keeps the same rules, in `src/lib/may-open.ts`,
+//! Nothing that is a link to elsewhere is opened. The web interface keeps the same rules, in
+//! `apps/desktop/src/lib/may-open.ts`,
 //! to grey "Open" out; these are what hold.
 
 use std::path::Path;
@@ -154,7 +155,7 @@ mod tests {
 
     #[test]
     fn the_interface_keeps_the_same_kinds() {
-        let ts = include_str!("../../src/lib/may-open.ts");
+        let ts = include_str!("../../../apps/desktop/src/lib/may-open.ts");
         let list = &ts[ts.find("new Set([").unwrap()..ts.find("]);").unwrap()];
         let mut theirs: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
         let mut ours = PASSIVE.to_vec();

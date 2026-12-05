@@ -8,8 +8,10 @@
 
 mod care;
 mod engine;
+pub mod may_open;
 pub mod media;
 pub mod model;
+pub mod outside;
 mod rss;
 mod schedule;
 mod settings;
