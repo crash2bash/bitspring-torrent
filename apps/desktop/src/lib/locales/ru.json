@@ -627,5 +627,16 @@
   "win.ownLimits": "Собственные ограничения скорости",
   "win.on": "Вкл.",
   "win.off": "Выкл.",
-  "win.languageNext": "Язык сменится при следующем запуске приложения."
+  "win.languageNext": "Язык сменится при следующем запуске приложения.",
+  "win.ruleTakes": "Правило «{rule}» взяло бы её.",
+  "win.feedTitle": "Название",
+  "win.feed": "Лента",
+  "win.when": "Когда",
+  "win.published": "Опубликовано",
+  "win.gives": "Даёт",
+  "win.givesMagnet": "magnet-ссылку",
+  "win.givesFile": "файл .torrent",
+  "win.take": "Взять",
+  "win.passedBy": "пропущено",
+  "win.searchFeeds": "Поиск по лентам"
 }

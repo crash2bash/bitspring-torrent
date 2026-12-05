@@ -67,6 +67,9 @@ public sealed class AddFlow : Observable
 
     private Strings S => model.S;
 
+    /// <summary>It was added (a feed's entry then knows it was).</summary>
+    public event Action? Done;
+
     private AddStage stage = AddStage.Typing;
     public AddStage Stage
     {
@@ -356,6 +359,7 @@ public sealed class AddFlow : Observable
                 catch (EngineError) { }
             }
             model.Added(outcome.Id);
+            Done?.Invoke();
             if (outcome.AlreadyPresent) model.Say(S.T("mac.already", ("name", p.Name)));
             if (watch && p.PlayFile is { } film) model.Play(outcome.Id, film);
             return true;

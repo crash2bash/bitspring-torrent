@@ -416,3 +416,69 @@ public sealed record MoveOutcome
     public NoRoom? NoRoom { get; init; }
     public ulong? ShortBy { get; init; }
 }
+
+/// <summary>One entry of a feed: as a rule a torrent, with what is said of it.</summary>
+public sealed record FeedItem
+{
+    public string Id { get; init; } = "";
+    public string Title { get; init; } = "";
+    /// <summary>What to add: a magnet link or the address of a .torrent file.</summary>
+    public string? Torrent { get; init; }
+    public string? Page { get; init; }
+    public ulong? Published { get; init; }
+    public ulong? Size { get; init; }
+    public ulong SeenAt { get; init; }
+    /// <summary>It was in the feed the first time the feed was asked: no rule takes it.</summary>
+    public bool FirstLook { get; init; }
+    public bool Read { get; init; }
+    public bool Added { get; init; }
+}
+
+/// <summary>A feed of torrents (RSS or Atom) the engine looks at now and then.</summary>
+public sealed record Feed
+{
+    public string Url { get; init; } = "";
+    public string Name { get; init; } = "";
+    public bool Named { get; init; }
+    /// <summary>Newest first, as the feed has them.</summary>
+    public List<FeedItem> Items { get; init; } = [];
+    public ulong? CheckedAt { get; init; }
+    public string? Error { get; init; }
+}
+
+/// <summary>What is downloaded from feeds by itself: entries whose title the rule matches.</summary>
+public sealed record FeedRule
+{
+    public string Name { get; init; } = "";
+    public bool On { get; init; } = true;
+    public string Must { get; init; } = "";
+    public string MustNot { get; init; } = "";
+    public bool Regex { get; init; }
+    /// <summary>The feeds it looks at, by address; none: all of them.</summary>
+    public List<string> Feeds { get; init; } = [];
+    public bool OncePerEpisode { get; init; }
+    public string? Category { get; init; }
+    public string? Folder { get; init; }
+    public bool Paused { get; init; }
+    public ulong MadeAt { get; init; }
+    public List<string> Episodes { get; init; } = [];
+}
+
+public sealed record FeedsView
+{
+    public List<Feed> Feeds { get; init; } = [];
+    public List<FeedRule> Rules { get; init; } = [];
+    public uint EveryMinutes { get; init; } = 15;
+    public bool Auto { get; init; } = true;
+    public List<string> Checking { get; init; } = [];
+}
+
+/// <summary>An entry a rule matches.</summary>
+public sealed record RuleMatch
+{
+    public string Feed { get; init; } = "";
+    public string Id { get; init; } = "";
+    public string Title { get; init; } = "";
+    public string? Episode { get; init; }
+    public bool Had { get; init; }
+}

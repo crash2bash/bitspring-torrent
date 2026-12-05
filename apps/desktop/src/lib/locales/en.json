@@ -579,5 +579,16 @@
   "win.ownLimits": "Its own speed limits",
   "win.on": "On",
   "win.off": "Off",
-  "win.languageNext": "The language changes the next time the app is started."
+  "win.languageNext": "The language changes the next time the app is started.",
+  "win.ruleTakes": "The rule “{rule}” would take it.",
+  "win.feedTitle": "Title",
+  "win.feed": "Feed",
+  "win.when": "When",
+  "win.published": "Published",
+  "win.gives": "Gives",
+  "win.givesMagnet": "a magnet link",
+  "win.givesFile": "a .torrent file",
+  "win.take": "Take",
+  "win.passedBy": "passed by",
+  "win.searchFeeds": "Search the feeds"
 }

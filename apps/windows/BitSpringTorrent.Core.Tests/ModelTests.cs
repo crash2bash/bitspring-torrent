@@ -127,3 +127,40 @@ public sealed class AddFlowTests
         Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
     }
 }
+
+/// <summary>The feeds and their rules on the stand-in engine.</summary>
+public sealed class FeedsTests
+{
+    private sealed class NoShell : IShell
+    {
+        public void Reveal(string path) { }
+        public void Play(string address, string? player) { }
+    }
+
+    [Fact]
+    public async Task Feeds_their_entries_newest_first_and_what_a_rule_would_take()
+    {
+        var m = new AppModel(new DemoBackend(), new Strings(Repo.Locales, "en"), new NoShell());
+        var f = new Feeds(m);
+        await f.Load();
+        Assert.Equal(["All feeds", "DistroWatch torrents", "Internet Archive: films", "Blender open movies"], f.Lines.Select(l => l.Name));
+        Assert.Equal("3 new", f.Lines[0].Unread);
+        Assert.Equal(10, f.Entries.Count);
+        Assert.Equal("Fedora Workstation 43 Live x86_64", f.Entries[0].Title);
+        Assert.True(f.Entries[0].New);
+        await Task.Delay(50);
+        Assert.Equal("The rule “Fedora releases” would take it.", f.Taker);
+        f.Chosen = "https://studio.blender.org/films/feed/";
+        Assert.Equal(2, f.Entries.Count);
+        f.Chosen = "";
+        f.Search = "linux";
+        Assert.All(f.Entries, e => Assert.Contains("linux", e.Title, StringComparison.OrdinalIgnoreCase));
+        f.Edit("Fedora releases");
+        await f.Match();
+        Assert.Single(f.Matches);
+        Assert.Equal("1 match", f.MatchCount);
+        f.Change(r => r with { Must = "linux" });
+        await f.Match();
+        Assert.True(f.Matches.Count > 1);
+    }
+}

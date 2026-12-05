@@ -60,6 +60,7 @@ public sealed partial class MainWindow : Window
         {
             Passthrough();
             loaded.TrySetResult();
+            TabBarUnder(TransfersTab);
             // The list has the keys at the start, not the search box.
             List.Focus(FocusState.Programmatic);
             void First(object? s, object e)
@@ -84,6 +85,8 @@ public sealed partial class MainWindow : Window
             await Task.Delay(1200);
             ShowSettings(launch.Show.Split(':') is [_, var part] ? part : null);
         };
+        if (launch.Show == "feeds") Root.Loaded += async (_, _) => { await Task.Delay(800); ShowFeeds(); };
+        if (launch.Show == "rules") Root.Loaded += async (_, _) => { await Task.Delay(800); ShowRules(); };
         if (launch.Show == "options") Root.Loaded += async (_, _) =>
         {
             await Task.Delay(1500);
@@ -108,6 +111,10 @@ public sealed partial class MainWindow : Window
         FeedsWord.Text = S.T("feeds.title");
         AddWord.Text = S.T("action.add");
         MagnetWord.Text = S.T("win.magnet");
+        AddFeedWord.Text = S.T("feeds.add");
+        RulesWord.Text = S.T("rules.title");
+        RefreshWord.Text = S.T("feeds.refresh");
+        ReadAllWord.Text = S.T("feeds.readAll");
         PauseWord.Text = S.T("action.pause");
         RemoveWord.Text = S.T("action.remove");
         LimitsWord.Text = S.T("mac.limitsTitle");
@@ -249,7 +256,11 @@ public sealed partial class MainWindow : Window
 
     // --- The list ---------------------------------------------------------------------------
 
-    private void OnSearch(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args) => Model.Search = sender.Text;
+    private void OnSearch(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (OnFeedsTab && feeds != null) feeds.Search = sender.Text;
+        else Model.Search = sender.Text;
+    }
 
     private void OnFilter(object sender, RoutedEventArgs e)
     {
@@ -483,9 +494,101 @@ public sealed partial class MainWindow : Window
         return flyout;
     }
 
-    // The screens that come next, each from its design: until then they say so.
-    private void OnTransfers(object sender, RoutedEventArgs e) { TransfersTab.IsChecked = true; FeedsTab.IsChecked = false; }
-    private void OnFeeds(object sender, RoutedEventArgs e) { FeedsTab.IsChecked = false; Model.Say(S.T("win.soon")); }
+    // --- The tabs: transfers, feeds ---------------------------------------------------------------
+
+    private Feeds? feeds;
+    private FeedsView? feedsView;
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? feedsTimer;
+    private bool OnFeedsTab => FeedsHost.Visibility == Visibility.Visible;
+
+    private void OnTransfers(object sender, RoutedEventArgs e) => ShowTransfers();
+    private void OnFeeds(object sender, RoutedEventArgs e) => ShowFeeds();
+
+    private void ShowTransfers()
+    {
+        TransfersTab.IsChecked = true;
+        FeedsTab.IsChecked = false;
+        TransfersTab.Content = S.T("mac.transfers");
+        FeedsHost.Visibility = Visibility.Collapsed;
+        TransfersBody.Visibility = Visibility.Visible;
+        FeedCommands.Visibility = Visibility.Collapsed;
+        TransferCommands.Visibility = Visibility.Visible;
+        TabBarUnder(TransfersTab);
+        feedsTimer?.Stop();
+        SearchBox.PlaceholderText = S.T("mac.search");
+        SearchBox.Text = Model.Search;
+    }
+
+    private void ShowFeeds()
+    {
+        feeds ??= new Feeds(Model);
+        if (feedsView == null)
+        {
+            feedsView = new FeedsView(feeds, Model, this);
+            FeedsHost.Children.Add(feedsView);
+        }
+        TransfersTab.IsChecked = false;
+        FeedsTab.IsChecked = true;
+        TransfersBody.Visibility = Visibility.Collapsed;
+        FeedsHost.Visibility = Visibility.Visible;
+        TransferCommands.Visibility = Visibility.Collapsed;
+        FeedCommands.Visibility = Visibility.Visible;
+        TabBarUnder(FeedsTab);
+        SearchBox.PlaceholderText = S.T("win.searchFeeds");
+        SearchBox.Text = feeds.Search;
+        _ = feeds.Load();
+        // The feeds are the engine's own, asked by it on their clock: the tab just keeps up.
+        if (feedsTimer == null)
+        {
+            feedsTimer = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+            feedsTimer.Interval = TimeSpan.FromSeconds(5);
+            feedsTimer.Tick += (_, _) => _ = feeds.Load();
+        }
+        feedsTimer.Start();
+    }
+
+    /// <summary>The brass bar under the chosen tab.</summary>
+    private void TabBarUnder(ToggleButton tab)
+    {
+        ScreenBarHost.Margin = new Thickness(tab == TransfersTab ? 0 : TransfersTab.ActualWidth + 4, 0, 0, 0);
+        ScreenBarHost.Width = tab.ActualWidth;
+    }
+
+    private async void OnAddFeed(object sender, RoutedEventArgs e)
+    {
+        feeds ??= new Feeds(Model);
+        if (await AskText(S.T("feeds.add"), "", S.T("feeds.address")) is { Length: > 0 } url) await feeds.AddFeed(url);
+    }
+
+    private void OnRules(object sender, RoutedEventArgs e) => ShowRules();
+
+    public async void ShowRules()
+    {
+        feeds ??= new Feeds(Model);
+        await feeds.Load();
+        ShowPage(new RulesPage(feeds, Model, this, ClosePage));
+    }
+
+    private void OnFeedsRefresh(object sender, RoutedEventArgs e) => _ = feeds?.Refresh();
+    private void OnFeedsRead(object sender, RoutedEventArgs e) => _ = feeds?.ReadAll();
+
+    /// <summary>A line of text typed in Windows' dialog; null when it was let be.</summary>
+    public async Task<string?> AskText(string title, string start, string? label = null)
+    {
+        await loaded.Task;
+        await dialogs.WaitAsync();
+        try
+        {
+            var box = new TextBox { Text = start, Width = 400, Header = label };
+            var dialog = new ContentDialog
+            {
+                XamlRoot = Root.XamlRoot, Title = title, Content = box, RequestedTheme = ElementTheme.Dark,
+                PrimaryButtonText = S.T("win.done"), CloseButtonText = S.T("common.cancel"), DefaultButton = ContentDialogButton.Primary,
+            };
+            return await dialog.ShowAsync() == ContentDialogResult.Primary ? box.Text.Trim() : null;
+        }
+        finally { dialogs.Release(); }
+    }
 
     // --- Adding -------------------------------------------------------------------------------
 

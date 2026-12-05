@@ -202,6 +202,18 @@ public sealed class DemoBackend : IBackend
                     });
                 }
                 return Json(new AddOutcome { Id = Sintel.Id });
+            case "feeds":
+                return Json(feeds);
+            case "match_rule":
+            {
+                var rule = (a["rule"] as JsonObject)?.Deserialize(Wire.Default.FeedRule) ?? new FeedRule();
+                bool Has(string title, string words) => words.Split('|').Any(group =>
+                    group.Split(' ', StringSplitOptions.RemoveEmptyEntries).All(w => title.Contains(w, StringComparison.OrdinalIgnoreCase)));
+                return Json(feeds.Feeds.Where(f => rule.Feeds.Count == 0 || rule.Feeds.Contains(f.Url))
+                    .SelectMany(f => f.Items.Where(i => rule.Must.Trim().Length > 0 && Has(i.Title, rule.Must) && !(rule.MustNot.Trim().Length > 0 && Has(i.Title, rule.MustNot)))
+                        .Select(i => new RuleMatch { Feed = f.Url, Id = i.Id, Title = i.Title, Had = i.Added }))
+                    .ToList());
+            }
             case "place_of":
                 return Json(@"D:\Media");
             case "stream_url":
@@ -209,6 +221,54 @@ public sealed class DemoBackend : IBackend
             default:
                 return "null";
         }
+    }
+
+    private static readonly FeedsView feeds = DemoFeeds();
+
+    /// <summary>The design's feeds: three of them, ten entries, three rules.</summary>
+    private static FeedsView DemoFeeds()
+    {
+        var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var today = (ulong)new DateTimeOffset(DateTime.Today).ToUnixTimeSeconds();
+        FeedItem I(string id, string title, double gib, ulong at, bool read = false, bool added = false) => new()
+        {
+            Id = id, Title = title, Size = (ulong)(gib * GiB), Published = at, SeenAt = at, Read = read, Added = added,
+            Torrent = $"magnet:?xt=urn:btih:{id.PadLeft(40, '0')}", Page = "https://example.org/" + id,
+        };
+        const string distro = "https://distrowatch.com/news/torrents.xml", archive = "https://archive.org/services/collection-rss.php?collection=feature_films", blender = "https://studio.blender.org/films/feed/";
+        return new FeedsView
+        {
+            Feeds =
+            [
+                new Feed { Url = distro, Name = "DistroWatch torrents", CheckedAt = now - 240, Items =
+                [
+                    I("1", "Fedora Workstation 43 Live x86_64", 2.4, today + 9 * 3600 + 720),
+                    I("2", "Linux Mint 22.3 Xfce", 2.8, today + 8 * 3600 + 2400),
+                    I("4", "Debian 13.2 netinst amd64", 0.736, today - 86400 * 2, read: true, added: true),
+                    I("5", "Arch Linux 2026.12.01", 1.4, today - 86400 * 3, read: true, added: true),
+                    I("8", "openSUSE Tumbleweed 20261201", 4.4, today - 86400 * 4, read: true),
+                    I("10", "Kali Linux 2026.4 Installer", 4.1, today - 86400 * 6, read: true),
+                ] },
+                new Feed { Url = archive, Name = "Internet Archive: films", CheckedAt = now - 240, Items =
+                [
+                    I("3", "Night of the Living Dead (1968), 1080p", 3.1, today + 7 * 3600 + 3300),
+                    I("7", "His Girl Friday (1940)", 1.6, today - 86400 * 3, read: true),
+                ] },
+                new Feed { Url = blender, Name = "Blender open movies", CheckedAt = now - 240, Items =
+                [
+                    I("6", "Sprite Fright, 4K", 6.8, today - 86400 * 2, read: true),
+                    I("9", "Charge, 4K", 3.9, today - 86400 * 5, read: true),
+                ] },
+            ],
+            Rules =
+            [
+                new FeedRule { Name = "Fedora releases", On = true, Must = "fedora workstation x86_64", MustNot = "beta | rc", Feeds = [distro], OncePerEpisode = true, Category = "Linux" },
+                new FeedRule { Name = "The Expanse in 1080p", On = true, Must = "expanse 1080p", MustNot = "hdtv | cam", OncePerEpisode = true },
+                new FeedRule { Name = "Blender films", On = false, Must = "4k", Feeds = [blender], Category = "Films" },
+            ],
+            EveryMinutes = 15,
+            Auto = true,
+        };
     }
 
     private static readonly Preview Sintel = new()
