@@ -51,6 +51,8 @@ public sealed partial class SettingsPage : UserControl
         {
             model.PropertyChanged -= OnModel;
             model.PropertyChanged += OnModel;
+            // Settings that came while it was not followed yet.
+            Draw();
         };
         Unloaded += (_, _) => model.PropertyChanged -= OnModel;
     }

@@ -175,6 +175,14 @@ public sealed class AddFlowTests
         flow.Choose(other, true);
         Assert.Equal(other.Index, flow.Film);
     }
+
+    [Fact]
+    public void Paths_are_read_as_the_engine_reads_them()
+    {
+        string[] paths = ["Show/Season 1/E10.mkv", "Show/extras/b.mkv", "Show/Season 1/e2.mkv", "Show/a.mkv"];
+        Assert.Equal(["Show/a.mkv", "Show/extras/b.mkv", "Show/Season 1/e2.mkv", "Show/Season 1/E10.mkv"],
+            paths.OrderBy(p => p, ReadingOrder.Instance));
+    }
 }
 
 /// <summary>The feeds and their rules on the stand-in engine.</summary>

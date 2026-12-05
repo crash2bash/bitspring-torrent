@@ -266,7 +266,19 @@ public sealed partial class MainWindow : Window
             return;
         }
         var row = Model.Rows.FirstOrDefault(r => r.Id == Model.Focus);
-        if (row == null || List.SelectedItems.Contains(row)) return;
+        if (row == null)
+        {
+            // The torrent shown is not in the list (a search hides it) and nothing is picked:
+            // no row stays lit for commands that would not act on it.
+            if (Model.Selection.Count == 0 && List.SelectedItems.Count > 0)
+            {
+                picking = true;
+                List.SelectedItems.Clear();
+                picking = false;
+            }
+            return;
+        }
+        if (List.SelectedItems.Contains(row)) return;
         picking = true;
         List.SelectedItem = row;
         List.ScrollIntoView(row);

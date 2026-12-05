@@ -245,7 +245,9 @@ public sealed class Feeds : Observable
         try
         {
             var rule = Draft with { Name = Draft.Name.Trim() };
-            await model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(rule)), ("was", Was)));
+            await writing.WaitAsync();
+            try { await model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(rule)), ("was", Was))); }
+            finally { writing.Release(); }
             Was = rule.Name;
             await Load();
             return true;
@@ -263,16 +265,22 @@ public sealed class Feeds : Observable
         Edit(View.Rules.FirstOrDefault()?.Name);
     }
 
-    public Task SetOn(string name, bool on) =>
-        View.Rules.FirstOrDefault(r => r.Name == name) is { } r
-            ? Do(async () =>
-            {
-                await model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(r with { On = on })), ("was", name)));
-                // The rule open in the editor keeps its switch: a later Save of other edits
-                // never turns back on what was just turned off.
-                if (Was == name) draft = draft with { On = on };
-            })
-            : Task.CompletedTask;
+    public Task SetOn(string name, bool on)
+    {
+        if (View.Rules.FirstOrDefault(r => r.Name == name) is not { } r) return Task.CompletedTask;
+        // The rule open in the editor keeps its switch at once: a Save of other edits never
+        // turns back on what was just turned off.
+        if (Was == name) draft = draft with { On = on };
+        return Do(async () =>
+        {
+            await writing.WaitAsync();
+            try { await model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(r with { On = on })), ("was", name))); }
+            finally { writing.Release(); }
+        });
+    }
+
+    /// <summary>A rule's writes go one at a time, in the order they were asked for.</summary>
+    private readonly SemaphoreSlim writing = new(1, 1);
 
     public Task SetOptions(uint everyMinutes, bool auto) =>
         Do(() => model.Backend.Send("set_feed_options", Wire.Args(("every_minutes", everyMinutes), ("auto", auto))));

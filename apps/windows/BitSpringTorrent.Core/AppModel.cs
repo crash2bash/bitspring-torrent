@@ -181,6 +181,8 @@ public sealed class AppModel : Observable
 
     public async Task LoadSettings()
     {
+        // After the saves already asked for, so what comes back has them.
+        await saving.WaitAsync();
         try
         {
             var view = await Backend.Call<SettingsView>("get_settings");
@@ -189,6 +191,7 @@ public sealed class AppModel : Observable
             Changed(nameof(Settings));
         }
         catch (EngineError e) { Say(e); }
+        finally { saving.Release(); }
     }
 
     // --- The list ------------------------------------------------------------------------
@@ -436,13 +439,10 @@ public sealed class AppModel : Observable
         Changed(nameof(Settings));
         Run(async () =>
         {
-            // One save at a time, each of the settings as they are by then: a quicker answer
-            // to an older save never undoes a later change.
+            // One save at a time, in the order of the edits (each made on the one before it):
+            // a quicker answer to an older save never undoes a later change.
             await saving.WaitAsync();
-            try
-            {
-                if (Settings is { } now) RestartPending = await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(now))));
-            }
+            try { RestartPending = await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(changed)))); }
             finally { saving.Release(); }
         });
     }

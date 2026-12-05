@@ -89,8 +89,9 @@ public sealed partial class LimitsPanel : UserControl
         Fill();
     }
 
-    private void OnUsual(object sender, RoutedEventArgs e) { model.SetAltLimits(false); Later(); }
-    private void OnSecond(object sender, RoutedEventArgs e) { model.SetAltLimits(true); Later(); }
+    // A set switched to: what was moved on the other one is saved first, to that one.
+    private void OnUsual(object sender, RoutedEventArgs e) { Flush(); model.SetAltLimits(false); Later(); }
+    private void OnSecond(object sender, RoutedEventArgs e) { Flush(); model.SetAltLimits(true); Later(); }
 
     /// <summary>Once the engine has switched, the cards and scales follow.</summary>
     private async void Later()
@@ -116,8 +117,12 @@ public sealed partial class LimitsPanel : UserControl
         settle.Start();
     }
 
-    private void OnSettled(DispatcherQueueTimer sender, object args)
+    private void OnSettled(DispatcherQueueTimer sender, object args) => Flush();
+
+    private void Flush()
     {
+        settle.Stop();
+        if (pendingDown == null && pendingUp == null) return;
         Func<Settings, Settings> down = pendingDown ?? (s => s), up = pendingUp ?? (s => s);
         pendingDown = pendingUp = null;
         Changed(s => up(down(s)));

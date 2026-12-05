@@ -109,8 +109,12 @@ public sealed class AddFlow : Observable
         {
             if (!Set(ref folder, value)) return;
             Changed(nameof(ShownFolder));
-            // Taking the files found in one folder says nothing of another's: asked anew.
+            // Taking the files found in one folder says nothing of another's: asked anew, and
+            // the old folder's count (and its box) gone until the new one's answer.
             OverExisting = false;
+            existing = [];
+            Changed(nameof(Existing));
+            Changed(nameof(HasExisting));
             Sums();
             _ = LookForExisting();
         }
@@ -159,15 +163,20 @@ public sealed class AddFlow : Observable
     /// <summary>Has a film to watch while it arrives.</summary>
     public bool CanWatch => Film is not null;
 
-    /// <summary>The file "Add and watch" starts the player on: the engine's pick if it is among
-    /// the files chosen, otherwise the largest video that is.</summary>
+    /// <summary>The file "Add and watch" starts the player on, by the engine's own choice
+    /// (media::pick_playable_file) among the files chosen: the first video in reading order,
+    /// or else the first audio file.</summary>
     public int? Film
     {
         get
         {
-            var chosen = roots.SelectMany(r => r.Files()).Where(f => f.Chosen == true).ToList();
-            if (Preview?.PlayFile is { } pick && chosen.Any(f => f.Index == pick)) return pick;
-            return chosen.Where(f => f.Video).OrderByDescending(f => f.Bytes).FirstOrDefault()?.Index;
+            if (Preview is not { } p) return null;
+            var chosen = roots.SelectMany(r => r.Files()).Where(f => f.Chosen == true).Select(f => f.Index).ToHashSet();
+            int? First(MediaKind kind) => p.Files
+                .Where(f => chosen.Contains(f.Index) && f.Kind == kind)
+                .OrderBy(f => f.Path, ReadingOrder.Instance).ThenBy(f => f.Index)
+                .Select(f => (int?)f.Index).FirstOrDefault();
+            return First(MediaKind.Video) ?? First(MediaKind.Audio);
         }
     }
 
@@ -201,6 +210,10 @@ public sealed class AddFlow : Observable
             Preview = p;
             BuildTree(p);
             existing = p.ExistingFiles;
+            // A torrent looked at anew (after a failure, another link) is asked about afresh,
+            // in the folder it would go to.
+            OverExisting = false;
+            if (Folder != null) await LookForExisting();
             // What is to be watched comes in order, from its first minute on.
             InOrder = p.PlayFile != null && p.Files.Any(f => f.Kind == MediaKind.Video);
             foreach (var n in new[] { nameof(Title), nameof(From), nameof(ShownFolder), nameof(Existing), nameof(HasExisting), nameof(CanWatch) }) Changed(n);
@@ -244,7 +257,8 @@ public sealed class AddFlow : Observable
         if (check != checks) return;
         existing = found;
         checking = false;
-        if (existing.Count == 0) OverExisting = false;
+        // Consent is given to the files of this answer, after it is shown.
+        OverExisting = false;
         Changed(nameof(Existing));
         Changed(nameof(HasExisting));
         Changed(nameof(CanAdd));
@@ -418,4 +432,28 @@ public sealed class AddFlow : Observable
 
     /// <summary>The dialog closed without adding: the engine lets go of what it was looking at.</summary>
     public void Cancel() => _ = model.Backend.Send("cancel_pending").ContinueWith(_ => { });
+}
+
+/// <summary>The engine's reading order of a torrent's paths (media::reading_order): folder by
+/// folder, a folder's own files before its subfolders, names without regard to case and with
+/// their numbers as numbers (E2 before E10).</summary>
+public sealed class ReadingOrder : IComparer<string>
+{
+    public static readonly ReadingOrder Instance = new();
+
+    public int Compare(string? a, string? b)
+    {
+        var x = (a ?? "").Split('/');
+        var y = (b ?? "").Split('/');
+        for (var i = 0; ; i++)
+        {
+            if (i >= x.Length || i >= y.Length) return (i < x.Length).CompareTo(i < y.Length);
+            // A name with more of the path after it is a folder.
+            var byKind = (i + 1 < x.Length).CompareTo(i + 1 < y.Length);
+            if (byKind != 0) return byKind;
+            var order = string.Compare(x[i], y[i], System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.CompareOptions.IgnoreCase | System.Globalization.CompareOptions.NumericOrdering);
+            if (order != 0) return order;
+        }
+    }
 }
