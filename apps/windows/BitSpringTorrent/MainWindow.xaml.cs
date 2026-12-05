@@ -75,9 +75,16 @@ public sealed partial class MainWindow : Window
         Model.Categories.CollectionChanged += (_, _) => FillCategories();
         Model.PropertyChanged += OnModel;
         FillCategories();
+        SetButton.Flyout = LimitsFlyout(FlyoutPlacementMode.TopEdgeAlignedRight);
         if (launch.Filter is { } f && Enum.TryParse<Filter>(f, true, out var filter)) Model.Filter = filter;
         if (launch.Show is "files" or "peers" or "trackers" or "info") ShowTab(launch.Show);
         if (launch.Show == "magnet") Root.Loaded += async (_, _) => await ShowAdd(new AddFlow(Model));
+        if (launch.Show == "limits") Root.Loaded += async (_, _) =>
+        {
+            // Once the settings have come, so the flyout shows them.
+            await Task.Delay(1500);
+            SetButton.Flyout.ShowAt(SetButton);
+        };
     }
 
     [DllImport("user32.dll")]
@@ -123,8 +130,6 @@ public sealed partial class MainWindow : Window
         InfoTab.Content = S.T("mac.info");
         InfoHashWord.Text = S.T("details.hash");
         InfoFolderWord.Text = S.T("details.folder");
-        UsualItem.Text = S.T("limit.toUsual");
-        SecondItem.Text = S.T("limit.toSecond");
 
         MoreMenu.Items.Add(Item(S.T("action.resume"), "", () => Model.Resume(Model.Chosen)));
         MoreMenu.Items.Add(Item(S.T("action.startNow"), "", () => Model.StartNow(Model.Chosen)));
@@ -399,8 +404,18 @@ public sealed partial class MainWindow : Window
 
     private void OnInspectorMore(object sender, RoutedEventArgs e) => MoreMenu.ShowAt(InspectorMore);
 
-    private void OnUsualLimits(object sender, RoutedEventArgs e) => Model.SetAltLimits(false);
-    private void OnSecondLimits(object sender, RoutedEventArgs e) => Model.SetAltLimits(true);
+    // --- The speed limits ---------------------------------------------------------------------
+
+    private LimitsPanel? limits;
+
+    /// <summary>The limits' flyout, one for the window, from the session's bar or the command.</summary>
+    private Flyout LimitsFlyout(FlyoutPlacementMode placement)
+    {
+        limits ??= new LimitsPanel(Model);
+        var flyout = new Flyout { Content = limits, Placement = placement };
+        flyout.Opening += (_, _) => limits.Fill();
+        return flyout;
+    }
 
     // The screens that come next, each from its design: until then they say so.
     private void OnTransfers(object sender, RoutedEventArgs e) { TransfersTab.IsChecked = true; FeedsTab.IsChecked = false; }
@@ -459,7 +474,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or UnauthorizedAccessException) { }
         await ShowAdd(flow);
     }
-    private void OnLimits(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
+    private void OnLimits(object sender, RoutedEventArgs e) => LimitsFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight).ShowAt(LimitsButton);
     private void OnSettings(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
 
     // --- The inspector's tabs -----------------------------------------------------------------

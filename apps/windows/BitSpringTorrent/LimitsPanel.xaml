@@ -1,0 +1,98 @@
+<UserControl
+    x:Class="BitSpringTorrent.LimitsPanel"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+
+    <!-- The design canvas's "Speed limits": a flyout from the session's bar. Which set holds,
+         its two limits on scales of round values (brass down, patina up), and the hours of the
+         week in which the second set holds by itself. -->
+    <StackPanel Width="380" Spacing="16" Padding="4,2,4,4">
+        <StackPanel Spacing="4">
+            <TextBlock x:Name="TitleWord" FontFamily="{StaticResource TextBold}" FontSize="20" />
+            <TextBlock x:Name="HoldsLine" Style="{StaticResource Quiet}" TextWrapping="Wrap" />
+        </StackPanel>
+
+        <Grid ColumnSpacing="8">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <ToggleButton x:Name="UsualCard" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="12,10" CornerRadius="6" Click="OnUsual">
+                <StackPanel Spacing="6">
+                    <TextBlock x:Name="UsualWord" FontFamily="{StaticResource TextMedium}" FontSize="14" />
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock x:Name="UsualDown" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource BrassBrush}" />
+                        <TextBlock x:Name="UsualUp" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource PatinaBrush}" />
+                    </StackPanel>
+                </StackPanel>
+            </ToggleButton>
+            <ToggleButton x:Name="SecondCard" Grid.Column="1" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" Padding="12,10" CornerRadius="6" Click="OnSecond">
+                <StackPanel Spacing="6">
+                    <TextBlock x:Name="SecondWord" FontFamily="{StaticResource TextMedium}" FontSize="14" />
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <TextBlock x:Name="SecondDown" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource BrassBrush}" />
+                        <TextBlock x:Name="SecondUp" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource PatinaBrush}" />
+                    </StackPanel>
+                </StackPanel>
+            </ToggleButton>
+        </Grid>
+
+        <StackPanel Spacing="2">
+            <Grid>
+                <TextBlock x:Name="DownTitle" Style="{StaticResource Quiet}" />
+                <TextBlock x:Name="DownValue" HorizontalAlignment="Right" FontFamily="{StaticResource FiguresBold}" FontSize="15" Foreground="{StaticResource BrassBrush}" />
+            </Grid>
+            <Slider x:Name="DownSlider" Minimum="0" StepFrequency="1" TickFrequency="1" TickPlacement="None" IsThumbToolTipEnabled="False" ValueChanged="OnDownMoving">
+                <Slider.Resources>
+                    <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FFC9A45C" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FFD4B371" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#FFB8944E" />
+                    <SolidColorBrush x:Key="SliderThumbBackground" Color="#FFC9A45C" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FFD4B371" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FFB8944E" />
+                </Slider.Resources>
+            </Slider>
+        </StackPanel>
+        <StackPanel Spacing="2">
+            <Grid>
+                <TextBlock x:Name="UpTitle" Style="{StaticResource Quiet}" />
+                <TextBlock x:Name="UpValue" HorizontalAlignment="Right" FontFamily="{StaticResource FiguresBold}" FontSize="15" Foreground="{StaticResource PatinaBrush}" />
+            </Grid>
+            <Slider x:Name="UpSlider" Minimum="0" StepFrequency="1" TickFrequency="1" TickPlacement="None" IsThumbToolTipEnabled="False" ValueChanged="OnUpMoving">
+                <Slider.Resources>
+                    <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FF5FB3A3" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FF6FC2B2" />
+                    <SolidColorBrush x:Key="SliderTrackValueFillPressed" Color="#FF52A091" />
+                    <SolidColorBrush x:Key="SliderThumbBackground" Color="#FF5FB3A3" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPointerOver" Color="#FF6FC2B2" />
+                    <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FF52A091" />
+                </Slider.Resources>
+            </Slider>
+        </StackPanel>
+
+        <StackPanel Spacing="10" Padding="0,14,0,0" BorderBrush="#12FFFFFF" BorderThickness="0,1,0,0">
+            <Grid>
+                <TextBlock x:Name="ClockWord" FontFamily="{StaticResource TextMedium}" FontSize="14" VerticalAlignment="Center" />
+                <ToggleSwitch x:Name="ClockSwitch" HorizontalAlignment="Right" OnContent="" OffContent="" MinWidth="0" Toggled="OnClock" />
+            </Grid>
+            <Grid x:Name="WeekBox" ColumnSpacing="8">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="28" />
+                    <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <StackPanel x:Name="DayNames" Spacing="3" />
+                <!-- The hours: drawn and painted from the code. -->
+                <Grid x:Name="Week" Grid.Column="1" Background="Transparent" RowSpacing="3" ColumnSpacing="2"
+                      PointerPressed="OnWeekPressed" PointerMoved="OnWeekMoved" PointerReleased="OnWeekReleased" PointerCaptureLost="OnWeekReleased" />
+            </Grid>
+            <Grid Margin="36,-4,0,0">
+                <TextBlock Text="0" Style="{StaticResource Head}" HorizontalAlignment="Left" FontSize="11.5" />
+                <TextBlock Text="6" Style="{StaticResource Head}" HorizontalAlignment="Left" FontSize="11.5" Margin="84,0,0,0" />
+                <TextBlock Text="12" Style="{StaticResource Head}" HorizontalAlignment="Center" FontSize="11.5" />
+                <TextBlock Text="18" Style="{StaticResource Head}" HorizontalAlignment="Right" FontSize="11.5" Margin="0,0,84,0" />
+                <TextBlock Text="24" Style="{StaticResource Head}" HorizontalAlignment="Right" FontSize="11.5" />
+            </Grid>
+            <TextBlock x:Name="HoursHint" Style="{StaticResource Quiet}" FontSize="12.5" TextWrapping="Wrap" />
+        </StackPanel>
+    </StackPanel>
+</UserControl>

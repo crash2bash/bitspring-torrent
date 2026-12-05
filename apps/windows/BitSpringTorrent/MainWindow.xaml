@@ -529,14 +529,7 @@
             </StackPanel>
             <TextBlock Grid.Column="5" Text="{x:Bind Model.Session.Dht, Mode=OneWay}" Style="{StaticResource Quiet}" />
             <TextBlock Grid.Column="6" Text="{x:Bind Model.Session.Peers, Mode=OneWay}" Style="{StaticResource Quiet}" />
-            <DropDownButton x:Name="SetButton" Grid.Column="8" Height="28" CornerRadius="4" FontFamily="{StaticResource Text}" FontSize="13" Content="{x:Bind Model.Session.Limits, Mode=OneWay}">
-                <DropDownButton.Flyout>
-                    <MenuFlyout Placement="TopEdgeAlignedRight">
-                        <MenuFlyoutItem x:Name="UsualItem" Click="OnUsualLimits" />
-                        <MenuFlyoutItem x:Name="SecondItem" Click="OnSecondLimits" />
-                    </MenuFlyout>
-                </DropDownButton.Flyout>
-            </DropDownButton>
+            <DropDownButton x:Name="SetButton" Grid.Column="8" Height="28" CornerRadius="4" FontFamily="{StaticResource Text}" FontSize="13" Content="{x:Bind Model.Session.Limits, Mode=OneWay}" />
         </Grid>
 
         <!-- Something that happened, for a few seconds -->
