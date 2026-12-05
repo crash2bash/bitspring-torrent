@@ -527,6 +527,24 @@ pub fn run(
                     .into_owned(),
             )
         }
+        "incoming" => {
+            /// What the system handed the app (its arguments, an "open" event), and the folder
+            /// it was started in, for paths that do not start at the root. The answer is what of
+            /// it to open, in order, a stranger's magnet link without its local trackers.
+            #[derive(Deserialize)]
+            struct A {
+                items: Vec<String>,
+                folder: Option<String>,
+            }
+            let a: A = args(command, a)?;
+            let folder = a.folder.map(std::path::PathBuf::from);
+            answer(
+                a.items
+                    .iter()
+                    .filter_map(|item| torrent_engine::incoming::source_of(item, folder.as_deref()))
+                    .collect::<Vec<_>>(),
+            )
+        }
         "get_settings" => answer(SettingsView {
             settings: e.settings(),
             restart_pending: e.restart_pending(),
