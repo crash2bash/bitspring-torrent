@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: feeds</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.fd{--ground:#0b1217;--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--alarm:#e5625e;--edge:rgba(255,255,255,.13);--rim:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.05);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;background:var(--ground);color:var(--porcelain);font-family:"Barlow",system-ui,sans-serif;-webkit-font-smoothing:antialiased;border-radius:12px}
+.fd *{box-sizing:border-box}
+:where(.fd) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.fd svg{display:block}
+.ico{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.ambient{position:absolute;inset:0;pointer-events:none}
+.ambient::before{content:"";position:absolute;inset:-80px;filter:blur(30px);background:
+  radial-gradient(640px 480px at 260px 240px,rgba(201,164,92,.08),transparent 70%),
+  radial-gradient(760px 520px at 1120px 160px,rgba(34,58,96,.42),transparent 72%),
+  radial-gradient(700px 520px at 1040px 820px,rgba(95,179,163,.12),transparent 70%),
+  radial-gradient(900px 700px at 560px 900px,rgba(20,34,48,.9),transparent 70%)}
+.glass{background:rgba(22,30,38,.42);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);border:1px solid var(--edge);box-shadow:var(--rim),0 8px 24px rgba(0,0,0,.22)}
+.hd{position:absolute;left:0;right:0;top:0;height:60px;display:flex;align-items:center;gap:14px;padding:0 16px 0 20px}
+.lights{display:flex;gap:8px;margin-right:6px}
+.lights i{width:12px;height:12px;border-radius:50%;background:#3a4349;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12)}
+.wordmark{font-family:var(--display);font-weight:600;font-size:19px;letter-spacing:.02em;margin-right:8px}
+.tabs{display:flex;padding:3px;border-radius:999px}
+.tabs button{display:flex;align-items:center;gap:7px;padding:6px 15px;border-radius:999px;font-size:14px;font-weight:500;color:var(--mist)}
+.tabs button small{font-size:12.5px;font-weight:500;color:var(--mist-dim);font-family:var(--display)}
+.tabs .on{background:rgba(255,255,255,.14);color:var(--porcelain);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.tabs .on small{color:var(--mist)}
+.spacer{flex:1}
+.key{display:flex;align-items:center;gap:9px;height:36px;padding:0 14px;border-radius:999px;font-size:14px;font-weight:500}
+.round{width:36px;padding:0;justify-content:center}
+.body{position:absolute;inset:60px 0 0 0;display:grid;grid-template-columns:minmax(0,1fr) 372px;gap:36px;padding:14px 36px 0 44px}
+.listcol{display:flex;flex-direction:column;min-width:0}
+.bar{display:flex;align-items:center;gap:12px}
+.bar .tabs button{padding:5px 12px;font-size:13.5px}
+.field{display:flex;align-items:center;gap:8px;height:34px;padding:0 13px;border-radius:999px;font-size:13.5px;color:var(--mist-dim);width:220px}
+.bar .round{width:34px;height:34px}
+/* the feed shown: its name, where it is, when it was last asked */
+.title{margin-top:18px;display:flex;align-items:baseline;gap:14px}
+.title h1{margin:0;font-family:var(--display);font-weight:600;font-size:26px;line-height:1.1}
+.title p{margin:0;font-size:13px;color:var(--mist)}
+.thead,.row{display:grid;grid-template-columns:18px minmax(0,1fr) 150px 64px 70px 34px;column-gap:12px;align-items:center}
+.thead{margin-top:12px;padding:0 12px 7px 10px;font-size:12px;color:var(--mist-dim);box-shadow:inset 0 -1px 0 rgba(255,255,255,.08)}
+.r{text-align:right}
+.rows{margin-top:4px}
+.row{height:44px;padding:0 6px 0 10px;border-radius:9px;font-size:14px}
+.row+.row{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.row.on{background:rgba(255,255,255,.075);box-shadow:none}
+.row.on+.row{box-shadow:none}
+/* what an entry is to us: new (porcelain, lit), looked at (a faint ring), added (brass, had) */
+.mark{display:grid;place-items:center}
+.mark i{width:7px;height:7px;border-radius:50%}
+.mark.new i{background:var(--porcelain);box-shadow:0 0 8px rgba(232,237,234,.55)}
+.mark.read i{border:1.5px solid rgba(255,255,255,.18)}
+.mark.added svg{width:14px;height:14px;color:var(--brass)}
+.nm{display:flex;align-items:baseline;gap:9px;min-width:0}
+.nm b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row.read .nm b{color:var(--mist);font-weight:400}
+.rule{flex:none;display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--brass);padding:1px 8px;border-radius:7px;background:rgba(201,164,92,.1);box-shadow:inset 0 0 0 1px rgba(201,164,92,.28)}
+.of{font-size:13px;color:var(--mist-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fig{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--mist);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.get{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;color:var(--porcelain);background:rgba(255,255,255,.06);border:1px solid var(--edge)!important}
+.get svg{width:15px;height:15px}
+.got{width:30px;height:30px;display:grid;place-items:center;color:var(--brass)}
+.got svg{width:16px;height:16px}
+.fade{position:absolute;left:0;bottom:0;width:calc(100% - 408px);height:140px;background:linear-gradient(180deg,transparent,rgba(11,18,23,.94) 62%);pointer-events:none}
+.mini{position:absolute;left:44px;width:792px;bottom:18px;height:58px;border-radius:20px;display:flex;align-items:center;gap:16px;padding:0 10px 0 16px;background:rgba(18,26,33,.62)}
+.sp{display:flex;flex-direction:column;line-height:1.2}
+.sp b{font-family:var(--display);font-weight:600;font-size:17px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sp b small{font-size:12.5px;font-weight:500;color:var(--mist);margin-left:3px}
+.sp span{font-size:12px;color:var(--mist-dim);white-space:nowrap}
+.sp.d b{color:var(--brass)}.sp.u b{color:var(--patina)}
+.sep{width:1px;height:26px;background:rgba(255,255,255,.12);flex:none}
+.net{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mist);white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--patina);box-shadow:0 0 8px rgba(95,179,163,.7);flex:none}
+.mini .key{height:38px;font-size:13.5px}
+/* the panel: the feeds, and the rules that download from them */
+.panel{display:flex;flex-direction:column;min-width:0;padding-top:2px}
+.ph{display:flex;align-items:center;justify-content:space-between;height:34px}
+.ph h2{margin:0;font-family:var(--display);font-weight:600;font-size:19px}
+.ph small{font-size:12.5px;color:var(--mist-dim);font-weight:400;margin-left:8px;font-family:"Barlow",sans-serif}
+.feeds{margin-top:8px;border-radius:18px;padding:6px}
+.feed{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:10px;padding:8px 10px;border-radius:12px}
+.feed+.feed{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.feed.on{background:rgba(255,255,255,.12);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.feed.on+.feed{box-shadow:none}
+.feed b{display:block;font-weight:500;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.feed span{display:block;font-size:12px;color:var(--mist-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.feed span.bad{color:var(--alarm)}
+.feed em{font-style:normal;font-family:var(--display);font-weight:500;font-size:13px;color:var(--porcelain);padding:1px 8px;border-radius:999px;background:rgba(232,237,234,.12)}
+.feed em.none{background:none;color:var(--mist-dim)}
+.addfeed{margin-top:10px;display:flex;align-items:center;gap:8px;height:36px;padding:0 4px 0 13px;border-radius:999px;font-size:13.5px;color:var(--mist-dim)}
+.addfeed span{flex:1}
+.addfeed button{height:28px;padding:0 13px;border-radius:999px;background:rgba(255,255,255,.1);color:var(--porcelain);font-size:13px;font-weight:500}
+.every{margin:8px 2px 0;font-size:12.5px;color:var(--mist-dim)}
+.every b{font-family:var(--display);font-weight:500;color:var(--mist)}
+.rules{margin-top:22px}
+.ruleset{margin-top:8px;display:flex;flex-direction:column}
+.rl{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;column-gap:12px;padding:10px 4px}
+.rl+.rl{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.rl b{display:block;font-weight:500;font-size:14px}
+.rl span{display:block;font-size:12.5px;color:var(--mist);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rl span i{font-style:normal;color:var(--brass)}
+.rl.off b,.rl.off span{color:var(--mist-dim)}
+.rl em{font-style:normal;font-family:var(--display);font-weight:500;font-size:13px;color:var(--mist)}
+.sw{width:32px;height:19px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#c7d0d0;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.sw.on{background:var(--porcelain)}
+.sw.on::after{left:15px;background:#121d23}
+.newrule{margin-top:8px;align-self:flex-start;height:34px;padding:0 14px;border-radius:999px;font-size:13.5px;font-weight:500;display:flex;align-items:center;gap:8px}
+.auto{display:flex;align-items:center;gap:9px;font-size:13px;color:var(--mist)}
+</style>
+</helmet>
+<div class="fd">
+  <div class="ambient"></div>
+
+  <header class="hd">
+    <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="wordmark">BitSpring Torrent</div>
+    <nav class="tabs glass" aria-label="Screens">
+      <button>Transfers</button>
+      <button class="on">Feeds <small>12 new</small></button>
+    </nav>
+    <div class="spacer"></div>
+    <button class="key glass"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>Add</button>
+    <button class="key glass"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h10v5a5 5 0 01-10 0z"/><path d="M5 7h3M12 7h3"/></svg>Magnet</button>
+    <button class="key round glass" aria-label="Settings"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6"/></svg></button>
+  </header>
+
+  <section class="body">
+    <div class="listcol">
+      <div class="bar">
+        <nav class="tabs glass" aria-label="Show">
+          <button class="on">All <small>214</small></button>
+          <button>New <small>12</small></button>
+          <button>Added <small>9</small></button>
+        </nav>
+        <div class="field glass"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>Search the entries</div>
+        <div class="spacer"></div>
+        <button class="key round glass" aria-label="Ask the feeds now"><svg class="ico" style="width:15px;height:15px" viewBox="0 0 20 20" aria-hidden="true"><path d="M15.5 6.5A6 6 0 104.3 13"/><path d="M15.8 3v3.8H12"/></svg></button>
+        <button class="key round glass" aria-label="Mark all as looked at"><svg class="ico" style="width:16px;height:16px" viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 10.5l3.2 3.2L12 7.3"/><path d="M9.5 13.7l6.4-6.4"/></svg></button>
+      </div>
+
+      <div class="title">
+        <h1>All feeds</h1>
+        <p>4 feeds, asked every 30 min, last 4 min ago</p>
+      </div>
+
+      <div class="thead"><span></span><span>Entry</span><span>Feed</span><span class="r">Size</span><span class="r">When</span><span></span></div>
+      <div class="rows" role="list">
+        <sc-for list="{{ entries }}" as="e" hint-placeholder-count="11">
+          <div class="row {{ e.cls }}" role="listitem">
+            <span class="mark {{ e.mark }}">
+              <sc-if value="{{ e.added }}" hint-placeholder-val="{{ false }}"><svg class="ico" viewBox="0 0 16 16" aria-label="Added"><path d="M3 8.4l3.2 3.1L13 4.6"/></svg></sc-if>
+              <sc-if value="{{ e.notAdded }}" hint-placeholder-val="{{ true }}"><i></i></sc-if>
+            </span>
+            <span class="nm"><b>{{ e.title }}</b><sc-if value="{{ e.hasRule }}" hint-placeholder-val="{{ false }}"><span class="rule">{{ e.rule }}</span></sc-if></span>
+            <span class="of">{{ e.feed }}</span>
+            <span class="fig">{{ e.size }}</span>
+            <span class="fig">{{ e.when }}</span>
+            <sc-if value="{{ e.added }}" hint-placeholder-val="{{ false }}"><span class="got" aria-label="In the list"><svg class="ico" viewBox="0 0 16 16"><path d="M3 8.4l3.2 3.1L13 4.6"/></svg></span></sc-if>
+            <sc-if value="{{ e.notAdded }}" hint-placeholder-val="{{ true }}"><button class="get" aria-label="Download {{ e.title }}"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v9M4.2 7.8L8 11.6l3.8-3.8M3.5 13.5h9"/></svg></button></sc-if>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+
+    <aside class="panel" aria-label="Feeds and rules">
+      <div class="ph"><h2>Feeds</h2></div>
+      <div class="feeds glass">
+        <div class="feed on"><div><b>All feeds</b><span>214 entries</span></div><em>12</em></div>
+        <div class="feed"><div><b>DistroWatch: torrents</b><span>distrowatch.com, 4 min ago</span></div><em>5</em></div>
+        <div class="feed"><div><b>Internet Archive: Feature Films</b><span>archive.org, 4 min ago</span></div><em>4</em></div>
+        <div class="feed"><div><b>VODO</b><span>vodo.net, 4 min ago</span></div><em>3</em></div>
+        <div class="feed"><div><b>Linuxtracker</b><span class="bad">Could not be reached: timed out</span></div><em class="none">0</em></div>
+      </div>
+      <div class="addfeed glass"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4a12 12 0 0112 12M4 9a7 7 0 017 7"/><circle cx="5" cy="15" r="1.2"/></svg><span>Paste a feed address</span><button>Add</button></div>
+      <p class="every">Each feed is asked every <b>30 min</b>.</p>
+
+      <div class="rules">
+        <div class="ph"><h2>Rules<small>download by themselves</small></h2><span class="auto"><span class="sw on" role="switch" aria-checked="true" aria-label="Rules download by themselves"></span></span></div>
+        <div class="ruleset">
+          <div class="rl"><span class="sw on" role="switch" aria-checked="true" aria-label="Pioneer One 1080p"></span><div><b>Pioneer One 1080p</b><span>Took <i>S01E05</i> today, each episode once</span></div><em>5</em></div>
+          <div class="rl"><span class="sw on" role="switch" aria-checked="true" aria-label="Debian netinst"></span><div><b>Debian netinst</b><span>“debian netinst amd64”, waiting</span></div><em>0</em></div>
+          <div class="rl off"><span class="sw" role="switch" aria-checked="false" aria-label="Fedora Workstation"></span><div><b>Fedora Workstation</b><span>Off</span></div><em>2</em></div>
+        </div>
+        <button class="newrule glass"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>New rule</button>
+      </div>
+    </aside>
+  </section>
+
+  <div class="fade"></div>
+  <div class="mini glass">
+    <div class="sp d"><b>↓ 16.8<small>MB/s</small></b><span>of 25 MB/s</span></div>
+    <div class="sp u"><b>↑ 2.4<small>MB/s</small></b><span>no limit</span></div>
+    <i class="sep"></i>
+    <span class="net"><i class="dot"></i>Port 51413 open</span>
+    <span class="net">DHT: 1 284 nodes</span>
+    <span class="net">142 peers</span>
+    <div class="spacer"></div>
+    <button class="key glass">Usual limits<svg class="ico" style="width:12px;height:12px" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4"/></svg></button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    function e(title, feed, size, when, state, rule, on) {
+      return {
+        title: title, feed: feed, size: size, when: when,
+        cls: (state === 'new' ? '' : 'read') + (on ? ' on' : ''),
+        mark: state, added: state === 'added', notAdded: state !== 'added',
+        hasRule: !!rule, rule: rule || ''
+      };
+    }
+    return {
+      entries: [
+        e('Pioneer One S01E06 1080p', 'VODO', '1.4 GB', '12 min', 'new', 'Pioneer One 1080p', true),
+        e('Ubuntu 25.10 Desktop amd64', 'DistroWatch: torrents', '5.9 GB', '40 min', 'new'),
+        e('Kubuntu 25.10 Desktop amd64', 'DistroWatch: torrents', '4.2 GB', '41 min', 'new'),
+        e('Night of the Living Dead (1968)', 'Internet Archive: Feature Films', '1.6 GB', '1 h', 'new'),
+        e('Debian 13.2 netinst amd64', 'DistroWatch: torrents', '754 MB', '3 h', 'added', 'Debian netinst'),
+        e('His Girl Friday (1940)', 'Internet Archive: Feature Films', '1.1 GB', '5 h', 'new'),
+        e('Pioneer One S01E05 1080p', 'VODO', '1.4 GB', 'today', 'added', 'Pioneer One 1080p'),
+        e('Pioneer One S01E05 720p', 'VODO', '780 MB', 'today', 'read'),
+        e('Linux Mint 22.3 Cinnamon', 'DistroWatch: torrents', '2.9 GB', 'yesterday', 'read'),
+        e('Charade (1963)', 'Internet Archive: Feature Films', '2.0 GB', 'yesterday', 'read'),
+        e('Fedora Workstation 43 Live x86_64', 'DistroWatch: torrents', '2.4 GB', '2 days', 'added')
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

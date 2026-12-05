@@ -2,6 +2,22 @@ import AppKit
 import Foundation
 import Observation
 
+/// The window's screens.
+public enum Screen: String, Sendable { case transfers, feeds }
+
+/// Which entries of the feeds are shown.
+public enum FeedFilter: String, CaseIterable, Sendable {
+    case all, new, added
+
+    public func matches(_ item: FeedItem) -> Bool {
+        switch self {
+        case .all: true
+        case .new: !item.isRead && !item.isAdded
+        case .added: item.isAdded
+        }
+    }
+}
+
 /// Which torrents the list shows, as the web interface's filters (src/lib/state.ts).
 public enum Filter: String, CaseIterable, Sendable {
     case all, downloading, seeding, completed, paused, error
@@ -56,6 +72,19 @@ public final class AppModel {
     public private(set) var toast: String?
     public private(set) var settings: Settings?
 
+    /// The screen the window shows.
+    public var screen: Screen = .transfers
+    /// The feeds, their entries and the rules, as last asked.
+    public internal(set) var feeds: FeedsView?
+    /// The feed whose entries are shown; nil for all of them.
+    public var feedURL: String?
+    public var feedFilter: FeedFilter = .all
+    public var feedSearch = ""
+    /// The rule being made or changed, while its sheet is open.
+    public var rule: RuleEditor?
+    /// The unread count the feeds were last asked at.
+    var feedsSeenUnread = -1
+
     private var polling: Task<Void, Never>?
     private var toastTask: Task<Void, Never>?
     private var ticks = 0
@@ -94,6 +123,13 @@ public final class AppModel {
             say(error)
         }
         await loadDetails()
+        // The feeds: while they are shown, at every round; otherwise when what is unread
+        // changes, and now and then for what else may have (as the web interface does).
+        let unread = snapshot?.feedsUnread ?? 0
+        if screen == .feeds || rule != nil || feeds == nil || unread != feedsSeenUnread || ticks % 10 == 0 {
+            feedsSeenUnread = unread
+            await loadFeeds()
+        }
         ticks += 1
         if ticks % 3 == 0, let notices: [Notice] = try? await backend.call("take_notices"), let last = notices.last {
             say(last.text(strings))

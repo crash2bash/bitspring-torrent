@@ -8,6 +8,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
     private var torrents: [TorrentSummary]
     private var settings: Settings
     private var alt = false
+    private var feedsView = DemoBackend.demoFeeds()
     private let began = Date()
 
     public init() {
@@ -113,7 +114,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                 altSwitchAt: UInt64(nextSwitch().timeIntervalSince1970), activeDownloads: 4,
                 ownAddresses: [], peersPassedOver: 0, providerNat: false
             )
-            return try encode(Snapshot(torrents: list, session: session, categories: settings.categories, feedsUnread: 3))
+            return try encode(Snapshot(torrents: list, session: session, categories: settings.categories, feedsUnread: feedsView.feeds.reduce(0) { $0 + $1.unread }))
         case "details":
             let id = a["id"] as? String ?? ""
             guard let x = now().first(where: { $0.id == id }) else { throw EngineError("no torrent \(id)") }
@@ -151,6 +152,69 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return Data("false".utf8)
         case "take_notices":
             return Data("[]".utf8)
+        case "feeds":
+            return try encode(feedsView)
+        case "add_feed":
+            let url = a["url"] as? String ?? ""
+            if !feedsView.feeds.contains(where: { $0.url == url }) {
+                feedsView.feeds.append(Feed(url: url, name: URL(string: url)?.host() ?? url, named: false, items: [], checkedAt: clock, error: nil))
+            }
+            return Data("null".utf8)
+        case "remove_feed":
+            feedsView.feeds.removeAll { $0.url == a["url"] as? String }
+            return Data("null".utf8)
+        case "rename_feed":
+            if let i = feedsView.feeds.firstIndex(where: { $0.url == a["url"] as? String }) {
+                feedsView.feeds[i].name = (a["name"] as? String) ?? URL(string: feedsView.feeds[i].url)?.host() ?? feedsView.feeds[i].url
+            }
+            return Data("null".utf8)
+        case "refresh_feeds":
+            for i in feedsView.feeds.indices where feedsView.feeds[i].error == nil { feedsView.feeds[i].checkedAt = clock }
+            return Data("null".utf8)
+        case "mark_read":
+            let url = a["url"] as? String, ids = a["ids"] as? [String] ?? []
+            for f in feedsView.feeds.indices where url == nil || feedsView.feeds[f].url == url {
+                for i in feedsView.feeds[f].items.indices where ids.isEmpty || ids.contains(feedsView.feeds[f].items[i].id) {
+                    feedsView.feeds[f].items[i].read = true
+                }
+            }
+            return Data("null".utf8)
+        case "feed_item_added":
+            for f in feedsView.feeds.indices where feedsView.feeds[f].url == a["url"] as? String {
+                for i in feedsView.feeds[f].items.indices where feedsView.feeds[f].items[i].id == a["id"] as? String {
+                    feedsView.feeds[f].items[i].added = true
+                }
+            }
+            return Data("null".utf8)
+        case "set_feed_options":
+            feedsView.everyMinutes = UInt32(a["every_minutes"] as? Int ?? 30)
+            feedsView.auto = a["auto"] as? Bool ?? true
+            return Data("null".utf8)
+        case "save_rule", "match_rule":
+            guard let raw = a["rule"], let data = try? JSONSerialization.data(withJSONObject: raw) else { return Data("null".utf8) }
+            var rule = try Wire.decoder().decode(FeedRule.self, from: data)
+            if command == "match_rule" {
+                let found = feedsView.feeds.filter { rule.feeds.isEmpty || rule.feeds.contains($0.url) }.flatMap { f in
+                    f.items.filter { RuleWords.matches(rule, title: $0.title) }.map { item in
+                        let ep = RuleWords.episode(item.title)
+                        return RuleMatch(feed: f.url, id: item.id, title: item.title, episode: ep, had: rule.oncePerEpisode && ep.map(rule.episodes.contains) == true)
+                    }
+                }
+                return try encode(found)
+            }
+            let was = a["was"] as? String
+            if let i = feedsView.rules.firstIndex(where: { $0.name == (was ?? rule.name) }) {
+                rule.madeAt = feedsView.rules[i].madeAt
+                rule.episodes = feedsView.rules[i].episodes
+                feedsView.rules[i] = rule
+            } else {
+                rule.madeAt = clock
+                feedsView.rules.append(rule)
+            }
+            return Data("null".utf8)
+        case "remove_rule":
+            feedsView.rules.removeAll { $0.name == a["name"] as? String }
+            return Data("null".utf8)
         case "preview":
             return try encode(sintel)
         case "existing_files":
@@ -221,6 +285,48 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             summary: x, files: files, trackers: trackers, webSeeds: [], private: false, peers: peers,
             totalPieces: 2621, pieceLength: 4_194_304, pieces: pieces, piecesChosen: [], playFile: files.first { $0.kind == .video && $0.included }?.index
         )
+    }
+
+    private var clock: UInt64 { UInt64(Date().timeIntervalSince1970) }
+
+    /// The design's feeds: DistroWatch, the Internet Archive's films, VODO (Pioneer One was made
+    /// to be shared over BitTorrent), and one that does not answer.
+    static func demoFeeds() -> FeedsView {
+        let now = UInt64(Date().timeIntervalSince1970)
+        func item(_ id: String, _ title: String, _ gb: Double, _ ago: UInt64, read: Bool = false, added: Bool = false) -> FeedItem {
+            FeedItem(id: id, title: title, torrent: "magnet:?xt=urn:btih:\(String(repeating: "0", count: 40 - id.count))\(id)", page: nil, published: now - ago, size: UInt64(gb * 1_073_741_824), seenAt: now - ago, firstLook: false, read: read || added, added: added)
+        }
+        let h: UInt64 = 3600, d: UInt64 = 86400
+        let distro = Feed(url: "https://distrowatch.com/news/torrents.xml", name: "DistroWatch: torrents", named: false, items: [
+            item("d1", "Ubuntu 25.10 Desktop amd64", 5.9, 40 * 60),
+            item("d2", "Kubuntu 25.10 Desktop amd64", 4.2, 41 * 60),
+            item("d3", "Debian 13.2 netinst amd64", 0.74, 3 * h, added: true),
+            item("d4", "Linux Mint 22.3 Cinnamon", 2.9, 1 * d + 2 * h, read: true),
+            item("d5", "Fedora Workstation 43 Live x86_64", 2.4, 2 * d, added: true),
+            item("d6", "openSUSE Tumbleweed 20261204 DVD x86_64", 4.4, 26 * h),
+            item("d7", "Arch Linux 2026.12.01", 1.4, 4 * d, read: true),
+        ], checkedAt: now - 240, error: nil)
+        let archive = Feed(url: "https://archive.org/services/collection-rss.php?collection=feature_films", name: "Internet Archive: Feature Films", named: true, items: [
+            item("a1", "Night of the Living Dead (1968)", 1.6, 1 * h),
+            item("a2", "His Girl Friday (1940)", 1.1, 5 * h),
+            item("a3", "Charade (1963)", 2.0, 1 * d + 3 * h, read: true),
+            item("a4", "The General (1926)", 0.9, 3 * d, read: true),
+        ], checkedAt: now - 240, error: nil)
+        let vodo = Feed(url: "https://vodo.net/feeds/public", name: "VODO", named: false, items: [
+            item("v6", "Pioneer One S01E06 1080p", 1.4, 12 * 60),
+            item("v5", "Pioneer One S01E05 1080p", 1.4, 5 * h, added: true),
+            item("v5s", "Pioneer One S01E05 720p", 0.78, 5 * h, read: true),
+            item("v4", "Pioneer One S01E04 1080p", 1.4, 6 * d, added: true),
+            item("v4r", "Pioneer One S01E04 1080p REPACK", 1.4, 6 * d, read: true),
+            item("v3", "Pioneer One S01E03 1080p", 1.3, 14 * d, added: true),
+        ], checkedAt: now - 240, error: nil)
+        let dead = Feed(url: "https://linuxtracker.org/rss.php", name: "Linuxtracker", named: false, items: [], checkedAt: now - 2 * h, error: "Could not be reached: timed out")
+        let made = now - 2 * d
+        return FeedsView(feeds: [distro, archive, vodo, dead], rules: [
+            FeedRule(name: "Pioneer One 1080p", on: true, must: "Pioneer One 1080p", mustNot: "720p | sample", regex: false, feeds: [vodo.url], oncePerEpisode: true, category: "Films", folder: nil, paused: false, madeAt: made, episodes: ["S01E03", "S01E04", "S01E05"]),
+            FeedRule(name: "Debian netinst", on: true, must: "debian netinst amd64", mustNot: "", regex: false, feeds: [], oncePerEpisode: false, category: "Linux", folder: nil, paused: false, madeAt: made, episodes: []),
+            FeedRule(name: "Fedora Workstation", on: false, must: "fedora workstation", mustNot: "beta", regex: false, feeds: [distro.url], oncePerEpisode: false, category: "Linux", folder: nil, paused: true, madeAt: made, episodes: []),
+        ], everyMinutes: 30, auto: true, checking: [])
     }
 
     /// When the demo schedule switches next: 23:00 today or tomorrow.

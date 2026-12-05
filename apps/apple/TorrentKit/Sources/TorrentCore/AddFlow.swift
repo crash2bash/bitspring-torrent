@@ -39,6 +39,8 @@ public final class AddFlow: Identifiable {
     public var inOrder = false
     public var startNow = true
     public var overExisting = false
+    /// Told the new torrent's id once it is in the list (an entry of a feed is marked added).
+    public var onAdded: ((String) -> Void)?
     /// Files already in the folder it would be saved into, by index.
     public private(set) var existing: [Int] = []
 
@@ -139,6 +141,7 @@ public final class AddFlow: Identifiable {
                     try? await model.backend.send("set_file_priority", P(id: outcome.id, files: files, priority: p))
                 }
                 model.adding = nil
+                onAdded?(outcome.id)
                 model.filter = .all
                 model.pick(outcome.id)
                 if outcome.alreadyPresent {

@@ -44,3 +44,16 @@ import Testing
     #expect(Strings.form(11, locale: "ru") == "many")
     #expect(Strings.form(22, locale: "ru") == "few")
 }
+
+/// A rule's words read as rss.rs reads them: all words of a group, any group, `*` and `?`.
+@Test func ruleWordsReadAsTheEngineDoes() {
+    var r = FeedRule.blank
+    r.must = "pioneer 1080p | expanse s0?e*"
+    r.mustNot = "720p | sample"
+    #expect(RuleWords.matches(r, title: "Pioneer One S01E06 1080p"))
+    #expect(RuleWords.matches(r, title: "The Expanse S05E03 WEB"))
+    #expect(!RuleWords.matches(r, title: "Pioneer One S01E06 720p"))
+    #expect(!RuleWords.matches(r, title: "Pioneer One 1080p sample"))
+    #expect(!RuleWords.matches(r, title: "Pioneer One S01E06"))
+    #expect(RuleWords.episode("Pioneer.One.S1E5.1080p") == "S01E05")
+}

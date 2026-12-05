@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: a rule</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.rs{--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--alarm:#e5625e;--ink:#121d23;--edge:rgba(255,255,255,.13);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;border-radius:12px;font-family:"Barlow",system-ui,sans-serif;color:var(--porcelain);-webkit-font-smoothing:antialiased}
+.rs *{box-sizing:border-box}
+:where(.rs) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.rs svg{display:block}
+.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.under{position:absolute;inset:0}
+.scrim{position:absolute;inset:60px 0 0 0;background:rgba(5,9,12,.5);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+.sheet{position:absolute;left:50%;top:66px;width:860px;margin-left:-430px;border-radius:22px;padding:22px 24px 20px;
+  background:rgba(24,32,40,.82);backdrop-filter:blur(36px) saturate(170%);-webkit-backdrop-filter:blur(36px) saturate(170%);
+  border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 30px 80px rgba(0,0,0,.55)}
+.top{display:flex;gap:14px;align-items:center}
+.badge{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;flex:none;color:var(--brass);background:rgba(201,164,92,.12);box-shadow:inset 0 0 0 1px rgba(201,164,92,.35)}
+.badge .i{width:20px;height:20px}
+.name{flex:1;min-width:0}
+.name input{all:unset;display:block;width:100%;font-family:var(--display);font-weight:600;font-size:24px;line-height:1.15;border-bottom:1px dashed rgba(255,255,255,.18)}
+.name p{margin:4px 0 0;font-size:13px;color:var(--mist)}
+.top .sw{margin-left:auto}
+.cols{margin-top:18px;display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:22px}
+.form{display:flex;flex-direction:column;gap:14px;min-width:0}
+.lbl{display:block;font-size:12.5px;color:var(--mist);margin-bottom:6px}
+/* what a title must have, as the words the rule reads: one chip a word, "or" between choices */
+.words{display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-height:40px;padding:6px 8px;border-radius:12px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(255,255,255,.13)}
+.words.ring{box-shadow:inset 0 0 0 1px rgba(255,255,255,.13),0 0 0 3px rgba(232,237,234,.12)}
+.chip{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 9px;border-radius:8px;font-size:13.5px;font-weight:500;background:rgba(232,237,234,.13)}
+.chip.not{background:rgba(229,98,94,.12);color:#f0a4a1}
+.or{font-size:12px;color:var(--mist-dim)}
+.caret{width:1.5px;height:17px;background:var(--porcelain);margin-left:2px}
+.hint{margin:6px 2px 0;font-size:12px;color:var(--mist-dim)}
+.hint code{font-family:var(--display);font-weight:500;color:var(--mist);padding:0 4px;border-radius:4px;background:rgba(255,255,255,.07)}
+.opt{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:14px;padding:9px 2px;box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.opt b{display:block;font-weight:500;font-size:14px}
+.opt span{display:block;font-size:12.5px;color:var(--mist)}
+.eps{display:flex;flex-wrap:wrap;gap:5px;margin-top:6px}
+.eps i{font-style:normal;font-family:var(--display);font-weight:500;font-size:12.5px;color:var(--brass);padding:1px 7px;border-radius:6px;background:rgba(201,164,92,.1);box-shadow:inset 0 0 0 1px rgba(201,164,92,.28)}
+.sw{width:36px;height:21px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:#c7d0d0;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.sw.on{background:var(--porcelain)}
+.sw.on::after{left:17px;background:var(--ink)}
+.feedset{display:flex;flex-wrap:wrap;gap:6px}
+.fchip{display:inline-flex;align-items:center;gap:7px;height:30px;padding:0 12px 0 9px;border-radius:999px;font-size:13px;font-weight:500;background:rgba(255,255,255,.05);box-shadow:inset 0 0 0 1px rgba(255,255,255,.1);color:var(--mist)}
+.fchip.on{background:rgba(255,255,255,.13);color:var(--porcelain);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.fchip svg{width:12px;height:12px}
+.where{display:grid;grid-template-columns:auto 1fr auto 1fr;gap:8px 10px;align-items:center}
+.key{display:flex;align-items:center;gap:8px;height:34px;padding:0 12px;border-radius:999px;font-size:13.5px;font-weight:500;background:rgba(255,255,255,.06);border:1px solid var(--edge)!important;min-width:0}
+.key span{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left}
+.key small{font-weight:400;color:var(--mist)}
+.where .lbl{margin:0}
+/* what the rule takes now: the entries there are that it matches, live as it is typed */
+.matches{border-radius:16px;background:rgba(4,8,12,.42);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06),inset 0 6px 16px rgba(0,0,0,.25);padding:12px 12px 10px;display:flex;flex-direction:column;min-height:0}
+.mh{display:flex;align-items:baseline;justify-content:space-between;padding:0 2px 8px}
+.mh b{font-family:var(--display);font-weight:600;font-size:16px}
+.mh span{font-size:12.5px;color:var(--mist)}
+.m{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:8px;padding:8px 2px}
+.m+.m{box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+.m b{font-weight:500;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.m small{display:block;font-size:12px;color:var(--mist-dim)}
+.m .ep{font-family:var(--display);font-weight:500;font-size:12.5px;color:var(--brass)}
+.m.had b{color:var(--mist-dim);font-weight:400}
+.m.had .ep{color:var(--mist-dim)}
+.m .get{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.06);border:1px solid var(--edge)!important}
+.m .get svg{width:14px;height:14px}
+.m .tag{font-size:12px;color:var(--brass)}
+.m.had .tag{color:var(--mist-dim)}
+.mnote{margin:8px 2px 0;font-size:12px;color:var(--mist-dim);line-height:1.4}
+.foot{margin-top:18px;display:flex;align-items:center;gap:10px}
+.btn{height:38px;padding:0 20px;border-radius:999px;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
+.btn.ghost{background:rgba(255,255,255,.06);border:1px solid var(--edge)!important}
+.btn.danger{color:var(--alarm);padding:0 6px}
+.btn.main{background:var(--porcelain);color:var(--ink);padding:0 26px}
+.foot .spacer{flex:1}
+</style>
+</helmet>
+<div class="rs">
+  <div class="under" aria-hidden="true"><dc-import name="Feeds" hint-size="1280px,800px"></dc-import></div>
+  <div class="scrim"></div>
+
+  <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="rule-name">
+    <div class="top">
+      <div class="badge"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M3.5 4.5h13l-5 6v5l-3 1.5v-6.5z"/></svg></div>
+      <div class="name">
+        <input id="rule-name" value="Pioneer One 1080p" aria-label="Name of the rule">
+        <p>Made on 3 December. It takes what comes into its feeds after that.</p>
+      </div>
+      <span class="sw on" role="switch" aria-checked="true" aria-label="The rule is on"></span>
+    </div>
+
+    <div class="cols">
+      <div class="form">
+        <div>
+          <span class="lbl">A title must have</span>
+          <div class="words ring"><span class="chip">Pioneer One</span><span class="chip">1080p</span><span class="caret"></span></div>
+          <p class="hint">Words apart must all be there, in any order. <code>|</code> between words is “or”, <code>*</code> stands for anything.</p>
+        </div>
+        <div>
+          <span class="lbl">And must not have</span>
+          <div class="words"><span class="chip not">720p</span><span class="or">or</span><span class="chip not">sample</span></div>
+        </div>
+        <div>
+          <div class="opt"><div><b>Regular expression</b><span>The words above read as one pattern instead.</span></div><span class="sw" role="switch" aria-checked="false" aria-label="Regular expression"></span></div>
+          <div class="opt"><div><b>Each episode once</b><span>The same episode in another release is passed by.</span><div class="eps"><i>S01E01</i><i>S01E02</i><i>S01E03</i><i>S01E04</i><i>S01E05</i></div></div><span class="sw on" role="switch" aria-checked="true" aria-label="Each episode once"></span></div>
+        </div>
+        <div>
+          <span class="lbl">From the feeds</span>
+          <div class="feedset">
+            <span class="fchip"><svg class="i" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4"/></svg>All feeds</span>
+            <span class="fchip on"><svg class="i" viewBox="0 0 12 12"><path d="M2.5 6.2l2.2 2.2 4.8-4.9"/></svg>VODO</span>
+            <span class="fchip"><svg class="i" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4"/></svg>DistroWatch</span>
+            <span class="fchip"><svg class="i" viewBox="0 0 12 12"><circle cx="6" cy="6" r="4"/></svg>Internet Archive</span>
+          </div>
+        </div>
+        <div class="where">
+          <span class="lbl">Category</span>
+          <button class="key"><span>Series</span><svg class="i" style="width:11px;height:11px" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button>
+          <span class="lbl">Save to</span>
+          <button class="key"><svg class="i" style="width:14px;height:14px" viewBox="0 0 20 20"><path d="M3 6h5l1.6 1.8H17V15H3z"/></svg><span>Media / Series</span></button>
+        </div>
+        <div class="opt"><div><b>Add paused</b><span>Otherwise it starts downloading as soon as it is taken.</span></div><span class="sw" role="switch" aria-checked="false" aria-label="Add paused"></span></div>
+      </div>
+
+      <div class="matches" aria-label="What it takes now">
+        <div class="mh"><b>What it takes now</b><span>6 entries</span></div>
+        <div class="m"><div><b>Pioneer One S01E06 1080p</b><small>VODO, 12 min ago</small></div><span class="ep">S01E06</span><button class="get" aria-label="Download it now"><svg class="i" viewBox="0 0 16 16"><path d="M8 2.5v9M4.2 7.8L8 11.6l3.8-3.8M3.5 13.5h9"/></svg></button></div>
+        <div class="m had"><div><b>Pioneer One S01E05 1080p</b><small>VODO, today</small></div><span class="ep">S01E05</span><span class="tag">had</span></div>
+        <div class="m had"><div><b>Pioneer One S01E04 1080p</b><small>VODO, 6 days ago</small></div><span class="ep">S01E04</span><span class="tag">had</span></div>
+        <div class="m had"><div><b>Pioneer One S01E04 1080p REPACK</b><small>VODO, 6 days ago</small></div><span class="ep">S01E04</span><span class="tag">had</span></div>
+        <div class="m had"><div><b>Pioneer One S01E03 1080p</b><small>VODO, 2 weeks ago</small></div><span class="ep">S01E03</span><span class="tag">had</span></div>
+        <div class="m had"><div><b>Pioneer One S01E02 1080p</b><small>VODO, 3 weeks ago</small></div><span class="ep">S01E02</span><span class="tag">had</span></div>
+        <p class="mnote">It takes only what comes after it was made: S01E06 is taken on the feed's next look. The arrow takes one now.</p>
+      </div>
+    </div>
+
+    <div class="foot">
+      <button class="btn danger">Remove the rule</button>
+      <div class="spacer"></div>
+      <button class="btn ghost">Cancel</button>
+      <button class="btn main">Save</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

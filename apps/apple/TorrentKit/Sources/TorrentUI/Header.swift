@@ -18,7 +18,14 @@ struct Header: View {
                 .allowsHitTesting(false)
                 .padding(.trailing, 8)
                 .accessibilityAddTraits(.isHeader)
-            // (The screens' pills, Transfers and Feeds, come with the Feeds screen.)
+            GlassGroup {
+                let unread = model.snapshot?.feedsUnread ?? 0
+                Segments(items: [
+                    .init(id: Screen.transfers.rawValue, title: s.t("mac.transfers")),
+                    .init(id: Screen.feeds.rawValue, title: s.t("feeds.title"), badge: unread > 0 ? s.plural("feeds.unread", unread) : nil),
+                ], picked: model.screen.rawValue) { model.screen = Screen(rawValue: $0) ?? .transfers }
+                .fixedSize()
+            }
             Spacer(minLength: 0)
             GlassGroup {
                 HStack(spacing: 14) {

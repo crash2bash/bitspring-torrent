@@ -23,7 +23,13 @@ public struct RootView: View {
                 Header(model: model)
                 HStack(alignment: .top, spacing: 36) {
                     ZStack(alignment: .bottom) {
-                        TorrentList(model: model)
+                        Group {
+                            switch model.screen {
+                            case .transfers: TorrentList(model: model)
+                            case .feeds: FeedList(model: model)
+                            }
+                        }
+                        .transition(.opacity)
                         // The list fades out under the bar that floats over it.
                         LinearGradient(stops: [.init(color: Look.ground.opacity(0), location: 0), .init(color: Look.ground.opacity(0.94), location: 0.62)], startPoint: .top, endPoint: .bottom)
                             .frame(height: 140)
@@ -37,8 +43,14 @@ public struct RootView: View {
                             .padding(.bottom, 18)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    Inspector(model: model)
-                        .frame(width: 372)
+                    Group {
+                        switch model.screen {
+                        case .transfers: Inspector(model: model)
+                        case .feeds: FeedPanel(model: model)
+                        }
+                    }
+                    .frame(width: 372)
+                    .transition(.opacity)
                 }
                 .padding(.leading, 44)
                 .padding(.trailing, 36)
@@ -66,6 +78,9 @@ public struct RootView: View {
         .sheet(item: $model.adding) { flow in
             AddSheet(flow: flow, model: model)
         }
+        .sheet(item: $model.rule) { editor in
+            RuleSheet(editor: editor, model: model)
+        }
         .alert(removeTitle, isPresented: Binding(get: { model.removing != nil }, set: { if !$0 { model.removing = nil } })) {
             let ids = model.removing ?? []
             Button(model.strings.t("remove.keepFiles")) { model.remove(ids, deleteFiles: false) }
@@ -85,6 +100,11 @@ public struct RootView: View {
     /// `limits`, `remove` or `settings` opens that; `tabs` walks the filters.
     private func showAsked() async {
         let d = UserDefaults.standard
+        // `-feed <address>` adds a feed and shows it.
+        if let feed = d.string(forKey: "feed") {
+            model.screen = .feeds
+            model.addFeed(feed)
+        }
         // `-add <magnet link>` opens the add sheet on it; with `-commit YES` it is added as soon
         // as the engine has described it.
         if let link = d.string(forKey: "add") {
@@ -111,6 +131,11 @@ public struct RootView: View {
         case "limits": model.limitsOpen = true
         case "remove": model.removing = model.focus.map { [$0] }
         case "settings": openSettings()
+        case "feeds": model.screen = .feeds
+        case "rule":
+            model.screen = .feeds
+            await model.loadFeeds()
+            model.editRule(model.feeds?.rules.first)
         case "tabs":
             // The pills' glass going from one to another, over and over.
             for f in Filter.allCases + Filter.allCases.reversed() {

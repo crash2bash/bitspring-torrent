@@ -396,3 +396,81 @@ public struct SettingsView: Codable, Sendable, Hashable {
     public var settings: Settings
     public var restartPending: Bool
 }
+
+// MARK: - Feeds
+
+/// One entry of a feed: as a rule a torrent, with what is said of it.
+public struct FeedItem: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var title: String
+    /// What to add: a magnet link or the address of a .torrent file.
+    public var torrent: String?
+    public var page: String?
+    public var published: UInt64?
+    public var size: UInt64?
+    public var seenAt: UInt64
+    /// It was there the first time the feed was asked: no rule takes it by itself.
+    public var firstLook: Bool?
+    public var read: Bool?
+    public var added: Bool?
+
+    /// When it came, in seconds since 1970: published where the feed says, else first seen.
+    public var when: UInt64 { published ?? seenAt }
+    public var isRead: Bool { read ?? false }
+    public var isAdded: Bool { added ?? false }
+}
+
+/// A feed of torrents (RSS or Atom).
+public struct Feed: Codable, Sendable, Hashable, Identifiable {
+    public var url: String
+    public var name: String
+    public var named: Bool?
+    public var items: [FeedItem]
+    public var checkedAt: UInt64?
+    public var error: String?
+    public var id: String { url }
+
+    public var unread: Int { items.filter { !$0.isRead }.count }
+}
+
+/// What is downloaded from feeds by itself: entries whose title the rule matches.
+public struct FeedRule: Codable, Sendable, Hashable, Identifiable {
+    public var name: String
+    public var on: Bool
+    public var must: String
+    public var mustNot: String
+    public var regex: Bool
+    /// The feeds it looks at, by address; none: all of them.
+    public var feeds: [String]
+    public var oncePerEpisode: Bool
+    public var category: String?
+    public var folder: String?
+    public var paused: Bool
+    /// When it was made, in seconds since 1970: it takes what came after.
+    public var madeAt: UInt64
+    /// The episodes it has downloaded, when it downloads each once.
+    public var episodes: [String]
+    public var id: String { name }
+
+    public static let blank = FeedRule(name: "", on: true, must: "", mustNot: "", regex: false, feeds: [], oncePerEpisode: false, category: nil, folder: nil, paused: false, madeAt: 0, episodes: [])
+}
+
+/// The feeds, their entries and the rules, for the Feeds screen.
+public struct FeedsView: Codable, Sendable, Hashable {
+    public var feeds: [Feed]
+    public var rules: [FeedRule]
+    public var everyMinutes: UInt32
+    public var auto: Bool
+    /// The feeds being asked right now, by address.
+    public var checking: [String]
+}
+
+/// An entry a rule matches.
+public struct RuleMatch: Codable, Sendable, Hashable, Identifiable {
+    public var feed: String
+    public var id: String
+    public var title: String
+    public var episode: String?
+    /// It would be passed by as an episode the rule has downloaded already.
+    public var had: Bool
+}

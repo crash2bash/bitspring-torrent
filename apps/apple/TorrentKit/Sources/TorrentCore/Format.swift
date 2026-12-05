@@ -102,3 +102,33 @@ public enum Format {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(at)))
     }
 }
+
+extension Format {
+    /// How long ago a moment was (seconds since 1970), as the language says it: "5 min ago",
+    /// "yesterday"; the date itself past a week.
+    public static func ago(_ at: UInt64?, _ s: Strings, now: Date = Date()) -> String {
+        guard let at else { return "" }
+        let then = Date(timeIntervalSince1970: TimeInterval(at))
+        let secs = max(0, now.timeIntervalSince(then))
+        if secs >= 7 * 86400 {
+            let f = DateFormatter()
+            f.locale = Locale(identifier: s.locale)
+            f.setLocalizedDateFormatFromTemplate(secs > 300 * 86400 ? "d MMM y" : "d MMM")
+            return f.string(from: then)
+        }
+        let f = RelativeDateTimeFormatter()
+        f.locale = Locale(identifier: s.locale)
+        f.unitsStyle = .short
+        f.dateTimeStyle = .named
+        if secs < 60 { return f.localizedString(fromTimeInterval: 0) }
+        return f.localizedString(for: then, relativeTo: now)
+    }
+
+    /// A day as the language writes it: "3 December".
+    public static func day(_ at: UInt64, _ s: Strings) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: s.locale)
+        f.setLocalizedDateFormatFromTemplate("d MMMM")
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(at)))
+    }
+}
