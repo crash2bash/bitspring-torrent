@@ -1,8 +1,8 @@
 // swift-tools-version: 6.0
 // TorrentKit: what the native Mac app is made of.
 //
-// - TorrentCore: the engine through its C door (crates/apple, built as TorrentCore.xcframework
-//   by crates/apple/build.sh into Frameworks/), the engine's types, the app's model, numbers
+// - TorrentCore: the engine through its C door (crates/door, built as TorrentCore.xcframework
+//   by crates/door/build.sh into Frameworks/), the engine's types, the app's model, numbers
 //   and words, and a stand-in engine for previews and screenshots.
 // - TorrentUI: the SwiftUI window (apps/apple/design/canvas is the design it follows).
 
@@ -16,13 +16,13 @@ let package = Package(
         .library(name: "TorrentUI", targets: ["TorrentUI"]),
     ],
     targets: [
-        // The C door (crates/apple/include/bitspring_torrent.h), as the module TorrentFFI.
+        // The C door (crates/door/include/bitspring_torrent.h), as the module TorrentFFI.
         .binaryTarget(name: "TorrentFFI", path: "Frameworks/TorrentCore.xcframework"),
         .target(
             name: "TorrentCore",
             dependencies: ["TorrentFFI"],
             // What the Rust static library needs from the system, as rustc lists it
-            // (`cargo rustc -p torrent-apple -- --print native-static-libs`).
+            // (`cargo rustc -p torrent-door -- --print native-static-libs`).
             linkerSettings: [
                 .linkedFramework("Security"),
                 .linkedFramework("CoreFoundation"),

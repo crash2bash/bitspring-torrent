@@ -1,10 +1,11 @@
 /*
- * bitspring_torrent.h: the C door into BitSpring Torrent's engine, for the SwiftUI Mac app.
- * Swift imports it as the module TorrentFFI (module.modulemap beside it); the Rust half is
- * crates/apple/src/door.rs. Written by hand: keep it in step with door.rs.
+ * bitspring_torrent.h: the C door into BitSpring Torrent's engine, for the native apps. Swift
+ * imports it as the module TorrentFFI (module.modulemap beside it); the Windows app declares
+ * the same four functions in C# (apps/windows/BitSpringTorrent/Core/Door.cs). The Rust half is
+ * crates/door/src/door.rs. Written by hand: keep it in step with door.rs.
  *
  * The engine answers the commands the web interface called through Tauri, by the same names
- * and with the same answers (crates/apple/src/commands.rs lists them and their arguments).
+ * and with the same answers (crates/door/src/commands.rs lists them and their arguments).
  *
  * Strings are NUL-terminated UTF-8 (paths: the file system's own bytes). A string the engine
  * returns is the caller's until it is given to bst_free; a string the caller passes is only

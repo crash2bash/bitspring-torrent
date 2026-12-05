@@ -2,9 +2,9 @@
 //! (apps/desktop/src-tauri/src/lib.rs), with the same arguments and the same answers.
 //!
 //! Arguments come as one JSON object with the Rust parameter names (`delete_files`, not
-//! Tauri's `deleteFiles`): the Swift side is written against this file, not against api.ts.
+//! Tauri's `deleteFiles`): the Swift and C# sides are written against this file, not api.ts.
 //! What only the system can do (open a file, show it in Finder, start a player, pick a
-//! folder) is done by the Swift side itself and is not here.
+//! folder) is done by the app itself and is not here.
 
 use std::sync::Arc;
 
@@ -547,7 +547,7 @@ pub fn run(
 mod tests {
     use super::*;
 
-    /// A source as the Swift side writes it.
+    /// A source as the apps write it.
     #[test]
     fn a_source_as_swift_writes_it() {
         let s: Source = serde_json::from_value(serde_json::json!({"kind": "link", "value": "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10"})).unwrap();

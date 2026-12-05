@@ -3,7 +3,7 @@
 The Mac app in SwiftUI over the same Rust engine the Tauri app runs. The design it follows is in
 `design/canvas/project` (a Design canvas: Transfers, Add a torrent, Speed limits).
 
-- `../../crates/apple`: the C door into the engine (`bitspring_torrent.h`): `bst_start`,
+- `../../crates/door`: the C door into the engine (`bitspring_torrent.h`): `bst_start`,
   `bst_invoke(command, args JSON)`, `bst_free`, `bst_shutdown`. The commands are the Tauri app's,
   by the same names and with the same answers (`src/commands.rs`).
 - `TorrentKit`: a Swift package. `TorrentCore` holds the engine's types, the calls, the window's
@@ -14,7 +14,7 @@ The Mac app in SwiftUI over the same Rust engine the Tauri app runs. The design 
 ## Building
 
 ```bash
-crates/apple/build.sh --debug --host-only   # the engine as TorrentCore.xcframework
+crates/door/build.sh --debug --host-only   # the engine as TorrentCore.xcframework
 cd apps/apple && xcodegen                   # BitSpringTorrent.xcodeproj
 xcodebuild -project BitSpringTorrent.xcodeproj -scheme BitSpringTorrent -configuration Debug -derivedDataPath ../../target/xcode build
 ```
@@ -36,6 +36,6 @@ state of its own and claims neither.
 ## Tests
 
 ```bash
-cargo test -p torrent-apple
+cargo test -p torrent-door
 cd apps/apple/TorrentKit && swift test
 ```

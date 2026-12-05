@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build libbitspring_torrent_apple.a for the Mac and wrap it as TorrentCore.xcframework, the
+# Build libbitspring_torrent.a for the Mac and wrap it as TorrentCore.xcframework, the
 # binary target of the Swift package apps/apple/TorrentKit.
 #
-#   crates/apple/build.sh [--debug] [--host-only]
+#   crates/door/build.sh [--debug] [--host-only]
 #
 #   --debug      the dev profile: much quicker to build (dependencies are optimised anyway,
 #                see the root Cargo.toml, so the engine keeps up with a fast swarm).
@@ -28,18 +28,18 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 target_dir="${CARGO_TARGET_DIR:-$root/target}"
 out="$root/apps/apple/TorrentKit/Frameworks/TorrentCore.xcframework"
-work="$target_dir/torrent-apple"
+work="$target_dir/torrent-door"
 
 build() {
   echo "== $1 ($profile)" >&2
   # The oldest system the app runs on (the Swift package's platform): objects built for it,
   # so the linker doesn't warn about objects newer than the app.
   env MACOSX_DEPLOYMENT_TARGET=15.0 \
-    cargo build --manifest-path "$root/Cargo.toml" -p torrent-apple --target "$1" ${profile_args[@]+"${profile_args[@]}"}
+    cargo build --manifest-path "$root/Cargo.toml" -p torrent-door --target "$1" ${profile_args[@]+"${profile_args[@]}"}
 }
 
 lib() {
-  echo "$target_dir/$1/$profile/libbitspring_torrent_apple.a"
+  echo "$target_dir/$1/$profile/libbitspring_torrent.a"
 }
 
 rm -rf "$work"
@@ -59,7 +59,7 @@ else
   build aarch64-apple-darwin
   build x86_64-apple-darwin
   mkdir -p "$work/macos"
-  library="$work/macos/libbitspring_torrent_apple.a"
+  library="$work/macos/libbitspring_torrent.a"
   lipo -create "$(lib aarch64-apple-darwin)" "$(lib x86_64-apple-darwin)" -output "$library"
 fi
 

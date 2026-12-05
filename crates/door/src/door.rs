@@ -1,13 +1,12 @@
 //! The four C functions of include/bitspring_torrent.h.
 //!
-//! Nothing here may unwind into Swift: every entry point runs under `catch_unwind` and turns
-//! whatever went wrong into an error (a panic crossing a C frame aborts the process).
+//! Nothing here may unwind into Swift or C#: every entry point runs under `catch_unwind` and
+//! turns whatever went wrong into an error (a panic crossing a C frame aborts the process).
 //!
-//! Strings go both ways as NUL-terminated UTF-8. What Rust hands Swift is Swift's until it
-//! gives it back to `bst_free`; what Swift hands Rust is only borrowed for the call.
+//! Strings go both ways as NUL-terminated UTF-8. What Rust hands the app is the app's until it
+//! gives it back to `bst_free`; what the app hands Rust is only borrowed for the call.
 
-use std::ffi::{CStr, CString, OsStr, c_char};
-use std::os::unix::ffi::OsStrExt;
+use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::ptr;
@@ -23,12 +22,12 @@ struct Door {
 
 static DOOR: OnceLock<Door> = OnceLock::new();
 
-/// An error as Swift reads it: a JSON string.
+/// An error as the app reads it: a JSON string.
 fn error(message: impl std::fmt::Display) -> String {
     serde_json::to_string(&message.to_string()).unwrap_or_else(|_| "\"error\"".to_owned())
 }
 
-/// JSON for Swift, to come back through `bst_free`. JSON never holds a NUL byte (one inside
+/// JSON for the app, to come back through `bst_free`. JSON never holds a NUL byte (one inside
 /// a string is written `\u0000`): the fallback only keeps this from giving NULL.
 fn to_c(json: String) -> *mut c_char {
     CString::new(json)
@@ -50,9 +49,18 @@ unsafe fn bytes<'a>(s: *const c_char) -> Option<&'a [u8]> {
 /// As for [`bytes`].
 unsafe fn path(s: *const c_char) -> Option<PathBuf> {
     // SAFETY: as the caller promises.
-    unsafe { bytes(s) }
-        .filter(|b| !b.is_empty())
-        .map(|b| PathBuf::from(OsStr::from_bytes(b)))
+    let b = unsafe { bytes(s) }.filter(|b| !b.is_empty())?;
+    // On a Mac a path is the file system's own bytes; on Windows it is UTF-16, which the app
+    // hands over as UTF-8 (it never holds anything UTF-8 cannot say but lone surrogates).
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+    }
+    #[cfg(not(unix))]
+    {
+        Some(PathBuf::from(String::from_utf8_lossy(b).into_owned()))
+    }
 }
 
 fn start(state: PathBuf, default_downloads: PathBuf) -> Result<(), String> {
