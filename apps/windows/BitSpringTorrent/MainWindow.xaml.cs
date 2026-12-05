@@ -59,6 +59,8 @@ public sealed partial class MainWindow : Window
         Root.Loaded += (_, _) =>
         {
             Passthrough();
+            // The list has the keys at the start, not the search box.
+            List.Focus(FocusState.Programmatic);
             void First(object? s, object e)
             {
                 CompositionTarget.Rendering -= First;
@@ -255,6 +257,17 @@ public sealed partial class MainWindow : Window
         Model.Picked(rows.Select(r => r.Id), last?.Id);
         picking = false;
         OnInspector(this, new PropertyChangedEventArgs(nameof(InspectorPanel.Id)));
+    }
+
+    private void OnListSize(object sender, SizeChangedEventArgs e) => Columns.Shared.Fit(e.NewSize.Width);
+
+    /// <summary>"Watch in BitSpring Video", or just "Watch" where that does not fit.</summary>
+    private void OnWatchSize(object sender, SizeChangedEventArgs e)
+    {
+        var full = S.T("mac.watchIn");
+        var probe = new TextBlock { Text = full, FontFamily = WatchWord.FontFamily, FontSize = WatchWord.FontSize };
+        probe.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+        WatchWord.Text = probe.DesiredSize.Width + 12 + 21 + 24 <= e.NewSize.Width ? full : S.T("action.watch");
     }
 
     private void OnListKey(object sender, KeyRoutedEventArgs e)

@@ -182,19 +182,19 @@
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="18" />
                         <ColumnDefinition Width="*" />
-                        <ColumnDefinition Width="62" />
+                        <ColumnDefinition Width="{x:Bind local:Columns.Shared.Size, Mode=OneWay}" />
                         <ColumnDefinition Width="112" />
                         <ColumnDefinition Width="44" />
-                        <ColumnDefinition Width="72" />
-                        <ColumnDefinition Width="72" />
-                        <ColumnDefinition Width="58" />
+                        <ColumnDefinition Width="74" />
+                        <ColumnDefinition Width="{x:Bind local:Columns.Shared.Up, Mode=OneWay}" />
+                        <ColumnDefinition Width="84" />
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="HeadName" Grid.Column="1" Style="{StaticResource Head}" HorizontalAlignment="Left" />
-                    <TextBlock x:Name="HeadSize" Grid.Column="2" Style="{StaticResource Head}" />
+                    <TextBlock x:Name="HeadSize" Grid.Column="2" Style="{StaticResource Head}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
                     <TextBlock x:Name="HeadPieces" Grid.Column="3" Style="{StaticResource Head}" HorizontalAlignment="Left" />
                     <TextBlock x:Name="HeadDone" Grid.Column="4" Style="{StaticResource Head}" />
                     <TextBlock x:Name="HeadDown" Grid.Column="5" Style="{StaticResource Head}" />
-                    <TextBlock x:Name="HeadUp" Grid.Column="6" Style="{StaticResource Head}" />
+                    <TextBlock x:Name="HeadUp" Grid.Column="6" Style="{StaticResource Head}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
                     <TextBlock x:Name="HeadLeft" Grid.Column="7" Style="{StaticResource Head}" />
                 </Grid>
 
@@ -205,6 +205,7 @@
                     SelectionMode="Extended"
                     ItemsSource="{x:Bind Model.Rows}"
                     SelectionChanged="OnPicked"
+                    SizeChanged="OnListSize"
                     RightTapped="OnRowMenu"
                     KeyDown="OnListKey">
                     <ListView.ItemContainerStyle>
@@ -223,12 +224,12 @@
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="18" />
                                     <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="62" />
+                                    <ColumnDefinition Width="{x:Bind local:Columns.Shared.Size, Mode=OneWay}" />
                                     <ColumnDefinition Width="112" />
                                     <ColumnDefinition Width="44" />
-                                    <ColumnDefinition Width="72" />
-                                    <ColumnDefinition Width="72" />
-                                    <ColumnDefinition Width="58" />
+                                    <ColumnDefinition Width="74" />
+                                    <ColumnDefinition Width="{x:Bind local:Columns.Shared.Up, Mode=OneWay}" />
+                                    <ColumnDefinition Width="84" />
                                 </Grid.ColumnDefinitions>
                                 <FontIcon Glyph="{x:Bind local:Look.Glyph(State), Mode=OneWay}" FontSize="14" Foreground="{x:Bind local:Look.ToneBrush(Tone), Mode=OneWay}" />
                                 <local:NameLine Grid.Column="1" VerticalAlignment="Center">
@@ -242,11 +243,13 @@
                                         ToolTipService.ToolTip="{x:Bind Name, Mode=OneWay}" />
                                     <TextBlock Text="{x:Bind Category, Mode=OneWay}" FontFamily="{StaticResource Text}" FontSize="12.5" Foreground="{StaticResource MistDimBrush}" />
                                 </local:NameLine>
-                                <TextBlock Grid.Column="2" Text="{x:Bind Size, Mode=OneWay}" Style="{StaticResource Fig}" />
+                                <TextBlock Grid.Column="2" Text="{x:Bind Size, Mode=OneWay}" Style="{StaticResource Fig}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
                                 <local:PieceMap Grid.Column="3" Height="8" CellHeight="8" Columns="32" VerticalAlignment="Center" Cells="{x:Bind Pieces, Mode=OneWay}" />
                                 <TextBlock Grid.Column="4" Text="{x:Bind Percent, Mode=OneWay}" Style="{StaticResource Fig}" />
                                 <TextBlock Grid.Column="5" Text="{x:Bind Down, Mode=OneWay}" Style="{StaticResource Fig}" Foreground="{StaticResource BrassBrush}" Visibility="{x:Bind IsFine, Mode=OneWay}" />
-                                <TextBlock Grid.Column="6" Text="{x:Bind Up, Mode=OneWay}" Style="{StaticResource Fig}" Foreground="{StaticResource PatinaBrush}" Visibility="{x:Bind IsFine, Mode=OneWay}" />
+                                <Border Grid.Column="6" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}">
+                                    <TextBlock Text="{x:Bind Up, Mode=OneWay}" Style="{StaticResource Fig}" Foreground="{StaticResource PatinaBrush}" Visibility="{x:Bind IsFine, Mode=OneWay}" />
+                                </Border>
                                 <TextBlock Grid.Column="7" Text="{x:Bind Left, Mode=OneWay}" Style="{StaticResource Fig}" Visibility="{x:Bind IsFine, Mode=OneWay}" />
                                 <TextBlock
                                     Grid.Column="5"
@@ -335,23 +338,24 @@
                                         </StackPanel>
                                     </Grid>
                                     <local:PieceMap Margin="0,13,0,0" Columns="46" CellHeight="5" Cells="{x:Bind Model.Inspector.Mosaic, Mode=OneWay}" />
-                                    <Grid Margin="0,10,0,0">
+                                    <Grid Margin="0,10,0,0" ColumnSpacing="12">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto" />
                                             <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
-                                            <ColumnDefinition Width="*" />
                                             <ColumnDefinition Width="Auto" />
                                         </Grid.ColumnDefinitions>
-                                        <TextBlock FontFamily="{StaticResource Text}" FontSize="12" Foreground="{StaticResource MistDimBrush}">
-                                            <Run x:Name="ReceivedWord" /> <Run Text="{x:Bind Model.Inspector.Received, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" />
-                                        </TextBlock>
-                                        <TextBlock Grid.Column="2" FontFamily="{StaticResource Text}" FontSize="12" Foreground="{StaticResource MistDimBrush}">
-                                            <Run x:Name="SentWord" /> <Run Text="{x:Bind Model.Inspector.Sent, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" />
-                                        </TextBlock>
-                                        <TextBlock Grid.Column="4" FontFamily="{StaticResource Text}" FontSize="12" Foreground="{StaticResource MistDimBrush}">
-                                            <Run x:Name="RatioWord" /> <Run Text="{x:Bind Model.Inspector.Ratio, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" />
-                                        </TextBlock>
+                                        <StackPanel>
+                                            <TextBlock x:Name="ReceivedWord" FontFamily="{StaticResource Text}" FontSize="11.5" Foreground="{StaticResource MistDimBrush}" />
+                                            <TextBlock Text="{x:Bind Model.Inspector.Received, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1">
+                                            <TextBlock x:Name="SentWord" FontFamily="{StaticResource Text}" FontSize="11.5" Foreground="{StaticResource MistDimBrush}" />
+                                            <TextBlock Text="{x:Bind Model.Inspector.Sent, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" />
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" MinWidth="44">
+                                            <TextBlock x:Name="RatioWord" FontFamily="{StaticResource Text}" FontSize="11.5" Foreground="{StaticResource MistDimBrush}" />
+                                            <TextBlock Text="{x:Bind Model.Inspector.Ratio, Mode=OneWay}" FontFamily="{StaticResource Figures}" FontSize="13" Foreground="{StaticResource MistBrush}" />
+                                        </StackPanel>
                                     </Grid>
                                 </StackPanel>
                             </Border>
@@ -384,6 +388,7 @@
                                     FontFamily="{StaticResource TextMedium}"
                                     FontSize="14"
                                     Click="OnWatch"
+                                    SizeChanged="OnWatchSize"
                                     IsEnabled="{x:Bind Model.Inspector.CanWatch, Mode=OneWay}">
                                     <StackPanel Orientation="Horizontal" Spacing="9">
                                         <FontIcon Glyph="&#xE768;" FontSize="12" />

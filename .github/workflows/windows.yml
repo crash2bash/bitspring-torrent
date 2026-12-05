@@ -76,6 +76,17 @@ jobs:
           dotnet build apps/windows/BitSpringTorrent/BitSpringTorrent.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 "-p:EngineDll=$dll"
           if (-not (Test-Path "$env:APP/bitspring_torrent.dll")) { throw "The engine is not beside the program" }
 
+      # The same app compiled ahead of time and trimmed: what it saves in size, memory and
+      # start is what decides whether it ships so. Not yet required to pass.
+      - name: Native AOT
+        id: aot
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet publish apps/windows/BitSpringTorrent/BitSpringTorrent.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 -p:PublishAot=true "-p:EngineDll=$dll" -o aot
+          if (-not (Test-Path aot/BitSpringTorrent.exe)) { throw "No program was published" }
+
       - name: Start it, photograph it, measure it
         shell: powershell
         run: |
@@ -97,9 +108,9 @@ jobs:
           New-Item -ItemType Directory shots | Out-Null
           $rows = @()
 
-          function Shoot($name, $arguments, $seconds = 8) {
+          function Shoot($name, $arguments, $seconds = 8, $program = $exe) {
             $log = "$here\shots\$name.log"
-            $p = Start-Process $exe -ArgumentList ($arguments + @("--log", $log)) -PassThru
+            $p = Start-Process $program -ArgumentList ($arguments + @("--log", $log)) -PassThru
             $deadline = (Get-Date).AddSeconds(40)
             do { Start-Sleep -Milliseconds 250; $p.Refresh() } while ($p.MainWindowHandle -eq 0 -and -not $p.HasExited -and (Get-Date) -lt $deadline)
             Start-Sleep -Seconds $seconds
@@ -148,11 +159,22 @@ jobs:
           New-Item -ItemType Directory $state, $downloads -Force | Out-Null
           $rows += Shoot "6-real-engine" @("--state", $state, "--downloads", $downloads)
 
+          $aot = "$here\aot\BitSpringTorrent.exe"
+          if (Test-Path $aot) {
+            $rows += Shoot "7-aot" @("--demo", "--select", "Big Buck Bunny") 8 $aot
+            $rows += Shoot "8-aot-narrow" @("--demo", "--size", "1000x700") 8 $aot
+          }
+
           $size = Get-ChildItem $env:APP -Recurse -File | Measure-Object Length -Sum
           $summary = @("| | window | first frame | working set | private |", "|---|---|---|---|---|")
           foreach ($r in $rows) { $summary += "| $($r.name) | $($r.window) | $($r.ready_ms) ms | $($r.working_set_mb) MB | $($r.private_mb) MB |" }
           $summary += ""
           $summary += "What ships: $($size.Count) files, {0:N1} MB" -f ($size.Sum / 1MB)
+          if (Test-Path "$here\aot") {
+            $aotSize = Get-ChildItem "$here\aot" -Recurse -File | Measure-Object Length -Sum
+            $summary += ""
+            $summary += "What ships, Native AOT: $($aotSize.Count) files, {0:N1} MB" -f ($aotSize.Sum / 1MB)
+          }
           $summary | Set-Content "$here\shots\summary.md"
           $summary | Add-Content $env:GITHUB_STEP_SUMMARY
           $summary
