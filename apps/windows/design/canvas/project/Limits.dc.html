@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Speed limits</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.pop{right:12px;bottom:46px;width:420px;padding:20px 20px 18px;display:flex;flex-direction:column;gap:16px}
+.pop h2{margin:0;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:20px}
+.pop .lead{margin:-10px 0 0;font-size:13px;color:#b2bfc3;line-height:1.45}
+.sets{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.set{display:flex;flex-direction:column;gap:6px;padding:10px 12px;border-radius:6px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.07);text-align:left}
+.set.on{background:rgba(255,255,255,.08);border-color:rgba(232,237,234,.55)}
+.set b{display:flex;align-items:center;gap:10px;font-weight:500;font-size:14px}
+.set span{display:flex;gap:12px;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:500;font-size:13px}
+.scale .top{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:8px;font-size:13px}
+.scale .top b{font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-weight:600;font-size:15px}
+.sched{display:flex;flex-direction:column;gap:10px;padding-top:14px;border-top:1px solid rgba(255,255,255,.07)}
+.sched .top{display:flex;align-items:center;justify-content:space-between;font-size:14px}
+.week{display:grid;grid-template-columns:28px minmax(0,1fr);row-gap:3px;column-gap:8px;align-items:center}
+.day{font-size:12px;color:#7f9197}
+.hours{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;height:14px}
+.hours i{border-radius:2px;background:rgba(255,255,255,.07)}
+.hours i.s{background:rgba(201,164,92,.75)}
+.clock{grid-column:2;display:flex;justify-content:space-between;font-family:"Barlow Semi Condensed",Barlow,sans-serif;font-size:11.5px;color:#7f9197}
+.anchor{position:absolute;right:12px;bottom:6px;height:28px;display:flex;align-items:center;gap:10px;padding:0 10px 0 12px;border-radius:4px;background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.1);font-size:13px}
+</style>
+</helmet>
+<div class="w">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="anchor" aria-hidden="true">Usual limits<svg class="ico" viewBox="0 0 16 16" style="width:12px;height:12px"><path d="M4 10l4-4 4 4"></path></svg></div>
+  <section class="fly pop" role="dialog" aria-labelledby="lim-title">
+    <h2 id="lim-title">Speed limits</h2>
+    <p class="lead">For all torrents together. The usual set holds now; at 23:00 the second set takes over.</p>
+    <div class="sets" role="radiogroup" aria-label="Which limits hold">
+      <button class="set on" role="radio" aria-checked="true"><b><span class="rb on"></span>Usual</b><span><em class="brass" style="font-style:normal">↓ 25 MB/s</em><em class="patina" style="font-style:normal">↑ no limit</em></span></button>
+      <button class="set" role="radio" aria-checked="false"><b><span class="rb"></span>Second set</b><span><em class="brass" style="font-style:normal">↓ 2 MB/s</em><em class="patina" style="font-style:normal">↑ 500 KB/s</em></span></button>
+    </div>
+    <div class="scale">
+      <div class="top"><span>Download, usual set</span><b class="brass">25 MB/s</b></div>
+      <div class="slider" role="slider" aria-label="Download limit" aria-valuetext="25 MB/s"><span class="rail"></span><span class="fill" style="width:66%"></span><span class="thumb" style="left:66%"></span></div>
+      <div class="ticks"><span>1</span><span>5</span><span>10</span><span>25</span><span>50</span><span>100 MB/s</span><span>none</span></div>
+    </div>
+    <div class="scale">
+      <div class="top"><span>Upload, usual set</span><b class="patina">No limit</b></div>
+      <div class="slider u" role="slider" aria-label="Upload limit" aria-valuetext="No limit"><span class="rail"></span><span class="fill" style="width:100%"></span><span class="thumb" style="left:100%"></span></div>
+      <div class="ticks"><span>100 KB/s</span><span>500</span><span>1 MB/s</span><span>5</span><span>10</span><span>none</span></div>
+    </div>
+    <div class="sched">
+      <div class="top"><span>Second set by the clock</span><span class="sw on" role="switch" aria-checked="true" aria-label="Second set by the clock"></span></div>
+      <div class="week" role="img" aria-label="The second set holds from 23:00 to 07:00 on weekdays and from 01:00 to 09:00 at the weekend">
+        <sc-for list="{{ week }}" as="d" hint-placeholder-count="7">
+          <span class="day">{{ d.name }}</span>
+          <span class="hours"><sc-for list="{{ d.hours }}" as="h" hint-placeholder-count="24"><i class="{{ h }}"></i></sc-for></span>
+        </sc-for>
+        <div class="clock"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
+      </div>
+      <p class="hint" style="margin:0">Drag across the hours to change them. A double click on a day clears it.</p>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    var week = names.map(function (name, d) {
+      var hours = [], h;
+      for (h = 0; h < 24; h++) {
+        // Weekdays 23:00 to 07:00 the next morning; the weekend 01:00 to 09:00.
+        var on = (d < 5 && h >= 23) || (d >= 1 && d <= 5 && h < 7) || (d >= 5 && h >= 1 && h < 9);
+        hours.push(on ? 's' : '');
+      }
+      return { name: name, hours: hours };
+    });
+    return { off: false, week: week };
+  }
+}
+</script>
+</body>
+</html>

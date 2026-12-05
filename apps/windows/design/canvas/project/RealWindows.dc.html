@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Both prototypes on real Windows</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+</style>
+</helmet>
+<div style="width: 2680px; height: 1120px; box-sizing: border-box; padding: 40px; background: #10181d; color: #e8edea; font-family: Barlow, system-ui, sans-serif; display: flex; flex-direction: column; gap: 24px">
+  <div style="display: flex; align-items: baseline; gap: 20px">
+    <h1 style="margin: 0; font-family: 'Barlow Semi Condensed', Barlow, sans-serif; font-weight: 600; font-size: 34px">Built and photographed on Windows (GitHub Actions, windows-latest, software rendering)</h1>
+    <span style="font-size: 18px; color: #7f9197">Both draw the Mac design on the same frozen data: apps/windows/compare</span>
+  </div>
+  <div style="display: flex; gap: 32px; align-items: flex-start">
+    <figure style="margin: 0; display: flex; flex-direction: column; gap: 12px">
+      <figcaption style="font-size: 20px; font-weight: 600; color: #5fb3a3">WinUI 3 (C#, XAML): CompareWinUI.exe</figcaption>
+      <img src="/_blob/fc60d8e7b0f8f7fd71bec453cf012a79" alt="The WinUI 3 prototype of the main screen on Windows" style="width: 1266px; height: 793px; display: block; border-radius: 8px; box-shadow: 0 0 0 1px rgba(255,255,255,.12)">
+    </figure>
+    <figure style="margin: 0; display: flex; flex-direction: column; gap: 12px">
+      <figcaption style="font-size: 20px; font-weight: 600; color: #c9a45c">Rust, Win32 + Direct2D + DirectWrite: CompareRust.exe</figcaption>
+      <img src="/_blob/6bde616a477f4bbea6f66347fea35721" alt="The Rust Direct2D prototype of the main screen on Windows" style="width: 1282px; height: 801px; display: block; border-radius: 8px; box-shadow: 0 0 0 1px rgba(255,255,255,.12)">
+    </figure>
+  </div>
+  <table style="border-collapse: collapse; font-size: 19px; width: 1400px">
+    <thead>
+      <tr style="color: #7f9197; text-align: right">
+        <th style="text-align: left; padding: 6px 16px 6px 0; font-weight: 500"></th>
+        <th style="padding: 6px 16px; font-weight: 500">First frame, 1st / 2nd start</th>
+        <th style="padding: 6px 16px; font-weight: 500">Working set</th>
+        <th style="padding: 6px 16px; font-weight: 500">Private memory</th>
+        <th style="padding: 6px 16px; font-weight: 500">Threads</th>
+        <th style="padding: 6px 16px; font-weight: 500">What ships</th>
+      </tr>
+    </thead>
+    <tbody style="font-family: 'Barlow Semi Condensed', Barlow, sans-serif; text-align: right">
+      <tr style="border-top: 1px solid rgba(255,255,255,.1)">
+        <td style="text-align: left; padding: 8px 16px 8px 0; color: #5fb3a3; font-family: Barlow, sans-serif; font-weight: 600">WinUI 3</td>
+        <td style="padding: 8px 16px">595 / 516 ms</td>
+        <td style="padding: 8px 16px">206 MB</td>
+        <td style="padding: 8px 16px">123 MB</td>
+        <td style="padding: 8px 16px">23</td>
+        <td style="padding: 8px 16px">513 files, 209 MB</td>
+      </tr>
+      <tr style="border-top: 1px solid rgba(255,255,255,.1)">
+        <td style="text-align: left; padding: 8px 16px 8px 0; color: #c9a45c; font-family: Barlow, sans-serif; font-weight: 600">Rust + Direct2D</td>
+        <td style="padding: 8px 16px">110 / 79 ms</td>
+        <td style="padding: 8px 16px">38 MB</td>
+        <td style="padding: 8px 16px">15 MB</td>
+        <td style="padding: 8px 16px">5</td>
+        <td style="padding: 8px 16px">1 file, 0.7 MB</td>
+      </tr>
+    </tbody>
+  </table>
+  <p style="margin: 0; font-size: 17px; color: #7f9197; max-width: 1800px">The WinUI one carries its own .NET and Windows App SDK (self-contained, no installer); a framework-dependent build is a few MB plus a one-time runtime install. Its filter pills lost their words on this run: a bug of the prototype (a colour set to nothing), not of WinUI. The Rust one's controls are pictures: none of them takes text, focus or the screen reader yet.</p>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":2680,"height":1120}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Download rules</title>
+<script src="./support.js"></script>
+<link rel="stylesheet" href="win.css">
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.cols{display:grid;grid-template-columns:240px minmax(0,1fr);gap:24px;min-height:0}
+.rules{display:flex;flex-direction:column;gap:10px}
+.rule{display:flex;align-items:center;gap:10px;height:40px;padding:0 10px;border-radius:4px;font-size:14px;position:relative}
+.rule.on{background:rgba(255,255,255,.07)}
+.rule.on::before{content:"";position:absolute;left:0;top:12px;width:3px;height:16px;border-radius:2px;background:#c9a45c}
+.rule span.n{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rule.off span.n{color:#7f9197}
+.rule .sw{transform:scale(.85)}
+.every{display:flex;align-items:center;gap:8px;font-size:13px;color:#b2bfc3;margin-top:auto;padding-top:12px;border-top:1px solid rgba(255,255,255,.07)}
+.every .field{width:56px}
+.edit{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px;align-content:start}
+.edit .full{grid-column:1 / span 2}
+.m{display:grid;grid-template-columns:minmax(0,1fr) 120px 60px;gap:10px;align-items:center;height:32px;padding:0 12px;font-size:13px}
+.m+.m{border-top:1px solid rgba(255,255,255,.045)}
+.m .from{color:#7f9197;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.m.had{color:#7f9197}
+</style>
+</helmet>
+<div class="w">
+  <div class="under" aria-hidden="true"><dc-import name="Feeds" hint-size="1280px,800px"></dc-import></div>
+  <div class="smoke"></div>
+  <section class="dlg" role="dialog" aria-modal="true" aria-labelledby="rules-title" style="width:940px;height:680px">
+    <div class="body" style="flex:1">
+      <div>
+        <h2 id="rules-title">Download rules</h2>
+        <p class="lead" style="margin:4px 0 0">A rule downloads what comes into the feeds after it is made, whose title it matches.</p>
+      </div>
+      <div class="cols" style="flex:1">
+        <div class="rules">
+          <button class="btn" style="align-self:flex-start"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"></path></svg>New rule</button>
+          <div role="listbox" aria-label="Rules">
+            <div class="rule on" role="option"><span class="n">Fedora releases</span><span class="sw on" role="switch" aria-checked="true" aria-label="Fedora releases downloads"></span></div>
+            <div class="rule" role="option"><span class="n">The Expanse in 1080p</span><span class="sw on" role="switch" aria-checked="true" aria-label="The Expanse in 1080p downloads"></span></div>
+            <div class="rule off" role="option"><span class="n">Blender films</span><span class="sw" role="switch" aria-checked="false" aria-label="Blender films downloads"></span></div>
+          </div>
+          <div class="every">Ask feeds every<div class="field"><span class="grow fig">15</span></div>min</div>
+        </div>
+
+        <div class="edit">
+          <div class="full"><span class="lbl">Name</span><div class="field"><span class="grow">Fedora releases</span></div></div>
+          <div><span class="lbl">The title has</span><div class="field focus"><span class="grow">fedora workstation x86_64</span></div></div>
+          <div><span class="lbl">The title does not have</span><div class="field"><span class="grow">beta | rc</span></div></div>
+          <p class="hint full" style="margin:-6px 0 0">Words apart must all be there, in any order; | between groups of words means “or”; * stands for anything.</p>
+          <div class="full" style="display:flex;gap:28px">
+            <span class="choice"><span class="cb" role="checkbox" aria-checked="false" aria-label="Use regular expressions"></span>Use regular expressions</span>
+            <span class="choice"><span class="cb on" role="checkbox" aria-checked="true" aria-label="Each episode once"></span>Each episode once</span>
+            <span class="choice"><span class="cb" role="checkbox" aria-checked="false" aria-label="Add stopped"></span>Add stopped</span>
+          </div>
+          <div><span class="lbl">Looks at</span><div class="field combo"><span class="grow">DistroWatch torrents</span><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="width:12px;height:12px"><path d="M4 6l4 4 4-4"></path></svg></div></div>
+          <div><span class="lbl">Category</span><div class="field combo"><span class="grow">Linux</span><svg class="ico" viewBox="0 0 16 16" aria-hidden="true" style="width:12px;height:12px"><path d="M4 6l4 4 4-4"></path></svg></div></div>
+          <div class="full"><span class="lbl">Save to</span><div style="display:flex;gap:8px"><div class="field" style="flex:1"><span class="grow ph">The category's folder, or the download folder</span></div><button class="btn sq" aria-label="Choose a folder"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4.5V12a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1H8L6.6 3.5H3a1 1 0 0 0-1 1z"></path></svg></button></div></div>
+          <div class="box full">
+            <div class="boxhead"><span>In the feeds now</span><span><b>2</b> matches</span></div>
+            <div class="m"><span>Fedora Workstation 43 Live x86_64</span><span class="from">DistroWatch torrents</span><button class="btn" style="height:24px;font-size:12.5px;padding:0 8px">Take</button></div>
+            <div class="m had"><span>Fedora Workstation 42 Live x86_64</span><span class="from">DistroWatch torrents</span><span style="text-align:right;font-size:12px">passed by</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="foot">
+      <button class="btn sub alarm">Remove the rule</button>
+      <span class="note"></span>
+      <button class="btn">Discard</button>
+      <button class="btn acc">Save</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return {}; }
+}
+</script>
+</body>
+</html>
