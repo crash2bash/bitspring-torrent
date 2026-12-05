@@ -79,6 +79,12 @@ public sealed partial class MainWindow : Window
         SetButton.Flyout = LimitsFlyout(FlyoutPlacementMode.TopEdgeAlignedRight);
         if (launch.Filter is { } f && Enum.TryParse<Filter>(f, true, out var filter)) Model.Filter = filter;
         if (launch.Show is "files" or "peers" or "trackers" or "info") ShowTab(launch.Show);
+        // The photographs of what is edited at a page's foot (the web seeds, the tags) show its foot.
+        if (launch.Show is "trackers" or "info") Root.Loaded += async (_, _) =>
+        {
+            await Task.Delay(1200);
+            InspectorScroll.ChangeView(null, InspectorScroll.ScrollableHeight, null, true);
+        };
         if (launch.Show == "magnet") Root.Loaded += async (_, _) => await ShowAdd(new AddFlow(Model));
         if (launch.Show?.StartsWith("settings") == true) Root.Loaded += async (_, _) =>
         {

@@ -456,7 +456,7 @@
                             </Grid>
                         </StackPanel>
 
-                        <ScrollViewer Grid.Row="1" Margin="0,4,0,0" Padding="0,0,0,16">
+                        <ScrollViewer x:Name="InspectorScroll" Grid.Row="1" Margin="0,4,0,0" Padding="0,0,0,16">
                             <Grid>
                                 <ItemsControl x:Name="FilesPage" ItemsSource="{x:Bind Model.Inspector.FileRows}" IsTabStop="False">
                                     <ItemsControl.ItemTemplate>
