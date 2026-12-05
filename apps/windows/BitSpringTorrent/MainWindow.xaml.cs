@@ -59,6 +59,7 @@ public sealed partial class MainWindow : Window
         Root.Loaded += (_, _) =>
         {
             Passthrough();
+            loaded.TrySetResult();
             // The list has the keys at the start, not the search box.
             List.Focus(FocusState.Programmatic);
             void First(object? s, object e)
@@ -75,7 +76,8 @@ public sealed partial class MainWindow : Window
         Model.PropertyChanged += OnModel;
         FillCategories();
         if (launch.Filter is { } f && Enum.TryParse<Filter>(f, true, out var filter)) Model.Filter = filter;
-        if (launch.Show is { } tab) ShowTab(tab);
+        if (launch.Show is "files" or "peers" or "trackers" or "info") ShowTab(launch.Show);
+        if (launch.Show == "magnet") Root.Loaded += async (_, _) => await ShowAdd(new AddFlow(Model));
     }
 
     [DllImport("user32.dll")]
@@ -403,8 +405,60 @@ public sealed partial class MainWindow : Window
     // The screens that come next, each from its design: until then they say so.
     private void OnTransfers(object sender, RoutedEventArgs e) { TransfersTab.IsChecked = true; FeedsTab.IsChecked = false; }
     private void OnFeeds(object sender, RoutedEventArgs e) { FeedsTab.IsChecked = false; Model.Say(S.T("win.soon")); }
-    private void OnAdd(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
-    private void OnMagnet(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
+
+    // --- Adding -------------------------------------------------------------------------------
+
+    private IntPtr Hwnd => WinRT.Interop.WindowNative.GetWindowHandle(this);
+
+    /// <summary>One dialog at a time: torrents handed over together are added one after another.</summary>
+    private readonly SemaphoreSlim dialogs = new(1, 1);
+
+    /// <summary>The window is laid out: a dialog has somewhere to open (links handed over at
+    /// the start come before that).</summary>
+    private readonly TaskCompletionSource loaded = new();
+
+    /// <summary>The add dialog on a flow; it looks at its source at once if it has one.</summary>
+    public async Task ShowAdd(AddFlow flow)
+    {
+        await loaded.Task;
+        await dialogs.WaitAsync();
+        try
+        {
+            var dialog = new AddDialog(flow, Model, Hwnd) { XamlRoot = Root.XamlRoot };
+            var showing = dialog.ShowAsync();
+            if (flow.Looking) await flow.Look();
+            if (launch.Commit && flow.CanAdd)
+            {
+                // CI's --commit: the photograph of the dialog is taken, then Add is pressed.
+                await Task.Delay(6000);
+                if (await flow.Commit()) dialog.Hide();
+            }
+            await showing;
+        }
+        finally { dialogs.Release(); }
+    }
+
+    /// <summary>"Add torrent": a .torrent file from Windows' picker.</summary>
+    private async void OnAdd(object sender, RoutedEventArgs e)
+    {
+        if (await AddDialog.PickTorrent(Hwnd, S) is { } path)
+            await ShowAdd(new AddFlow(Model, Source.FilePath(path)));
+    }
+
+    /// <summary>"Magnet link": the dialog asks for one; a magnet link on the clipboard is
+    /// looked at straight away.</summary>
+    private async void OnMagnet(object sender, RoutedEventArgs e)
+    {
+        var flow = new AddFlow(Model);
+        try
+        {
+            var clip = Clipboard.GetContent();
+            if (clip.Contains(StandardDataFormats.Text) && (await clip.GetTextAsync()).Trim() is var text && text.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase))
+                flow = new AddFlow(Model, Source.Link(text)) { Link = text };
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or UnauthorizedAccessException) { }
+        await ShowAdd(flow);
+    }
     private void OnLimits(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
     private void OnSettings(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
 
@@ -493,8 +547,7 @@ public sealed partial class MainWindow : Window
         var sources = await Model.Incoming(items, folder);
         if (sources.Count == 0) return;
         Activate();
-        // The add dialog comes with its design; until then, say what came.
-        Model.Say(S.Plural("win.toAdd", sources.Count));
+        foreach (var source in sources) await ShowAdd(new AddFlow(Model, source));
     }
 }
 

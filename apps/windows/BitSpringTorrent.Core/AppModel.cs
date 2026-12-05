@@ -232,6 +232,14 @@ public sealed class AppModel : Observable
         if (last != null) Focus = last;
     }
 
+    /// <summary>A torrent just added: shown, picked, in the inspector.</summary>
+    public void Added(string id)
+    {
+        Filter = Filter.All;
+        Picked([id], id);
+        _ = Refresh();
+    }
+
     // --- What can be done to torrents ----------------------------------------------------
 
     public void Pause(List<string> ids) => Run(() => Backend.Send("pause", Wire.Args(("ids", Wire.List(ids)))));

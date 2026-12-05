@@ -10,12 +10,12 @@ namespace BitSpringTorrent;
 /// browser or Explorer hands them over), and a few options for trying things out.</summary>
 public sealed record Launch(
     List<string> Items, bool Demo, string? State, string? Downloads, string? Log, string? Language,
-    string? Select, string? Filter, string? Show, (int Width, int Height)? Size)
+    string? Select, string? Filter, string? Show, (int Width, int Height)? Size, bool Commit)
 {
     public static Launch Parse(string[] args)
     {
         var items = new List<string>();
-        bool demo = false;
+        bool demo = false, commit = false;
         string? state = null, downloads = null, log = null, language = null, select = null, filter = null, show = null;
         (int, int)? size = null;
         for (var i = 0; i < args.Length; i++)
@@ -34,6 +34,8 @@ public sealed record Launch(
                 case "--select": select = Next(); break;
                 case "--filter": filter = Next(); break;
                 case "--show": show = Next(); break;
+                // For CI: the add dialog presses Add by itself once the torrent is known.
+                case "--commit": commit = true; break;
                 case "--size":
                     if (Next()?.Split('x') is [var w, var h] && int.TryParse(w, out var wi) && int.TryParse(h, out var hi)) size = (wi, hi);
                     break;
@@ -42,7 +44,7 @@ public sealed record Launch(
                     break;
             }
         }
-        return new Launch(items, demo, state, downloads, log, language, select, filter, show, size);
+        return new Launch(items, demo, state, downloads, log, language, select, filter, show, size, commit);
     }
 }
 

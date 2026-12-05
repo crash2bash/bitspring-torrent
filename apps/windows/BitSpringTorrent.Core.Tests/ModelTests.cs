@@ -89,3 +89,41 @@ public sealed class ModelTests
         Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
     }
 }
+
+/// <summary>The add dialog's work on the stand-in engine.</summary>
+public sealed class AddFlowTests
+{
+    private sealed class NoShell : IShell
+    {
+        public string? Played;
+        public void Reveal(string path) { }
+        public void Play(string address, string? player) => Played = address;
+    }
+
+    [Fact]
+    public async Task A_link_is_looked_at_its_files_chosen_and_it_is_added()
+    {
+        var shell = new NoShell();
+        var m = new AppModel(new DemoBackend(), new Strings(Repo.Locales, "en"), shell);
+        await m.Refresh();
+        var flow = new AddFlow(m) { Link = "  magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4  " };
+        Assert.True(flow.CanContinue);
+        await flow.LookAtLink();
+        Assert.True(flow.Ready);
+        Assert.Equal("Sintel, 4K master", flow.Title);
+        // The tree: the torrent's folder, its films, and its subtitles' folder.
+        Assert.Equal(["Sintel 4K", "sintel_4096x1744.mkv", "sintel_1080p.mkv", "Subtitles", "sintel_en.srt", "sintel_ru.srt", "poster_4k.png"], flow.Lines.Select(l => l.Name));
+        Assert.True(flow.InOrder);
+        var full = flow.ChosenBytes;
+        var second = flow.Lines.Single(l => l.Name == "sintel_1080p.mkv");
+        flow.Choose(second, false);
+        Assert.Null(flow.Lines[0].Chosen);
+        Assert.True(flow.ChosenBytes < full);
+        flow.Toggle(flow.Lines.Single(l => l.Name == "Subtitles"));
+        Assert.DoesNotContain(flow.Lines, l => l.Name == "sintel_en.srt");
+        flow.SetPriority(flow.Lines.Single(l => l.Name == "sintel_4096x1744.mkv"), Priority.High);
+        Assert.True(await flow.Commit(watch: true));
+        Assert.Equal("5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4", m.Focus);
+        Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
+    }
+}
