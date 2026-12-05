@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The player's program file, as BitSpring Video's own builds name it.
-const PROGRAM: &str = if cfg!(windows) { "bitspring-video.exe" } else { "bitspring-video" };
+const PROGRAM: &str = "bitspring-video";
 
 /// How long a player that cannot run at all is given to quit. One that is still there after
 /// this has its own window to say what is wrong in.

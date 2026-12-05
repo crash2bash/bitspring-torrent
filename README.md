@@ -190,7 +190,12 @@ default for magnet links.
   and no connections to itself (what was changed
   is in `vendor/README.md`)
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
-- `apps/desktop`: the app (Tauri 2 + Svelte 5) for Mac, Windows, Linux and Android
+- `apps/desktop`: the app (Tauri 2 + Svelte 5) for Linux and Android, and the interface the
+  native apps' words come from
+- `apps/apple`: the Mac app (SwiftUI), over the engine's C door
+- `apps/windows`: the Windows app (WinUI 3), over the same door built as a DLL; the Tauri app
+  is not built for Windows
+- `crates/door`: that door, the engine's commands as JSON through four C functions
 
 ## Building
 
@@ -199,7 +204,7 @@ Needs Rust and Node.js. From `apps/desktop`:
 ```
 npm ci
 npx tauri dev                 # run the desktop app
-npx tauri build               # installer for this computer
+npx tauri build               # installer for this computer (not Windows: see below)
 npx tauri android build       # Android (needs ANDROID_HOME, NDK_HOME and a JDK; see below)
 npm run dev                   # the interface alone in a browser, on stand-in data
 ```
@@ -210,6 +215,8 @@ Android, a debug build for an emulator or a phone of 64-bit ARM:
 ANDROID_HOME=~/Library/Android/sdk NDK_HOME=~/Library/Android/sdk/ndk/27.2.12479018 \
     npx tauri android build --debug --apk --target aarch64
 ```
+
+Windows has its own app: `apps\windows\build.ps1 -Run` (see `apps/windows/README.md`).
 
 The engine alone:
 

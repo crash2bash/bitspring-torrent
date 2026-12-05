@@ -1,5 +1,5 @@
 //! The download speed where it shows without the window: on the app's icon in the Dock on a
-//! Mac, in the window's title on Windows and Linux. A taskbar icon has no room for text; the
+//! Mac, in the window's title on Linux. A taskbar icon has no room for text; the
 //! title is what the taskbar shows for a window, on hover and in its list of windows.
 
 use std::{collections::HashMap, sync::Mutex};

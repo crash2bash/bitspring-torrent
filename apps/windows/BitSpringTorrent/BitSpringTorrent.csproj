@@ -9,7 +9,7 @@
     <RootNamespace>BitSpringTorrent</RootNamespace>
     <AssemblyName>BitSpringTorrent</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <ApplicationIcon>..\..\desktop\src-tauri\icons\icon.ico</ApplicationIcon>
+    <ApplicationIcon>Assets\icon.ico</ApplicationIcon>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
@@ -42,7 +42,8 @@
     <Content Include="..\..\desktop\src\lib\locales\*.json" Link="locales\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <!-- Barlow, as on the Mac. -->
     <Content Include="..\..\apple\TorrentKit\Sources\TorrentUI\Resources\Fonts\*.ttf" Link="Assets\Fonts\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="..\..\desktop\src-tauri\icons\icon.ico" Link="Assets\icon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The icon: drawn with the others by apps/desktop/src-tauri/icons/source/build-icons.sh. -->
+    <Content Include="Assets\icon.ico" CopyToOutputDirectory="PreserveNewest" />
     <!-- The engine, when it has been built (cargo build -p torrent-door ...): CI puts it beside
          the program; a build without it starts with demo data only. -->
     <Content Include="$(EngineDll)" Link="bitspring_torrent.dll" CopyToOutputDirectory="PreserveNewest" Condition="'$(EngineDll)' != '' And Exists('$(EngineDll)')" />

@@ -22,10 +22,9 @@ for master in mac windows full-bleed; do
     (cd "$DESKTOP" && npx tauri icon "$SOURCE/$master.png" -o "$TMP/$master" >/dev/null 2>&1)
 done
 
-# 3. Mac and the desktop PNGs; Windows; the Microsoft Store squares.
+# 3. Mac and the desktop PNGs; the Windows app's icon (apps/windows), which is not Tauri's.
 (cd "$TMP/mac" && cp 32x32.png 64x64.png 128x128.png 128x128@2x.png icon.png icon.icns "$ICONS/")
-cp "$TMP/windows/icon.ico" "$ICONS/"
-(cd "$TMP/full-bleed" && cp Square*Logo.png StoreLogo.png "$ICONS/")
+cp "$TMP/windows/icon.ico" "$DESKTOP/../windows/BitSpringTorrent/Assets/"
 
 # 4. iPhone, without alpha: the App Store refuses an icon with an alpha channel.
 mkdir -p "$ICONS/ios"

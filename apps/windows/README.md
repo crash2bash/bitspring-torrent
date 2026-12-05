@@ -11,7 +11,6 @@ WinUI board on the "WinUI vs Rust" page, the screens after it on "Windows screen
 - `BitSpringTorrent.Core.Tests`: its tests, against the real engine through the door.
 - `BitSpringTorrent`: the WinUI app.
 - `ci/shoot.ps1`: starts the app, photographs and measures it (used by CI).
-- `compare/`: the two prototypes the stack was chosen with (to be removed).
 
 ## Building on Windows
 

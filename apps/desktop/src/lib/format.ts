@@ -42,7 +42,7 @@ export function speed(bytesPerSecond: number): string {
 }
 
 /** The parts `speed()` is made of, for the backend, which writes the speed on the Dock icon
-    (in the window's title on Windows and Linux) and has no translations of its own. */
+    (in the window's title on Linux) and has no translations of its own. */
 export function speedWording() {
   // A phone's notification of work going on unseen: each count in the forms the
   // language has for it (the backend picks the form, knowing the language).

@@ -651,7 +651,7 @@ pub fn run() {
             // A phone stops an app it cannot see, unless a service of it is at work.
             #[cfg(target_os = "android")]
             background::keep(app.handle());
-            // Windows and Linux start the program with the link or the file as its argument.
+            // Linux starts the program with the link or the file as its argument.
             #[cfg(desktop)]
             incoming::deliver(app.handle(), std::env::args().skip(1), std::env::current_dir().ok().as_deref());
             Ok(())

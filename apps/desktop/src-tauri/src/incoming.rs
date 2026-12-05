@@ -2,7 +2,7 @@
 //! double-clicked in a file manager.
 //!
 //! It arrives in three ways. On the Mac and on Android the system tells the running app (or
-//! starts it and tells it) with an "open" event. On Windows and Linux the link or the path is
+//! starts it and tells it) with an "open" event. On Linux the link or the path is
 //! the program's argument: of this start, or of a second start that the single-instance guard
 //! turns away, passing its arguments here. Whichever way, it ends up in the inbox, and the
 //! interface is told to come and take it. The inbox is what makes the first case work: the

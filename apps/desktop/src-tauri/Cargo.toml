@@ -6,7 +6,7 @@ license.workspace = true
 description = "BitSpring Torrent"
 
 [lib]
-# The `_lib` suffix keeps the library's name from colliding with the binary's on Windows
+# The `_lib` suffix keeps the library's name apart from the binary's
 # (https://github.com/rust-lang/cargo/issues/8519). Android loads the cdylib.
 name = "torrent_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
