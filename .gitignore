@@ -8,3 +8,8 @@ node_modules/
 /.claude/
 # Written when a vendored crate is tested by itself; the workspace has its own.
 vendor/*/Cargo.lock
+
+# The Mac app: the Rust library build.sh wraps for SwiftPM, the project xcodegen writes, SwiftPM's own.
+apps/apple/TorrentKit/Frameworks/
+apps/apple/*.xcodeproj/
+apps/apple/TorrentKit/.build/

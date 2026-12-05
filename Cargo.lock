@@ -5778,6 +5778,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "torrent-apple"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "torrent-engine",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "torrent-cli"
 version = "0.1.0"
 dependencies = [

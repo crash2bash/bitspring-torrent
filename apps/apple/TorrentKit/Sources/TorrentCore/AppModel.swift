@@ -1,0 +1,305 @@
+import AppKit
+import Foundation
+import Observation
+
+/// Which torrents the list shows, as the web interface's filters (src/lib/state.ts).
+public enum Filter: String, CaseIterable, Sendable {
+    case all, downloading, seeding, completed, paused, error
+
+    public func matches(_ t: TorrentSummary) -> Bool {
+        switch self {
+        case .all: true
+        // Those waiting their turn are downloads too: they start by themselves.
+        case .downloading: t.state == .downloading || t.state == .checking || t.state == .queued
+        // "Completed" is about the data, not the activity: a seeding torrent is complete too.
+        case .completed: t.state == .completed || t.state == .seeding
+        case .seeding: t.state == .seeding
+        case .paused: t.state == .paused
+        case .error: t.state == .error
+        }
+    }
+}
+
+/// The session's speeds a second apart, for the session bar's graph.
+public struct SpeedSample: Sendable, Hashable {
+    public var down: UInt64
+    public var up: UInt64
+}
+
+/// What the window shows and does: the list, the torrent in the inspector, the add sheet, the
+/// limits. Asks the engine for the list every second, and for the inspector's torrent with it.
+@MainActor
+@Observable
+public final class AppModel {
+    public let backend: any Backend
+    public let strings: Strings
+
+    public private(set) var snapshot: Snapshot?
+    public var filter: Filter = .all
+    /// The category the list is narrowed to; nil for any.
+    public var category: String?
+    public var search = ""
+    public var selection: Set<String> = []
+    /// The torrent the inspector shows: the one last picked.
+    public var focus: String? {
+        didSet { if focus != oldValue { details = nil; refreshDetails() } }
+    }
+    public private(set) var details: TorrentDetails?
+    public private(set) var history: [SpeedSample] = []
+    /// The add sheet, while it is open.
+    public var adding: AddFlow?
+    /// The limits' popover is open.
+    public var limitsOpen = false
+    /// Torrents asked to be removed: the confirmation is open.
+    public var removing: [String]?
+    /// One line about something that happened or went wrong; it goes by itself.
+    public private(set) var toast: String?
+    public private(set) var settings: Settings?
+
+    private var polling: Task<Void, Never>?
+    private var toastTask: Task<Void, Never>?
+    private var ticks = 0
+
+    public init(backend: any Backend, strings: Strings) {
+        self.backend = backend
+        self.strings = strings
+    }
+
+    // MARK: Asking the engine
+
+    public func start() {
+        guard polling == nil else { return }
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.refresh()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        Task { await loadSettings() }
+    }
+
+    public func refresh() async {
+        do {
+            let snap: Snapshot = try await backend.call("snapshot")
+            snapshot = snap
+            history.append(SpeedSample(down: snap.session.downloadSpeed, up: snap.session.uploadSpeed))
+            if history.count > 60 { history.removeFirst(history.count - 60) }
+            // The first torrent, when nothing is picked yet, so the inspector is never empty
+            // while there is something to show.
+            if focus == nil || !snap.torrents.contains(where: { $0.id == focus }) {
+                focus = visible.first?.id
+                if let focus { selection = [focus] }
+            }
+        } catch {
+            say(error)
+        }
+        await loadDetails()
+        ticks += 1
+        if ticks % 3 == 0, let notices: [Notice] = try? await backend.call("take_notices"), let last = notices.last {
+            say(last.text(strings))
+        }
+    }
+
+    private func refreshDetails() {
+        Task { await loadDetails() }
+    }
+
+    private func loadDetails() async {
+        guard let id = focus else {
+            details = nil
+            return
+        }
+        struct A: Encodable { let id: String }
+        if let d: TorrentDetails = try? await backend.call("details", A(id: id)), d.summary.id == focus {
+            details = d
+        }
+    }
+
+    public func loadSettings() async {
+        if let view: SettingsView = try? await backend.call("get_settings") {
+            settings = view.settings
+        }
+    }
+
+    // MARK: The list
+
+    public var torrents: [TorrentSummary] { snapshot?.torrents ?? [] }
+
+    /// The rows the list shows: of the filter, the category and the search, in the order added.
+    public var visible: [TorrentSummary] {
+        let words = search.split(separator: " ").map { $0.lowercased() }
+        return torrents.filter { t in
+            filter.matches(t)
+                && (category == nil || t.category == category)
+                && words.allSatisfy { t.name.lowercased().contains($0) }
+        }
+    }
+
+    public func count(_ f: Filter) -> Int { torrents.filter(f.matches).count }
+
+    public var focused: TorrentSummary? { torrents.first { $0.id == focus } }
+
+    public var chosen: [TorrentSummary] { torrents.filter { selection.contains($0.id) } }
+
+    public func pick(_ id: String, extend: Bool = false, range: Bool = false) {
+        if range, let anchor = focus, let a = visible.firstIndex(where: { $0.id == anchor }), let b = visible.firstIndex(where: { $0.id == id }) {
+            selection.formUnion(visible[min(a, b)...max(a, b)].map(\.id))
+        } else if extend {
+            if selection.contains(id) { selection.remove(id) } else { selection.insert(id) }
+        } else {
+            selection = [id]
+        }
+        focus = id
+    }
+
+    // MARK: What can be done to torrents
+
+    struct Ids: Encodable { let ids: [String] }
+
+    public func pause(_ ids: [String]) { run { try await self.backend.send("pause", Ids(ids: ids)) } }
+    public func resume(_ ids: [String]) { run { try await self.backend.send("resume", Ids(ids: ids)) } }
+    public func recheck(_ ids: [String]) { run { try await self.backend.send("recheck", Ids(ids: ids)) } }
+
+    public func remove(_ ids: [String], deleteFiles: Bool) {
+        struct A: Encodable { let ids: [String]; let deleteFiles: Bool }
+        removing = nil
+        run { try await self.backend.send("remove", A(ids: ids, deleteFiles: deleteFiles)) }
+    }
+
+    public func setPriority(_ ids: [String], _ p: Priority) {
+        struct A: Encodable { let ids: [String]; let priority: Priority }
+        run { try await self.backend.send("set_priority", A(ids: ids, priority: p)) }
+    }
+
+    public func setInOrder(_ ids: [String], _ on: Bool) {
+        struct A: Encodable { let ids: [String]; let inOrder: Bool }
+        run { try await self.backend.send("set_in_order", A(ids: ids, inOrder: on)) }
+    }
+
+    public func setCategory(_ ids: [String], _ name: String?) {
+        struct A: Encodable { let ids: [String]; let category: String? }
+        run { try await self.backend.send("set_category", A(ids: ids, category: name)) }
+    }
+
+    /// A file's priority, or (`nil`) the file left out of the download.
+    public func setFile(_ id: String, _ file: FileEntry, priority: Priority?) {
+        guard let d = details, d.summary.id == id else { return }
+        run {
+            if let priority {
+                if !file.included {
+                    struct F: Encodable { let id: String; let files: [Int] }
+                    let files = d.files.filter { $0.included || $0.index == file.index }.map(\.index)
+                    try await self.backend.send("set_files", F(id: id, files: files))
+                }
+                struct P: Encodable { let id: String; let files: [Int]; let priority: Priority }
+                try await self.backend.send("set_file_priority", P(id: id, files: [file.index], priority: priority))
+            } else {
+                struct F: Encodable { let id: String; let files: [Int] }
+                try await self.backend.send("set_files", F(id: id, files: d.files.filter { $0.included && $0.index != file.index }.map(\.index)))
+            }
+        }
+    }
+
+    // MARK: Limits
+
+    public func setAltLimits(_ second: Bool) {
+        struct A: Encodable { let second: Bool }
+        run { try await self.backend.send("set_alt_limits", A(second: second)) }
+    }
+
+    /// The settings with a change made: the limits of a set, the schedule.
+    public func change(_ edit: @escaping (inout Settings) -> Void) {
+        guard var s = settings else { return }
+        edit(&s)
+        settings = s
+        struct A: Encodable { let settings: Settings }
+        run { _ = try await self.backend.call("update_settings", A(settings: s), as: Bool.self) }
+    }
+
+    // MARK: Files and players
+
+    public func reveal(_ id: String, path: String = "") {
+        struct A: Encodable { let id: String; let path: String }
+        Task {
+            do {
+                let place: String = try await backend.call("place_of", A(id: id, path: path))
+                var url = URL(filePath: place)
+                while !FileManager.default.fileExists(atPath: url.path(percentEncoded: false)) && url.pathComponents.count > 1 {
+                    url.deleteLastPathComponent()
+                }
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } catch {
+                say(error)
+            }
+        }
+    }
+
+    /// Starts BitSpring Video (or the player the settings name) on a file while it downloads.
+    public func play(_ id: String, file: Int) {
+        struct A: Encodable { let id: String; let file: Int }
+        struct S: Encodable { let ids: [String] }
+        Task {
+            do {
+                try await backend.send("start_now", S(ids: [id]))
+                let address: String = try await backend.call("stream_url", A(id: id, file: file))
+                try Player.start(address: address, chosen: settings?.videoPlayer)
+            } catch {
+                say(error)
+            }
+        }
+    }
+
+    // MARK: Adding
+
+    /// Opens the add sheet on a link or a file (from the sheet itself, Finder, a browser).
+    public func add(_ source: Source) {
+        let flow = AddFlow(model: self, source: source)
+        adding = flow
+        flow.look()
+    }
+
+    // MARK: Words for the user
+
+    public func say(_ text: String) {
+        toast = text
+        toastTask?.cancel()
+        toastTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            if !Task.isCancelled { toast = nil }
+        }
+    }
+
+    public func say(_ error: any Error) {
+        say((error as? EngineError)?.message ?? error.localizedDescription)
+    }
+
+    func run(_ work: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                try await work()
+                await refresh()
+            } catch {
+                say(error)
+            }
+        }
+    }
+}
+
+/// Something the engine did by itself.
+public struct Notice: Decodable, Sendable {
+    public var kind: String
+    public var file: String?
+    public var name: String?
+    public var why: String?
+    public var rule: String?
+    public var title: String?
+
+    func text(_ s: Strings) -> String {
+        switch kind {
+        case "watch_added": s.t("watch.added", ["name": name ?? ""])
+        case "watch_failed": s.t("watch.failed", ["file": file ?? "", "why": why ?? ""])
+        case "feed_added": s.t("rules.added", ["rule": rule ?? "", "title": title ?? ""])
+        default: s.t("rules.failed", ["rule": rule ?? "", "title": title ?? "", "why": why ?? ""])
+        }
+    }
+}

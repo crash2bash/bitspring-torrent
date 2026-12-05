@@ -1,0 +1,61 @@
+# The native Mac app (SwiftUI over the Rust engine), for xcodegen: `xcodegen` in this folder
+# writes BitSpringTorrent.xcodeproj (not committed). A thin app target that starts the engine
+# and shows TorrentUI's window; everything else is the TorrentKit package beside this file.
+# The Rust library must be built first: crates/apple/build.sh (see README.md).
+name: BitSpringTorrent
+options:
+  createIntermediateGroups: true
+  deploymentTarget:
+    macOS: "15.0"
+packages:
+  TorrentKit:
+    path: TorrentKit
+configs:
+  Debug: debug
+  Release: release
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "0.1.0"
+    GENERATE_INFOPLIST_FILE: YES
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    DEAD_CODE_STRIPPING: YES
+targets:
+  BitSpringTorrent:
+    type: application
+    platform: macOS
+    sources:
+      - path: macOS
+        excludes: [Info.plist, Info-Debug.plist]
+      - path: ../desktop/src-tauri/icons/icon.icns
+        buildPhase: resources
+      # The shared words, as they are: read at runtime (TorrentCore's Strings).
+      - path: ../desktop/src/lib/locales
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - package: TorrentKit
+        product: TorrentUI
+    settings:
+      base:
+        PRODUCT_NAME: BitSpring Torrent
+        INFOPLIST_KEY_CFBundleDisplayName: BitSpring Torrent
+        INFOPLIST_KEY_CFBundleIconFile: icon.icns
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
+        INFOPLIST_KEY_NSHumanReadableCopyright: "MIT License"
+        INFOPLIST_FILE: macOS/Info.plist
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_IDENTITY: "-"
+      configs:
+        Debug:
+          # Its own identifier, and so its own state folder: a debug build never touches the
+          # torrents of the app in use.
+          PRODUCT_BUNDLE_IDENTIFIER: dev.local.torrent.native
+          PRODUCT_NAME: BitSpring Torrent N
+          INFOPLIST_KEY_CFBundleDisplayName: BitSpring Torrent N
+          INFOPLIST_FILE: macOS/Info-Debug.plist
+          ENABLE_HARDENED_RUNTIME: NO
+        Release:
+          # The Tauri app's identifier: the same folder of settings, torrents and resume data.
+          PRODUCT_BUNDLE_IDENTIFIER: dev.bitspring.torrent

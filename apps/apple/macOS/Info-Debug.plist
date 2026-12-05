@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- A debug build claims neither magnet links nor .torrent files (see Info.plist). -->
+<plist version="1.0">
+<dict/>
+</plist>

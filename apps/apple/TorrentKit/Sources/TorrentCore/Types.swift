@@ -1,0 +1,398 @@
+import Foundation
+
+// The engine's types (crates/engine/src/model.rs, care.rs, settings.rs, schedule.rs) as JSON
+// brings them: keys in snake_case on the wire, camelCase here (``Wire`` converts both ways).
+// Encodable as well, so the stand-in engine answers in the very same JSON.
+
+public enum TorrentState: String, Codable, Sendable, CaseIterable {
+    case checking, downloading, seeding, queued, paused, completed, moving, error
+
+    /// Talking to peers right now (so "pause" is what makes sense for it).
+    public var isRunning: Bool { self == .downloading || self == .seeding || self == .checking }
+}
+
+public enum Priority: String, Codable, Sendable, CaseIterable, Comparable {
+    case low, normal, high
+
+    public static func < (a: Priority, b: Priority) -> Bool {
+        let order: [Priority] = [.low, .normal, .high]
+        return order.firstIndex(of: a)! < order.firstIndex(of: b)!
+    }
+}
+
+/// For how long a torrent that has everything goes on giving it to others.
+public enum SeedRule: Codable, Sendable, Hashable {
+    case common
+    case forever
+    case own(ratio: Float?, minutes: UInt32?)
+
+    private enum Keys: String, CodingKey { case rule, ratio, minutes }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        switch try c.decode(String.self, forKey: .rule) {
+        case "forever": self = .forever
+        case "own": self = .own(ratio: try c.decodeIfPresent(Float.self, forKey: .ratio), minutes: try c.decodeIfPresent(UInt32.self, forKey: .minutes))
+        default: self = .common
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        switch self {
+        case .common: try c.encode("common", forKey: .rule)
+        case .forever: try c.encode("forever", forKey: .rule)
+        case .own(let ratio, let minutes):
+            try c.encode("own", forKey: .rule)
+            try c.encode(ratio, forKey: .ratio)
+            try c.encode(minutes, forKey: .minutes)
+        }
+    }
+}
+
+public struct MoveView: Codable, Sendable, Hashable {
+    public var movedBytes: UInt64
+    public var totalBytes: UInt64
+}
+
+public struct CheckResult: Codable, Sendable, Hashable {
+    public var asked: Bool
+    public var finishedAt: UInt64
+    public var tookMs: UInt64
+    public var checkedBytes: UInt64
+    public var totalPieces: UInt32
+    public var goodPieces: UInt32
+    public var lostPieces: UInt32
+    public var lostBytes: UInt64
+    public var foundPieces: UInt32
+    public var foundBytes: UInt64
+    public var lostFiles: Int
+    public var lostNames: [String]
+}
+
+/// One row of the list.
+public struct TorrentSummary: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var order: Int
+    public var name: String
+    public var category: String?
+    public var tags: [String]
+    public var state: TorrentState
+    public var error: String?
+    public var progressBytes: UInt64
+    public var totalBytes: UInt64
+    public var uploadedBytes: UInt64
+    public var seededSecs: UInt64
+    public var seeding: SeedRule
+    public var seedRatio: Float?
+    public var seedMinutes: UInt32?
+    public var seededEnough: Bool
+    public var downloadSpeed: UInt64
+    public var uploadSpeed: UInt64
+    public var etaSecs: UInt64?
+    public var peersConnected: UInt32
+    public var peersSeen: UInt32
+    public var outputFolder: String
+    public var priority: Priority
+    public var downloadLimit: UInt32?
+    public var uploadLimit: UInt32?
+    public var downloadShare: UInt64?
+    public var uploadShare: UInt64?
+    /// What is chosen for download, cut into equal stretches: how much of each is there, 0-255.
+    public var pieces: [UInt8]
+    public var inOrder: Bool
+    public var check: CheckResult?
+    public var moving: MoveView?
+
+    /// 0...1 of what is chosen for download.
+    public var fraction: Double { totalBytes > 0 ? min(1, Double(progressBytes) / Double(totalBytes)) : 0 }
+}
+
+public enum MediaKind: String, Codable, Sendable { case video, audio }
+
+public struct FileEntry: Codable, Sendable, Hashable, Identifiable {
+    public var index: Int
+    public var path: String
+    public var length: UInt64
+    public var progressBytes: UInt64
+    public var included: Bool
+    public var priority: Priority
+    public var kind: MediaKind?
+
+    public var id: Int { index }
+    public var name: String { path.split(separator: "/").last.map(String.init) ?? path }
+}
+
+public struct PeerEntry: Codable, Sendable, Hashable, Identifiable {
+    public var address: String
+    public var client: String?
+    public var connection: String?
+    public var downloadedBytes: UInt64
+    public var uploadedBytes: UInt64
+    public var id: String { address }
+}
+
+public enum TrackerStatus: String, Codable, Sendable {
+    case idle, waiting, asking, working, failed, refused, unsupported, standby
+}
+
+public struct TrackerEntry: Codable, Sendable, Hashable, Identifiable {
+    public var url: String
+    public var tier: UInt32
+    public var status: TrackerStatus
+    public var message: String?
+    public var peers: UInt32?
+    public var seeders: UInt32?
+    public var leechers: UInt32?
+    public var lastAt: UInt64?
+    public var nextInSecs: UInt64?
+    public var id: String { url }
+}
+
+public enum WebSeedStatus: String, Codable, Sendable { case idle, working, failed, refused, unsupported }
+
+public struct WebSeedEntry: Codable, Sendable, Hashable, Identifiable {
+    public var url: String
+    public var status: WebSeedStatus
+    public var message: String?
+    public var downloadedBytes: UInt64
+    public var id: String { url }
+}
+
+/// Everything about one torrent, for the inspector.
+public struct TorrentDetails: Codable, Sendable, Hashable {
+    public var summary: TorrentSummary
+    public var files: [FileEntry]
+    public var trackers: [TrackerEntry]
+    public var webSeeds: [WebSeedEntry]
+    public var `private`: Bool
+    public var peers: [PeerEntry]
+    public var totalPieces: UInt32
+    public var pieceLength: UInt32
+    /// The whole torrent, first byte to last, in fine stretches: how much of each is on disk.
+    public var pieces: [UInt8]
+    /// Which stretches hold something chosen for download; empty when every file is chosen.
+    public var piecesChosen: [Bool]
+    public var playFile: Int?
+}
+
+public struct OwnAddress: Codable, Sendable, Hashable {
+    public var ip: String
+    public var router: Bool
+    public var tracker: Bool
+    public var peers: Int
+    public var itself: Bool
+    public var inner: Bool
+}
+
+public struct SessionSummary: Codable, Sendable, Hashable {
+    public var downloadSpeed: UInt64
+    public var uploadSpeed: UInt64
+    public var downloadedBytes: UInt64
+    public var uploadedBytes: UInt64
+    public var peersConnected: UInt32
+    public var listenPort: UInt16?
+    public var dhtNodes: Int?
+    public var downloadLimit: UInt32?
+    public var uploadLimit: UInt32?
+    public var altLimits: Bool
+    public var otherDownloadLimit: UInt32?
+    public var otherUploadLimit: UInt32?
+    public var altSwitchAt: UInt64?
+    public var activeDownloads: Int?
+    public var ownAddresses: [OwnAddress]
+    public var peersPassedOver: UInt64
+    public var providerNat: Bool
+}
+
+public struct Category: Codable, Sendable, Hashable, Identifiable {
+    public var name: String
+    public var folder: String?
+    public var id: String { name }
+}
+
+/// The list and the session at one moment.
+public struct Snapshot: Codable, Sendable, Hashable {
+    public var torrents: [TorrentSummary]
+    public var session: SessionSummary
+    public var categories: [Category]
+    public var feedsUnread: Int
+}
+
+/// Where a torrent comes from.
+public enum Source: Codable, Sendable, Hashable {
+    /// A magnet link, the address of a .torrent file, or an info hash.
+    case link(String)
+    /// A .torrent file on this Mac.
+    case path(String)
+    /// A torrent open in the add sheet, by id.
+    case previewed(String)
+
+    private enum Keys: String, CodingKey { case kind, value }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        let value = try c.decode(String.self, forKey: .value)
+        switch try c.decode(String.self, forKey: .kind) {
+        case "path": self = .path(value)
+        case "previewed": self = .previewed(value)
+        default: self = .link(value)
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        switch self {
+        case .link(let v): try c.encode("link", forKey: .kind); try c.encode(v, forKey: .value)
+        case .path(let v): try c.encode("path", forKey: .kind); try c.encode(v, forKey: .value)
+        case .previewed(let v): try c.encode("previewed", forKey: .kind); try c.encode(v, forKey: .value)
+        }
+    }
+}
+
+/// A torrent looked at but not added: what the add sheet shows.
+public struct Preview: Codable, Sendable, Hashable {
+    public var id: String
+    public var name: String
+    public var totalBytes: UInt64
+    public var files: [FileEntry]
+    public var outputFolder: String
+    public var playFile: Int?
+    public var existingFiles: [Int]
+}
+
+public struct AddOptions: Codable, Sendable, Hashable {
+    public var folder: String?
+    public var onlyFiles: [Int]?
+    public var paused = false
+    public var overExisting = false
+    public var inOrder = false
+    public var category: String?
+    public var tags: [String] = []
+
+    public init(folder: String? = nil, onlyFiles: [Int]? = nil, paused: Bool = false, overExisting: Bool = false, inOrder: Bool = false, category: String? = nil, tags: [String] = []) {
+        self.folder = folder
+        self.onlyFiles = onlyFiles
+        self.paused = paused
+        self.overExisting = overExisting
+        self.inOrder = inOrder
+        self.category = category
+        self.tags = tags
+    }
+}
+
+public struct AddOutcome: Codable, Sendable, Hashable {
+    public var id: String
+    public var alreadyPresent: Bool
+}
+
+/// A stretch of the week in which the second set of speed limits holds. One that ends before
+/// it begins (23:00 to 07:00) ends the next morning; the days are the ones it begins on.
+public struct Span: Codable, Sendable, Hashable {
+    /// Monday first.
+    public var days: [Bool]
+    /// Minutes from midnight.
+    public var from: UInt16
+    public var to: UInt16
+
+    public init(days: [Bool], from: UInt16, to: UInt16) {
+        self.days = days
+        self.from = from
+        self.to = to
+    }
+}
+
+public struct Schedule: Codable, Sendable, Hashable {
+    public var on: Bool
+    public var spans: [Span]
+
+    public init(on: Bool = false, spans: [Span] = []) {
+        self.on = on
+        self.spans = spans
+    }
+
+    /// Whether the second set holds at a minute of the week (Monday 00:00 is 0), as the
+    /// engine's schedule.rs decides it.
+    public func holds(minuteOfWeek m: Int) -> Bool {
+        let day = 24 * 60
+        return spans.contains { span in
+            let from = Int(span.from), to = Int(span.to)
+            let d = (m / day) % 7, minute = m % day
+            if from < to { return span.days[d] && (from..<to).contains(minute) }
+            // Past midnight: from `from` on its day to `to` the next, or the whole day round.
+            let yesterday = (d + 6) % 7
+            return (span.days[d] && minute >= from) || (span.days[yesterday] && minute < to)
+        }
+    }
+}
+
+public struct WatchFolder: Codable, Sendable, Hashable {
+    public var folder: String
+    public var category: String?
+}
+
+/// The settings, every field the engine has (settings.rs), so that saving them changes only
+/// what was changed.
+public struct Settings: Codable, Sendable, Hashable {
+    public var downloadFolder: String
+    public var listenPort: UInt16
+    public var upnp: Bool
+    public var utp: Bool
+    public var dht: Bool
+    public var localDiscovery: Bool
+    public var localTrackers: Bool
+    public var announceEveryTracker: Bool
+    public var announceEveryTier: Bool
+    public var downloadLimit: UInt32?
+    public var uploadLimit: UInt32?
+    public var altDownloadLimit: UInt32?
+    public var altUploadLimit: UInt32?
+    public var altLimits: Bool
+    public var altSchedule: Schedule
+    public var categories: [Category]
+    public var watch: [WatchFolder]
+    public var recentFolders: [String]
+    public var activeDownloads: Int?
+    public var seedRatio: Float?
+    public var seedMinutes: UInt32?
+    public var seedInBackground: Bool
+    public var peersPerTorrent: Int?
+    public var proxy: String?
+    public var videoPlayer: String?
+
+    // Optionals are written as null, not left out: the engine reads a missing one as its
+    // default, which for a limit is "none" anyway, but keeping them makes the intent plain.
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(downloadFolder, forKey: .downloadFolder)
+        try c.encode(listenPort, forKey: .listenPort)
+        try c.encode(upnp, forKey: .upnp)
+        try c.encode(utp, forKey: .utp)
+        try c.encode(dht, forKey: .dht)
+        try c.encode(localDiscovery, forKey: .localDiscovery)
+        try c.encode(localTrackers, forKey: .localTrackers)
+        try c.encode(announceEveryTracker, forKey: .announceEveryTracker)
+        try c.encode(announceEveryTier, forKey: .announceEveryTier)
+        try c.encode(downloadLimit, forKey: .downloadLimit)
+        try c.encode(uploadLimit, forKey: .uploadLimit)
+        try c.encode(altDownloadLimit, forKey: .altDownloadLimit)
+        try c.encode(altUploadLimit, forKey: .altUploadLimit)
+        try c.encode(altLimits, forKey: .altLimits)
+        try c.encode(altSchedule, forKey: .altSchedule)
+        try c.encode(categories, forKey: .categories)
+        try c.encode(watch, forKey: .watch)
+        try c.encode(recentFolders, forKey: .recentFolders)
+        try c.encode(activeDownloads, forKey: .activeDownloads)
+        try c.encode(seedRatio, forKey: .seedRatio)
+        try c.encode(seedMinutes, forKey: .seedMinutes)
+        try c.encode(seedInBackground, forKey: .seedInBackground)
+        try c.encode(peersPerTorrent, forKey: .peersPerTorrent)
+        try c.encode(proxy, forKey: .proxy)
+        try c.encode(videoPlayer, forKey: .videoPlayer)
+    }
+}
+
+public struct SettingsView: Codable, Sendable, Hashable {
+    public var settings: Settings
+    public var restartPending: Bool
+}

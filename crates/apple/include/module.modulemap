@@ -1,0 +1,7 @@
+// The C door (bitspring_torrent.h) as the Swift module TorrentFFI. build.sh puts both files
+// in Headers/TorrentFFI/ of the xcframework: a folder of their own, so this module map never
+// meets another library's in the same Headers folder.
+module TorrentFFI {
+    header "bitspring_torrent.h"
+    export *
+}

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/engine", "crates/cli", "apps/desktop/src-tauri"]
+members = ["crates/engine", "crates/cli", "crates/apple", "apps/desktop/src-tauri"]
 # Not ours: a copy of librqbit with protocol encryption added (see vendor/README.md).
 exclude = ["vendor"]
 
