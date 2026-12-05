@@ -85,6 +85,7 @@ public sealed partial class MainWindow : Window
             await Task.Delay(1200);
             ShowSettings(launch.Show.Split(':') is [_, var part] ? part : null);
         };
+        if (launch.Show == "create") Root.Loaded += async (_, _) => { await Task.Delay(800); await ShowCreate(@"D:\Media\Films\Sintel"); };
         if (launch.Show == "feeds") Root.Loaded += async (_, _) => { await Task.Delay(800); ShowFeeds(); };
         if (launch.Show == "rules") Root.Loaded += async (_, _) => { await Task.Delay(800); ShowRules(); };
         if (launch.Show == "options") Root.Loaded += async (_, _) =>
@@ -151,6 +152,7 @@ public sealed partial class MainWindow : Window
         MoreMenu.Items.Add(Item(S.T("action.resume"), "", () => Model.Resume(Model.Chosen)));
         MoreMenu.Items.Add(Item(S.T("action.startNow"), "", () => Model.StartNow(Model.Chosen)));
         MoreMenu.Items.Add(Item(S.T("mac.recheck"), "", () => Model.Recheck(Model.Chosen)));
+        MoreMenu.Items.Add(Item(S.T("create.open"), "\uE8F4", () => _ = ShowCreate()));
         MoreMenu.Items.Add(new MenuFlyoutSeparator());
         MoreMenu.Items.Add(Item(S.T("menu.selectAll"), "", () => List.SelectAll()));
     }
@@ -437,6 +439,22 @@ public sealed partial class MainWindow : Window
         menu.Items.Add(Item(S.T("menu.copyHash"), "\uE8C8", () => Copy(id)));
         menu.Items.Add(Item(S.T("menu.remove"), "\uE74D", () => _ = ConfirmRemove([id])));
         menu.ShowAt(InspectorMore);
+    }
+
+    // --- Making a torrent -------------------------------------------------------------------------
+
+    public async Task ShowCreate(string? path = null)
+    {
+        await loaded.Task;
+        await dialogs.WaitAsync();
+        try
+        {
+            var dialog = new CreateDialog(new CreateFlow(Model), S, Hwnd) { XamlRoot = Root.XamlRoot };
+            var showing = dialog.ShowAsync();
+            if (path != null) await dialog.Measure(path);
+            await showing;
+        }
+        finally { dialogs.Release(); }
     }
 
     // --- A torrent's options, a move ------------------------------------------------------------

@@ -75,6 +75,33 @@ public sealed class EngineTests(EngineFixture engine)
         Assert.EndsWith("film.torrent", opened[1].Value);
     }
 
+    private sealed class NoShell : IShell
+    {
+        public void Reveal(string path) { }
+        public void Play(string address, string? player) { }
+    }
+
+    [Fact]
+    public async Task A_torrent_is_made_of_a_folder()
+    {
+        var folder = Path.Combine(engine.State, "to-share", "Things");
+        Directory.CreateDirectory(folder);
+        await File.WriteAllBytesAsync(Path.Combine(folder, "a.bin"), new byte[300_000]);
+        await File.WriteAllTextAsync(Path.Combine(folder, "b.txt"), "hello");
+        var flow = new CreateFlow(new AppModel(e, new Strings(Repo.Locales, "en"), new NoShell())) { Seed = false, Trackers = "udp://tracker.example:1337/announce" };
+        await flow.Measure(folder);
+        Assert.False(flow.HasError, flow.Error);
+        Assert.Equal("Things", flow.Measured!.Name);
+        Assert.Contains("2 files", flow.MeasuredText);
+        var file = Path.Combine(engine.State, "Things.torrent");
+        var made = await flow.Make(file);
+        Assert.NotNull(made);
+        Assert.True(File.Exists(file));
+        Assert.Equal(2, made!.Files);
+        Assert.StartsWith("magnet:?xt=urn:btih:", made.Magnet);
+        Assert.False(made.Seeding);
+    }
+
     [Fact]
     public async Task An_error_says_what_went_wrong()
     {

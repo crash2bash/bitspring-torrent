@@ -103,6 +103,7 @@ jobs:
           & $shoot $exe 19-feeds --demo,--show,feeds
           & $shoot $exe 20-rules --demo,--show,rules
           & $shoot $exe 21-feeds-ru --demo,--lang,ru,--show,feeds
+          & $shoot $exe 22-create --demo,--show,create
           $sintel = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337%2Fannounce&tr=udp%3A%2F%2Fexplodie.org%3A6969"
           New-Item -ItemType Directory scratch/a/state, scratch/a/downloads, scratch/b/state, scratch/b/downloads -Force | Out-Null
           & $shoot $exe 11-add-real --state,(Resolve-Path scratch/a/state),--downloads,(Resolve-Path scratch/a/downloads),$sintel -Seconds 20

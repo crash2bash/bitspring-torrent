@@ -482,3 +482,48 @@ public sealed record RuleMatch
     public string? Episode { get; init; }
     public bool Had { get; init; }
 }
+
+/// <summary>A torrent to make of a file or a folder (model.rs's NewTorrent).</summary>
+public sealed record NewTorrent
+{
+    public string Path { get; init; } = "";
+    /// <summary>Bytes in a piece, a power of two; null for one that suits the size.</summary>
+    public uint? PieceLength { get; init; }
+    public bool Private { get; init; }
+    /// <summary>As typed, an address to a line; an empty line begins the next tier.</summary>
+    public List<string> Trackers { get; init; } = [];
+    public List<string> WebSeeds { get; init; } = [];
+    public string? Comment { get; init; }
+    public string? Source { get; init; }
+    /// <summary>Where to write the .torrent file; null to write none.</summary>
+    public string? SaveTo { get; init; }
+    public bool Seed { get; init; }
+}
+
+public sealed record CreatedTorrent
+{
+    public string Id { get; init; } = "";
+    public string Name { get; init; } = "";
+    public ulong TotalBytes { get; init; }
+    public uint PieceLength { get; init; }
+    public uint Pieces { get; init; }
+    public int Files { get; init; }
+    public string Magnet { get; init; } = "";
+    public string? SavedTo { get; init; }
+    public bool Seeding { get; init; }
+}
+
+/// <summary>What there is to make a torrent of, before any of it is read.</summary>
+public sealed record SourceMeasure
+{
+    public string Name { get; init; } = "";
+    public ulong TotalBytes { get; init; }
+    public int Files { get; init; }
+    public uint PieceLength { get; init; }
+}
+
+public sealed record CreateProgress
+{
+    public ulong HashedBytes { get; init; }
+    public ulong TotalBytes { get; init; }
+}

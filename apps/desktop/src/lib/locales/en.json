@@ -590,5 +590,6 @@
   "win.givesFile": "a .torrent file",
   "win.take": "Take",
   "win.passedBy": "passed by",
-  "win.searchFeeds": "Search the feeds"
+  "win.searchFeeds": "Search the feeds",
+  "win.makeIt": "Make it"
 }

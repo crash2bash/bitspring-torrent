@@ -202,6 +202,8 @@ public sealed class DemoBackend : IBackend
                     });
                 }
                 return Json(new AddOutcome { Id = Sintel.Id });
+            case "measure_source":
+                return Json(new SourceMeasure { Name = "Sintel", TotalBytes = (ulong)(1.1 * GiB), Files = 11, PieceLength = 1024 * 1024 });
             case "feeds":
                 return Json(feeds);
             case "match_rule":
