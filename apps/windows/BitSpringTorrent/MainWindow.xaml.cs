@@ -261,6 +261,10 @@ public sealed partial class MainWindow : Window
 
     private void OnListSize(object sender, SizeChangedEventArgs e) => Columns.Shared.Fit(e.NewSize.Width);
 
+    /// <summary>A narrower window gives the inspector a little less, the list the rest.</summary>
+    private void OnBodySize(object sender, SizeChangedEventArgs e) =>
+        InspectorColumn.Width = new GridLength(e.NewSize.Width < 1180 ? 336 : 372);
+
     /// <summary>"Watch in BitSpring Video", or just "Watch" where that does not fit.</summary>
     private void OnWatchSize(object sender, SizeChangedEventArgs e)
     {

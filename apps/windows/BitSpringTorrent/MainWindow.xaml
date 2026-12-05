@@ -130,10 +130,10 @@
             </StackPanel>
         </Grid>
 
-        <Grid Grid.Row="2" Padding="24,4,24,20" ColumnSpacing="24">
+        <Grid Grid.Row="2" Padding="24,4,24,20" ColumnSpacing="24" SizeChanged="OnBodySize">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="372" />
+                <ColumnDefinition x:Name="InspectorColumn" Width="372" />
             </Grid.ColumnDefinitions>
 
             <!-- The list -->
@@ -183,15 +183,15 @@
                         <ColumnDefinition Width="18" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="{x:Bind local:Columns.Shared.Size, Mode=OneWay}" />
-                        <ColumnDefinition Width="112" />
+                        <ColumnDefinition Width="{x:Bind local:Columns.Shared.Pieces, Mode=OneWay}" />
                         <ColumnDefinition Width="44" />
                         <ColumnDefinition Width="74" />
                         <ColumnDefinition Width="{x:Bind local:Columns.Shared.Up, Mode=OneWay}" />
-                        <ColumnDefinition Width="84" />
+                        <ColumnDefinition Width="{x:Bind local:Columns.Shared.Left, Mode=OneWay}" />
                     </Grid.ColumnDefinitions>
                     <TextBlock x:Name="HeadName" Grid.Column="1" Style="{StaticResource Head}" HorizontalAlignment="Left" />
                     <TextBlock x:Name="HeadSize" Grid.Column="2" Style="{StaticResource Head}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
-                    <TextBlock x:Name="HeadPieces" Grid.Column="3" Style="{StaticResource Head}" HorizontalAlignment="Left" />
+                    <TextBlock x:Name="HeadPieces" Grid.Column="3" Style="{StaticResource Head}" HorizontalAlignment="Left" Margin="{x:Bind local:Columns.Shared.Gap, Mode=OneWay}" />
                     <TextBlock x:Name="HeadDone" Grid.Column="4" Style="{StaticResource Head}" />
                     <TextBlock x:Name="HeadDown" Grid.Column="5" Style="{StaticResource Head}" />
                     <TextBlock x:Name="HeadUp" Grid.Column="6" Style="{StaticResource Head}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
@@ -225,11 +225,11 @@
                                     <ColumnDefinition Width="18" />
                                     <ColumnDefinition Width="*" />
                                     <ColumnDefinition Width="{x:Bind local:Columns.Shared.Size, Mode=OneWay}" />
-                                    <ColumnDefinition Width="112" />
+                                    <ColumnDefinition Width="{x:Bind local:Columns.Shared.Pieces, Mode=OneWay}" />
                                     <ColumnDefinition Width="44" />
                                     <ColumnDefinition Width="74" />
                                     <ColumnDefinition Width="{x:Bind local:Columns.Shared.Up, Mode=OneWay}" />
-                                    <ColumnDefinition Width="84" />
+                                    <ColumnDefinition Width="{x:Bind local:Columns.Shared.Left, Mode=OneWay}" />
                                 </Grid.ColumnDefinitions>
                                 <FontIcon Glyph="{x:Bind local:Look.Glyph(State), Mode=OneWay}" FontSize="14" Foreground="{x:Bind local:Look.ToneBrush(Tone), Mode=OneWay}" />
                                 <local:NameLine Grid.Column="1" VerticalAlignment="Center">
@@ -244,7 +244,7 @@
                                     <TextBlock Text="{x:Bind Category, Mode=OneWay}" FontFamily="{StaticResource Text}" FontSize="12.5" Foreground="{StaticResource MistDimBrush}" />
                                 </local:NameLine>
                                 <TextBlock Grid.Column="2" Text="{x:Bind Size, Mode=OneWay}" Style="{StaticResource Fig}" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}" />
-                                <local:PieceMap Grid.Column="3" Height="8" CellHeight="8" Columns="32" VerticalAlignment="Center" Cells="{x:Bind Pieces, Mode=OneWay}" />
+                                <local:PieceMap Grid.Column="3" Height="8" CellHeight="8" Columns="32" VerticalAlignment="Center" Margin="{x:Bind local:Columns.Shared.Gap, Mode=OneWay}" Cells="{x:Bind Pieces, Mode=OneWay}" />
                                 <TextBlock Grid.Column="4" Text="{x:Bind Percent, Mode=OneWay}" Style="{StaticResource Fig}" />
                                 <TextBlock Grid.Column="5" Text="{x:Bind Down, Mode=OneWay}" Style="{StaticResource Fig}" Foreground="{StaticResource BrassBrush}" Visibility="{x:Bind IsFine, Mode=OneWay}" />
                                 <Border Grid.Column="6" Visibility="{x:Bind local:Columns.Shared.Shown, Mode=OneWay}">

@@ -18,6 +18,11 @@ public sealed partial class Columns : INotifyPropertyChanged
 
     public GridLength Size => wide ? new GridLength(62) : new GridLength(0);
     public GridLength Up => wide ? new GridLength(74) : new GridLength(0);
+    public GridLength Pieces => new(wide ? 112 : 72);
+    public GridLength Left => new(wide ? 84 : 72);
+    /// <summary>A column of no width keeps the space between columns: the narrow list
+    /// gives that back by drawing the gone columns' neighbours closer.</summary>
+    public Thickness Gap => wide ? new Thickness(0) : new Thickness(-12, 0, 0, 0);
     public Visibility Shown => wide ? Visibility.Visible : Visibility.Collapsed;
 
     public void Fit(double listWidth)
@@ -25,7 +30,7 @@ public sealed partial class Columns : INotifyPropertyChanged
         var now = listWidth >= Narrow;
         if (now == wide) return;
         wide = now;
-        foreach (var p in new[] { nameof(Size), nameof(Up), nameof(Shown) })
+        foreach (var p in new[] { nameof(Size), nameof(Up), nameof(Pieces), nameof(Left), nameof(Shown) })
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(p));
     }
 }
