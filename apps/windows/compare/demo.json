@@ -1,0 +1,47 @@
+{
+  "_": "The main screen of the design canvas (apps/apple/design/canvas/project/Main.dc.html), frozen: both prototypes draw exactly this. Figures are already written as the app writes them, so that what is compared is the drawing, not the formatting.",
+  "rows": [
+    { "name": "Ubuntu 25.10 Desktop amd64", "cat": "Linux", "tone": "down", "size": "5.9 GB", "pct": "53%", "down": "8.6 MB/s", "up": "1.1 MB/s", "eta": "5 min", "strip": "scatter", "frac": 0.53, "seed": 7 },
+    { "name": "Big Buck Bunny 4K 60 fps", "cat": "Films", "tone": "down", "size": "10.3 GB", "pct": "21%", "down": "6.1 MB/s", "up": "470 KB/s", "eta": "22 min", "strip": "order", "frac": 0.214, "seed": 8 },
+    { "name": "Prelinger Archives: 1950s Industrial Films", "cat": "Archive", "tone": "down", "size": "38.2 GB", "pct": "7%", "down": "2.1 MB/s", "up": "90 KB/s", "eta": "4 h", "strip": "scatter", "frac": 0.07, "seed": 9 },
+    { "name": "NASA Apollo 11 Mission Audio", "cat": "Archive", "tone": "down", "size": "26.0 GB", "pct": "81%", "down": "1.3 MB/s", "up": "300 KB/s", "eta": "1 h", "strip": "scatter", "frac": 0.81, "seed": 10 },
+    { "name": "Fedora Workstation 43 Live x86_64", "cat": "Linux", "tone": "up", "size": "2.4 GB", "pct": "100%", "down": "", "up": "1.2 MB/s", "eta": "", "strip": "full", "frac": 1, "seed": 11 },
+    { "name": "Debian 13.2 netinst amd64", "cat": "Linux", "tone": "up", "size": "736 MB", "pct": "100%", "down": "", "up": "210 KB/s", "eta": "", "strip": "full", "frac": 1, "seed": 12 },
+    { "name": "Linux Mint 22.3 Cinnamon", "cat": "Linux", "tone": "up", "size": "2.9 GB", "pct": "100%", "down": "", "up": "60 KB/s", "eta": "", "strip": "full", "frac": 1, "seed": 13 },
+    { "name": "Sintel 1080p", "cat": "Films", "tone": "up", "size": "1.1 GB", "pct": "100%", "down": "", "up": "18 KB/s", "eta": "", "strip": "full", "frac": 1, "seed": 14 },
+    { "name": "Wikipedia in English, November 2026 (Kiwix)", "cat": "Archive", "tone": "idle", "size": "109 GB", "pct": "64%", "down": "", "up": "", "eta": "paused", "strip": "scatter", "frac": 0.64, "seed": 15 },
+    { "name": "Arch Linux 2026.12.01", "cat": "Linux", "tone": "idle", "size": "1.4 GB", "pct": "0%", "down": "", "up": "", "eta": "queued", "strip": "scatter", "frac": 0, "seed": 16 },
+    { "name": "LibreOffice 25.8 for Windows", "cat": "Apps", "tone": "done", "size": "305 MB", "pct": "100%", "down": "", "up": "", "eta": "", "strip": "full", "frac": 1, "seed": 17 },
+    { "name": "Tears of Steel 4K", "cat": "Films", "tone": "bad", "size": "6.4 GB", "pct": "42%", "problem": "Drive E: (Media 2) is not connected", "strip": "scatter", "frac": 0.42, "seed": 18 }
+  ],
+  "selected": 1,
+  "filters": [["All", "12"], ["Downloading", "4"], ["Seeding", "4"], ["Paused", "2"], ["Errors", "1"]],
+  "inspector": {
+    "crumbs": ["Films", "in", "D:\\Media\\Films"],
+    "title": "Big Buck Bunny 4K 60 fps",
+    "facts": ["10.3 GB", "3 files", "added today at 06:52"],
+    "state": "Downloading in order",
+    "peers": "37 peers",
+    "rate": "6.1",
+    "unit": "MB/s",
+    "left": "8.1 GB",
+    "upRate": "↑ 470 KB/s",
+    "mosaic": { "columns": 46, "rows": 9, "frac": 0.214, "flight": 5 },
+    "legend": [["Received", "2.2 of 10.3 GB"], ["Sent", "96 MB"], ["Ratio", "0.04"]],
+    "promise": "Playable now: 14 minutes ahead of the start",
+    "tabs": [["Files", "3"], ["Peers", "37"], ["Trackers", "4"], ["Info", ""]],
+    "files": [
+      { "name": "bbb_sunflower_2160p_60fps.mp4", "size": "10.2 GB", "prio": 3 },
+      { "name": "bbb_subtitles_en.srt", "size": "48 KB", "prio": 1 },
+      { "name": "making_of_1080p.mp4", "size": "96 MB", "prio": 0 }
+    ]
+  },
+  "session": {
+    "down": "18.1", "downOf": "of 25 MB/s",
+    "up": "2.4", "upOf": "no limit",
+    "port": "Port 51413 open", "dht": "DHT: 1 284 nodes", "peers": "142 peers",
+    "limits": "Usual limits",
+    "sparkDown": [0.42, 0.48, 0.45, 0.55, 0.62, 0.58, 0.66, 0.71, 0.64, 0.69, 0.74, 0.7, 0.77, 0.72, 0.75, 0.8, 0.73, 0.78, 0.74, 0.72],
+    "sparkUp": [0.12, 0.1, 0.14, 0.16, 0.13, 0.11, 0.15, 0.18, 0.14, 0.12, 0.13, 0.17, 0.15, 0.14, 0.16, 0.15, 0.13, 0.14, 0.16, 0.15]
+  }
+}
