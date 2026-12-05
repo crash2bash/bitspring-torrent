@@ -146,10 +146,11 @@
 
                 <Grid ColumnSpacing="10">
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto" />
                         <ColumnDefinition Width="*" />
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
+                    <!-- Where the filters do not fit beside the category, they scroll sideways. -->
+                    <ScrollViewer HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Hidden" VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled" HorizontalAlignment="Left">
                     <Border Background="#09FFFFFF" BorderBrush="{StaticResource EdgeBrush}" BorderThickness="1" CornerRadius="6" Padding="2">
                         <ItemsControl ItemsSource="{x:Bind Model.FilterItems}" IsTabStop="False">
                             <ItemsControl.ItemsPanel>
@@ -169,9 +170,10 @@
                             </ItemsControl.ItemTemplate>
                         </ItemsControl>
                     </Border>
+                    </ScrollViewer>
                     <ComboBox
                         x:Name="CategoryBox"
-                        Grid.Column="2"
+                        Grid.Column="1"
                         MinWidth="160"
                         VerticalAlignment="Center"
                         FontFamily="{StaticResource Text}"
