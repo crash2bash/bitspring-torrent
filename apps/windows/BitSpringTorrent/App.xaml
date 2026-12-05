@@ -93,6 +93,13 @@
             <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="{StaticResource Ink}" />
             <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="{StaticResource Ink}" />
 
+            <!-- "Add and watch", "Watch in BitSpring Video": what plays, in brass. -->
+            <Style x:Key="BrassButton" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+                <Setter Property="Foreground" Value="{StaticResource BrassBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BrassBrush}" />
+                <Setter Property="Background" Value="#1AC9A45C" />
+            </Style>
+
             <!-- A segment of a row of them: chosen, it is lit. -->
             <Style x:Key="Segment" TargetType="ToggleButton" BasedOn="{StaticResource DefaultToggleButtonStyle}">
                 <Setter Property="Background" Value="Transparent" />

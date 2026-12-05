@@ -573,5 +573,8 @@
   "win.soon": "This part of the Windows app is coming next.",
   "win.toAdd.one": "{n} torrent to add",
   "win.toAdd.other": "{n} torrents to add",
-  "win.engineFailed": "The engine did not start: {why}. What you see is sample data."
+  "win.engineFailed": "The engine did not start: {why}. What you see is sample data.",
+  "win.done": "Done",
+  "win.options": "Options…",
+  "win.ownLimits": "Its own speed limits"
 }

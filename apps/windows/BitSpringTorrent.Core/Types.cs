@@ -393,3 +393,26 @@ public sealed record Notice
         _ => s.T("rules.failed", ("rule", Rule ?? ""), ("title", Title ?? ""), ("why", Why ?? "")),
     };
 }
+
+/// <summary>What a disk lacks for a torrent's files: what they take there and what it has free.</summary>
+public sealed record NoRoom
+{
+    public ulong Need { get; init; }
+    public ulong Free { get; init; }
+}
+
+/// <summary>What a move of a torrent's files came to (model.rs's MoveOutcome).</summary>
+public sealed record MoveOutcome
+{
+    public string Folder { get; init; } = "";
+    public bool Moved { get; init; }
+    public int MovedFiles { get; init; }
+    public ulong MovedBytes { get; init; }
+    public bool Copied { get; init; }
+    /// <summary>Files of the torrent's names found in the new folder, where its own were not
+    /// where it had them: nothing was done unless they were taken.</summary>
+    public int FoundFiles { get; init; }
+    public int LeftBehind { get; init; }
+    public NoRoom? NoRoom { get; init; }
+    public ulong? ShortBy { get; init; }
+}

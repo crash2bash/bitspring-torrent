@@ -17,6 +17,8 @@ namespace BitSpringTorrent.Core;
 [JsonSerializable(typeof(Preview))]
 [JsonSerializable(typeof(AddOptions))]
 [JsonSerializable(typeof(AddOutcome))]
+[JsonSerializable(typeof(MoveOutcome))]
+[JsonSerializable(typeof(SeedRule))]
 [JsonSerializable(typeof(Source))]
 [JsonSerializable(typeof(List<Source>))]
 [JsonSerializable(typeof(List<Notice>))]

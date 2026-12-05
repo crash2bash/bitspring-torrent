@@ -16,7 +16,7 @@
     <!-- The design canvas's "Add a torrent": the dialog at Windows' own width, the commands
          in its band (Add, Add and watch, Cancel). Before the torrent is known it asks for a
          link or a file; while the engine asks peers, it says so. -->
-    <Grid Width="500">
+    <Grid Width="476">
         <!-- A link, or a file -->
         <StackPanel Spacing="12" Visibility="{x:Bind Flow.Typing, Mode=OneWay}">
             <TextBox x:Name="LinkBox" Text="{x:Bind Flow.Link, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" FontFamily="{StaticResource Figures}" KeyDown="OnLinkKey" />
@@ -37,7 +37,7 @@
 
         <!-- The torrent -->
         <StackPanel Spacing="16" Visibility="{x:Bind Flow.Ready, Mode=OneWay}">
-            <TextBlock Text="{x:Bind Flow.From, Mode=OneWay}" Style="{StaticResource Quiet}" FontSize="13.5" Margin="0,-12,0,0" />
+            <TextBlock Text="{x:Bind Flow.From, Mode=OneWay}" Style="{StaticResource Quiet}" FontSize="13.5" />
 
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
@@ -82,7 +82,7 @@
                         <TextBlock x:Name="FilesWord" Style="{StaticResource Head}" HorizontalAlignment="Left" />
                         <TextBlock Text="{x:Bind Flow.ChosenText, Mode=OneWay}" Style="{StaticResource Head}" />
                     </Grid>
-                    <ListView Grid.Row="1" ItemsSource="{x:Bind Flow.Lines}" SelectionMode="None" MaxHeight="232" Padding="0,2">
+                    <ListView Grid.Row="1" ItemsSource="{x:Bind Flow.Lines}" SelectionMode="None" MaxHeight="232" Padding="0,2,0,2">
                         <ListView.ItemContainerStyle>
                             <Style TargetType="ListViewItem" BasedOn="{StaticResource DefaultListViewItemStyle}">
                                 <Setter Property="Padding" Value="10,0" />

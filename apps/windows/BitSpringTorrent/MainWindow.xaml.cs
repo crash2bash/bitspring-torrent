@@ -79,6 +79,11 @@ public sealed partial class MainWindow : Window
         if (launch.Filter is { } f && Enum.TryParse<Filter>(f, true, out var filter)) Model.Filter = filter;
         if (launch.Show is "files" or "peers" or "trackers" or "info") ShowTab(launch.Show);
         if (launch.Show == "magnet") Root.Loaded += async (_, _) => await ShowAdd(new AddFlow(Model));
+        if (launch.Show == "options") Root.Loaded += async (_, _) =>
+        {
+            await Task.Delay(1500);
+            if (Model.Focus is { } id) await ShowOptions(id);
+        };
         if (launch.Show == "limits") Root.Loaded += async (_, _) =>
         {
             // Once the settings have come, so the flyout shows them.
@@ -335,6 +340,8 @@ public sealed partial class MainWindow : Window
         if (ids.Count == 1)
         {
             var id = ids[0];
+            menu.Items.Add(Item(S.T("win.options"), "\uE713", () => _ = ShowOptions(id)));
+            menu.Items.Add(Item(S.T("move.do"), "\uE8DE", () => _ = PickAndMove(id)));
             menu.Items.Add(Item(S.T("action.reveal"), "", () => Model.Reveal(id)));
             menu.Items.Add(Item(S.T("menu.copyHash"), "", () => Copy(id)));
             menu.Items.Add(Item(S.T("menu.copyName"), "", () => Copy(torrents[0].Name)));
@@ -402,7 +409,61 @@ public sealed partial class MainWindow : Window
         if (Model.Focus is { } id) Model.Reveal(id);
     }
 
-    private void OnInspectorMore(object sender, RoutedEventArgs e) => MoreMenu.ShowAt(InspectorMore);
+    private void OnInspectorMore(object sender, RoutedEventArgs e)
+    {
+        if (Model.Focus is not { } id) return;
+        var menu = new MenuFlyout();
+        menu.Items.Add(Item(S.T("win.options"), "\uE713", () => _ = ShowOptions(id)));
+        menu.Items.Add(Item(S.T("move.do"), "\uE8DE", () => _ = PickAndMove(id)));
+        menu.Items.Add(Item(S.T("action.startNow"), "\uE7C8", () => Model.StartNow([id])));
+        menu.Items.Add(Item(S.T("mac.recheck"), "\uE721", () => Model.Recheck([id])));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(Item(S.T("menu.copyHash"), "\uE8C8", () => Copy(id)));
+        menu.Items.Add(Item(S.T("menu.remove"), "\uE74D", () => _ = ConfirmRemove([id])));
+        menu.ShowAt(InspectorMore);
+    }
+
+    // --- A torrent's options, a move ------------------------------------------------------------
+
+    /// <summary>A torrent's own limits, priority, seeding and folder.</summary>
+    public async Task ShowOptions(string id)
+    {
+        if (Model.Torrents.FirstOrDefault(t => t.Id == id) is not { } t) return;
+        await loaded.Task;
+        await dialogs.WaitAsync();
+        try { await new OptionsDialog(Model, t, Hwnd) { XamlRoot = Root.XamlRoot }.ShowAsync(); }
+        finally { dialogs.Release(); }
+    }
+
+    /// <summary>Move…: a folder from Windows' picker, then the move.</summary>
+    private async Task PickAndMove(string id)
+    {
+        var picker = new Windows.Storage.Pickers.FolderPicker { SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.Downloads };
+        picker.FileTypeFilter.Add("*");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, Hwnd);
+        if (await picker.PickSingleFolderAsync() is { } folder) await MoveTo(Model, id, folder.Path, Root.XamlRoot);
+    }
+
+    /// <summary>Moves a torrent's files; files of its names found there are taken only when
+    /// the person says so, in Windows' own dialog.</summary>
+    public static Task MoveTo(AppModel model, string id, string folder, XamlRoot root) =>
+        model.Move(id, folder, async (found, where) =>
+        {
+            // A dialog that was just closed is still going: one at a time.
+            await Task.Delay(300);
+            var name = model.Torrents.FirstOrDefault(t => t.Id == id)?.Name ?? id;
+            var ask = new ContentDialog
+            {
+                XamlRoot = root,
+                Title = model.S.T("move.foundTitle"),
+                Content = new TextBlock { Text = model.S.Plural("move.foundAsk", found, ("name", name), ("folder", where)), TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = model.S.T("move.foundTake"),
+                CloseButtonText = model.S.T("common.cancel"),
+                DefaultButton = ContentDialogButton.Close,
+                RequestedTheme = ElementTheme.Dark,
+            };
+            return await ask.ShowAsync() == ContentDialogResult.Primary;
+        });
 
     // --- The speed limits ---------------------------------------------------------------------
 

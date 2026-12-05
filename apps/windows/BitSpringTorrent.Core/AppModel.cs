@@ -282,6 +282,47 @@ public sealed class AppModel : Observable
         });
     }
 
+    /// <summary>A torrent's own speed limits, bytes per second; null for none.</summary>
+    public void SetTorrentLimits(string id, uint? download, uint? upload) =>
+        Run(() => Backend.Send("set_torrent_limits", Wire.Args(("id", id), ("download", download), ("upload", upload))));
+
+    /// <summary>For how long torrents that have everything go on giving it.</summary>
+    public void SetSeeding(List<string> ids, SeedRule rule) =>
+        Run(() => Backend.Send("set_seeding", Wire.Args(("ids", Wire.List(ids)), ("rule", Wire.Node(rule)))));
+
+    /// <summary>Moves a torrent's files into a folder, as the web interface does: files of its
+    /// names found there are taken only when <paramref name="take"/> says so (a person knows
+    /// whether they are its own); what came of it is said.</summary>
+    public async Task Move(string id, string folder, Func<int, string, Task<bool>> take)
+    {
+        var name = Torrents.FirstOrDefault(t => t.Id == id)?.Name ?? id;
+        try
+        {
+            // The row says "moving" as soon as the move has begun.
+            _ = Task.Delay(250).ContinueWith(_ => Refresh(), Here()).Unwrap();
+            var m = await Backend.Call<MoveOutcome>("move_files", Wire.Args(("id", id), ("folder", folder)));
+            if (!m.Moved && m.FoundFiles > 0)
+            {
+                if (!await take(m.FoundFiles, m.Folder)) return;
+                m = await Backend.Call<MoveOutcome>("move_files", Wire.Args(("id", id), ("folder", folder), ("take_found", true)));
+            }
+            if (m.NoRoom is { } room) Say(S.T("move.noRoom", ("name", name), ("folder", m.Folder), ("need", Format.Size(room.Need, S)), ("free", Format.Size(room.Free, S))));
+            else if (m.ShortBy is { } shortBy) Say(S.T("move.short", ("name", name), ("folder", m.Folder), ("short", Format.Size(shortBy, S))));
+            else if (m.FoundFiles > 0) Say(S.T("move.found", ("name", name), ("folder", m.Folder)));
+            else if (m.LeftBehind > 0) Say(S.Plural("move.leftBehind", m.LeftBehind, ("name", name)));
+            else if (m.MovedFiles > 0) Say(S.T("move.done", ("name", name), ("folder", m.Folder)));
+            else Say(S.T("move.already", ("name", name)));
+        }
+        catch (EngineError e)
+        {
+            Say(S.T("move.failed", ("name", name), ("why", e.Message)));
+        }
+        finally
+        {
+            await Refresh();
+        }
+    }
+
     // --- Limits --------------------------------------------------------------------------
 
     public void SetAltLimits(bool second) => Run(() => Backend.Send("set_alt_limits", Wire.Args(("second", second))));

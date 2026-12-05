@@ -36,6 +36,7 @@ public sealed partial class AddDialog : ContentDialog
         ToolTipService.SetToolTip(FolderButton, s.T("mac.chooseFolder"));
         CloseButtonText = s.T("common.cancel");
         PrimaryButtonStyle = (Style)Application.Current.Resources["AccentButtonStyle"];
+        SecondaryButtonStyle = (Style)Application.Current.Resources["BrassButton"];
 
         CategoryBox.Items.Add(new ComboBoxItem { Content = s.T("category.none"), Tag = "" });
         foreach (var c in model.Categories) CategoryBox.Items.Add(new ComboBoxItem { Content = c, Tag = c });
