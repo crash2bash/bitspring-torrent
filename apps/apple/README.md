@@ -30,8 +30,10 @@ state of its own and claims neither.
 - `-demo YES`: the stand-in engine with the design's torrents; no network, no files.
 - `-state DIR -downloads DIR`: the engine's state and the first download folder somewhere else.
 - `-AppleLanguages "(ru)"`: the window in another language.
-- For screenshots: `-windowSize 1040x660`, `-select <start of a name>`, `-show add|type|limits|remove|settings`,
+- For screenshots: `-windowSize 1040x660`, `-select <start of a name>`, `-show add|type|limits|remove|settings|create|creating|made`,
   `-add <magnet link>` (with `-commit YES`, added as soon as it is described).
+- Making a torrent: `-create <file or folder>`, with `-piece <bytes>` and `-saveTo <file.torrent>`; with
+  `-commit YES` it is made as soon as it is measured.
 
 ## Tests
 

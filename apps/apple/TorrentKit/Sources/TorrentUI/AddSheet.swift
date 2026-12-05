@@ -266,7 +266,7 @@ private struct Where: View {
 }
 
 /// A key inside a sheet: a faint pane with a fine edge.
-private struct FieldKey: ButtonStyle {
+struct FieldKey: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(Look.font(.medium, 13.5))

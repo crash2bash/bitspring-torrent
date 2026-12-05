@@ -64,6 +64,8 @@ public final class AppModel {
     public private(set) var history: [SpeedSample] = []
     /// The add sheet, while it is open.
     public var adding: AddFlow?
+    /// The sheet that makes a torrent, while it is open.
+    public var creating: CreateFlow?
     /// The limits' popover is open.
     public var limitsOpen = false
     /// Torrents asked to be removed: the confirmation is open.

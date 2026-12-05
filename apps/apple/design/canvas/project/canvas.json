@@ -82,6 +82,30 @@
       "h": 1180,
       "title": "Card: Peers",
       "radius": 12
+    },
+    "CreateSheet.dc.html": {
+      "x": 0,
+      "y": 4060,
+      "w": 1280,
+      "h": 800,
+      "title": "Make a torrent",
+      "radius": 12
+    },
+    "CreateReading.dc.html": {
+      "x": 1360,
+      "y": 4060,
+      "w": 1280,
+      "h": 800,
+      "title": "Make a torrent: reading",
+      "radius": 12
+    },
+    "CreateMade.dc.html": {
+      "x": 2720,
+      "y": 4060,
+      "w": 1280,
+      "h": 800,
+      "title": "Make a torrent: made",
+      "radius": 12
     }
   },
   "order": [
@@ -93,7 +117,10 @@
     "Card.dc.html",
     "CardTrackers.dc.html",
     "CardInfo.dc.html",
-    "CardPeers.dc.html"
+    "CardPeers.dc.html",
+    "CreateSheet.dc.html",
+    "CreateReading.dc.html",
+    "CreateMade.dc.html"
   ],
   "notes": {
     "title": {

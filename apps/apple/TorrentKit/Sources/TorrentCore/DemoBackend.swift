@@ -64,8 +64,46 @@ public final class DemoBackend: Backend, @unchecked Sendable {
     public func shutdown() {}
 
     public func invoke(_ command: String, argsJSON: Data) async throws -> Data {
+        if command == "create_torrent" {
+            let new = try Wire.decoder().decode([String: NewTorrent].self, from: argsJSON)["new"]
+            return try await make(new)
+        }
         let args = (try? JSONSerialization.jsonObject(with: argsJSON)) as? [String: Any] ?? [:]
         return try lock.withLock { try answer(command, args) }
+    }
+
+    // MARK: Making a torrent
+
+    /// Sintel as the published torrent has it: 11 files, 128 KiB pieces.
+    private static let sintelMeasure = SourceMeasure(name: "Sintel", totalBytes: 129_241_752, files: 11, pieceLength: 131_072)
+    /// How long the stand-in takes to read Sintel: long enough to be seen.
+    private static let reading: TimeInterval = 8
+    private var makingSince: Date?
+    private var makingStopped = false
+
+    /// The reading, in time: how far it has got, and the torrent at its end.
+    private func make(_ new: NewTorrent?) async throws -> Data {
+        lock.withLock {
+            makingSince = Date()
+            makingStopped = false
+        }
+        defer { lock.withLock { makingSince = nil } }
+        while true {
+            try await Task.sleep(for: .milliseconds(100))
+            let (since, stopped) = lock.withLock { (makingSince ?? Date(), makingStopped) }
+            if stopped { throw EngineError("making the torrent: called off") }
+            if Date().timeIntervalSince(since) >= Self.reading { break }
+        }
+        let m = Self.sintelMeasure
+        let length = new?.pieceLength ?? m.pieceLength
+        let id = "08ada5a7a6183aae1e09d831df6748d566095a10"
+        let made = CreatedTorrent(
+            id: id, name: m.name, totalBytes: m.totalBytes, pieceLength: length,
+            pieces: UInt32((m.totalBytes + UInt64(length) - 1) / UInt64(length)), files: m.files,
+            magnet: "magnet:?xt=urn:btih:\(id)&dn=Sintel" + TypedAddresses.lines(new?.trackers.joined(separator: "\n") ?? "").map { "&tr=" + ($0.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? $0) }.joined(),
+            savedTo: new?.saveTo, seeding: new?.seed ?? false
+        )
+        return try encode(made)
     }
 
     private func encode(_ value: some Encodable) throws -> Data {
@@ -243,6 +281,20 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return Data("null".utf8)
         case "remove_rule":
             feedsView.rules.removeAll { $0.name == a["name"] as? String }
+            return Data("null".utf8)
+        case "measure_source":
+            var m = Self.sintelMeasure
+            if let path = a["path"] as? String { m.name = URL(filePath: path).lastPathComponent }
+            return try encode(m)
+        case "creating":
+            guard let since = makingSince else { return Data("null".utf8) }
+            let total = Self.sintelMeasure.totalBytes
+            // Not quite even, as a disk is not.
+            let t = min(1, Date().timeIntervalSince(since) / Self.reading)
+            let done = UInt64(Double(total) * min(1, max(0, t + 0.03 * sin(t * 9))))
+            return try encode(CreateProgress(hashedBytes: done, totalBytes: total))
+        case "cancel_create":
+            makingStopped = true
             return Data("null".utf8)
         case "preview":
             return try encode(sintel)

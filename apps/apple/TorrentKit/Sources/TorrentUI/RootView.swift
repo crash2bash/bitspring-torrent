@@ -78,6 +78,9 @@ public struct RootView: View {
         .sheet(item: $model.adding) { flow in
             AddSheet(flow: flow, model: model)
         }
+        .sheet(item: $model.creating) { flow in
+            CreateSheet(flow: flow, model: model)
+        }
         .sheet(item: $model.rule) { editor in
             RuleSheet(editor: editor, model: model)
         }
@@ -132,6 +135,24 @@ public struct RootView: View {
             }
             return
         }
+        // `-create <file or folder>` opens the sheet that makes a torrent of it; `-piece <bytes>`
+        // sets the piece length, `-saveTo <file>` where the .torrent goes, and `-commit YES` makes
+        // it as soon as it is measured.
+        if let path = d.string(forKey: "create") {
+            model.openCreate(of: URL(filePath: path))
+            guard let flow = model.creating else { return }
+            if d.integer(forKey: "piece") > 0 { flow.pieceLength = UInt32(d.integer(forKey: "piece")) }
+            if let file = d.string(forKey: "saveTo") { flow.place = .chosen(URL(filePath: file)) }
+            guard d.bool(forKey: "commit") else { return }
+            for _ in 0..<100 {
+                try? await Task.sleep(for: .milliseconds(200))
+                if flow.canMake {
+                    flow.make()
+                    return
+                }
+            }
+            return
+        }
         guard d.string(forKey: "select") != nil || d.string(forKey: "show") != nil else { return }
         await model.refresh()
         if let name = d.string(forKey: "select"), let t = model.torrents.first(where: { $0.name.hasPrefix(name) }) {
@@ -145,6 +166,17 @@ public struct RootView: View {
         case "remove": model.removing = model.focus.map { [$0] }
         case "settings": openSettings()
         case "feeds": model.screen = .feeds
+        case "create", "creating", "made":
+            // The design's Sintel, on the stand-in engine.
+            let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first ?? URL(filePath: "/tmp")
+            model.openCreate(of: downloads.appending(path: "Sintel"))
+            guard let flow = model.creating else { return }
+            flow.comment = "Sintel, the Durian Open Movie Project"
+            flow.trackers = "udp://tracker.opentrackr.org:1337/announce\nudp://open.demonii.com:1337/announce\n\nwss://tracker.webtorrent.dev"
+            flow.webSeeds = "https://webtorrent.io/torrents/"
+            guard d.string(forKey: "show") != "create" else { return }
+            try? await Task.sleep(for: .seconds(1))
+            flow.make()
         case "rule":
             model.screen = .feeds
             await model.loadFeeds()
@@ -167,13 +199,18 @@ public struct RootView: View {
         return model.strings.plural("remove.title", ids.count)
     }
 
-    /// A .torrent file or a magnet link dropped on the window: the add sheet opens on it.
+    /// A .torrent file or a magnet link dropped on the window: the add sheet opens on it. Any
+    /// other file or a folder: the sheet that makes a torrent of it.
     private func take(_ providers: [NSItemProvider]) -> Bool {
         guard let p = providers.first else { return false }
         if p.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
             _ = p.loadObject(ofClass: URL.self) { url, _ in
                 guard let url else { return }
-                Task { @MainActor in model.add(.path(url.path(percentEncoded: false))) }
+                // A .torrent file is added; anything else is made into one.
+                let torrent = url.pathExtension.lowercased() == "torrent"
+                Task { @MainActor in
+                    if torrent { model.add(.path(url.path(percentEncoded: false))) } else { model.openCreate(of: url) }
+                }
             }
             return true
         }

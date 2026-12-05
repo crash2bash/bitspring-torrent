@@ -73,6 +73,9 @@ struct TorrentApp: App {
                         .keyboardShortcut("o")
                     Button(Strings.app.t("mac.magnetHint")) { model.openAdd(clipboard: NSPasteboard.general.string(forType: .string)) }
                         .keyboardShortcut("v", modifiers: [.command, .shift])
+                    Divider()
+                    Button(Strings.app.t("create.open")) { model.openCreate() }
+                        .keyboardShortcut("n")
                 }
             }
         }

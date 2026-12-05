@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: make a torrent</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.cs{--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--ink:#121d23;--edge:rgba(255,255,255,.13);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;border-radius:12px;font-family:"Barlow",system-ui,sans-serif;color:var(--porcelain);-webkit-font-smoothing:antialiased}
+.cs *{box-sizing:border-box}
+:where(.cs) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.cs svg{display:block}
+.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.under{position:absolute;inset:0}
+.scrim{position:absolute;inset:60px 0 0 0;background:rgba(5,9,12,.5);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+.sheet{position:absolute;left:50%;top:66px;width:640px;margin-left:-320px;border-radius:22px;padding:22px 24px 20px;
+  background:rgba(24,32,40,.80);backdrop-filter:blur(36px) saturate(170%);-webkit-backdrop-filter:blur(36px) saturate(170%);
+  border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 30px 80px rgba(0,0,0,.55)}
+.top{display:flex;gap:14px;align-items:flex-start}
+.badge{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;flex:none;color:var(--patina);background:rgba(95,179,163,.12);box-shadow:inset 0 0 0 1px rgba(95,179,163,.38)}
+.badge .i{width:20px;height:20px}
+.top h2{margin:0;font-family:var(--display);font-weight:600;font-size:24px;line-height:1.1}
+.top p{margin:4px 0 0;font-size:13.5px;color:var(--mist)}
+.top p b{font-family:var(--display);font-weight:500;color:var(--porcelain)}
+.form{transition:opacity .3s}
+.sheet.is-reading .form{opacity:.5}
+.grid{margin-top:18px;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px 12px;align-items:center}
+.lbl{font-size:13px;color:var(--mist)}
+.key{display:flex;align-items:center;gap:9px;height:34px;padding:0 13px;border-radius:999px;font-size:13.5px;font-weight:500;background:rgba(255,255,255,.06);border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.12);white-space:nowrap}
+.key small{font-weight:400;color:var(--mist);font-size:12.5px;margin-left:auto}
+.key small b{font-family:var(--display);font-weight:500;color:var(--mist)}
+.key .grow{flex:1;min-width:0;text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.key .chev{width:12px;height:12px;color:var(--mist)}
+.pair{display:flex;align-items:center;gap:12px}
+.pair .note{font-size:12.5px;color:var(--mist)}
+.pair .note b{font-family:var(--display);font-weight:500;color:var(--porcelain);font-size:13.5px}
+.field{grid-column:span 2;min-width:0;height:34px;display:block;line-height:32px;padding:0 14px;border-radius:12px;font-size:13.5px;background:rgba(255,255,255,.07);border:1px solid var(--edge);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.wide{grid-column:span 2;min-width:0}
+.box{margin-top:16px;border-radius:14px;background:rgba(4,8,12,.42);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06),inset 0 6px 16px rgba(0,0,0,.25);padding:6px}
+.part{padding:6px 10px 8px}
+.part+.part{box-shadow:inset 0 1px 0 rgba(255,255,255,.06);padding-top:10px}
+.head{display:flex;align-items:baseline;justify-content:space-between;font-size:12.5px;color:var(--mist-dim);margin-bottom:6px}
+.head b{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--mist)}
+.lines{font-size:13.5px;line-height:21px;color:var(--porcelain)}
+.lines div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lines .gap{height:10px;position:relative}
+.lines .gap::after{content:"";position:absolute;left:0;right:0;top:4px;border-top:1px dashed rgba(255,255,255,.12)}
+.opts{margin-top:10px;display:flex;flex-direction:column}
+.opt{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px;padding:9px 4px}
+.opt+.opt{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.opt b{display:block;font-weight:500;font-size:14px}
+.opt span{display:block;font-size:12.5px;color:var(--mist)}
+.sw{width:36px;height:21px;border-radius:999px;background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);position:relative}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:#c7d0d0;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.sw.on{background:var(--porcelain)}
+.sw.on::after{left:17px;background:var(--ink)}
+.foot{margin-top:14px;display:flex;align-items:center;gap:10px}
+.foot .note{font-size:12.5px;color:var(--mist);margin-right:auto}
+.foot .note b{font-family:var(--display);font-weight:500;color:var(--porcelain)}
+.btn{height:38px;padding:0 20px;border-radius:999px;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500;white-space:nowrap}
+.btn.ghost{background:rgba(255,255,255,.06);border:1px solid var(--edge)}
+.btn.main{background:var(--porcelain);color:var(--ink);padding:0 26px}
+.btn.small{height:30px;padding:0 13px;font-size:13px}
+.strip{margin-top:16px;display:grid;grid-template-columns:repeat(48,minmax(0,1fr));gap:1.5px;height:8px}
+.strip i{border-radius:1px;background:rgba(255,255,255,.085)}
+.strip i.on{background:var(--patina)}
+.strip i.edge{background:rgba(95,179,163,.55)}
+.foot .figs{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--porcelain);font-variant-numeric:tabular-nums}
+.foot .figs span{color:var(--mist);font-family:"Barlow",sans-serif;font-weight:400;font-size:12.5px;margin-left:10px}
+.made{display:grid;grid-template-columns:96px minmax(0,1fr) auto;margin-top:18px;border-radius:14px;background:rgba(4,8,12,.42);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06),inset 0 6px 16px rgba(0,0,0,.25);padding:4px 6px}
+.row{grid-column:1/-1;display:grid;grid-template-columns:subgrid;gap:12px;align-items:center;min-height:48px;padding:6px 10px}
+.row+.row{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.row .k{font-size:12.5px;color:var(--mist-dim)}
+.row .v{font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .v.hash{font-family:var(--display);font-weight:500;font-size:14.5px;color:var(--brass)}
+.row .v.link{color:var(--mist)}
+.row .copied{color:var(--patina);font-size:12.5px;display:flex;gap:6px;align-items:center;justify-self:end;padding-right:13px}
+.row .btn.small{justify-self:end}
+.row .v small{color:var(--mist);font-size:12.5px;margin-left:8px}
+</style>
+</helmet>
+<div class="cs">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="scrim"></div>
+
+  <section class="sheet is-{{ stage }}" role="dialog" aria-modal="true" aria-labelledby="create-title">
+    <sc-if value="{{ isForm }}" hint-placeholder-val="{{ true }}">
+    <div class="top">
+      <div class="badge"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="6" height="6" rx="1.2"/><rect x="11" y="3" width="6" height="6" rx="1.2"/><rect x="3" y="11" width="6" height="6" rx="1.2"/><path d="M14 11.5v5M11.5 14h5"/></svg></div>
+      <div>
+        <h2 id="create-title">Make a torrent</h2>
+        <p>Of “Sintel”: <b>123.3 MB</b> in <b>11</b> files. Every byte is read once and hashed.</p>
+      </div>
+    </div>
+
+    <div class="form">
+      <div class="grid">
+        <span class="lbl">Of what</span>
+        <button class="key"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h5l1.6 1.8H17V15H3z"/></svg><span class="grow">Downloads / Sintel</span><small>11 files</small></button>
+        <button class="key">Choose…</button>
+
+        <span class="lbl">Save as</span>
+        <button class="key wide"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.8h6.5L15 6.3V17.2H5z"/><path d="M11.3 2.8v3.7H15"/></svg><span class="grow">Desktop / Sintel.torrent</span><svg class="i chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+
+        <span class="lbl">Pieces</span>
+        <div class="pair">
+          <button class="key">By the size<small><b>128 KB</b></small><svg class="i chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+          <span class="note"><b>987</b> pieces</span>
+        </div>
+        <span></span>
+
+        <span class="lbl">Comment</span>
+        <div class="field">Sintel, the Durian Open Movie Project</div>
+      </div>
+
+      <div class="box">
+        <div class="part">
+          <div class="head"><span>Trackers</span><span><b>3</b> trackers in <b>2</b> tiers</span></div>
+          <div class="lines">
+            <div>udp://tracker.opentrackr.org:1337/announce</div>
+            <div>udp://open.demonii.com:1337/announce</div>
+            <div class="gap" aria-hidden="true"></div>
+            <div>wss://tracker.webtorrent.dev</div>
+          </div>
+        </div>
+        <div class="part">
+          <div class="head"><span>Web seeds</span><span><b>1</b> server</span></div>
+          <div class="lines">
+            <div>https://webtorrent.io/torrents/</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="opts">
+        <div class="opt"><div><b>Private torrent</b><span>Peers come from its trackers alone: no DHT, no peer exchange.</span></div><span class="sw" role="switch" aria-checked="false" aria-label="Private torrent"></span></div>
+        <div class="opt"><div><b>Seed it at once</b><span>Added to the list and given from where the files are. They stay there.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Seed it at once"></span></div>
+      </div>
+    </div>
+
+    <sc-if value="{{ isReady }}" hint-placeholder-val="{{ true }}">
+      <div class="foot">
+        <span class="note"></span>
+        <button class="btn ghost">Cancel</button>
+        <button class="btn main">Make the torrent</button>
+      </div>
+    </sc-if>
+    <sc-if value="{{ isReading }}" hint-placeholder-val="{{ false }}">
+      <div class="strip" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="42" aria-label="Reading the files">
+        <sc-for list="{{ cells }}" as="cell" hint-placeholder-count="48"><i class="{{ cell.cls }}"></i></sc-for>
+      </div>
+      <div class="foot">
+        <span class="note"><span class="figs">42 %, 51.8 MB of 123.3 MB<span>Reading the files, about 4 s left</span></span></span>
+        <button class="btn ghost">Stop</button>
+      </div>
+    </sc-if>
+    </sc-if>
+
+    <sc-if value="{{ isMade }}" hint-placeholder-val="{{ false }}">
+      <div class="top">
+        <div class="badge"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M4.5 10.4l3.6 3.6 7.4-7.8"/></svg></div>
+        <div>
+          <h2 id="create-title">Sintel</h2>
+          <p><b>987</b> pieces of <b>128 KB</b>, <b>11</b> files, <b>123.3 MB</b>. Being seeded from where its files are.</p>
+        </div>
+      </div>
+      <div class="made">
+        <div class="row">
+          <span class="k">Info hash</span>
+          <span class="v hash">08ada5a7a6183aae1e09d831df6748d566095a10</span>
+          <button class="btn ghost small">Copy</button>
+        </div>
+        <div class="row">
+          <span class="k">Magnet link</span>
+          <span class="v link">magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&amp;dn=Sintel&amp;tr=udp%3A%2F%2Ftracker.opentrackr.org…</span>
+          <span class="copied"><svg class="i" style="width:13px;height:13px" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.4l3 3 6-6.4"/></svg>Copied</span>
+        </div>
+        <div class="row">
+          <span class="k">Torrent file</span>
+          <span class="v">Sintel.torrent<small>on the Desktop</small></span>
+          <button class="btn ghost small">Show in Finder</button>
+        </div>
+      </div>
+      <div class="foot">
+        <span class="note"></span>
+        <button class="btn ghost">Make another</button>
+        <button class="btn main">Done</button>
+      </div>
+    </sc-if>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"stage":{"editor":"enum","options":["ready","reading","made"],"default":"ready"},"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    const stage = this.props.stage ?? 'ready';
+    const lit = Math.round(48 * 0.42);
+    const cells = Array.from({ length: 48 }, (_, i) => ({ cls: i < lit ? 'on' : i === lit ? 'edge' : '' }));
+    return {
+      off: false,
+      stage,
+      isForm: stage !== 'made',
+      isReady: stage === 'ready',
+      isReading: stage === 'reading',
+      isMade: stage === 'made',
+      cells,
+    };
+  }
+}
+</script>
+</body>
+</html>
