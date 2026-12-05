@@ -223,8 +223,6 @@ public sealed partial class MainWindow : Window
                 InfoFolder.Text = Model.Focused?.OutputFolder ?? "";
                 break;
             case nameof(InspectorPanel.TrackersCount):
-                SeedsWord.Visibility = i.WebSeedRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                goto case nameof(InspectorPanel.FilesCount);
             case nameof(InspectorPanel.FilesCount):
             case nameof(InspectorPanel.PeersCount):
                 FilesTab.Content = Counted(S.T("details.files"), i.FilesCount);
@@ -232,6 +230,8 @@ public sealed partial class MainWindow : Window
                 TrackersTab.Content = Counted(S.T("details.trackers"), i.TrackersCount);
                 break;
         }
+        // The web seeds' heading, only over some.
+        SeedsWord.Visibility = i.WebSeedRows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         // The toolbar's pause follows what is picked.
         var allPaused = Model.Torrents.Where(t => Model.Chosen.Contains(t.Id)).All(t => !t.State.IsRunning() && t.State != TorrentState.Queued);
         PauseGlyph.Glyph = allPaused ? "" : "";
