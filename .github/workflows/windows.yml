@@ -1,0 +1,165 @@
+# The native Windows app: built, tested, started and photographed.
+#
+#   engine  bitspring_torrent.dll, the engine's C door (crates/door)
+#   app     the Core's tests against that DLL, the WinUI app around it, started on the design's
+#           data and on the real engine, photographed, and measured (first frame, memory, size)
+#
+# The machine has no graphics card: the window is drawn in software, so its times are the slow
+# end of what a real machine shows.
+name: Windows app
+
+on:
+  push:
+    branches: [main, feat/windows-native-rewrite-53c265]
+    paths:
+      - "crates/**"
+      - "vendor/**"
+      - "apps/windows/**"
+      - "apps/desktop/src/lib/locales/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: door-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: door-${{ runner.os }}-
+      - name: Build
+        run: cargo build --release -p torrent-door
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine
+          path: target/release/bitspring_torrent.dll
+          retention-days: 3
+
+  app:
+    needs: engine
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      APP: apps/windows/BitSpringTorrent/bin/x64/Release/net10.0-windows10.0.19041.0/win-x64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/download-artifact@v4
+        with:
+          name: engine
+          path: engine
+
+      - name: The Core's tests, on the real engine
+        shell: pwsh
+        run: |
+          $env:BITSPRING_TORRENT_LIBRARY = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet test apps/windows/BitSpringTorrent.Core.Tests --logger "console;verbosity=normal"
+
+      - name: Build
+        shell: pwsh
+        run: |
+          $dll = (Resolve-Path engine/bitspring_torrent.dll).Path
+          dotnet build apps/windows/BitSpringTorrent/BitSpringTorrent.csproj -c Release -p:Platform=x64 -p:RuntimeIdentifier=win-x64 "-p:EngineDll=$dll"
+          if (-not (Test-Path "$env:APP/bitspring_torrent.dll")) { throw "The engine is not beside the program" }
+
+      - name: Start it, photograph it, measure it
+        shell: powershell
+        run: |
+          try { Set-DisplayResolution -Width 1920 -Height 1080 -Force | Out-Null } catch { "The screen stays as it is: $_" }
+          Start-Sleep -Seconds 5
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win {
+            [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+            [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect rect, int size);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
+            [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+          }
+          "@
+          $here = (Get-Location).Path
+          $exe = "$here\$env:APP\BitSpringTorrent.exe"
+          New-Item -ItemType Directory shots | Out-Null
+          $rows = @()
+
+          function Shoot($name, $arguments, $seconds = 8) {
+            $log = "$here\shots\$name.log"
+            $p = Start-Process $exe -ArgumentList ($arguments + @("--log", $log)) -PassThru
+            $deadline = (Get-Date).AddSeconds(40)
+            do { Start-Sleep -Milliseconds 250; $p.Refresh() } while ($p.MainWindowHandle -eq 0 -and -not $p.HasExited -and (Get-Date) -lt $deadline)
+            Start-Sleep -Seconds $seconds
+            $p.Refresh()
+            if ($p.HasExited) {
+              Write-Host "$name stopped by itself"
+              if (Test-Path $log) { Get-Content $log | Write-Host }
+              throw "$name did not stay up"
+            }
+            [Win]::SetCursorPos(1910, 1070) | Out-Null
+            [Win]::SetForegroundWindow($p.MainWindowHandle) | Out-Null
+            Start-Sleep -Seconds 1
+            $r = New-Object Win+Rect
+            [Win]::DwmGetWindowAttribute($p.MainWindowHandle, 9, [ref]$r, 16) | Out-Null
+            $w = $r.Right - $r.Left; $h = $r.Bottom - $r.Top
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($r.Left, $r.Top, 0, 0, $bmp.Size)
+            $bmp.Save("$here\shots\$name.png")
+            $p.Refresh()
+            $ready = if (Test-Path $log) { (Select-String -Path $log -Pattern 'Ready: (\d+)').Matches | ForEach-Object { $_.Groups[1].Value } | Select-Object -First 1 } else { "" }
+            $row = [pscustomobject]@{
+              name = $name; window = "${w}x${h}"; ready_ms = $ready
+              working_set_mb = [math]::Round($p.WorkingSet64 / 1MB, 1)
+              private_mb = [math]::Round($p.PrivateMemorySize64 / 1MB, 1)
+            }
+            # Closed the way a person closes it, so the engine writes its state.
+            [void]$p.CloseMainWindow()
+            if (-not $p.WaitForExit(10000)) { Write-Host "$name did not close when asked"; Stop-Process -Id $p.Id -Force }
+            Write-Host "::group::$name"
+            Write-Host ($row | Format-List | Out-String)
+            if (Test-Path $log) { Get-Content $log | Write-Host }
+            Write-Host "::endgroup::"
+            if (Test-Path $log) {
+              $bad = Select-String -Path $log -Pattern '^\S+ (Crash|Markup|Engine):'
+              if ($bad) { throw "$name`: $($bad -join "`n")" }
+            }
+            return $row
+          }
+
+          $rows += Shoot "1-main" @("--demo")
+          $rows += Shoot "2-film" @("--demo", "--select", "Big Buck Bunny")
+          $rows += Shoot "3-trackers" @("--demo", "--select", "Ubuntu", "--show", "trackers")
+          $rows += Shoot "4-russian" @("--demo", "--lang", "ru", "--select", "Big Buck Bunny")
+          $rows += Shoot "5-narrow" @("--demo", "--size", "1000x700", "--select", "Tears")
+          $state = "$here\scratch\state"; $downloads = "$here\scratch\downloads"
+          New-Item -ItemType Directory $state, $downloads -Force | Out-Null
+          $rows += Shoot "6-real-engine" @("--state", $state, "--downloads", $downloads)
+
+          $size = Get-ChildItem $env:APP -Recurse -File | Measure-Object Length -Sum
+          $summary = @("| | window | first frame | working set | private |", "|---|---|---|---|---|")
+          foreach ($r in $rows) { $summary += "| $($r.name) | $($r.window) | $($r.ready_ms) ms | $($r.working_set_mb) MB | $($r.private_mb) MB |" }
+          $summary += ""
+          $summary += "What ships: $($size.Count) files, {0:N1} MB" -f ($size.Sum / 1MB)
+          $summary | Set-Content "$here\shots\summary.md"
+          $summary | Add-Content $env:GITHUB_STEP_SUMMARY
+          $summary
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: shots
+          retention-days: 14

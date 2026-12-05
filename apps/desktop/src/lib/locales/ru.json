@@ -611,5 +611,15 @@
   "mac.items.few": "{n} объекта",
   "mac.items.many": "{n} объектов",
   "mac.items.other": "{n} объекта",
-  "mac.notEnough": "Не хватает места: на этом диске свободно {free}."
+  "mac.notEnough": "Не хватает места: на этом диске свободно {free}.",
+
+  "win.magnet": "Magnet-ссылка",
+  "win.more": "Ещё",
+  "win.category": "Категория",
+  "win.soon": "Эта часть Windows-приложения будет следующей.",
+  "win.toAdd.one": "{n} торрент для добавления",
+  "win.toAdd.few": "{n} торрента для добавления",
+  "win.toAdd.many": "{n} торрентов для добавления",
+  "win.toAdd.other": "{n} торрента для добавления",
+  "win.engineFailed": "Движок не запустился: {why}. Показаны данные для примера."
 }

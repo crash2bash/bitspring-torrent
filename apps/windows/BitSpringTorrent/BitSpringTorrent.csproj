@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- BitSpring Torrent for Windows: WinUI 3 over the engine's DLL (crates/door), as BitSpring
+       Video's Windows app is. An ordinary program, no installer package, carrying its own
+       runtimes. Everything but the window is in ../BitSpringTorrent.Core. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RootNamespace>BitSpringTorrent</RootNamespace>
+    <AssemblyName>BitSpringTorrent</AssemblyName>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>..\..\desktop\src-tauri\icons\icon.ico</ApplicationIcon>
+    <Platforms>x64;ARM64</Platforms>
+    <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
+    <UseWinUI>true</UseWinUI>
+    <WindowsPackageType>None</WindowsPackageType>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>true</SelfContained>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Program.cs has Main: one window for the whole session, a second start hands its
+         links to the first. -->
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <Version>0.2.0</Version>
+    <Product>BitSpring Torrent</Product>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.*" />
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.*" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\BitSpringTorrent.Core\BitSpringTorrent.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The words: the web interface's dictionaries as they are (Strings.cs). -->
+    <Content Include="..\..\desktop\src\lib\locales\*.json" Link="locales\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <!-- Barlow, as on the Mac. -->
+    <Content Include="..\..\apple\TorrentKit\Sources\TorrentUI\Resources\Fonts\*.ttf" Link="Assets\Fonts\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\desktop\src-tauri\icons\icon.ico" Link="Assets\icon.ico" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The engine, when it has been built (cargo build -p torrent-door ...): CI puts it beside
+         the program; a build without it starts with demo data only. -->
+    <Content Include="$(EngineDll)" Link="bitspring_torrent.dll" CopyToOutputDirectory="PreserveNewest" Condition="'$(EngineDll)' != '' And Exists('$(EngineDll)')" />
+  </ItemGroup>
+</Project>

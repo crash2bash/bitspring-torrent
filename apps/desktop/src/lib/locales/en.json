@@ -565,5 +565,13 @@
   "mac.items.few": "{n} items",
   "mac.items.many": "{n} items",
   "mac.items.other": "{n} items",
-  "mac.notEnough": "Not enough room: {free} free on this disk."
+  "mac.notEnough": "Not enough room: {free} free on this disk.",
+
+  "win.magnet": "Magnet link",
+  "win.more": "More",
+  "win.category": "Category",
+  "win.soon": "This part of the Windows app is coming next.",
+  "win.toAdd.one": "{n} torrent to add",
+  "win.toAdd.other": "{n} torrents to add",
+  "win.engineFailed": "The engine did not start: {why}. What you see is sample data."
 }
