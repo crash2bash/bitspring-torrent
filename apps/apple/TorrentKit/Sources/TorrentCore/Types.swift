@@ -329,6 +329,11 @@ public struct Schedule: Codable, Sendable, Hashable {
 public struct WatchFolder: Codable, Sendable, Hashable {
     public var folder: String
     public var category: String?
+
+    public init(folder: String, category: String? = nil) {
+        self.folder = folder
+        self.category = category
+    }
 }
 
 /// The settings, every field the engine has (settings.rs), so that saving them changes only

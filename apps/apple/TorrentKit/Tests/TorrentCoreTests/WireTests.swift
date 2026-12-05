@@ -57,3 +57,53 @@ import Testing
     #expect(!RuleWords.matches(r, title: "Pioneer One S01E06"))
     #expect(RuleWords.episode("Pioneer.One.S1E5.1080p") == "S01E05")
 }
+
+/// The shared dictionaries, from this file's place in the repository.
+private let locales = URL(filePath: #filePath).deletingLastPathComponent()
+    .appending(path: "../../../../desktop/src/lib/locales").standardized
+
+/// A language picked in the settings: the same words in it, from the same dictionaries; nil
+/// goes back to the system's.
+@Test func wordsSpeakTheLanguagePicked() {
+    let ru = Strings(folder: locales, pick: "ru")
+    #expect(ru.locale == "ru")
+    #expect(ru.t("mac.folders") == "Папки")
+    let en = ru.speaking("en")
+    #expect(en.locale == "en")
+    #expect(en.t("mac.folders") == "Folders")
+    #expect(Strings.languages.map(\.code).contains(ru.speaking(nil).locale))
+    #expect(Strings.languages.map(\.name).contains(en.systemLanguage))
+}
+
+/// Every word the Mac app asks for under `mac.` has a Russian one too.
+@Test func russianHasEveryMacWord() throws {
+    func keys(_ code: String) throws -> Set<String> {
+        let data = try Data(contentsOf: locales.appending(path: "\(code).json"))
+        return Set(try JSONDecoder().decode([String: String].self, from: data).keys.filter { $0.hasPrefix("mac.") })
+    }
+    #expect(try keys("en").subtracting(keys("ru")).isEmpty)
+}
+
+/// The stand-in forgets recent folders as the engine does, and keeps them through a save of
+/// the settings, which holds another list.
+@Test func theDemoForgetsRecentFolders() async throws {
+    let demo = DemoBackend()
+    var view: SettingsView = try await demo.call("get_settings")
+    let first = try #require(view.settings.recentFolders.first)
+    struct Forget: Encodable { let folder: String? }
+    try await demo.send("forget_folders", Forget(folder: first))
+    view = try await demo.call("get_settings")
+    #expect(!view.settings.recentFolders.contains(first))
+    #expect(!view.settings.recentFolders.isEmpty)
+    struct Save: Encodable { let settings: Settings }
+    var changed = view.settings
+    changed.recentFolders = []
+    changed.watch.append(WatchFolder(folder: "/tmp/watched", category: "Films"))
+    _ = try await demo.call("update_settings", Save(settings: changed), as: Bool.self)
+    view = try await demo.call("get_settings")
+    #expect(!view.settings.recentFolders.isEmpty)
+    #expect(view.settings.watch.last == WatchFolder(folder: "/tmp/watched", category: "Films"))
+    try await demo.send("forget_folders", Forget(folder: nil))
+    view = try await demo.call("get_settings")
+    #expect(view.settings.recentFolders.isEmpty)
+}

@@ -32,8 +32,11 @@ state of its own and claims neither.
 - `-AppleLanguages "(ru)"`: the window in another language.
 - For screenshots: `-windowSize 1040x660`, `-select <start of a name>`, `-show add|type|limits|remove|settings|create|creating|made`,
   `-add <magnet link>` (with `-commit YES`, added as soon as it is described).
+  `-settingsTab general|folders|network` picks the Settings window's tab.
 - Making a torrent: `-create <file or folder>`, with `-piece <bytes>` and `-saveTo <file.torrent>`; with
   `-commit YES` it is made as soon as it is measured.
+- The interface's language is the system's unless one is picked in Settings › General (kept as
+  the `language` default).
 
 ## Tests
 
@@ -41,3 +44,6 @@ state of its own and claims neither.
 cargo test -p torrent-apple
 cd apps/apple/TorrentKit && swift test
 ```
+
+`BST_ENGINE_STATE=<an empty folder> swift test` also runs the Settings window's changes through the
+real engine and reads them back from its `settings.json` in that folder.

@@ -5,6 +5,8 @@ import Foundation
 /// have. English stands in for a key a translation lacks; a key nobody has shows as itself.
 public struct Strings: Sendable {
     public let locale: String
+    /// Where the dictionaries are, for the same words in another language.
+    public let folder: URL?
     private let words: [String: String]
     private let english: [String: String]
 
@@ -21,12 +23,28 @@ public struct Strings: Sendable {
         let code = wanted.lazy.map { $0.lowercased().split(whereSeparator: { $0 == "-" || $0 == "_" }).first.map(String.init) ?? "" }
             .first { have.contains($0) } ?? "en"
         locale = code
+        self.folder = folder
         english = load("en")
         words = code == "en" ? english : load(code)
     }
 
-    /// The words of the app's own bundle (its `locales` folder).
-    public static let app = Strings(folder: Bundle.main.url(forResource: "locales", withExtension: nil), pick: UserDefaults.standard.string(forKey: "language"))
+    /// The words of the app's own bundle (its `locales` folder), in the language chosen in the
+    /// settings (the `language` default) or else the system's.
+    public static var app: Strings { Strings(folder: Bundle.main.url(forResource: "locales", withExtension: nil), pick: UserDefaults.standard.string(forKey: "language")) }
+
+    /// The languages there are words for, by their own names, as the web interface lists them.
+    public static let languages: [(code: String, name: String)] = [("en", "English"), ("ru", "Русский")]
+
+    /// The same words in `language` (a code), or in the system's with nil.
+    public func speaking(_ language: String?) -> Strings {
+        Strings(folder: folder, pick: language)
+    }
+
+    /// The name of the language the system would have, of those there are.
+    public var systemLanguage: String {
+        let code = speaking(nil).locale
+        return Self.languages.first { $0.code == code }?.name ?? code
+    }
 
     /// The text for `key`, with `{name}` places filled from `params`.
     public func t(_ key: String, _ params: [String: CustomStringConvertible] = [:]) -> String {

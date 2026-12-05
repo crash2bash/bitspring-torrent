@@ -652,5 +652,12 @@
   "mac.create.another": "Make another",
   "mac.create.done": "Done",
   "mac.create.nothing": "Nothing would come of it: save the file or seed it.",
-  "mac.create.needsTracker": "A private torrent needs a tracker: its peers come from nowhere else."
+  "mac.create.needsTracker": "A private torrent needs a tracker: its peers come from nowhere else.",
+  "mac.folders": "Folders",
+  "mac.languageNote": "The windows change to it at once.",
+  "mac.watchNone": "No folder is watched yet.",
+  "mac.forget": "Forget",
+  "mac.forgetFolder": "Forget {folder}",
+  "mac.recentNote": "The add sheet offers these as places to save to. Forgetting one only takes it off this list: the folder stays as it is.",
+  "mac.recentNone": "None yet: a folder shows up here once a torrent is saved to it instead of the usual one."
 }

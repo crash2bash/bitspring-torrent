@@ -69,9 +69,9 @@ struct TorrentApp: App {
         .commands {
             if case .ready(let model, _) = started {
                 CommandGroup(replacing: .newItem) {
-                    Button(Strings.app.t("add.title") + "…") { model.openAdd() }
+                    Button(model.strings.t("add.title") + "…") { model.openAdd() }
                         .keyboardShortcut("o")
-                    Button(Strings.app.t("mac.magnetHint")) { model.openAdd(clipboard: NSPasteboard.general.string(forType: .string)) }
+                    Button(model.strings.t("mac.magnetHint")) { model.openAdd(clipboard: NSPasteboard.general.string(forType: .string)) }
                         .keyboardShortcut("v", modifiers: [.command, .shift])
                     Divider()
                     Button(Strings.app.t("create.open")) { model.openCreate() }

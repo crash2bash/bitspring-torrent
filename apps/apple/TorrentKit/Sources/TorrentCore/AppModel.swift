@@ -48,7 +48,9 @@ public struct SpeedSample: Sendable, Hashable {
 @Observable
 public final class AppModel {
     public let backend: any Backend
-    public let strings: Strings
+    /// The interface's words: every view reads them here, so a language chosen in the settings
+    /// redraws the windows in it at once.
+    public private(set) var strings: Strings
 
     public private(set) var snapshot: Snapshot?
     public var filter: Filter = .all
@@ -247,13 +249,59 @@ public final class AppModel {
         run { try await self.backend.send("set_alt_limits", A(second: second)) }
     }
 
+    /// The language chosen in the settings (a code of `Strings.languages`); nil for the
+    /// system's.
+    public var language: String? {
+        UserDefaults.standard.string(forKey: Self.languageKey)
+    }
+
+    /// Speaks `code` from now on, and at the next start; nil for the system's language.
+    public func setLanguage(_ code: String?) {
+        if let code {
+            UserDefaults.standard.set(code, forKey: Self.languageKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.languageKey)
+        }
+        strings = strings.speaking(code)
+    }
+
+    static let languageKey = "language"
+
+    /// Takes `folder` off the folders saved into of late (the add sheet's list); nil: all of
+    /// them. The engine keeps that list itself, so it is not among the settings saved.
+    public func forgetFolders(_ folder: String?) {
+        settings?.recentFolders.removeAll { folder == nil || $0 == folder }
+        struct A: Encodable { let folder: String? }
+        changeSettings { try await self.backend.send("forget_folders", A(folder: folder)) }
+    }
+
     /// The settings with a change made: the limits of a set, the schedule.
     public func change(_ edit: @escaping (inout Settings) -> Void) {
         guard var s = settings else { return }
         edit(&s)
         settings = s
         struct A: Encodable { let settings: Settings }
-        run { _ = try await self.backend.call("update_settings", A(settings: s), as: Bool.self) }
+        changeSettings { _ = try await self.backend.call("update_settings", A(settings: s), as: Bool.self) }
+    }
+
+    /// The last change of the settings sent, which the next one waits for.
+    private var settingsChange: Task<Void, Never>?
+
+    /// Sends a change of the settings after the ones before it. The engine applies a change to
+    /// the settings it holds and writes them whole, so two at once could undo one another (or
+    /// trip over the file being replaced); a change it refuses puts back what it has.
+    private func changeSettings(_ work: @escaping @MainActor () async throws -> Void) {
+        let before = settingsChange
+        settingsChange = Task {
+            await before?.value
+            do {
+                try await work()
+                await refresh()
+            } catch {
+                say(error)
+                await loadSettings()
+            }
+        }
     }
 
     // MARK: Files and players

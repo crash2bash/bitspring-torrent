@@ -4,9 +4,12 @@ import TorrentCore
 
 /// The settings, in the system's own Settings window (⌘,): a native form, applied as they are
 /// changed, as a Mac app's settings are. The limits and their schedule are in the session
-/// bar's popover, where the speeds are.
+/// bar's popover, where the speeds are. Three tabs: General (the language first), Folders (the
+/// watched ones and the recent ones), Network.
 public struct SettingsView: View {
     @Bindable var model: AppModel
+    /// The tab shown; `-settingsTab folders` opens on another, for screenshots.
+    @State private var tab = UserDefaults.standard.string(forKey: "settingsTab") ?? "general"
     @State private var port = ""
     @State private var ratio = ""
     @State private var minutes = ""
@@ -20,8 +23,17 @@ public struct SettingsView: View {
         let s = model.strings
         Group {
             if let settings = model.settings {
-                TabView {
+                TabView(selection: $tab) {
                     Form {
+                        Section {
+                            Picker(s.t("settings.language"), selection: Binding(get: { model.language ?? "" }, set: { model.setLanguage($0.isEmpty ? nil : $0) })) {
+                                Text(verbatim: "\(s.t("settings.systemLanguage")) (\(s.systemLanguage))").tag("")
+                                Divider()
+                                ForEach(Strings.languages, id: \.code) { Text(verbatim: $0.name).tag($0.code) }
+                            }
+                        } footer: {
+                            Text(s.t("mac.languageNote")).foregroundStyle(.secondary)
+                        }
                         Section(s.t("settings.downloads")) {
                             LabeledContent(s.t("settings.folder")) {
                                 HStack {
@@ -35,9 +47,9 @@ public struct SettingsView: View {
                             }
                         }
                         Section(s.t("settings.seedStop")) {
-                            TextField(s.t("settings.seedRatio"), text: $ratio)
+                            TextField(s.t("settings.seedRatio"), text: $ratio, prompt: Text(s.t("seed.noLimit")))
                                 .onSubmit { model.change { $0.seedRatio = Float(ratio.replacingOccurrences(of: ",", with: ".")).flatMap { $0 > 0 ? $0 : nil } } }
-                            TextField(s.t("settings.seedMinutes"), text: $minutes)
+                            TextField(s.t("settings.seedMinutes"), text: $minutes, prompt: Text(s.t("seed.noLimit")))
                                 .onSubmit { model.change { $0.seedMinutes = UInt32(minutes).flatMap { $0 > 0 ? $0 : nil } } }
                             Text(s.t("settings.seedNote")).font(.callout).foregroundStyle(.secondary)
                         }
@@ -56,6 +68,11 @@ public struct SettingsView: View {
                     }
                     .formStyle(.grouped)
                     .tabItem { Label(s.t("settings.general"), systemImage: "gearshape") }
+                    .tag("general")
+
+                    folders(settings)
+                        .tabItem { Label(s.t("mac.folders"), systemImage: "folder") }
+                        .tag("folders")
 
                     Form {
                         Section {
@@ -84,6 +101,7 @@ public struct SettingsView: View {
                     }
                     .formStyle(.grouped)
                     .tabItem { Label(s.t("settings.network"), systemImage: "network") }
+                    .tag("network")
                 }
                 .onAppear {
                     port = "\(settings.listenPort)"
@@ -97,6 +115,114 @@ public struct SettingsView: View {
         }
         .frame(width: 560, height: 520)
         .task { await model.loadSettings() }
+    }
+
+    /// The watched folders, each with the category its torrents go to, and the folders saved
+    /// into of late, as the add sheet offers them.
+    private func folders(_ settings: TorrentCore.Settings) -> some View {
+        let s = model.strings
+        // The categories there are now (they are made where they are used), and any a watched
+        // folder names that has gone since, so its picker still shows it.
+        var categories = (model.snapshot?.categories ?? settings.categories).map(\.name)
+        for w in settings.watch { if let c = w.category, !categories.contains(c) { categories.append(c) } }
+        return Form {
+            Section {
+                if settings.watch.isEmpty {
+                    Text(s.t("mac.watchNone")).foregroundStyle(.secondary)
+                }
+                ForEach(settings.watch, id: \.folder) { w in
+                    HStack(spacing: 8) {
+                        folderLine(w.folder)
+                        if !categories.isEmpty {
+                            Picker(s.t("category.of"), selection: Binding(get: { w.category ?? "" }, set: { v in
+                                model.change { all in
+                                    if let i = all.watch.firstIndex(where: { $0.folder == w.folder }) { all.watch[i].category = v.isEmpty ? nil : v }
+                                }
+                            })) {
+                                Text(s.t("category.none")).tag("")
+                                Divider()
+                                ForEach(categories, id: \.self) { Text(verbatim: $0).tag($0) }
+                            }
+                            .labelsHidden()
+                            .fixedSize()
+                        }
+                        Button { model.change { $0.watch.removeAll { $0.folder == w.folder } } } label: {
+                            Image(systemName: "minus.circle.fill").foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(s.t("watch.removeOne"))
+                        .accessibilityLabel(s.t("watch.remove", ["folder": w.folder]))
+                    }
+                }
+                Button { watchFolder() } label: { Label(s.t("watch.add"), systemImage: "plus") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.tint)
+            } header: {
+                Text(s.t("watch.title"))
+            } footer: {
+                Text(s.t("watch.note")).foregroundStyle(.secondary)
+            }
+
+            Section {
+                if settings.recentFolders.isEmpty {
+                    Text(s.t("mac.recentNone")).foregroundStyle(.secondary)
+                }
+                ForEach(settings.recentFolders, id: \.self) { f in
+                    HStack(spacing: 8) {
+                        folderLine(f)
+                        Button { model.forgetFolders(f) } label: {
+                            Label(s.t("mac.forget"), systemImage: "xmark.circle.fill")
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel(s.t("mac.forgetFolder", ["folder": f]))
+                    }
+                }
+            } header: {
+                HStack {
+                    Text(s.t("add.recent"))
+                    Spacer()
+                    if !settings.recentFolders.isEmpty {
+                        Button(s.t("add.forgetRecent")) { model.forgetFolders(nil) }
+                            .controlSize(.small)
+                    }
+                }
+            } footer: {
+                Text(s.t("mac.recentNote")).foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    /// A folder as Finder would name it: the home folder as ~, the parents dimmed, the folder
+    /// itself plain; cut at the start when long, so its own name stays.
+    private func folderLine(_ path: String) -> some View {
+        let short = (path as NSString).abbreviatingWithTildeInPath
+        let name = (short as NSString).lastPathComponent
+        let parent = String(short.dropLast(name.count))
+        return HStack(spacing: 8) {
+            Image(systemName: "folder.fill").foregroundStyle(.blue)
+            (Text(verbatim: parent).foregroundStyle(.secondary) + Text(verbatim: name))
+                .lineLimit(1)
+                .truncationMode(.head)
+                .help(path)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func watchFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.message = model.strings.t("watch.choose")
+        if panel.runModal() == .OK, let url = panel.url {
+            let path = url.path(percentEncoded: false)
+            let folder = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+            model.change { s in
+                if !s.watch.contains(where: { $0.folder == folder }) { s.watch.append(WatchFolder(folder: folder)) }
+            }
+        }
     }
 
     private func toggle(_ title: String, _ hint: String, _ key: WritableKeyPath<TorrentCore.Settings, Bool>) -> some View {

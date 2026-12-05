@@ -56,7 +56,11 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                 Span(days: [false, false, false, false, false, true, true], from: 60, to: 9 * 60),
             ]),
             categories: ["Apps", "Archive", "Films", "Linux"].map { Category(name: $0, folder: nil) },
-            watch: [], recentFolders: ["/Volumes/Media/Films"], activeDownloads: 4, seedRatio: 2, seedMinutes: nil,
+            watch: [
+                WatchFolder(folder: NSHomeDirectory() + "/Downloads/Torrents", category: nil),
+                WatchFolder(folder: "/Volumes/Media/Incoming/Films", category: "Films"),
+            ],
+            recentFolders: ["/Volumes/Media/Films", NSHomeDirectory() + "/Movies", "/Volumes/Big/Music"], activeDownloads: 4, seedRatio: 2, seedMinutes: nil,
             seedInBackground: false, peersPerTorrent: nil, proxy: nil, videoPlayer: nil
         )
     }
@@ -193,9 +197,17 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return try encode(SettingsView(settings: settings, restartPending: false))
         case "update_settings":
             if let raw = a["settings"], let data = try? JSONSerialization.data(withJSONObject: raw) {
-                settings = try Wire.decoder().decode(Settings.self, from: data)
+                var new = try Wire.decoder().decode(Settings.self, from: data)
+                // As the engine: the categories and the recent folders are kept apart.
+                new.categories = settings.categories
+                new.recentFolders = settings.recentFolders
+                settings = new
             }
             return Data("false".utf8)
+        case "forget_folders":
+            let folder = a["folder"] as? String
+            settings.recentFolders.removeAll { folder == nil || $0 == folder }
+            return Data("null".utf8)
         case "take_notices":
             return Data("[]".utf8)
         case "announce", "add_trackers", "remove_trackers", "add_web_seeds", "remove_web_seeds":

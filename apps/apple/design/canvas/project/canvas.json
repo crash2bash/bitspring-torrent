@@ -106,6 +106,14 @@
       "h": 800,
       "title": "Make a torrent: made",
       "radius": 12
+    },
+    "Settings.dc.html": {
+      "x": 1360,
+      "y": 920,
+      "w": 1280,
+      "h": 800,
+      "title": "Settings",
+      "radius": 12
     }
   },
   "order": [
@@ -120,7 +128,8 @@
     "CardPeers.dc.html",
     "CreateSheet.dc.html",
     "CreateReading.dc.html",
-    "CreateMade.dc.html"
+    "CreateMade.dc.html",
+    "Settings.dc.html"
   ],
   "notes": {
     "title": {

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: settings</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.st{--text:rgba(255,255,255,.88);--second:rgba(255,255,255,.55);--third:rgba(255,255,255,.32);--box:rgba(255,255,255,.045);--line:rgba(255,255,255,.08);--blue:#0a84ff;
+  position:relative;width:1280px;height:800px;overflow:hidden;border-radius:12px;font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Helvetica Neue",system-ui,sans-serif;font-size:13px;color:var(--text);-webkit-font-smoothing:antialiased;
+  background:radial-gradient(1200px 700px at 30% 0%,#22303a 0%,#121b21 55%,#0b1217 100%)}
+.st *{box-sizing:border-box}
+:where(.st) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.st svg{display:block}
+.head{position:absolute;left:56px;top:34px;right:56px;display:flex;justify-content:space-between;align-items:baseline}
+.head h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.01em;color:#e8edea}
+.head p{margin:0;font-size:13px;color:#7f9197}
+.win{position:absolute;top:86px;width:560px;height:604px;border-radius:12px;background:#1f2124;border:1px solid rgba(255,255,255,.12);
+  box-shadow:0 0 0 .5px rgba(0,0,0,.8),0 30px 70px rgba(0,0,0,.55);overflow:hidden}
+.win.l{left:56px}.win.r{left:664px}
+.bar{height:98px;background:#2a2c30;border-bottom:1px solid rgba(0,0,0,.6);position:relative}
+.lights{position:absolute;left:14px;top:14px;display:flex;gap:8px}
+.lights i{width:12px;height:12px;border-radius:50%;background:#ff5f57}.lights i+i{background:#febc2e}.lights i+i+i{background:#3a3c40}
+.title{position:absolute;top:9px;left:0;right:0;text-align:center;font-weight:600;font-size:13px;color:var(--text)}
+.tabs{position:absolute;bottom:8px;left:0;right:0;display:flex;justify-content:center;gap:4px}
+.tab{width:78px;height:50px;border-radius:7px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:4px;color:var(--second);font-size:11px}
+.tab svg{width:22px;height:22px}
+.tab.on{background:rgba(255,255,255,.1);color:var(--blue)}
+.tab.on span{color:var(--text)}
+.form{padding:18px 20px 0;height:504px;overflow:hidden;position:relative}
+.form::after{content:"";position:absolute;left:0;right:0;bottom:0;height:34px;background:linear-gradient(rgba(31,33,36,0),#1f2124)}
+.sec{margin-bottom:18px}
+.sec h3{margin:0 0 6px 10px;font-size:13px;font-weight:600;color:var(--text);display:flex;justify-content:space-between;align-items:center}
+.sec h3 .small{margin-right:2px}
+.box{border-radius:8px;background:var(--box);border:1px solid var(--line)}
+.row{display:flex;align-items:center;gap:10px;min-height:38px;padding:7px 10px;border-top:1px solid var(--line)}
+.row:first-child{border-top:0}
+.row .k{flex:1;min-width:0}
+.row .v{color:var(--second);overflow:hidden;white-space:nowrap;text-overflow:ellipsis;direction:rtl;text-align:left;max-width:240px}
+.foot{margin:6px 10px 0;font-size:12px;line-height:1.38;color:var(--second)}
+.pop{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 4px 0 9px;border-radius:5px;background:rgba(255,255,255,.12);box-shadow:inset 0 .5px 0 rgba(255,255,255,.18),0 .5px 1px rgba(0,0,0,.5);white-space:nowrap}
+.pop .chev{width:16px;height:16px;border-radius:4px;background:var(--blue);display:flex;align-items:center;justify-content:center}
+.pop .chev svg{width:8px;height:11px}
+.pop.plain .chev{background:none}
+.btn{display:inline-flex;align-items:center;height:22px;padding:0 10px;border-radius:5px;background:rgba(255,255,255,.12);box-shadow:inset 0 .5px 0 rgba(255,255,255,.18),0 .5px 1px rgba(0,0,0,.5);white-space:nowrap}
+.small{font-size:12px;color:var(--second);font-weight:400}
+.field{width:110px;height:22px;border-radius:5px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);padding:2px 7px;text-align:right}
+.field.empty{color:var(--third)}
+.fold{width:16px;height:16px;color:#5ab0ff;flex:none}
+.path{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.path b{font-weight:400;color:var(--second)}
+.minus{width:18px;height:18px;flex:none;color:var(--second)}
+.forget{display:inline-flex;align-items:center;gap:4px;color:var(--second);font-size:12px;flex:none}
+.forget svg{width:14px;height:14px}
+.add{color:var(--blue);display:inline-flex;align-items:center;gap:6px}
+.add svg{width:14px;height:14px}
+.menu{position:absolute;left:300px;top:119px;width:236px;padding:5px;border-radius:9px;background:rgba(48,50,55,.96);border:1px solid rgba(255,255,255,.14);box-shadow:0 14px 40px rgba(0,0,0,.6);z-index:2}
+.menu div{display:flex;align-items:center;gap:6px;height:22px;padding:0 8px;border-radius:5px}
+.menu div i{width:14px;font-style:normal}
+.menu div.hl{background:var(--blue);color:#fff}
+.menu div .m{margin-left:auto;color:var(--second)}
+.menu div.hl .m{color:rgba(255,255,255,.8)}
+.menu hr{border:0;height:1px;background:rgba(255,255,255,.12);margin:4px 8px}
+.cap{position:absolute;top:706px;width:560px;font-size:12.5px;line-height:1.45;color:#b2bfc3}
+.cap b{color:#e8edea;font-weight:600}
+.cap.l{left:56px}.cap.r{left:664px}
+</style>
+</helmet>
+<div class="st">
+  <div class="head">
+    <h1>Settings (⌘,)</h1>
+    <p>The system's own Settings window: a grouped form, applied as it is changed.</p>
+  </div>
+
+  <!-- General: the language first, then what was there -->
+  <section class="win l" aria-label="Settings, General">
+    <div class="bar">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="title">General</div>
+      <div class="tabs">
+        <div class="tab on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"></path><circle cx="12" cy="12" r="6.4"></circle></svg><span>General</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7.5a1.5 1.5 0 0 1 1.5-1.5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 9.7v8.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"></path></svg><span>Folders</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"></path></svg><span>Network</span></div>
+      </div>
+    </div>
+    <div class="form">
+      <div class="sec">
+        <div class="box">
+          <div class="row"><span class="k">Language</span><span class="pop">Same as the system <span class="chev"><svg viewBox="0 0 8 11" fill="none" stroke="#fff" stroke-width="1.5"><path d="M1.5 4L4 1.5 6.5 4M1.5 7L4 9.5 6.5 7"></path></svg></span></span></div>
+        </div>
+        <p class="foot">The windows change to it at once.</p>
+      </div>
+      <div class="sec">
+        <h3>Downloads</h3>
+        <div class="box">
+          <div class="row"><span class="k">Save new torrents to</span><span class="v">/Volumes/Media</span><span class="btn">Choose</span></div>
+          <div class="row"><span class="k">Download at once</span><span class="pop plain">4 <span class="chev"><svg viewBox="0 0 8 11" fill="none" stroke="rgba(255,255,255,.7)" stroke-width="1.5"><path d="M1.5 4L4 1.5 6.5 4M1.5 7L4 9.5 6.5 7"></path></svg></span></span></div>
+        </div>
+      </div>
+      <div class="sec">
+        <h3>When seeding stops</h3>
+        <div class="box">
+          <div class="row"><span class="k">Ratio (given over size)</span><span class="field">2</span></div>
+          <div class="row"><span class="k">Time seeding, minutes</span><span class="field empty">No limit</span></div>
+        </div>
+        <p class="foot">A torrent that has everything goes on giving it to others. It stops by itself at whichever of these comes first; leave both empty to seed until you stop it.</p>
+      </div>
+      <div class="sec">
+        <h3>Watching</h3>
+        <div class="box">
+          <div class="row"><span class="k">Video player</span><span class="v">BitSpring Video, wherever it is installed</span><span class="btn">Choose</span></div>
+        </div>
+      </div>
+    </div>
+    <div class="menu" role="menu" aria-label="Language">
+      <div class="hl"><i>✓</i>Same as the system<span class="m">English</span></div>
+      <hr>
+      <div><i></i>English</div>
+      <div><i></i>Русский</div>
+    </div>
+  </section>
+
+  <!-- Folders: watched and recent -->
+  <section class="win r" aria-label="Settings, Folders">
+    <div class="bar">
+      <div class="lights"><i></i><i></i><i></i></div>
+      <div class="title">Folders</div>
+      <div class="tabs">
+        <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3.2"></circle><path d="M12 2.8v2.6M12 18.6v2.6M2.8 12h2.6M18.6 12h2.6M5.5 5.5l1.8 1.8M16.7 16.7l1.8 1.8M5.5 18.5l1.8-1.8M16.7 7.3l1.8-1.8"></path><circle cx="12" cy="12" r="6.4"></circle></svg><span>General</span></div>
+        <div class="tab on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M3 7.5a1.5 1.5 0 0 1 1.5-1.5h4.6l2 2.2h8.4A1.5 1.5 0 0 1 21 9.7v8.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z"></path></svg><span>Folders</span></div>
+        <div class="tab"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9s-1.2 6.4-3.8 9c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"></path></svg><span>Network</span></div>
+      </div>
+    </div>
+    <div class="form">
+      <div class="sec">
+        <h3>Watched folders</h3>
+        <div class="box">
+          <div class="row">
+            <svg class="fold" viewBox="0 0 16 16" fill="currentColor"><path d="M1 4a1 1 0 0 1 1-1h3.6l1.4 1.5H14a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"></path></svg>
+            <span class="path"><b>~/Downloads/</b>Torrents</span>
+            <span class="pop plain">No category <span class="chev"><svg viewBox="0 0 8 11" fill="none" stroke="rgba(255,255,255,.7)" stroke-width="1.5"><path d="M1.5 4L4 1.5 6.5 4M1.5 7L4 9.5 6.5 7"></path></svg></span></span>
+            <svg class="minus" viewBox="0 0 18 18" aria-label="Stop watching"><circle cx="9" cy="9" r="8" fill="rgba(255,255,255,.14)"></circle><path d="M5.5 9h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          </div>
+          <div class="row">
+            <svg class="fold" viewBox="0 0 16 16" fill="currentColor"><path d="M1 4a1 1 0 0 1 1-1h3.6l1.4 1.5H14a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"></path></svg>
+            <span class="path"><b>/Volumes/Media/Incoming/</b>Films</span>
+            <span class="pop plain">Films <span class="chev"><svg viewBox="0 0 8 11" fill="none" stroke="rgba(255,255,255,.7)" stroke-width="1.5"><path d="M1.5 4L4 1.5 6.5 4M1.5 7L4 9.5 6.5 7"></path></svg></span></span>
+            <svg class="minus" viewBox="0 0 18 18" aria-label="Stop watching"><circle cx="9" cy="9" r="8" fill="rgba(255,255,255,.14)"></circle><path d="M5.5 9h7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"></path></svg>
+          </div>
+          <div class="row"><span class="add"><svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M7 2v10M2 7h10"></path></svg>Watch a folder…</span></div>
+        </div>
+        <p class="foot">A .torrent file put in one of these folders is added by itself, and so is a .magnet file, a text file of magnet links. The file is kept, with “.added” after its name, or “.failed” if it could not be added.</p>
+      </div>
+      <div class="sec">
+        <h3>Recent folders <span class="btn small">Clear this list</span></h3>
+        <div class="box">
+          <div class="row">
+            <svg class="fold" viewBox="0 0 16 16" fill="currentColor"><path d="M1 4a1 1 0 0 1 1-1h3.6l1.4 1.5H14a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"></path></svg>
+            <span class="path"><b>/Volumes/Media/</b>Films</span>
+            <span class="forget"><svg viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.5" fill="rgba(255,255,255,.2)"></circle><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="#1f2124" stroke-width="1.4" stroke-linecap="round"></path></svg>Forget</span>
+          </div>
+          <div class="row">
+            <svg class="fold" viewBox="0 0 16 16" fill="currentColor"><path d="M1 4a1 1 0 0 1 1-1h3.6l1.4 1.5H14a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"></path></svg>
+            <span class="path"><b>~/</b>Movies</span>
+            <span class="forget"><svg viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.5" fill="rgba(255,255,255,.2)"></circle><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="#1f2124" stroke-width="1.4" stroke-linecap="round"></path></svg>Forget</span>
+          </div>
+          <div class="row">
+            <svg class="fold" viewBox="0 0 16 16" fill="currentColor"><path d="M1 4a1 1 0 0 1 1-1h3.6l1.4 1.5H14a1 1 0 0 1 1 1V13a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1z"></path></svg>
+            <span class="path"><b>/Volumes/Big/</b>Music</span>
+            <span class="forget"><svg viewBox="0 0 14 14"><circle cx="7" cy="7" r="6.5" fill="rgba(255,255,255,.2)"></circle><path d="M4.8 4.8l4.4 4.4M9.2 4.8l-4.4 4.4" stroke="#1f2124" stroke-width="1.4" stroke-linecap="round"></path></svg>Forget</span>
+          </div>
+        </div>
+        <p class="foot">The add sheet offers these as places to save to. Forgetting one only takes it off this list: the folder stays as it is.</p>
+      </div>
+    </div>
+  </section>
+
+  <p class="cap l"><b>General.</b> Language comes first: Same as the system (it names which), English, Русский. Picking one redraws every window in it at once and is kept for the next start. Downloads, seeding and the player stay as they are.</p>
+  <p class="cap r"><b>Folders, a new tab.</b> Watched folders, each with the category its torrents go to; − stops watching; “Watch a folder…” opens a folder panel. Recent folders as the add sheet lists them, forgotten one by one or all at once. Network keeps its tab.</p>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    return {};
+  }
+}
+</script>
+</body>
+</html>
