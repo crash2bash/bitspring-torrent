@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using BitSpringTorrent.Core;
 
 namespace BitSpringTorrent;
@@ -6,20 +7,31 @@ namespace BitSpringTorrent;
 /// <summary>What the window's side does with the system: Explorer, the video player.</summary>
 public sealed class Shell : IShell
 {
-    /// <summary>Shows the place in Explorer, picked in its folder; the nearest folder of it
-    /// that exists when it is not there yet.</summary>
+    /// <summary>Shows the place in Explorer, picked in its folder; when it is not there yet,
+    /// the nearest folder of it that is. Through the shell's own call, which only shows and
+    /// picks: nothing is opened (a torrent's file may be a program), and the path is never
+    /// read as Explorer's arguments.</summary>
     public void Reveal(string path)
     {
         var place = path;
-        while (!File.Exists(place) && !Directory.Exists(place) && Path.GetDirectoryName(place) is { Length: > 0 } up && up != place)
-            place = up;
-        // The place itself, picked in its folder; or, when it is not there yet, the folder it
-        // will be in, opened.
-        var start = place == path
-            ? new ProcessStartInfo("explorer.exe") { ArgumentList = { "/select,", place } }
-            : new ProcessStartInfo("explorer.exe") { ArgumentList = { place } };
-        Process.Start(start)?.Dispose();
+        if (!File.Exists(place) && !Directory.Exists(place))
+        {
+            // Up to the nearest folder: a file met on the way is not shown either.
+            while (!Directory.Exists(place) && Path.GetDirectoryName(place) is { Length: > 0 } up && up != place)
+                place = up;
+            if (!Directory.Exists(place)) return;
+        }
+        if (SHParseDisplayName(Path.GetFullPath(place), IntPtr.Zero, out var item, 0, out _) != 0 || item == IntPtr.Zero) return;
+        try { SHOpenFolderAndSelectItems(item, 0, IntPtr.Zero, 0); }
+        finally { Marshal.FreeCoTaskMem(item); }
     }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    private static extern int SHParseDisplayName(string name, IntPtr bindContext, out IntPtr item, uint attributesIn, out uint attributesOut);
+
+    /// <summary>With no items given, opens the folder <paramref name="item"/> is in and picks it.</summary>
+    [DllImport("shell32.dll")]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr item, uint count, IntPtr items, uint flags);
 
     /// <summary>Starts the player on the stream's address, as player.rs did: the player chosen
     /// in the settings, else BitSpring Video where it usually is or on the PATH. Every "watch"
