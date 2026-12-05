@@ -32,7 +32,9 @@ state of its own and claims neither.
 - `-AppleLanguages "(ru)"`: the window in another language.
 - For screenshots: `-windowSize 1040x660`, `-select <start of a name>`, `-show add|type|limits|remove|settings|create|creating|made`,
   `-add <magnet link>` (with `-commit YES`, added as soon as it is described).
-  `-settingsTab general|folders|network` picks the Settings window's tab.
+  `-settingsTab general|folders|network` picks the Settings window's tab; `-tab files|peers|trackers|speed|info`
+  the torrent card's; `-show feeds|rule|tabs` opens the Feeds screen, a rule's sheet, or walks the filters.
+- A feed: `-feed <address>` adds it and shows the Feeds screen.
 - Making a torrent: `-create <file or folder>`, with `-piece <bytes>` and `-saveTo <file.torrent>`; with
   `-commit YES` it is made as soon as it is measured.
 - The interface's language is the system's unless one is picked in Settings › General (kept as
