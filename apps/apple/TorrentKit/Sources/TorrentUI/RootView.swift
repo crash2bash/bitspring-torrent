@@ -81,6 +81,19 @@ public struct RootView: View {
         .sheet(item: $model.rule) { editor in
             RuleSheet(editor: editor, model: model)
         }
+        // A move that found files of the torrent's names where it was to go: take them?
+        .alert(model.strings.t("move.foundTitle"), isPresented: Binding(get: { model.pendingMove != nil }, set: { if !$0 { model.pendingMove = nil } })) {
+            let p = model.pendingMove
+            Button(model.strings.t("move.foundTake")) {
+                if let p { model.move(p.torrent, to: p.folder, take: true) }
+                model.pendingMove = nil
+            }
+            Button(model.strings.t("common.cancel"), role: .cancel) { model.pendingMove = nil }
+        } message: {
+            if let p = model.pendingMove {
+                Text(model.strings.plural("move.foundAsk", p.found, ["folder": p.folder, "name": p.torrent.name]))
+            }
+        }
         .alert(removeTitle, isPresented: Binding(get: { model.removing != nil }, set: { if !$0 { model.removing = nil } })) {
             let ids = model.removing ?? []
             Button(model.strings.t("remove.keepFiles")) { model.remove(ids, deleteFiles: false) }

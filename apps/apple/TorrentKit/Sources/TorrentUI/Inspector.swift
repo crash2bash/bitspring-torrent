@@ -6,71 +6,74 @@ import TorrentCore
 /// and its pieces, what can be done to it, and its files, peers and trackers.
 struct Inspector: View {
     @Bindable var model: AppModel
-    @State private var tab = "files"
+    /// (`-tab speed` and the like opens on that tab, for screenshots.)
+    @State private var tab = UserDefaults.standard.string(forKey: "tab") ?? "files"
+    /// How tall the card's top is, and how far it has scrolled: the tabs are pinned past it.
+    @State private var headTall: CGFloat = 600
+    @State private var scrolled: CGFloat = 0
 
     var body: some View {
         if let t = model.focused {
             let s = model.strings
             let d = model.details?.summary.id == t.id ? model.details : nil
-            VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 7) {
-                    Image(systemName: "folder").font(.system(size: 11.5))
-                    if let c = t.category {
-                        Text(c)
-                        Text(s.t("mac.in")).foregroundStyle(Look.mistDim)
-                    }
-                    Text(shortFolder(t.outputFolder)).lineLimit(1).truncationMode(.head)
-                }
-                .font(Look.font(.regular, 13))
-                .foregroundStyle(Look.mist)
-                Text(t.name)
-                    .font(Look.font(.figuresBold, 28))
-                    .lineLimit(2)
-                    .lineSpacing(-2)
-                    .padding(.top, 8)
-                    .textSelection(.enabled)
-                HStack(spacing: 14) {
-                    Text(Format.size(t.totalBytes, s)).font(Look.font(.medium, 13.5)).foregroundStyle(Look.porcelain)
-                    if let d { Text(s.plural("add.files", d.files.count)) }
-                    if let d, d.private { Text(s.t("mac.private")) }
-                }
-                .font(Look.font(.regular, 13.5))
-                .foregroundStyle(Look.mist)
-                .padding(.top, 6)
-
-                Instrument(t: t, d: d, s: s)
-                    .padding(.top, 16)
-                Actions(model: model, t: t, d: d)
-                    .padding(.top, 14)
-                Segments(
-                    items: [
-                        .init(id: "files", title: s.t("details.files"), badge: d.map { "\($0.files.count)" }),
-                        .init(id: "peers", title: s.t("details.peers"), badge: t.peersConnected > 0 ? "\(t.peersConnected)" : nil),
-                        .init(id: "trackers", title: s.t("details.trackers"), badge: d.map { $0.trackers.isEmpty ? nil : "\($0.trackers.count)" } ?? nil),
-                        .init(id: "info", title: s.t("mac.info")),
-                    ],
-                    picked: tab,
-                    small: true
-                ) { tab = $0 }
-                .fixedSize()
-                .padding(.top, 16)
-                ScrollView {
-                    Group {
-                        switch tab {
-                        case "peers": Peers(t: t, d: d, s: s)
-                        case "trackers": Trackers(d: d, s: s)
-                        case "info": Info(model: model, t: t, d: d)
-                        default: Files(model: model, t: t, d: d)
+            // The whole card scrolls; its tabs stay pinned to the top while the page under
+            // them goes by, so a long page never hides where one is.
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0, pinnedViews: [.sectionHeaders]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: 7) {
+                            Image(systemName: "folder").font(.system(size: 11.5))
+                            if let c = t.category {
+                                Text(c)
+                                Text(s.t("mac.in")).foregroundStyle(Look.mistDim)
+                            }
+                            Text(shortFolder(t.outputFolder)).lineLimit(1).truncationMode(.head)
                         }
+                        .font(Look.font(.regular, 13))
+                        .foregroundStyle(Look.mist)
+                        Text(t.name)
+                            .font(Look.font(.figuresBold, 28))
+                            .lineLimit(2)
+                            .lineSpacing(-2)
+                            .padding(.top, 8)
+                            .textSelection(.enabled)
+                        HStack(spacing: 14) {
+                            Text(Format.size(t.totalBytes, s)).font(Look.font(.medium, 13.5)).foregroundStyle(Look.porcelain)
+                            if let d { Text(s.plural("add.files", d.files.count)) }
+                            if let d, d.private { Text(s.t("mac.private")) }
+                        }
+                        .font(Look.font(.regular, 13.5))
+                        .foregroundStyle(Look.mist)
+                        .padding(.top, 6)
+
+                        Instrument(t: t, d: d, s: s)
+                            .padding(.top, 16)
+                        Actions(model: model, t: t, d: d)
+                            .padding(.top, 14)
                     }
-                    // A tab's page cross-fades into the next, carried by the pills' animation.
-                    .id(tab)
-                    .transition(.opacity)
-                    .padding(.bottom, 20)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { headTall = $0 }
+                    Section {
+                        Group {
+                            switch tab {
+                            case "peers": CardPeers(model: model, t: t, d: d)
+                            case "trackers": CardTrackers(model: model, t: t, d: d)
+                            case "speed": CardSpeed(model: model, t: t)
+                            case "info": CardInfo(model: model, t: t, d: d)
+                            default: Files(model: model, t: t, d: d)
+                            }
+                        }
+                        // A tab's page cross-fades into the next, carried by the pills' animation.
+                        .id(tab)
+                        .transition(.opacity)
+                        .padding(.top, 10)
+                        .padding(.bottom, 24)
+                    } header: {
+                        CardTabs(t: t, d: d, s: s, tab: $tab, pinned: scrolled > headTall + 1)
+                    }
                 }
-                .scrollIndicators(.automatic)
-                .padding(.top, 8)
             }
+            .scrollIndicators(.never)
+            .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in scrolled = y }
             .padding(.top, 2)
             .frame(maxHeight: .infinity, alignment: .top)
             .id(t.id)
@@ -348,11 +351,35 @@ private struct Files: View {
     let model: AppModel
     let t: TorrentSummary
     let d: TorrentDetails?
+    @State private var find = ""
+
+    /// The files shown: those whose name or folder has what is looked for.
+    private var shown: [FileEntry] {
+        let words = find.lowercased().split(separator: " ")
+        return (d?.files ?? []).filter { f in words.allSatisfy { f.path.lowercased().contains($0) } }
+    }
 
     var body: some View {
         let s = model.strings
+        // A torrent of many files gets a field to find one in it.
+        if (d?.files.count ?? 0) >= 20 {
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").font(.system(size: 12, weight: .medium)).foregroundStyle(Look.mistDim)
+                TextField(s.t("tree.find"), text: $find).textFieldStyle(.plain).font(Look.font(.regular, 13.5))
+                if !find.isEmpty {
+                    Text(s.plural("tree.found", shown.count)).font(Look.font(.regular, 12)).foregroundStyle(Look.mistDim)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .glassSurface(Capsule())
+            .padding(.bottom, 6)
+            if shown.isEmpty {
+                Text(s.t("tree.nothing")).font(Look.font(.regular, 13.5)).foregroundStyle(Look.mist).padding(.horizontal, 6).padding(.top, 8)
+            }
+        }
         LazyVStack(spacing: 0) {
-            ForEach(Array((d?.files ?? []).enumerated()), id: \.element.id) { i, f in
+            ForEach(Array(shown.enumerated()), id: \.element.id) { i, f in
                 HStack(spacing: 10) {
                     Image(systemName: icon(f)).font(.system(size: 13)).foregroundStyle(Look.mistDim).frame(width: 16)
                     VStack(alignment: .leading, spacing: 1) {
@@ -391,14 +418,20 @@ private struct Files: View {
                 .overlay(alignment: .top) { if i > 0 { Rectangle().fill(Look.rule).frame(height: 1) } }
                 .contentShape(Rectangle())
                 .contextMenu {
-                    if f.kind == .video || f.kind == .audio {
+                    if f.kind == .video, f.included {
                         Button(s.t("action.watch")) { model.play(t.id, file: f.index) }
                     }
-                    Button(s.t("action.reveal")) { model.reveal(t.id, path: f.path) }
-                    Button(s.t("files.copyName")) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(f.name, forType: .string)
+                    if FileKinds.mayOpen(f) {
+                        Button(s.t("files.open")) { model.open(t.id, f) }
+                            .disabled(f.progressBytes < f.length)
                     }
+                    Button(s.t("action.reveal")) { model.reveal(t.id, path: f.path) }
+                    Divider()
+                    if f.kind != nil, f.included {
+                        Button(s.t("action.stream")) { model.copyStreamAddress(t.id, file: f.index) }
+                    }
+                    Button(s.t("files.copyPath")) { model.copyPath(t.id, f.path) }
+                    Button(s.t("files.copyName")) { model.copy(f.name) }
                 }
             }
         }
@@ -416,130 +449,4 @@ private struct Files: View {
             return "doc"
         }
     }
-}
-
-private struct Peers: View {
-    let t: TorrentSummary
-    let d: TorrentDetails?
-    let s: Strings
-
-    var body: some View {
-        if !t.state.isRunning {
-            note(s.t("peers.stopped"))
-        } else if (d?.peers ?? []).isEmpty {
-            note(s.t("peers.none"))
-        } else {
-            LazyVStack(spacing: 0) {
-                ForEach(Array((d?.peers ?? []).enumerated()), id: \.element.id) { i, p in
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(p.address).font(Look.font(.figures, 13.5)).lineLimit(1).textSelection(.enabled)
-                            Text([p.client, p.connection?.uppercased()].compactMap { $0 }.joined(separator: ", "))
-                                .font(Look.font(.regular, 12)).foregroundStyle(Look.mistDim).lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text("↓ " + Format.size(p.downloadedBytes, s)).foregroundStyle(Look.brass)
-                            Text("↑ " + Format.size(p.uploadedBytes, s)).foregroundStyle(Look.patina)
-                        }
-                        .font(Look.font(.figures, 12.5))
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(minHeight: 40)
-                    .overlay(alignment: .top) { if i > 0 { Rectangle().fill(Look.rule).frame(height: 1) } }
-                }
-            }
-        }
-    }
-}
-
-private struct Trackers: View {
-    let d: TorrentDetails?
-    let s: Strings
-
-    var body: some View {
-        if let d, d.trackers.isEmpty {
-            note(s.t(d.private ? "trackers.nonePrivate" : "trackers.none"))
-        } else {
-            LazyVStack(spacing: 0) {
-                ForEach(Array((d?.trackers ?? []).enumerated()), id: \.element.id) { i, tr in
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(URL(string: tr.url)?.host() ?? tr.url).font(Look.font(.medium, 13.5)).lineLimit(1)
-                            Text(tr.message ?? tr.url).font(Look.font(.regular, 12)).foregroundStyle(Look.mistDim).lineLimit(1).truncationMode(.middle)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        VStack(alignment: .trailing, spacing: 1) {
-                            Text(s.t("trackers.is.\(tr.status.rawValue)")).font(Look.font(.medium, 12.5)).foregroundStyle(color(tr.status))
-                            if let seeds = tr.seeders, let leeches = tr.leechers {
-                                Text("\(seeds) / \(leeches)").font(Look.font(.figures, 12)).foregroundStyle(Look.mistDim)
-                                    .help("\(s.t("trackers.seeds")) / \(s.t("trackers.leeches"))")
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 8)
-                    .overlay(alignment: .top) { if i > 0 { Rectangle().fill(Look.rule).frame(height: 1) } }
-                    .help(tr.url)
-                }
-            }
-        }
-    }
-
-    private func color(_ status: TrackerStatus) -> Color {
-        switch status {
-        case .working: Look.patina
-        case .failed: Look.alarm
-        case .asking: Look.brass
-        default: Look.mistDim
-        }
-    }
-}
-
-private struct Info: View {
-    let model: AppModel
-    let t: TorrentSummary
-    let d: TorrentDetails?
-
-    var body: some View {
-        let s = model.strings
-        VStack(alignment: .leading, spacing: 14) {
-            fact(s.t("details.folder")) {
-                Button { model.reveal(t.id) } label: {
-                    Text(t.outputFolder).multilineTextAlignment(.leading).underline(color: Look.mistDim)
-                }
-                .buttonStyle(.plain)
-            }
-            fact(s.t("details.hash")) { Text(t.id).font(Look.font(.figures, 13)).textSelection(.enabled) }
-            if let d {
-                fact(s.t("details.pieces")) { Text(s.t("mac.pieceCount", ["n": Format.count(Int(d.totalPieces), locale: s.locale), "size": Format.round(UInt64(d.pieceLength), s)])) }
-            }
-            fact(s.t("priority.title")) { Text(s.t("priority.\(t.priority.rawValue)")) }
-            if t.downloadLimit != nil || t.uploadLimit != nil {
-                fact(s.t("limit.own", ["limits": ""]).trimmingCharacters(in: .whitespaces.union(.init(charactersIn: ":")))) {
-                    Text([t.downloadLimit.map { "↓ " + Format.rate(UInt64($0), s) }, t.uploadLimit.map { "↑ " + Format.rate(UInt64($0), s) }].compactMap { $0 }.joined(separator: "   "))
-                }
-            }
-        }
-        .font(Look.font(.regular, 13.5))
-        .padding(.horizontal, 6)
-        .padding(.top, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func fact(_ label: String, @ViewBuilder _ value: () -> some View) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label).font(Look.font(.regular, 12)).foregroundStyle(Look.mistDim)
-            value().foregroundStyle(Look.porcelain)
-        }
-    }
-}
-
-private func note(_ text: String) -> some View {
-    Text(text)
-        .font(Look.font(.regular, 13.5))
-        .foregroundStyle(Look.mist)
-        .padding(.horizontal, 6)
-        .padding(.top, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
 }

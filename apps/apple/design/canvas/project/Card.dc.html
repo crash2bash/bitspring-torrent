@@ -1,0 +1,267 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: a torrent's card</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.cd{--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--alarm:#e5625e;--ink:#121d23;--edge:rgba(255,255,255,.13);--rim:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.05);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:452px;height:1180px;overflow:hidden;border-radius:12px;background:#0b1217;color:var(--porcelain);font-family:"Barlow",system-ui,sans-serif;-webkit-font-smoothing:antialiased;padding:28px 40px 0 40px}
+.cd *{box-sizing:border-box}
+:where(.cd) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.cd svg{display:block}
+.ico{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.amb{position:absolute;inset:0;pointer-events:none;background:radial-gradient(520px 420px at 380px 120px,rgba(34,58,96,.42),transparent 72%),radial-gradient(500px 400px at 300px 1180px,rgba(95,179,163,.1),transparent 70%)}
+.in{position:relative}
+.glass{background:rgba(22,30,38,.42);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);border:1px solid var(--edge);box-shadow:var(--rim),0 8px 24px rgba(0,0,0,.22)}
+.crumbs{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mist)}
+h1{margin:8px 0 0;font-family:var(--display);font-weight:600;font-size:28px;line-height:1.08}
+.facts{display:flex;gap:14px;margin:6px 0 0;font-size:13.5px;color:var(--mist)}
+.facts b{font-weight:500;color:var(--porcelain)}
+.instrument{margin-top:16px;border-radius:22px;padding:13px 16px 14px}
+.state{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;color:var(--brass)}
+.state .dot{width:7px;height:7px;border-radius:50%;background:var(--brass);box-shadow:0 0 8px rgba(201,164,92,.7)}
+.state em{margin-left:auto;font-style:normal;font-weight:400;font-size:13px;color:var(--mist)}
+.display{margin-top:11px;border-radius:13px;padding:13px 15px 12px;background:linear-gradient(180deg,rgba(3,7,12,.78),rgba(6,11,16,.66));box-shadow:inset 0 1px 0 rgba(0,0,0,.6),inset 0 0 0 1px rgba(255,255,255,.05),inset 0 10px 24px rgba(0,0,0,.35)}
+.readout{display:flex;align-items:flex-end;justify-content:space-between}
+.rate{font-family:var(--display);font-weight:600;font-size:50px;line-height:.96}
+.rate small{font-size:18px;font-weight:500;color:var(--mist);margin-left:5px}
+.side{text-align:right;font-size:13px;color:var(--mist);line-height:1.35;padding-bottom:3px}
+.side b{font-family:var(--display);font-weight:600;font-size:17px;color:var(--porcelain)}
+.mosaic{margin-top:13px;display:grid;grid-template-columns:repeat(46,minmax(0,1fr));grid-auto-rows:5px;gap:1.5px}
+.mosaic i{border-radius:1px;background:rgba(232,237,234,.11)}
+.mosaic i.h{background:var(--brass)}
+.mosaic i.p{background:color-mix(in srgb,var(--brass) 55%,rgba(232,237,234,.11))}
+.legend{display:flex;justify-content:space-between;margin-top:10px;font-size:12px;color:var(--mist-dim)}
+.legend b{font-family:var(--display);font-weight:500;font-size:13px;color:var(--mist)}
+.acts{margin-top:14px;display:flex;gap:9px}
+.watch{flex:1;height:40px;border-radius:999px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:14.5px;font-weight:500;color:var(--brass);border:1.5px solid var(--brass)!important;background:rgba(201,164,92,.08)}
+.watch svg{width:12px;height:12px;fill:currentColor}
+.rk{width:40px;height:40px;border-radius:50%;display:grid;place-items:center}
+/* the tabs: pinned to the card's top while what is under them scrolls */
+.tabbar{position:relative;margin-top:16px;padding:8px 0 10px;display:flex;align-items:center}
+.tabbar::after{content:"";position:absolute;left:-40px;right:-40px;bottom:0;height:1px;background:rgba(255,255,255,.06)}
+.tabs{display:flex;padding:3px;border-radius:999px}
+.tabs button{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:13px;font-weight:500;color:var(--mist)}
+.tabs button small{font-family:var(--display);font-size:12px;color:var(--mist-dim)}
+.tabs .on{background:rgba(255,255,255,.14);color:var(--porcelain);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.pin{margin-left:auto;font-size:11.5px;color:var(--mist-dim)}
+.page{padding-top:14px;display:flex;flex-direction:column;gap:18px}
+.sec h3{margin:0 0 8px;font-family:var(--display);font-weight:600;font-size:16px;display:flex;align-items:baseline;gap:8px}
+.sec h3 small{font-family:"Barlow",sans-serif;font-weight:400;font-size:12.5px;color:var(--mist-dim)}
+.note{margin:6px 0 0;font-size:12.5px;color:var(--mist);line-height:1.4}
+.note b{font-family:var(--display);font-weight:500;color:var(--porcelain)}
+.scale{margin-top:10px}
+.scale .top{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--mist)}
+.scale .top b{font-family:var(--display);font-weight:600;font-size:15px}
+.scale.d .top b{color:var(--brass)}.scale.u .top b{color:var(--patina)}
+.track{position:relative;height:20px;margin-top:2px}
+.rail{position:absolute;left:0;right:0;top:9px;height:3px;border-radius:2px;background:rgba(255,255,255,.12)}
+.fill{position:absolute;left:0;top:9px;height:3px;border-radius:2px}
+.scale.d .fill{background:var(--brass)}.scale.u .fill{background:var(--patina)}
+.knob{position:absolute;top:3px;width:15px;height:15px;margin-left:-7.5px;border-radius:50%;background:var(--porcelain);box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.seg{display:flex;padding:3px;border-radius:12px;background:rgba(0,0,0,.26);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06)}
+.seg span{flex:1;text-align:center;padding:6px 8px;border-radius:9px;font-size:13px;font-weight:500;color:var(--mist);white-space:nowrap}
+.seg span.on{background:rgba(255,255,255,.15);color:var(--porcelain);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:14px;padding:9px 0}
+.row+.row{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.row b{display:block;font-weight:500;font-size:14px}
+.row span{display:block;font-size:12.5px;color:var(--mist)}
+.sw{width:36px;height:21px;border-radius:999px;background:rgba(255,255,255,.14);position:relative;flex:none}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:#c7d0d0}
+.sw.on{background:var(--porcelain)}
+.sw.on::after{left:17px;background:var(--ink)}
+.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.fld{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--mist)}
+.fld i{font-style:normal;display:flex;align-items:center;height:34px;padding:0 12px;border-radius:10px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(255,255,255,.13);font-family:var(--display);font-weight:500;font-size:14px;color:var(--porcelain)}
+.fld i.empty{color:var(--mist-dim);font-family:"Barlow",sans-serif;font-weight:400}
+.key{display:inline-flex;align-items:center;gap:8px;height:32px;padding:0 13px;border-radius:999px;font-size:13px;font-weight:500;background:rgba(255,255,255,.06);border:1px solid var(--edge)!important;white-space:nowrap}
+.keys{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
+/* trackers by tier */
+.tier{font-size:11.5px;color:var(--mist-dim);margin:10px 0 2px;display:flex;align-items:center;gap:8px}
+.tier::after{content:"";flex:1;height:1px;background:rgba(255,255,255,.06)}
+.tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;padding:8px 8px;border-radius:10px}
+.tr b{font-weight:500;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr .st{font-size:12.5px;font-weight:500;text-align:right}
+.tr small{font-size:12px;color:var(--mist-dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr small.r{text-align:right;font-family:var(--display);font-weight:500}
+.ok{color:var(--patina)}.bad{color:var(--alarm)}.idle{color:var(--mist-dim)}
+.tr.on{background:rgba(255,255,255,.075)}
+.tracts{grid-column:1 / -1;display:flex;gap:6px;margin-top:6px}
+.tracts .key{height:28px;padding:0 11px;font-size:12.5px}
+.tracts .key.del{color:var(--alarm)}
+.area{border-radius:12px;background:rgba(255,255,255,.07);box-shadow:inset 0 0 0 1px rgba(255,255,255,.13);padding:9px 12px;font-family:var(--display);font-weight:500;font-size:13px;color:var(--mist-dim);line-height:1.5;min-height:62px}
+/* facts: a label over its value */
+.fact{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:10px;padding:9px 0}
+.fact+.fact{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.fact span{display:block;font-size:12px;color:var(--mist-dim)}
+.fact b{display:block;font-weight:400;font-size:13.5px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fact b.fig{font-family:var(--display);font-weight:500}
+.tags{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
+.tag{display:inline-flex;align-items:center;gap:6px;height:26px;padding:0 6px 0 10px;border-radius:8px;font-size:13px;background:rgba(232,237,234,.12)}
+.tag svg{width:11px;height:11px;color:var(--mist)}
+.tag.add{padding:0 10px;background:none;box-shadow:inset 0 0 0 1px rgba(255,255,255,.14);color:var(--mist)}
+.checked{display:flex;gap:10px;align-items:flex-start}
+.checked .mark{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;background:rgba(95,179,163,.14);color:var(--patina);flex:none;margin-top:1px}
+.checked .mark svg{width:12px;height:12px}
+.peer{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1px 10px;padding:8px 0}
+.peer+.peer{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.peer b{font-family:var(--display);font-weight:500;font-size:13.5px}
+.peer small{font-size:12px;color:var(--mist-dim)}
+.peer .d{font-family:var(--display);font-weight:500;font-size:12.5px;color:var(--brass);text-align:right}
+.peer .u{font-family:var(--display);font-weight:500;font-size:12.5px;color:var(--patina);text-align:right}
+</style>
+</helmet>
+<div class="cd">
+  <div class="amb"></div>
+  <div class="in">
+    <div class="crumbs"><svg class="ico" style="width:13px;height:13px" viewBox="0 0 16 16"><path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>Films<span style="color:var(--mist-dim)">in</span>Media / Films</div>
+    <h1>Big Buck Bunny 4K 60 fps</h1>
+    <p class="facts"><b>10.3 GiB</b><span>3 files</span></p>
+    <div class="instrument glass">
+      <div class="state"><i class="dot"></i>Downloading in order<em>37 of 214 peers</em></div>
+      <div class="display">
+        <div class="readout"><div class="rate">6.1<small>MiB/s</small></div><div class="side"><b>23 min</b> left<br><span style="color:var(--patina)">↑ 480 KiB/s</span> to others</div></div>
+        <div class="mosaic" aria-hidden="true"><sc-for list="{{ mosaic }}" as="c" hint-placeholder-count="414"><i class="{{ c }}"></i></sc-for></div>
+        <div class="legend"><span>Received <b>2.2 of 10.3 GiB</b></span><span>Sent <b>96 MiB</b></span><span>Ratio <b>0.04</b></span></div>
+      </div>
+    </div>
+    <div class="acts">
+      <button class="watch"><svg viewBox="0 0 12 12"><path d="M2.5 1.2v9.6L10.6 6z"/></svg>Watch in BitSpring Video</button>
+      <button class="rk glass" aria-label="Pause"><svg class="ico" viewBox="0 0 20 20"><path d="M7.5 5v10M12.5 5v10"/></svg></button>
+      <button class="rk glass" aria-label="Show in Finder"><svg class="ico" viewBox="0 0 20 20"><path d="M3 6h5l1.6 1.8H17V15H3z"/></svg></button>
+      <button class="rk glass" aria-label="More"><svg class="ico" viewBox="0 0 20 20"><path d="M5.5 10h.01M10 10h.01M14.5 10h.01" stroke-width="2.4"/></svg></button>
+    </div>
+
+    <div class="tabbar">
+      <nav class="tabs glass" aria-label="Torrent">
+        <button class="{{ t.files }}">Files <small>3</small></button>
+        <button class="{{ t.peers }}">Peers <small>37</small></button>
+        <button class="{{ t.trackers }}">Trackers <small>4</small></button>
+        <button class="{{ t.speed }}">Speed</button>
+        <button class="{{ t.info }}">Info</button>
+      </nav>
+    </div>
+
+    <sc-if value="{{ is.speed }}" hint-placeholder-val="{{ true }}">
+      <div class="page">
+        <div class="sec">
+          <h3>Its own limits</h3>
+          <div class="scale d"><div class="top"><span>Download</span><b>No limit</b></div><div class="track"><span class="rail"></span><span class="fill" style="width:100%"></span><span class="knob" style="left:100%"></span></div></div>
+          <div class="scale u"><div class="top"><span>Upload</span><b>1 MiB/s</b></div><div class="track"><span class="rail"></span><span class="fill" style="width:38%"></span><span class="knob" style="left:38%"></span></div></div>
+          <p class="note">Its share right now: up to <b>8.3 MiB/s</b> of the <b>25 MiB/s</b> limit for all torrents.</p>
+        </div>
+        <div class="sec">
+          <h3>Priority</h3>
+          <div class="seg"><span>Low</span><span>Normal</span><span class="on">High</span></div>
+          <p class="note">The higher it is, the larger its share when several torrents divide a limit, and the sooner it leaves the queue.</p>
+        </div>
+        <div class="sec">
+          <div class="row"><div><b>Download in order</b><span>A file can be opened before it is all there.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Download in order"></span></div>
+        </div>
+        <div class="sec">
+          <h3>Seeding<small>once it has everything</small></h3>
+          <div class="seg"><span>As the settings say</span><span>Until I stop it</span><span class="on">Its own</span></div>
+          <div class="fields"><label class="fld">Ratio<i>2.00</i></label><label class="fld">Minutes<i class="empty">no limit</i></label></div>
+          <p class="note">It stops by itself at a ratio of <b>2.00</b>. The settings would have stopped it at 1.00.</p>
+        </div>
+      </div>
+    </sc-if>
+
+    <sc-if value="{{ is.trackers }}" hint-placeholder-val="{{ false }}">
+      <div class="page">
+        <div class="sec">
+          <h3>4 trackers in 3 tiers<small>one of each tier is asked</small></h3>
+          <div class="tier">Tier 1</div>
+          <div class="tr"><b>tracker.opentrackr.org</b><span class="st ok">Working</span><small>udp, next request in 26 min</small><small class="r">212 / 38</small></div>
+          <div class="tr on"><b>explodie.org</b><span class="st idle">In reserve</span><small>udp, another tracker of its tier is in use</small><small class="r">140 / 22</small>
+            <div class="tracts"><button class="key">Ask now</button><button class="key">Tier 1<svg class="ico" style="width:10px;height:10px" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button><button class="key del">Remove</button></div>
+          </div>
+          <div class="tier">Tier 2</div>
+          <div class="tr"><b>tracker.example.org</b><span class="st bad">Failed</span><small>connection timed out, again in 5 min</small><small class="r"></small></div>
+          <div class="tier">Tier 3</div>
+          <div class="tr"><b>tracker.webtorrent.dev</b><span class="st idle">Not supported</span><small>wss: only http, https and udp trackers can be asked</small><small class="r"></small></div>
+        </div>
+        <div class="sec">
+          <h3>Add trackers</h3>
+          <div class="area">udp://tracker.torrent.eu.org:451/announce<br>https://tracker.gbitt.info:443/announce</div>
+          <p class="note">One address to a line; an empty line between tiers. They go after its own.</p>
+          <div class="keys"><button class="key">Add</button><button class="key">Ask all trackers now</button></div>
+        </div>
+      </div>
+    </sc-if>
+
+    <sc-if value="{{ is.info }}" hint-placeholder-val="{{ false }}">
+      <div class="page">
+        <div class="sec">
+          <div class="fact"><div><span>Saved to</span><b>/Volumes/Media/Films/Big Buck Bunny 4K 60 fps</b></div><button class="key">Move…</button></div>
+          <div class="fact"><div><span>Category</span><b>Films</b></div><button class="key">Change<svg class="ico" style="width:10px;height:10px" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4"/></svg></button></div>
+          <div class="fact"><div><span>Tags</span><div class="tags"><span class="tag">blender<svg class="ico" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></span><span class="tag">4k<svg class="ico" viewBox="0 0 12 12"><path d="M3 3l6 6M9 3l-6 6"/></svg></span><span class="tag add">+ Tag</span></div></div><span></span></div>
+        </div>
+        <div class="sec">
+          <h3>The files' check</h3>
+          <div class="checked"><span class="mark"><svg class="ico" viewBox="0 0 12 12"><path d="M2.6 6.2l2.2 2.2 4.6-4.8"/></svg></span><div><b style="font-weight:500;font-size:14px">All 2 621 pieces are whole</b><p class="note" style="margin-top:2px">Checked today at 07:52, at your asking; read in 41 s.</p></div></div>
+          <div class="keys"><button class="key">Check the files again</button></div>
+        </div>
+        <div class="sec">
+          <div class="fact"><div><span>Pieces</span><b class="fig">2 621 of 4 MiB</b></div><span></span></div>
+          <div class="fact"><div><span>Info hash</span><b class="fig">dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c</b></div><button class="key">Copy</button></div>
+          <div class="fact"><div><span>Peers come from</span><b>Trackers, DHT and the local network</b></div><span></span></div>
+        </div>
+      </div>
+    </sc-if>
+
+    <sc-if value="{{ is.peers }}" hint-placeholder-val="{{ false }}">
+      <div class="page">
+        <div class="sec">
+          <h3>37 peers<small>and 177 more that are known</small></h3>
+          <sc-for list="{{ peers }}" as="p" hint-placeholder-count="5">
+            <div class="peer"><b>{{ p.addr }}</b><span class="d">↓ {{ p.down }}</span><small>{{ p.client }}</small><span class="u">↑ {{ p.up }}</span></div>
+          </sc-for>
+        </div>
+        <div class="sec">
+          <h3>Web seeds<small>servers that have the files</small></h3>
+          <div class="tr"><b>webtorrent.io/torrents</b><span class="st ok">Working</span><small>https, gave 12 MiB of whole pieces</small><small class="r"></small></div>
+          <div class="tr"><b>192.168.1.1/films</b><span class="st idle">Never asked</span><small>on the local network: asked only when that is on in the settings</small><small class="r"></small></div>
+          <div class="area" style="min-height:40px;margin-top:8px">https://</div>
+          <div class="keys"><button class="key">Add web seeds</button></div>
+        </div>
+      </div>
+    </sc-if>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"tab":{"editor":"enum","options":["speed","trackers","info","peers"],"default":"speed"},"$preview":{"width":452,"height":1180}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var tab = this.props.tab ?? 'speed';
+    var t = { files: '', peers: '', trackers: '', speed: '', info: '' };
+    t[tab] = 'on';
+    var mosaic = [], i, have = 88, seed = 7;
+    function r() { seed = (seed * 9301 + 49297) % 233280; return seed / 233280; }
+    for (i = 0; i < 414; i++) mosaic.push(i < have ? 'h' : (i < have + 40 && r() < 0.18 ? 'h' : (i < have + 3 ? 'p' : '')));
+    return {
+      t: t,
+      is: { speed: tab === 'speed', trackers: tab === 'trackers', info: tab === 'info', peers: tab === 'peers' },
+      mosaic: mosaic,
+      peers: [
+        { addr: '203.0.113.10:51000', client: 'qBittorrent 5.1, TCP', down: '1.2 MiB/s', up: '96 KiB/s' },
+        { addr: '198.51.100.24:6881', client: 'Transmission 4.1, uTP', down: '840 KiB/s', up: '120 KiB/s' },
+        { addr: '[2001:db8::17]:51413', client: 'libtorrent 2.0, TCP', down: '610 KiB/s', up: '0 B/s' },
+        { addr: '203.0.113.71:40112', client: 'BitSpring 0.2, uTP', down: '402 KiB/s', up: '64 KiB/s' },
+        { addr: '192.0.2.200:6889', client: 'Deluge 2.2, TCP', down: '230 KiB/s', up: '12 KiB/s' }
+      ]
+    };
+  }
+}
+</script>
+</body>
+</html>

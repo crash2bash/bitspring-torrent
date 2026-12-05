@@ -101,7 +101,7 @@ struct LimitsPopover: View {
 }
 
 /// A limit on a scale of round steps, the last of which is no limit at all.
-private struct LimitScale: View {
+struct LimitScale: View {
     let title: String
     let value: UInt32?
     let color: Color

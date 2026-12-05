@@ -50,6 +50,38 @@
       "h": 800,
       "title": "A rule",
       "radius": 12
+    },
+    "Card.dc.html": {
+      "x": 0,
+      "y": 2760,
+      "w": 452,
+      "h": 1180,
+      "title": "Card: Speed",
+      "radius": 12
+    },
+    "CardTrackers.dc.html": {
+      "x": 532,
+      "y": 2760,
+      "w": 452,
+      "h": 1180,
+      "title": "Card: Trackers",
+      "radius": 12
+    },
+    "CardInfo.dc.html": {
+      "x": 1064,
+      "y": 2760,
+      "w": 452,
+      "h": 1180,
+      "title": "Card: Info",
+      "radius": 12
+    },
+    "CardPeers.dc.html": {
+      "x": 1596,
+      "y": 2760,
+      "w": 452,
+      "h": 1180,
+      "title": "Card: Peers",
+      "radius": 12
     }
   },
   "order": [
@@ -57,7 +89,11 @@
     "AddSheet.dc.html",
     "Limits.dc.html",
     "Feeds.dc.html",
-    "Rule.dc.html"
+    "Rule.dc.html",
+    "Card.dc.html",
+    "CardTrackers.dc.html",
+    "CardInfo.dc.html",
+    "CardPeers.dc.html"
   ],
   "notes": {
     "title": {

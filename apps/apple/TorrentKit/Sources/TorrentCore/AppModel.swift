@@ -82,6 +82,8 @@ public final class AppModel {
     public var feedSearch = ""
     /// The rule being made or changed, while its sheet is open.
     public var rule: RuleEditor?
+    /// A move that found files of the torrent's names where it was to go: asked about.
+    public var pendingMove: PendingMove?
     /// The unread count the feeds were last asked at.
     var feedsSeenUnread = -1
 

@@ -38,6 +38,14 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             t("8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3", 10, "LibreOffice 25.8 for macOS", "Apps", .completed, size: 0.305, done: 1),
             t("91a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4", 11, "Tears of Steel 4K", "Films", .error, size: 6.4, done: 0.42, error: "The disk “Media 2” is not connected"),
         ]
+        // Big Buck Bunny: what the card's pages show (design: Card).
+        torrents[1].tags = ["blender", "4k"]
+        torrents[1].seeding = .own(ratio: 2, minutes: nil)
+        torrents[1].seedRatio = 2
+        torrents[1].uploadLimit = 1_048_576
+        torrents[1].downloadShare = 8_700_000
+        torrents[1].priority = .high
+        torrents[1].check = CheckResult(asked: true, finishedAt: UInt64(Date().timeIntervalSince1970) - 3 * 3600, tookMs: 41_000, checkedBytes: torrents[1].totalBytes, totalPieces: 2621, goodPieces: 2621, lostPieces: 0, lostBytes: 0, foundPieces: 0, foundBytes: 0, lostFiles: 0, lostNames: [])
         settings = Settings(
             downloadFolder: "/Volumes/Media", listenPort: 51413, upnp: true, utp: true, dht: true, localDiscovery: true,
             localTrackers: false, announceEveryTracker: false, announceEveryTier: true,
@@ -152,6 +160,27 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return Data("false".utf8)
         case "take_notices":
             return Data("[]".utf8)
+        case "announce", "add_trackers", "remove_trackers", "add_web_seeds", "remove_web_seeds":
+            return Data("1".utf8)
+        case "set_torrent_limits":
+            for i in torrents.indices where torrents[i].id == a["id"] as? String {
+                torrents[i].downloadLimit = (a["download"] as? Int).map(UInt32.init)
+                torrents[i].uploadLimit = (a["upload"] as? Int).map(UInt32.init)
+            }
+            return Data("null".utf8)
+        case "set_tags":
+            for i in torrents.indices where ids.contains(torrents[i].id) {
+                torrents[i].tags = torrents[i].tags.filter { !(a["remove"] as? [String] ?? []).contains($0) } + (a["add"] as? [String] ?? [])
+            }
+            return Data("null".utf8)
+        case "set_seeding":
+            if let raw = a["rule"], let data = try? JSONSerialization.data(withJSONObject: raw), let rule = try? Wire.decoder().decode(SeedRule.self, from: data) {
+                for i in torrents.indices where ids.contains(torrents[i].id) {
+                    torrents[i].seeding = rule
+                    if case .own(let r, let m) = rule { torrents[i].seedRatio = r; torrents[i].seedMinutes = m } else { torrents[i].seedRatio = rule == .forever ? nil : settings.seedRatio; torrents[i].seedMinutes = nil }
+                }
+            }
+            return Data("null".utf8)
         case "feeds":
             return try encode(feedsView)
         case "add_feed":
@@ -282,7 +311,11 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             TrackerEntry(url: "http://tracker.example.org/announce", tier: 3, status: .failed, message: "connection timed out", peers: nil, seeders: nil, leechers: nil, lastAt: UInt64(Date().timeIntervalSince1970) - 60, nextInSecs: 300),
         ]
         return TorrentDetails(
-            summary: x, files: files, trackers: trackers, webSeeds: [], private: false, peers: peers,
+            summary: x, files: files, trackers: trackers,
+            webSeeds: x.name.hasPrefix("Big Buck") ? [
+                WebSeedEntry(url: "https://webtorrent.io/torrents/", status: .working, message: nil, downloadedBytes: 12_582_912),
+                WebSeedEntry(url: "http://192.168.1.1/films/", status: .refused, message: nil, downloadedBytes: 0),
+            ] : [], private: false, peers: peers,
             totalPieces: 2621, pieceLength: 4_194_304, pieces: pieces, piecesChosen: [], playFile: files.first { $0.kind == .video && $0.included }?.index
         )
     }

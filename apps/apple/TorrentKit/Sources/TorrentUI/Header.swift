@@ -86,6 +86,9 @@ struct Segments: View {
         var title: String
         var badge: String? = nil
         var alarm = false
+        /// Drawn as this symbol alone (where the words do not fit); the title is still what it
+        /// is called, for VoiceOver and the tooltip.
+        var symbol: String? = nil
     }
 
     var items: [Item]
@@ -143,7 +146,11 @@ private struct PillWords: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(item.title).font(Look.font(.medium, small ? 13 : 14))
+            if let symbol = item.symbol {
+                Image(systemName: symbol).font(.system(size: small ? 12.5 : 13.5, weight: .medium)).help(item.title)
+            } else {
+                Text(item.title).font(Look.font(.medium, small ? 13 : 14))
+            }
             if let badge = item.badge {
                 Text(badge)
                     .font(Look.font(.figures, small ? 12 : 12.5))
