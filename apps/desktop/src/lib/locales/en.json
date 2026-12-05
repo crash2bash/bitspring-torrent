@@ -660,5 +660,10 @@
   "mac.forgetFolder": "Forget {folder}",
   "mac.recentNote": "The add sheet offers these as places to save to. Forgetting one only takes it off this list: the folder stays as it is.",
   "mac.recentNone": "None yet: a folder shows up here once a torrent is saved to it instead of the usual one.",
-  "mac.opening": "Picking up your torrents…"
+  "mac.opening": "Picking up your torrents…",
+  "mac.tagsHint": "A tag is here while a torrent has one. Tags are given in a torrent's card, under Info.",
+  "mac.categoryNoFolder": "With the other downloads",
+  "mac.categoryNaming": "Return to keep it, Esc to leave it",
+  "mac.categoryNew": "New category",
+  "mac.categoryMake": "Make"
 }

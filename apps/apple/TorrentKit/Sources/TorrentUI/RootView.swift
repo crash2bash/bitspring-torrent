@@ -163,6 +163,11 @@ public struct RootView: View {
         case "add": model.add(.link("magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4"))
         case "type": model.openAdd()
         case "limits": model.limitsOpen = true
+        case "categories":
+            // The design's: narrowed to Films and the first tag.
+            model.category = model.snapshot?.categories.first { $0.name == "Films" }?.name
+            model.tag = model.tags.first
+            model.categoriesOpen = true
         case "remove": model.removing = model.focus.map { [$0] }
         case "settings": openSettings()
         case "feeds": model.screen = .feeds

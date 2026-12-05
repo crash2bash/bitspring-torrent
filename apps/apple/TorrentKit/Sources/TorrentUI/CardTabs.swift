@@ -469,6 +469,7 @@ struct CardInfo: View {
     let d: TorrentDetails?
     @State private var tagging = false
     @State private var tag = ""
+    @State private var newCategory = false
 
     var body: some View {
         let s = model.strings
@@ -485,6 +486,8 @@ struct CardInfo: View {
                     Menu {
                         Button(s.t("category.none")) { model.setCategory([t.id], nil) }
                         ForEach(model.snapshot?.categories ?? []) { c in Button(c.name) { model.setCategory([t.id], c.name) } }
+                        Divider()
+                        Button(s.t("category.add")) { newCategory = true }
                     } label: {
                         HStack(spacing: 6) {
                             Text(s.t("mac.card.change"))
@@ -493,6 +496,7 @@ struct CardInfo: View {
                     }
                     .menuStyle(.button)
                     .menuIndicator(.hidden)
+                    .modifier(NewCategory(asking: $newCategory, strings: s) { name in model.setCategory([t.id], name) })
                     .buttonStyle(SheetKey())
                     .fixedSize()
                 }

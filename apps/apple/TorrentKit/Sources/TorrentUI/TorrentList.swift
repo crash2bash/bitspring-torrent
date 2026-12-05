@@ -7,6 +7,10 @@ import TorrentCore
 struct TorrentList: View {
     @Bindable var model: AppModel
     @FocusState private var focused: Bool
+    /// The torrents a new category is being named for, from a row's menu.
+    /// The torrents a new category is being named for, kept while the prompt is up.
+    @State private var namingFor: [String] = []
+    @State private var naming = false
 
     var body: some View {
         GeometryReader { geo in
@@ -16,32 +20,20 @@ struct TorrentList: View {
                 if model.torrents.isEmpty, model.snapshot != nil {
                     Empty(model: model)
                 } else {
-                    HStack(spacing: 12) {
-                        Color.clear.frame(width: 18, height: 1)
-                        Text(model.strings.t("mac.col.name")).frame(maxWidth: .infinity, alignment: .leading)
-                        if wide { Text(model.strings.t("mac.col.size")).frame(width: 66, alignment: .trailing) }
-                        Text(model.strings.t("details.pieces")).frame(width: 112, alignment: .leading)
-                        Text(model.strings.t("mac.col.done")).frame(width: 46, alignment: .trailing)
-                        Text(model.strings.t("mac.col.down")).frame(width: 76, alignment: .trailing)
-                        if wide { Text(model.strings.t("mac.col.up")).frame(width: 76, alignment: .trailing) }
-                        Text(model.strings.t("mac.col.left")).frame(width: 76, alignment: .trailing)
-                    }
-                    .font(Look.font(.regular, 12))
-                    .foregroundStyle(Look.mistDim)
-                    .lineLimit(1)
-                    .padding(.leading, 10)
-                    .padding(.trailing, 12)
-                    .padding(.bottom, 7)
-                    .overlay(alignment: .bottom) { Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1) }
-                    .padding(.top, 18)
-                    rows(wide: wide)
+                    let widths = Columns.shared.fitted(to: geo.size.width, wide: wide)
+                    ListHead(model: model, wide: wide, width: geo.size.width, columns: widths)
+                        .padding(.top, 18)
+                    rows(wide: wide, widths: widths)
                 }
             }
         }
+        .modifier(NewCategory(asking: $naming, strings: model.strings) { name in
+            model.setCategory(namingFor, name)
+        })
     }
 
     @ViewBuilder
-    private func rows(wide: Bool) -> some View {
+    private func rows(wide: Bool, widths: Columns.Fitted) -> some View {
         let rows = model.visible
         if rows.isEmpty {
             VStack(spacing: 12) {
@@ -49,6 +41,7 @@ struct TorrentList: View {
                 Button(model.strings.t("list.showAll")) {
                     model.filter = .all
                     model.category = nil
+                    model.tag = nil
                     model.search = ""
                 }
                 .buttonStyle(PillButton())
@@ -62,7 +55,7 @@ struct TorrentList: View {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { i, t in
                         let on = model.selection.contains(t.id)
                         let lineAbove = i > 0 && !on && !model.selection.contains(rows[i - 1].id)
-                        Row(t: t, s: model.strings, wide: wide, on: on)
+                        Row(t: t, s: model.strings, wide: wide, on: on, columns: widths)
                             .overlay(alignment: .top) { if lineAbove { Rectangle().fill(Look.rule).frame(height: 1).padding(.horizontal, 6) } }
                             .contentShape(Rectangle())
                             .gesture(TapGesture(count: 2).onEnded { model.reveal(t.id) })
@@ -71,7 +64,7 @@ struct TorrentList: View {
                                 model.pick(t.id, extend: flags.contains(.command), range: flags.contains(.shift))
                                 focused = true
                             })
-                            .contextMenu { RowMenu(model: model, t: t) }
+                            .contextMenu { RowMenu(model: model, t: t) { namingFor = $0; naming = true } }
                     }
                 }
                 .padding(.top, 4)
@@ -111,6 +104,7 @@ private struct Row: View {
     let s: Strings
     let wide: Bool
     let on: Bool
+    let columns: Columns.Fitted
 
     var body: some View {
         HStack(spacing: 12) {
@@ -130,22 +124,22 @@ private struct Row: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if wide { figure(Format.size(t.totalBytes, s)).frame(width: 66, alignment: .trailing) }
-            PieceStrip(pieces: t.pieces, fraction: t.fraction, cells: 32, lit: PieceTone.lit(t.state))
-                .frame(width: 112, height: 8)
-            figure(Format.percent(t.progressBytes, t.totalBytes)).frame(width: 46, alignment: .trailing)
+            if wide { figure(Format.size(t.totalBytes, s)).frame(width: columns[.size], alignment: .trailing) }
+            PieceStrip(pieces: t.pieces, fraction: t.fraction, cells: cells, lit: PieceTone.lit(t.state))
+                .frame(width: columns[.map], height: 8)
+            figure(Format.percent(t.progressBytes, t.totalBytes)).frame(width: Columns.done, alignment: .trailing)
             if t.state == .error {
                 Text(t.error ?? s.t("state.error"))
                     .font(Look.font(.regular, 13))
                     .foregroundStyle(Look.alarm)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                    .frame(width: wide ? 76 * 3 + 24 : 76 * 2 + 12, alignment: .leading)
+                    .frame(width: columns[.down] + columns[.eta] + 12 + (wide ? columns[.up] + 12 : 0), alignment: .leading)
                     .help(t.error ?? "")
             } else {
-                figure(Format.speed(t.downloadSpeed, s), Look.brass).frame(width: 76, alignment: .trailing)
-                if wide { figure(Format.speed(t.uploadSpeed, s), Look.patina).frame(width: 76, alignment: .trailing) }
-                figure(left, Look.mist).frame(width: 76, alignment: .trailing)
+                figure(Format.speed(t.downloadSpeed, s), Look.brass).frame(width: columns[.down], alignment: .trailing)
+                if wide { figure(Format.speed(t.uploadSpeed, s), Look.patina).frame(width: columns[.up], alignment: .trailing) }
+                figure(left, Look.mist).frame(width: columns[.eta], alignment: .trailing)
             }
         }
         .padding(.leading, 10)
@@ -156,6 +150,9 @@ private struct Row: View {
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(on ? .isSelected : [])
     }
+
+    /// As many cells as the map's width holds at the size the design gives them (112 points, 32).
+    private var cells: Int { max(8, Int((columns[.map] / 3.5).rounded())) }
 
     private var left: String {
         switch t.state {
@@ -373,30 +370,34 @@ private struct FilterBar: View {
         }
     }
 
-    @ViewBuilder
+    /// The key to the categories and the tags: what narrows the list now, and the popover
+    /// where they are picked, made, named and done away with.
     private func category(compact: Bool) -> some View {
-        if !(model.snapshot?.categories.isEmpty ?? true) {
-            Menu {
-                Button(s.t("mac.anyCategory")) { model.category = nil }
-                Divider()
-                ForEach(model.snapshot?.categories ?? []) { c in
-                    Button(c.name) { model.category = c.name }
-                }
-            } label: {
-                if compact {
-                    Image(systemName: model.category == nil ? "tag" : "tag.fill").font(.system(size: 13, weight: .medium))
-                } else {
-                    HStack(spacing: 7) {
-                        Text(model.category ?? s.t("mac.anyCategory")).lineLimit(1)
-                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+        Button { model.categoriesOpen.toggle() } label: {
+            if compact {
+                Image(systemName: model.category == nil && model.tag == nil ? "tag" : "tag.fill").font(.system(size: 13, weight: .medium))
+            } else {
+                HStack(spacing: 7) {
+                    Text(model.category ?? s.t("mac.anyCategory")).lineLimit(1)
+                    if let tag = model.tag {
+                        Text(tag)
+                            .font(Look.font(.figures, 12.5))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(Look.porcelain.opacity(0.16)))
+                            .foregroundStyle(Look.porcelain)
+                            .lineLimit(1)
                     }
+                    Image(systemName: model.categoriesOpen ? "chevron.up" : "chevron.down").font(.system(size: 10, weight: .semibold))
                 }
             }
-            .menuStyle(.button)
-            .menuIndicator(.hidden)
-            .buttonStyle(GlassKey(height: 34, round: compact, quiet: true))
-            .fixedSize()
-            .help(model.category ?? s.t("mac.anyCategory"))
+        }
+        .buttonStyle(GlassKey(height: 34, round: compact, quiet: model.category == nil && model.tag == nil))
+        .fixedSize()
+        .help([model.category ?? s.t("mac.anyCategory"), model.tag].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityLabel(s.t("category.title"))
+        .popover(isPresented: $model.categoriesOpen, arrowEdge: .bottom) {
+            CategoriesPopover(model: model)
         }
     }
 }
@@ -430,6 +431,8 @@ private struct Empty: View {
 struct RowMenu: View {
     let model: AppModel
     let t: TorrentSummary
+    /// A new category to be named for these torrents.
+    let newCategory: ([String]) -> Void
 
     var body: some View {
         let s = model.strings
@@ -454,13 +457,13 @@ struct RowMenu: View {
             }
         }
         Toggle(s.t("mac.orderOn"), isOn: Binding(get: { these.allSatisfy(\.inOrder) }, set: { model.setInOrder(ids, $0) }))
-        if let cats = model.snapshot?.categories, !cats.isEmpty {
-            Menu(s.t("category.of")) {
-                Toggle(s.t("category.none"), isOn: Binding(get: { these.allSatisfy { $0.category == nil } }, set: { _ in model.setCategory(ids, nil) }))
-                ForEach(cats) { c in
-                    Toggle(c.name, isOn: Binding(get: { these.allSatisfy { $0.category == c.name } }, set: { _ in model.setCategory(ids, c.name) }))
-                }
+        Menu(s.t("category.of")) {
+            Toggle(s.t("category.none"), isOn: Binding(get: { these.allSatisfy { $0.category == nil } }, set: { _ in model.setCategory(ids, nil) }))
+            ForEach(model.snapshot?.categories ?? []) { c in
+                Toggle(c.name, isOn: Binding(get: { these.allSatisfy { $0.category == c.name } }, set: { _ in model.setCategory(ids, c.name) }))
             }
+            Divider()
+            Button(s.t("category.add")) { newCategory(ids) }
         }
         Button(s.t("mac.recheck")) { model.recheck(ids) }
         Button(s.t("mac.copyMagnet")) {

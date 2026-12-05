@@ -56,7 +56,19 @@ public final class AppModel {
     public var filter: Filter = .all
     /// The category the list is narrowed to; nil for any.
     public var category: String?
+    /// The tag the list is narrowed to; nil for any.
+    public var tag: String?
+    /// The categories being renamed: a snapshot may have the new name before the rename has
+    /// answered, and the list stays narrowed to the old one until it does.
+    private var renaming: Set<String> = []
     public var search = ""
+    /// The column the list is sorted by; nil for the queue's own order. Kept for the next launch.
+    public var sort: SortKey? = UserDefaults.standard.string(forKey: "sortKey").flatMap(SortKey.init) {
+        didSet { UserDefaults.standard.set(sort?.rawValue, forKey: "sortKey") }
+    }
+    public var descending = UserDefaults.standard.object(forKey: "sortDescending") == nil || UserDefaults.standard.bool(forKey: "sortDescending") {
+        didSet { UserDefaults.standard.set(descending, forKey: "sortDescending") }
+    }
     public var selection: Set<String> = []
     /// The torrent the inspector shows: the one last picked.
     public var focus: String? {
@@ -89,6 +101,8 @@ public final class AppModel {
     public var creating: CreateFlow?
     /// The limits' popover is open.
     public var limitsOpen = false
+    /// The popover of the categories and the tags, over the list.
+    public var categoriesOpen = false
     /// Torrents asked to be removed: the confirmation is open.
     public var removing: [String]?
     /// One line about something that happened or went wrong; it goes by itself.
@@ -152,6 +166,9 @@ public final class AppModel {
         do {
             let snap: Snapshot = try await backend.call("snapshot")
             snapshot = snap
+            // A category or a tag that is no more narrows nothing.
+            if let c = category, !renaming.contains(c), !snap.categories.contains(where: { $0.name == c }) { category = nil }
+            if let t = tag, !snap.torrents.contains(where: { $0.tags.contains(t) }) { tag = nil }
             history.append(SpeedSample(down: snap.session.downloadSpeed, up: snap.session.uploadSpeed))
             if history.count > 60 { history.removeFirst(history.count - 60) }
             // The first torrent, when nothing is picked yet, so the inspector is never empty
@@ -204,13 +221,37 @@ public final class AppModel {
 
     public var torrents: [TorrentSummary] { snapshot?.torrents ?? [] }
 
-    /// The rows the list shows: of the filter, the category and the search, in the order added.
+    /// The rows the list shows: of the filter, the category, the tag and the search, in the
+    /// order sorted by (the queue's, if none).
     public var visible: [TorrentSummary] {
         let words = search.split(separator: " ").map { $0.lowercased() }
-        return torrents.filter { t in
+        let rows = torrents.filter { t in
             filter.matches(t)
                 && (category == nil || t.category == category)
+                && (tag == nil || t.tags.contains(tag!))
                 && words.allSatisfy { t.name.lowercased().contains($0) }
+        }
+        guard let sort else { return rows }
+        return sort.sorted(rows, descending: descending, locale: strings.locale)
+    }
+
+    /// The tags the torrents have, each once, in the language's order: a tag is there for as
+    /// long as a torrent has it.
+    public var tags: [String] {
+        let locale = Locale(identifier: strings.locale)
+        return Set(torrents.flatMap(\.tags)).sorted { $0.compare($1, options: [.caseInsensitive, .numeric], locale: locale) == .orderedAscending }
+    }
+
+    /// A column's name clicked: sorted by it; clicked again, the other way round; a third time,
+    /// the queue's order back. Numbers start with the biggest, names and time left with the least.
+    public func sortBy(_ key: SortKey) {
+        if sort != key {
+            sort = key
+            descending = key.biggestFirst
+        } else if descending == key.biggestFirst {
+            descending.toggle()
+        } else {
+            sort = nil
         }
     }
 
@@ -261,6 +302,42 @@ public final class AppModel {
     public func setCategory(_ ids: [String], _ name: String?) {
         struct A: Encodable { let ids: [String]; let category: String? }
         run { try await self.backend.send("set_category", A(ids: ids, category: name)) }
+    }
+
+    // MARK: Categories
+
+    /// A new category (one of the name there already keeps its folder), or one given another
+    /// name; the list stays narrowed to it if it was.
+    public func nameCategory(_ old: String?, _ typed: String, then: (@MainActor (String) -> Void)? = nil) {
+        let name = typed.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != old else { return }
+        struct Save: Encodable { let name: String; let folder: String? }
+        struct Rename: Encodable { let from: String; let to: String }
+        run {
+            if let old {
+                self.renaming.insert(old)
+                defer { self.renaming.remove(old) }
+                try await self.backend.send("rename_category", Rename(from: old, to: name))
+                if self.category == old { self.category = name }
+            } else {
+                let folder = self.snapshot?.categories.first { $0.name == name }?.folder
+                try await self.backend.send("save_category", Save(name: name, folder: folder))
+            }
+            // Only once the engine has it: a name it turns down is chosen nowhere.
+            then?(name)
+        }
+    }
+
+    /// Where new torrents of the category are saved; nil for with the other downloads.
+    public func setCategoryFolder(_ name: String, _ folder: String?) {
+        struct A: Encodable { let name: String; let folder: String? }
+        run { try await self.backend.send("save_category", A(name: name, folder: folder)) }
+    }
+
+    /// The torrents in it are then in none, and otherwise as they were.
+    public func removeCategory(_ name: String) {
+        struct A: Encodable { let name: String }
+        run { try await self.backend.send("remove_category", A(name: name)) }
     }
 
     /// A file's priority, or (`nil`) the file left out of the download. Each change is made

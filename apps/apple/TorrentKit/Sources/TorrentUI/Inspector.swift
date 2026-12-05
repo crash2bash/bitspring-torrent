@@ -288,6 +288,9 @@ private struct Actions: View {
     let model: AppModel
     let t: TorrentSummary
     let d: TorrentDetails?
+    /// The torrents a new category is being named for, kept while the prompt is up.
+    @State private var namingFor: [String] = []
+    @State private var naming = false
 
     var body: some View {
         let s = model.strings
@@ -314,7 +317,7 @@ private struct Actions: View {
                 .help(s.t("action.reveal"))
                 .accessibilityLabel(s.t("action.reveal"))
             Menu {
-                RowMenu(model: model, t: t)
+                RowMenu(model: model, t: t) { namingFor = $0; naming = true }
             } label: {
                 Image(systemName: "ellipsis").font(.system(size: 14, weight: .semibold))
             }
@@ -323,6 +326,7 @@ private struct Actions: View {
             .buttonStyle(GlassKey(height: 40, round: true))
             .fixedSize()
         }
+        .modifier(NewCategory(asking: $naming, strings: s) { name in model.setCategory(namingFor, name) })
     }
 
     @ViewBuilder

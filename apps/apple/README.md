@@ -1,7 +1,7 @@
 # BitSpring Torrent for Mac, native
 
 The Mac app in SwiftUI over the same Rust engine the Tauri app runs. The design it follows is in
-`design/canvas/project` (a Design canvas: Transfers, Add a torrent, Speed limits).
+`design/canvas/project` (a Design canvas: Transfers, Add a torrent, Speed limits, and the other screens).
 
 - `../../crates/apple`: the C door into the engine (`bitspring_torrent.h`): `bst_start`,
   `bst_invoke(command, args JSON)`, `bst_free`, `bst_shutdown`. The commands are the Tauri app's,
@@ -34,6 +34,10 @@ state of its own and claims neither.
   `-add <magnet link>` (with `-commit YES`, added as soon as it is described).
   `-settingsTab general|folders|network` picks the Settings window's tab; `-tab files|peers|trackers|speed|info`
   the torrent card's; `-show feeds|rule|tabs` opens the Feeds screen, a rule's sheet, or walks the filters.
+- The list: `-sortKey name|size|progress|down|up|eta` with `-sortDescending YES|NO` sorts it (both kept
+  from the last run otherwise); `-columns '{map = 200; down = 90;}'` gives columns the widths they
+  would have been dragged to. `-show categories` opens the categories and tags, narrowed to Films and
+  the first tag.
 - A feed: `-feed <address>` adds it and shows the Feeds screen.
 - Making a torrent: `-create <file or folder>`, with `-piece <bytes>` and `-saveTo <file.torrent>`; with
   `-commit YES` it is made as soon as it is measured.

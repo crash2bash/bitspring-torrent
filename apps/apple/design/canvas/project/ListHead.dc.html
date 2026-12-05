@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: sorting and column widths</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+.lh{--ground:#0b1217;--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--alarm:#e5625e;--edge:rgba(255,255,255,.13);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:520px;overflow:hidden;border-radius:12px;background:var(--ground);font-family:"Barlow",system-ui,sans-serif;color:var(--porcelain);-webkit-font-smoothing:antialiased}
+.lh *{box-sizing:border-box}
+:where(.lh) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.lh svg{display:block}
+.ico{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.lh::before{content:"";position:absolute;inset:-60px;filter:blur(30px);pointer-events:none;background:
+  radial-gradient(600px 380px at 240px 120px,rgba(201,164,92,.16),transparent 70%),
+  radial-gradient(700px 420px at 1100px 520px,rgba(95,179,163,.14),transparent 70%)}
+.list{position:absolute;left:44px;top:34px;width:828px}
+.thead,.row{display:grid;grid-template-columns:18px minmax(0,1fr) 62px 112px 38px 92px 70px 50px;column-gap:12px;align-items:center}
+.thead{padding:0 12px 7px 10px;font-size:12px;color:var(--mist-dim);box-shadow:inset 0 -1px 0 rgba(255,255,255,.08)}
+.th{position:relative;display:flex;align-items:center;gap:4px;white-space:nowrap;height:20px}
+.th.r{justify-content:flex-end}
+.th.by{color:var(--porcelain);font-weight:500}
+.th .ico{width:11px;height:11px;stroke-width:2}
+/* the grip at a column's starting edge: there to be found, lit while held */
+.grip{position:absolute;left:-7px;top:0;width:2px;height:20px;border-radius:1px;background:rgba(232,237,234,.0)}
+.grip.seen{background:rgba(232,237,234,.28)}
+.grip.held{background:var(--porcelain);box-shadow:0 0 0 3px rgba(232,237,234,.12)}
+.rows{margin-top:4px}
+.row{height:40px;padding:0 12px 0 10px;border-radius:9px;font-size:14px}
+.row+.row{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.st{color:var(--brass)}.st.up{color:var(--patina)}.st.dim{color:var(--mist-dim)}
+.nm{display:flex;align-items:baseline;gap:9px;min-width:0}
+.nm b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm small{font-size:12.5px;color:var(--mist-dim);white-space:nowrap}
+.fig{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--mist);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fig.dn{color:var(--brass)}.fig.upf{color:var(--patina)}
+.strip{display:grid;grid-template-columns:repeat(32,1fr);gap:1.5px;height:8px}
+.strip i{border-radius:1px;background:rgba(232,237,234,.11)}
+.strip i.f{background:var(--brass)}.strip i.p{background:rgba(201,164,92,.5)}.strip i.s{background:var(--patina)}
+.tip{position:absolute;padding:7px 10px;border-radius:8px;font-size:12px;line-height:1.4;color:var(--porcelain);background:rgba(44,52,60,.96);border:1px solid rgba(255,255,255,.12);box-shadow:0 8px 24px rgba(0,0,0,.45);white-space:nowrap}
+.note{position:absolute;font-size:12.5px;line-height:1.45;color:var(--mist-dim);width:300px}
+.note b{color:var(--mist);font-weight:500}
+/* the session bar, as on the main screen, with where the world sees us */
+.sess{position:absolute;left:44px;top:330px;width:828px;height:58px;display:flex;align-items:center;gap:16px;padding:0 10px 0 16px;border-radius:20px;
+  background:rgba(18,26,33,.62);backdrop-filter:blur(26px);-webkit-backdrop-filter:blur(26px);border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.2),0 8px 24px rgba(0,0,0,.3)}
+.spark{width:120px;height:30px}
+.sp{display:flex;flex-direction:column;line-height:1.1}
+.sp b{font-family:var(--display);font-weight:600;font-size:17px}
+.sp b small{font-weight:500;font-size:12.5px;color:var(--mist);margin-left:3px}
+.sp span{font-size:12px;color:var(--mist-dim)}
+.vr{width:1px;height:26px;background:rgba(255,255,255,.12)}
+.net{display:flex;gap:16px;font-size:13px;color:var(--mist);white-space:nowrap}
+.net .port{display:flex;align-items:center;gap:7px}
+.net .port i{width:7px;height:7px;border-radius:50%;background:var(--patina);box-shadow:0 0 6px rgba(95,179,163,.7)}
+.net .ip{color:var(--porcelain);text-decoration:underline dotted rgba(232,237,234,.35);text-underline-offset:3px}
+.lk{margin-left:auto;display:flex;align-items:center;gap:7px;height:38px;padding:0 14px;border-radius:999px;font-size:13.5px;background:rgba(255,255,255,.08);border:1px solid var(--edge)}
+</style>
+</helmet>
+<div class="lh">
+  <div class="list">
+    <div class="thead" role="row">
+      <span></span>
+      <button class="th" role="columnheader" aria-sort="none">Name</button>
+      <button class="th r" role="columnheader" aria-sort="none"><i class="grip seen"></i>Size</button>
+      <button class="th" role="columnheader" aria-sort="none"><i class="grip"></i>Pieces</button>
+      <button class="th r" role="columnheader" aria-sort="none">Done</button>
+      <button class="th r by" role="columnheader" aria-sort="descending"><i class="grip held"></i>Down<svg class="ico" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3"/></svg></button>
+      <button class="th r" role="columnheader" aria-sort="none"><i class="grip"></i>Up</button>
+      <button class="th r" role="columnheader" aria-sort="none"><i class="grip"></i>Left</button>
+    </div>
+    <div class="rows">
+      <sc-for list="{{ rows }}" as="row" hint-placeholder-count="5">
+        <div class="row">
+          <span class="st {{ row.tone }}"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="{{ row.icon }}"/></svg></span>
+          <span class="nm"><b>{{ row.name }}</b><small>{{ row.cat }}</small></span>
+          <span class="fig">{{ row.size }}</span>
+          <span class="strip" aria-hidden="true"><sc-for list="{{ row.cells }}" as="c" hint-placeholder-count="32"><i class="{{ c }}"></i></sc-for></span>
+          <span class="fig">{{ row.pct }}</span>
+          <span class="fig dn">{{ row.down }}</span>
+          <span class="fig upf">{{ row.up }}</span>
+          <span class="fig">{{ row.eta }}</span>
+        </div>
+      </sc-for>
+    </div>
+  </div>
+
+  <div class="tip" style="left:560px;top:4px">Drag to change the column's width. Double-click to put it back.</div>
+
+  <p class="note" style="left:920px;top:40px"><b>Sorting.</b> Click a column's name to sort by it, again to turn the order round, a third time to have the queue's order back. The column sorted by is lit, with its arrow. Numbers start with the biggest; names and time left start with the least. Equal rows keep the queue's order, so nothing jumps.</p>
+  <p class="note" style="left:920px;top:186px"><b>Widths.</b> Every column but Name has a grip at its starting edge. Name takes what the others leave, down to its least. The widths are kept for the next launch.</p>
+
+  <div class="sess">
+    <svg class="spark" viewBox="0 0 120 30" aria-hidden="true"><path d="M0 24 L12 22 L24 18 L36 20 L48 12 L60 14 L72 8 L84 10 L96 6 L108 9 L120 5 L120 30 L0 30Z" fill="rgba(201,164,92,.18)"/><path d="M0 24 L12 22 L24 18 L36 20 L48 12 L60 14 L72 8 L84 10 L96 6 L108 9 L120 5" stroke="#c9a45c" stroke-width="1.5" fill="none"/><path d="M0 27 L20 26 L40 25 L60 26 L80 24 L100 25 L120 23" stroke="#5fb3a3" stroke-width="1.5" fill="none"/></svg>
+    <div class="sp"><b style="color:var(--brass)">↓ 24.8<small>MB/s</small></b><span>of 25 MB/s</span></div>
+    <div class="sp"><b style="color:var(--patina)">↑ 1.2<small>MB/s</small></b><span>no limit</span></div>
+    <i class="vr"></i>
+    <div class="net"><span class="port"><i></i>Port 51413</span><span>418 DHT nodes</span><span>37 peers</span><span class="ip">IP 203.0.113.42</span></div>
+    <button class="lk">Usual limits<svg class="ico" style="width:11px;height:11px" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 7.5l3-3 3 3"/></svg></button>
+  </div>
+  <div class="tip" style="left:530px;top:400px;white-space:pre-line">Where others see this computer
+
+203.0.113.42: the tracker, the router, 12 peers
+2001:db8::1c: the system, 3 peers
+192.168.1.20: the system (inside the home network)
+
+2 peers were passed over as this computer.</div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":520}}'>
+class Component extends DCLogic {
+  renderVals() {
+    function cells(done, tone) {
+      var out = [], i;
+      for (i = 0; i < 32; i++) out.push(i < done ? tone : (i === done ? 'p' : ''));
+      return out;
+    }
+    var D = 'M8 3v10M4 9l4 4 4-4', U = 'M8 13V3M4 7l4-4 4 4';
+    return { rows: [
+      { tone: '', icon: D, name: 'Big Buck Bunny 4K 60 fps', cat: 'Films', size: '10.3 GB', cells: cells(19, 'f'), pct: '61%', down: '14.2 MB/s', up: '310 KB/s', eta: '5 min' },
+      { tone: '', icon: D, name: 'debian-13.2.0-amd64-DVD-1.iso', cat: 'Linux images', size: '3.9 GB', cells: cells(9, 'f'), pct: '28%', down: '8.1 MB/s', up: '96 KB/s', eta: '6 min' },
+      { tone: '', icon: D, name: 'Sintel 2010 1080p', cat: 'Films', size: '1.2 GB', cells: cells(26, 'f'), pct: '83%', down: '2.4 MB/s', up: '1.1 MB/s', eta: '1 min' },
+      { tone: '', icon: D, name: 'Tears of Steel 4K', cat: 'Films', size: '6.7 GB', cells: cells(3, 'f'), pct: '9%', down: '410 KB/s', up: '0', eta: '4 h' },
+      { tone: 'up', icon: U, name: 'Blender 4.4 demo files', cat: '', size: '820 MB', cells: cells(32, 's'), pct: '100%', down: '', up: '640 KB/s', eta: '' }
+    ] };
+  }
+}
+</script>
+</body>
+</html>

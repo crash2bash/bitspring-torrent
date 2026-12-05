@@ -17,9 +17,10 @@ struct SessionBar: View {
             speed("↑", session?.uploadSpeed ?? 0, limit: session?.uploadLimit, color: Look.patina)
             Rectangle().fill(Color.white.opacity(0.12)).frame(width: 1, height: 26)
             ViewThatFits(in: .horizontal) {
-                network(session, dht: true, peers: true)
-                network(session, dht: true, peers: false)
-                network(session, dht: false, peers: false)
+                network(session, dht: true, peers: true, ip: true)
+                network(session, dht: false, peers: true, ip: true)
+                network(session, dht: false, peers: true, ip: false)
+                network(session, dht: false, peers: false, ip: false)
             }
             Spacer(minLength: 0)
             Button {
@@ -63,7 +64,7 @@ struct SessionBar: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func network(_ session: SessionSummary?, dht: Bool, peers: Bool) -> some View {
+    private func network(_ session: SessionSummary?, dht: Bool, peers: Bool, ip: Bool) -> some View {
         let s = model.strings
         return HStack(spacing: 16) {
             HStack(spacing: 7) {
@@ -79,11 +80,41 @@ struct SessionBar: View {
             if peers {
                 Text(s.plural("status.peers", Int(session?.peersConnected ?? 0)))
             }
+            // Where the world sees us: the first address of the internet known (IPv4 if any);
+            // pointed at, each address and what says it is ours.
+            if ip, let session, let outside = session.ownAddresses.first(where: { !$0.inner }) {
+                Text(s.t("status.ip", ["ip": outside.ip]))
+                    .foregroundStyle(Look.porcelain)
+                    .underline(pattern: .dot, color: Look.porcelain.opacity(0.35))
+                    .help(ownTitle(session))
+            }
         }
         .font(Look.font(.regular, 13))
         .foregroundStyle(Look.mist)
         .lineLimit(1)
         .fixedSize()
+    }
+}
+
+extension SessionBar {
+    /// What the bar says of our own addresses when pointed at: each, and what says it is ours;
+    /// how many peers were passed over as us.
+    func ownTitle(_ session: SessionSummary) -> String {
+        let s = model.strings
+        var lines = [s.t("status.ipTitle"), ""]
+        for a in session.ownAddresses {
+            let by = [
+                a.itself ? s.t("status.ipItself") : nil,
+                a.tracker ? s.t("status.ipTracker") : nil,
+                a.router ? s.t("status.ipRouter") : nil,
+                a.peers > 0 ? s.plural("status.peers", a.peers) : nil,
+            ].compactMap { $0 }
+            lines.append("\(a.ip): \(by.joined(separator: ", "))" + (a.inner ? " (\(s.t("status.ipInner")))" : ""))
+        }
+        if session.peersPassedOver > 0 {
+            lines += ["", s.t("status.passedOver", ["n": session.peersPassedOver])]
+        }
+        return lines.joined(separator: "\n")
     }
 }
 

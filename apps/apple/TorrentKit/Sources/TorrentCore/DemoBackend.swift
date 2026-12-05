@@ -43,6 +43,10 @@ public final class DemoBackend: Backend, @unchecked Sendable {
         template = torrents[7]
         // Big Buck Bunny: what the card's pages show (design: Card).
         torrents[1].tags = ["blender", "4k"]
+        torrents[7].tags = ["blender", "open source"]
+        torrents[11].tags = ["4k", "blender"]
+        torrents[3].tags = ["keep"]
+        torrents[8].tags = ["keep", "offline"]
         torrents[1].seeding = .own(ratio: 2, minutes: nil)
         torrents[1].seedRatio = 2
         torrents[1].uploadLimit = 1_048_576
@@ -58,7 +62,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                 Span(days: [true, true, true, true, true, false, false], from: 23 * 60, to: 7 * 60),
                 Span(days: [false, false, false, false, false, true, true], from: 60, to: 9 * 60),
             ]),
-            categories: ["Apps", "Archive", "Films", "Linux"].map { Category(name: $0, folder: nil) },
+            categories: [Category(name: "Apps", folder: nil), Category(name: "Archive", folder: "/Volumes/Media/Archive"), Category(name: "Films", folder: "/Volumes/Media/Films"), Category(name: "Linux", folder: "/Volumes/Media/ISO")],
             watch: [
                 WatchFolder(folder: NSHomeDirectory() + "/Downloads/Torrents", category: nil),
                 WatchFolder(folder: "/Volumes/Media/Incoming/Films", category: "Films"),
@@ -165,7 +169,11 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                 otherDownloadLimit: alt ? settings.downloadLimit : settings.altDownloadLimit,
                 otherUploadLimit: alt ? settings.uploadLimit : settings.altUploadLimit,
                 altSwitchAt: UInt64(nextSwitch().timeIntervalSince1970), activeDownloads: 4,
-                ownAddresses: [], peersPassedOver: 0, providerNat: false
+                ownAddresses: [
+                    OwnAddress(ip: "203.0.113.42", router: true, tracker: true, peers: 12, itself: false, inner: false),
+                    OwnAddress(ip: "2001:db8::1c", router: false, tracker: false, peers: 3, itself: true, inner: false),
+                ],
+                peersPassedOver: 2, providerNat: false
             )
             return try encode(Snapshot(torrents: list, session: session, categories: settings.categories, feedsUnread: feedsView.feeds.reduce(0) { $0 + $1.unread }))
         case "details":
@@ -333,6 +341,31 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                 torrents.append(x)
             }
             return try encode(AddOutcome(id: sintel.id, alreadyPresent: false))
+        case "save_category":
+            let name = a["name"] as? String ?? ""
+            let folder = a["folder"] as? String
+            if let i = settings.categories.firstIndex(where: { $0.name == name }) {
+                settings.categories[i].folder = folder
+            } else {
+                settings.categories.append(Category(name: name, folder: folder))
+            }
+            return Data("null".utf8)
+        case "rename_category":
+            let from = a["from"] as? String ?? "", to = a["to"] as? String ?? ""
+            if from != to, settings.categories.contains(where: { $0.name == to }) { throw EngineError("there is a category \"\(to)\" already") }
+            for i in settings.categories.indices where settings.categories[i].name == from { settings.categories[i].name = to }
+            for i in torrents.indices where torrents[i].category == from { torrents[i].category = to }
+            return Data("null".utf8)
+        case "remove_category":
+            let name = a["name"] as? String ?? ""
+            settings.categories.removeAll { $0.name == name }
+            for i in torrents.indices where torrents[i].category == name { torrents[i].category = nil }
+            return Data("null".utf8)
+        case "set_category":
+            let name = a["category"] as? String
+            if let name, !settings.categories.contains(where: { $0.name == name }) { settings.categories.append(Category(name: name, folder: nil)) }
+            for i in torrents.indices where ids.contains(torrents[i].id) { torrents[i].category = name }
+            return Data("null".utf8)
         case "place_of":
             return try encode("/Volumes/Media")
         case "stream_url":

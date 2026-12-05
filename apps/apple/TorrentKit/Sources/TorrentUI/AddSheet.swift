@@ -206,6 +206,7 @@ struct AddSheet: View {
 private struct Where: View {
     @Bindable var flow: AddFlow
     let model: AppModel
+    @State private var newCategory = false
 
     var body: some View {
         let s = model.strings
@@ -242,6 +243,8 @@ private struct Where: View {
             Menu {
                 Button(s.t("category.none")) { flow.category = nil }
                 ForEach(model.snapshot?.categories ?? []) { c in Button(c.name) { flow.category = c.name } }
+                Divider()
+                Button(s.t("category.add")) { newCategory = true }
             } label: {
                 HStack(spacing: 7) {
                     Text(flow.category ?? s.t("category.none")).lineLimit(1)
@@ -250,6 +253,9 @@ private struct Where: View {
             }
             .menuStyle(.button)
             .menuIndicator(.hidden)
+            .modifier(NewCategory(asking: $newCategory, strings: s) { name in
+                model.nameCategory(nil, name) { flow.category = $0 }
+            })
             .buttonStyle(FieldKey())
             .fixedSize()
         }

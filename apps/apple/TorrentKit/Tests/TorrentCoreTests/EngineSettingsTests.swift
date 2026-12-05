@@ -49,4 +49,37 @@ func theWindowsChangesReachTheEngine() async throws {
     #expect(s.watch.isEmpty)
     #expect(model.toast == nil)
     #expect(model.settings?.recentFolders.isEmpty == true)
+
+    // The categories, as the popover over the list makes, names, places and removes them.
+    func categories(_ done: ([TorrentCore.Category]) -> Bool) async -> [TorrentCore.Category] {
+        for _ in 0..<50 {
+            await model.refresh()
+            if let c = model.snapshot?.categories, done(c) { return c }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return model.snapshot?.categories ?? []
+    }
+    model.nameCategory(nil, "  Films  ")
+    let made = await categories { !$0.isEmpty }
+    #expect(made.map(\.name) == ["Films"])
+    model.setCategoryFolder("Films", "/Volumes/Media/Films")
+    let placed = await categories { $0.first?.folder != nil }
+    #expect(placed.first?.folder == "/Volumes/Media/Films")
+    model.category = "Films"
+    model.nameCategory("Films", "Cinema")
+    // Renamed, it keeps its folder, and the list stays narrowed to it.
+    // (Waited for till the rename has answered too: a snapshot may show it before.)
+    let renamed = await categories { $0.first?.name == "Cinema" && model.category == "Cinema" }
+    #expect(renamed == [TorrentCore.Category(name: "Cinema", folder: "/Volumes/Media/Films")])
+    #expect(model.category == "Cinema")
+    model.removeCategory("Cinema")
+    let gone = await categories { $0.isEmpty }
+    #expect(gone.isEmpty)
+    #expect(model.category == nil)
+    #expect(model.toast == nil)
+    // A name the engine turns down is chosen nowhere, and the toast says why.
+    model.nameCategory(nil, "Films, Series") { model.category = $0 }
+    for _ in 0..<50 where model.toast == nil { try? await Task.sleep(for: .milliseconds(100)) }
+    #expect(model.toast?.contains("commas") == true)
+    #expect(model.category == nil)
 }
