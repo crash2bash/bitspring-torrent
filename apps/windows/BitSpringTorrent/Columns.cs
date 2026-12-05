@@ -30,7 +30,7 @@ public sealed partial class Columns : INotifyPropertyChanged
         var now = listWidth >= Narrow;
         if (now == wide) return;
         wide = now;
-        foreach (var p in new[] { nameof(Size), nameof(Up), nameof(Pieces), nameof(Left), nameof(Shown) })
+        foreach (var p in new[] { nameof(Size), nameof(Up), nameof(Pieces), nameof(Left), nameof(Gap), nameof(Shown) })
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(p));
     }
 }
