@@ -34,7 +34,7 @@ public sealed partial class LimitsPanel : UserControl
         for (var d = 0; d < 7; d++)
         {
             Week.RowDefinitions.Add(new RowDefinition { Height = new GridLength(10) });
-            DayNames.Children.Add(new TextBlock { Text = days[d], FontSize = 11, Height = 10, LineHeight = 10, Foreground = Look.Brush(Look.MistDim), FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["Text"] });
+            DayNames.Children.Add(new TextBlock { Text = days[d], FontSize = 10, Height = 10, LineHeight = 10, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, TextLineBounds = TextLineBounds.Tight, Foreground = Look.Brush(Look.MistDim), FontFamily = (Microsoft.UI.Xaml.Media.FontFamily)Application.Current.Resources["Text"] });
         }
         for (var h = 0; h < 24; h++) Week.ColumnDefinitions.Add(new ColumnDefinition());
         for (var d = 0; d < 7; d++)

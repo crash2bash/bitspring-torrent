@@ -1,0 +1,427 @@
+using System.ComponentModel;
+using BitSpringTorrent.Core;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.Storage.Pickers;
+
+namespace BitSpringTorrent;
+
+/// <summary>The settings, as a page of the window: every one the engine has, in the sections of
+/// the web interface's, as cards. A change holds at once (the network's after a restart).</summary>
+public sealed partial class SettingsPage : UserControl
+{
+    private readonly AppModel model;
+    private readonly IntPtr window;
+    private readonly Action back;
+    private Strings S => model.S;
+    private string section = "general";
+
+    private static readonly (string Key, string Glyph, string Word)[] All =
+    [
+        ("general", "", "settings.general"),
+        ("downloads", "", "settings.downloads"),
+        ("speed", "", "settings.speedTab"),
+        ("seeding", "", "settings.seeding"),
+        ("network", "", "settings.network"),
+        ("watch", "", "watch.title"),
+        ("categories", "", "category.title"),
+    ];
+
+    public SettingsPage(AppModel model, IntPtr window, Action back)
+    {
+        this.model = model;
+        this.window = window;
+        this.back = back;
+        InitializeComponent();
+        TitleWord.Text = S.T("settings.title");
+        ToolTipService.SetToolTip(BackButton, S.T("common.back"));
+        foreach (var (key, glyph, word) in All)
+        {
+            var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 14 };
+            line.Children.Add(new FontIcon { Glyph = glyph, FontSize = 16 });
+            line.Children.Add(new TextBlock { Text = S.T(word), VerticalAlignment = VerticalAlignment.Center });
+            Sections.Items.Add(new ListViewItem { Content = line, Tag = key });
+        }
+        Sections.SelectedIndex = 0;
+        model.PropertyChanged += OnModel;
+    }
+
+    /// <summary>A section to open at, for screenshots: one of the keys above.</summary>
+    public void Open(string key)
+    {
+        var i = Array.FindIndex(All, a => a.Key == key);
+        if (i >= 0) Sections.SelectedIndex = i;
+    }
+
+    private void OnModel(object? sender, PropertyChangedEventArgs e)
+    {
+        // The settings came back changed (or the categories did): drawn again, unless a box
+        // is being typed in.
+        if (e.PropertyName is nameof(AppModel.Settings) or nameof(AppModel.RestartPending) && FocusManager.GetFocusedElement(XamlRoot) is not (TextBox or NumberBox))
+            Draw();
+    }
+
+    private void OnBack(object sender, RoutedEventArgs e) => back();
+
+    private void OnSection(object sender, SelectionChangedEventArgs e)
+    {
+        if (Sections.SelectedItem is ListViewItem { Tag: string key })
+        {
+            section = key;
+            Draw();
+        }
+    }
+
+    // --- The cards ---------------------------------------------------------------------------
+
+    private void Draw()
+    {
+        Body.Children.Clear();
+        if (model.Settings is not { } s) return;
+        var title = All.First(a => a.Key == section).Word;
+        Body.Children.Add(new TextBlock { Text = S.T(title), FontFamily = Font("FiguresBold"), FontSize = 28, Margin = new Thickness(0, 6, 0, 12) });
+        switch (section)
+        {
+            case "general": General(s); break;
+            case "downloads": Downloads(s); break;
+            case "speed": Speed(s); break;
+            case "seeding": Seeding(s); break;
+            case "network": Network(s); break;
+            case "watch": Watch(s); break;
+            case "categories": Categories(s); break;
+        }
+    }
+
+    private static FontFamily Font(string key) => (FontFamily)Application.Current.Resources[key];
+
+    /// <summary>A card: a glyph, a title and what it does, and its control at the right.</summary>
+    private Border Card(string glyph, string title, string? hint, UIElement? end, UIElement? below = null)
+    {
+        var grid = new Grid { ColumnSpacing = 16, MinHeight = 44 };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition());
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.Children.Add(new FontIcon { Glyph = glyph, FontSize = 18, VerticalAlignment = VerticalAlignment.Center });
+        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+        words.Children.Add(new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrEmpty(hint))
+            words.Children.Add(new TextBlock { Text = hint, FontSize = 12.5, Foreground = Look.Brush(Look.Mist), TextWrapping = TextWrapping.Wrap });
+        Grid.SetColumn(words, 1);
+        grid.Children.Add(words);
+        if (end is FrameworkElement fe)
+        {
+            fe.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(fe, 2);
+            grid.Children.Add(fe);
+        }
+        var inside = new StackPanel { Spacing = 10 };
+        inside.Children.Add(grid);
+        if (below != null) inside.Children.Add(below);
+        return new Border
+        {
+            Child = inside,
+            Padding = new Thickness(16, 12, 16, 12),
+            CornerRadius = new CornerRadius(6),
+            Background = Look.Brush(Windows.UI.Color.FromArgb(0x0B, 255, 255, 255)),
+            BorderBrush = Look.Brush(Windows.UI.Color.FromArgb(0x10, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+        };
+    }
+
+    private void Add(UIElement e) => Body.Children.Add(e);
+
+    private void Group(string title) =>
+        Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, FontSize = 15, Margin = new Thickness(0, 18, 0, 6) });
+
+    private void Note(string text) =>
+        Add(new TextBlock { Text = text, FontSize = 13, Foreground = Look.Brush(Look.Mist), TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 0, 0, 10) });
+
+    private ToggleSwitch Switch(bool on, Func<Settings, bool, Settings> set)
+    {
+        var sw = new ToggleSwitch { IsOn = on, MinWidth = 0, OnContent = S.T("win.on"), OffContent = S.T("win.off") };
+        sw.Toggled += (_, _) => model.Change(st => set(st, sw.IsOn));
+        return sw;
+    }
+
+    /// <summary>A number, saved when the box is left; empty is "none" (null).</summary>
+    private NumberBox Number(double? value, double min, double max, string empty, Func<Settings, double?, Settings> set, int digits = 0)
+    {
+        var box = new NumberBox
+        {
+            Value = value ?? double.NaN, Minimum = min, Maximum = max, Width = 150, PlaceholderText = empty,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, ValidationMode = NumberBoxValidationMode.InvalidInputOverwritten,
+            NumberFormatter = new Windows.Globalization.NumberFormatting.DecimalFormatter { FractionDigits = digits, IsGrouped = false },
+        };
+        box.ValueChanged += (_, a) =>
+        {
+            var v = double.IsNaN(a.NewValue) ? (double?)null : a.NewValue;
+            model.Change(st => set(st, v));
+        };
+        return box;
+    }
+
+    private Button Button(string text, Action act, bool accent = false)
+    {
+        var b = new Button { Content = text };
+        if (accent) b.Style = (Style)Application.Current.Resources["AccentButtonStyle"];
+        b.Click += (_, _) => act();
+        return b;
+    }
+
+    private async Task<string?> PickFolder()
+    {
+        var picker = new FolderPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+        picker.FileTypeFilter.Add("*");
+        WinRT.Interop.InitializeWithWindow.Initialize(picker, window);
+        return (await picker.PickSingleFolderAsync())?.Path;
+    }
+
+    private void RestartNote()
+    {
+        Add(new InfoBar
+        {
+            IsOpen = true, IsClosable = false, Severity = model.RestartPending ? InfoBarSeverity.Warning : InfoBarSeverity.Informational,
+            Message = S.T(model.RestartPending ? "settings.restartPending" : "settings.restartNote"), Margin = new Thickness(0, 0, 0, 12),
+        });
+    }
+
+    // --- The sections ------------------------------------------------------------------------
+
+    private void General(Settings s)
+    {
+        var languages = new ComboBox { MinWidth = 200 };
+        var codes = new[] { "", "en", "ru" };
+        languages.Items.Add(S.T("settings.systemLanguage"));
+        languages.Items.Add("English");
+        languages.Items.Add("Русский");
+        languages.SelectedIndex = Math.Max(0, Array.IndexOf(codes, AppPreferences.Language ?? ""));
+        languages.SelectionChanged += (_, _) =>
+        {
+            AppPreferences.Language = codes[languages.SelectedIndex] is { Length: > 0 } c ? c : null;
+            model.Say(S.T("win.languageNext"));
+        };
+        Add(Card("", S.T("settings.language"), null, languages));
+
+        var player = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        player.Children.Add(Button(S.T("settings.choose"), async () =>
+        {
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.ComputerFolder };
+            picker.FileTypeFilter.Add(".exe");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, window);
+            if (await picker.PickSingleFileAsync() is { } file) model.Change(st => st with { VideoPlayer = file.Path });
+        }));
+        if (s.VideoPlayer != null) player.Children.Add(Button(S.T("settings.auto"), () => model.Change(st => st with { VideoPlayer = null })));
+        Add(Card("", S.T("settings.player"), s.VideoPlayer ?? S.T("settings.playerAuto"), player));
+    }
+
+    private void Downloads(Settings s)
+    {
+        Add(Card("", S.T("settings.folder"), s.DownloadFolder, Button(S.T("settings.choose"), async () =>
+        {
+            if (await PickFolder() is { } f) model.Change(st => st with { DownloadFolder = f });
+        })));
+        if (s.RecentFolders.Count > 0)
+        {
+            Group(S.T("add.recent"));
+            foreach (var folder in s.RecentFolders)
+            {
+                var forget = new Button { Content = new FontIcon { Glyph = "", FontSize = 12 }, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
+                ToolTipService.SetToolTip(forget, S.T("add.forgetRecent"));
+                forget.Click += (_, _) => model.ForgetFolders(folder);
+                Add(Card("", folder, null, forget));
+            }
+            Add(new HyperlinkButton { Content = S.T("add.forgetRecent"), Margin = new Thickness(0, 4, 0, 0) }.With(h => h.Click += (_, _) => model.ForgetFolders(null)));
+        }
+    }
+
+    private void Speed(Settings s)
+    {
+        Note(S.T("settings.limitsNote"));
+        Group(S.T("limit.usual"));
+        Add(Card("", S.T("limit.down"), null, Scale(s.DownloadLimit, (st, v) => st with { DownloadLimit = v }, Look.Brass)));
+        Add(Card("", S.T("limit.up"), null, Scale(s.UploadLimit, (st, v) => st with { UploadLimit = v }, Look.Patina)));
+        Group(S.T("limit.second"));
+        Add(Card("", S.T("limit.down"), null, Scale(s.AltDownloadLimit, (st, v) => st with { AltDownloadLimit = v }, Look.Brass)));
+        Add(Card("", S.T("limit.up"), null, Scale(s.AltUploadLimit, (st, v) => st with { AltUploadLimit = v }, Look.Patina)));
+        Add(Card("", S.T("mac.byClock"), S.T("settings.secondNote"), Switch(s.AltSchedule.On, (st, on) => st with { AltSchedule = st.AltSchedule with { On = on } })));
+        Group(S.T("settings.queue"));
+        Add(Card("", S.T("settings.active"), S.T("settings.activeHint"),
+            Number(s.ActiveDownloads, 1, 100, S.T("settings.activeAll"), (st, v) => st with { ActiveDownloads = v is { } n ? (int)n : null })));
+    }
+
+    /// <summary>A limit on the scale of round values, its value beside it.</summary>
+    private StackPanel Scale(uint? limit, Func<Settings, uint?, Settings> set, Windows.UI.Color tone)
+    {
+        var value = new TextBlock { Width = 90, TextAlignment = TextAlignment.Right, FontFamily = Font("FiguresBold"), FontSize = 15, Foreground = Look.Brush(tone), VerticalAlignment = VerticalAlignment.Center };
+        var slider = new Slider { Width = 220, Minimum = 0, Maximum = Limits.Steps.Length, StepFrequency = 1, Value = Limits.Index(limit), IsThumbToolTipEnabled = false, VerticalAlignment = VerticalAlignment.Center };
+        slider.Resources["SliderTrackValueFill"] = Look.Brush(tone);
+        slider.Resources["SliderThumbBackground"] = Look.Brush(tone);
+        value.Text = Limits.Text(limit, S);
+        var timer = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread().CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(500);
+        timer.IsRepeating = false;
+        timer.Tick += (_, _) => model.Change(st => set(st, Limits.Value((int)slider.Value)));
+        slider.ValueChanged += (_, e) =>
+        {
+            value.Text = Limits.Text(Limits.Value((int)e.NewValue), S);
+            timer.Stop();
+            timer.Start();
+        };
+        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        row.Children.Add(slider);
+        row.Children.Add(value);
+        return row;
+    }
+
+    private void Seeding(Settings s)
+    {
+        Note(S.T("settings.seedNote"));
+        Add(Card("", S.T("settings.seedRatio"), null,
+            Number(s.SeedRatio, 0, 100, S.T("seed.noLimit"), (st, v) => st with { SeedRatio = v is { } r ? (float)r : null }, 1)));
+        Add(Card("", S.T("settings.seedMinutes"), null,
+            Number(s.SeedMinutes, 1, 1_000_000, S.T("seed.noLimit"), (st, v) => st with { SeedMinutes = v is { } m ? (uint)m : null })));
+        Note(S.T("settings.seedOwnNote"));
+    }
+
+    private void Network(Settings s)
+    {
+        RestartNote();
+        Add(Card("", S.T("settings.port"), null, Number(s.ListenPort, 1024, 65535, "51413", (st, v) => v is { } p ? st with { ListenPort = (ushort)p } : st)));
+        Add(Card("", S.T("settings.upnp"), S.T("settings.upnpHint"), Switch(s.Upnp, (st, on) => st with { Upnp = on })));
+        Add(Card("", S.T("settings.dht"), S.T("settings.dhtHint"), Switch(s.Dht, (st, on) => st with { Dht = on })));
+        Add(Card("", S.T("settings.lsd"), S.T("settings.lsdHint"), Switch(s.LocalDiscovery, (st, on) => st with { LocalDiscovery = on })));
+        Add(Card("", S.T("settings.utp"), S.T("settings.utpHint"), Switch(s.Utp, (st, on) => st with { Utp = on })));
+        Add(Card("", S.T("settings.peers"), null,
+            Number(s.PeersPerTorrent, 1, 10_000, S.T("settings.auto"), (st, v) => st with { PeersPerTorrent = v is { } n ? (int)n : null })));
+        var proxy = new TextBox { Text = s.Proxy ?? "", Width = 260, PlaceholderText = "socks5://host:port" };
+        proxy.LostFocus += (_, _) =>
+        {
+            var v = proxy.Text.Trim();
+            model.Change(st => st with { Proxy = v.Length == 0 ? null : v });
+        };
+        Add(Card("", S.T("settings.proxy"), null, proxy));
+        Group(S.T("details.trackers"));
+        Add(Card("", S.T("settings.everyTier"), S.T("settings.everyTierHint"), Switch(s.AnnounceEveryTier, (st, on) => st with { AnnounceEveryTier = on })));
+        Add(Card("", S.T("settings.everyTracker"), S.T("settings.everyTrackerHint"), Switch(s.AnnounceEveryTracker, (st, on) => st with { AnnounceEveryTracker = on })));
+        Add(Card("", S.T("settings.localTrackers"), S.T("settings.localTrackersHint"), Switch(s.LocalTrackers, (st, on) => st with { LocalTrackers = on })));
+    }
+
+    private void Watch(Settings s)
+    {
+        Note(S.T("watch.note"));
+        foreach (var w in s.Watch)
+        {
+            var category = new ComboBox { MinWidth = 150 };
+            category.Items.Add(S.T("category.none"));
+            foreach (var c in s.Categories) category.Items.Add(c.Name);
+            category.SelectedIndex = w.Category is { } wc ? Math.Max(0, s.Categories.FindIndex(c => c.Name == wc) + 1) : 0;
+            var folder = w.Folder;
+            category.SelectionChanged += (_, _) =>
+            {
+                var name = category.SelectedIndex > 0 ? (string)category.SelectedItem : null;
+                model.Change(st => st with { Watch = [.. st.Watch.Select(x => x.Folder == folder ? x with { Category = name } : x)] });
+            };
+            var remove = new Button { Content = new FontIcon { Glyph = "", FontSize = 14 } };
+            ToolTipService.SetToolTip(remove, S.T("watch.remove", ("folder", folder)));
+            remove.Click += (_, _) => model.Change(st => st with { Watch = [.. st.Watch.Where(x => x.Folder != folder)] });
+            var end = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+            end.Children.Add(category);
+            end.Children.Add(remove);
+            Add(Card("", folder, null, end));
+        }
+        Add(Button(S.T("watch.add"), async () =>
+        {
+            if (await PickFolder() is { } f && s.Watch.All(w => w.Folder != f))
+                model.Change(st => st with { Watch = [.. st.Watch, new WatchFolder { Folder = f }] });
+        }).With(b => b.Margin = new Thickness(0, 8, 0, 0)));
+    }
+
+    private void Categories(Settings s)
+    {
+        foreach (var c in s.Categories)
+        {
+            var name = c.Name;
+            var menu = new MenuFlyout();
+            menu.Items.Add(Item(S.T("category.folder"), async () =>
+            {
+                if (await PickFolder() is { } f) model.SaveCategory(name, f);
+            }));
+            if (c.Folder != null) menu.Items.Add(Item(S.T("category.noFolder"), () => model.SaveCategory(name, null)));
+            menu.Items.Add(Item(S.T("category.rename"), async () =>
+            {
+                if (await Ask(S.T("category.rename"), name) is { Length: > 0 } to && to != name) model.RenameCategory(name, to);
+            }));
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(Item(S.T("category.remove"), () => model.RemoveCategory(name)));
+            var more = new Button { Content = new FontIcon { Glyph = "", FontSize = 14 }, Flyout = menu };
+            Add(Card("", name, c.Folder ?? S.T("category.noFolder"), more));
+        }
+        Add(Button(S.T("category.add"), async () =>
+        {
+            if (await Ask(S.T("category.name"), "") is { Length: > 0 } n) model.SaveCategory(n, null);
+        }).With(b => b.Margin = new Thickness(0, 8, 0, 0)));
+    }
+
+    private static MenuFlyoutItem Item(string text, Action act)
+    {
+        var item = new MenuFlyoutItem { Text = text };
+        item.Click += (_, _) => act();
+        return item;
+    }
+
+    /// <summary>A name typed in Windows' dialog; null when it was let be.</summary>
+    private async Task<string?> Ask(string title, string start)
+    {
+        var box = new TextBox { Text = start, Width = 320 };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = XamlRoot, Title = title, Content = box, RequestedTheme = ElementTheme.Dark,
+            PrimaryButtonText = S.T("win.done"), CloseButtonText = S.T("common.cancel"), DefaultButton = ContentDialogButton.Primary,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary ? box.Text.Trim() : null;
+    }
+}
+
+internal static class Fluent
+{
+    /// <summary>A control with something done to it, in an expression.</summary>
+    public static T With<T>(this T element, Action<T> change)
+    {
+        change(element);
+        return element;
+    }
+}
+
+/// <summary>What only the Windows app keeps: its language. A file beside the engine's state.</summary>
+public static class AppPreferences
+{
+    public static string? Folder { get; set; }
+
+    private static string? File => Folder is { } f ? System.IO.Path.Combine(f, "windows-app.json") : null;
+
+    public static string? Language
+    {
+        get
+        {
+            try
+            {
+                if (File is not { } f || !System.IO.File.Exists(f)) return null;
+                var text = System.IO.File.ReadAllText(f);
+                var at = text.IndexOf("\"language\":\"", StringComparison.Ordinal);
+                if (at < 0) return null;
+                var start = at + 12;
+                var end = text.IndexOf('"', start);
+                return end > start ? text[start..end] : null;
+            }
+            catch (IOException) { return null; }
+        }
+        set
+        {
+            if (File is not { } f) return;
+            try { System.IO.File.WriteAllText(f, value is { } v && v.All(char.IsAsciiLetter) ? $"{{\"language\":\"{v}\"}}" : "{}"); }
+            catch (IOException) { }
+        }
+    }
+}

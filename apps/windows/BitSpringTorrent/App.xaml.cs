@@ -21,7 +21,9 @@ public partial class App : Application
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
         var launch = Program.Launch;
-        var strings = new Strings(Path.Combine(AppContext.BaseDirectory, "locales"), launch.Language);
+        // The language chosen in the settings is kept beside the engine's state.
+        if (!launch.Demo) AppPreferences.Folder = StateFolder(launch);
+        var strings = new Strings(Path.Combine(AppContext.BaseDirectory, "locales"), launch.Language ?? AppPreferences.Language);
         string? failed = null;
         try
         {
@@ -46,9 +48,12 @@ public partial class App : Application
 
     /// <summary>The engine on the Tauri app's state, so the settings and the torrents carry
     /// over: %APPDATA%\dev.bitspring.torrent, downloads to the user's Downloads.</summary>
+    private static string StateFolder(Launch launch) =>
+        launch.State ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "dev.bitspring.torrent");
+
     private static RustBackend StartEngine(Launch launch)
     {
-        var state = launch.State ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "dev.bitspring.torrent");
+        var state = StateFolder(launch);
         Directory.CreateDirectory(state);
         var downloads = launch.Downloads ?? KnownFolders.Downloads() ?? Path.Combine(state, "downloads");
         return RustBackend.Start(state, downloads);

@@ -79,6 +79,11 @@ public sealed partial class MainWindow : Window
         if (launch.Filter is { } f && Enum.TryParse<Filter>(f, true, out var filter)) Model.Filter = filter;
         if (launch.Show is "files" or "peers" or "trackers" or "info") ShowTab(launch.Show);
         if (launch.Show == "magnet") Root.Loaded += async (_, _) => await ShowAdd(new AddFlow(Model));
+        if (launch.Show?.StartsWith("settings") == true) Root.Loaded += async (_, _) =>
+        {
+            await Task.Delay(1200);
+            ShowSettings(launch.Show.Split(':') is [_, var part] ? part : null);
+        };
         if (launch.Show == "options") Root.Loaded += async (_, _) =>
         {
             await Task.Delay(1500);
@@ -536,7 +541,31 @@ public sealed partial class MainWindow : Window
         await ShowAdd(flow);
     }
     private void OnLimits(object sender, RoutedEventArgs e) => LimitsFlyout(FlyoutPlacementMode.BottomEdgeAlignedRight).ShowAt(LimitsButton);
-    private void OnSettings(object sender, RoutedEventArgs e) => Model.Say(S.T("win.soon"));
+    private void OnSettings(object sender, RoutedEventArgs e) => ShowSettings();
+
+    // --- Pages in place of the list ------------------------------------------------------------
+
+    /// <summary>A page over the list (the settings, the rules), with its way back.</summary>
+    private void ShowPage(UIElement page)
+    {
+        PageHost.Children.Clear();
+        PageHost.Children.Add(page);
+        PageHost.Visibility = Visibility.Visible;
+    }
+
+    private void ClosePage()
+    {
+        PageHost.Visibility = Visibility.Collapsed;
+        PageHost.Children.Clear();
+        List.Focus(FocusState.Programmatic);
+    }
+
+    public void ShowSettings(string? section = null)
+    {
+        var page = new SettingsPage(Model, Hwnd, ClosePage);
+        ShowPage(page);
+        if (section != null) page.Open(section);
+    }
 
     // --- The inspector's tabs -----------------------------------------------------------------
 

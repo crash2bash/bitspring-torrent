@@ -176,7 +176,9 @@ public sealed class AppModel : Observable
     {
         try
         {
-            Settings = (await Backend.Call<SettingsView>("get_settings")).Settings;
+            var view = await Backend.Call<SettingsView>("get_settings");
+            Settings = view.Settings;
+            RestartPending |= view.RestartPending;
             Changed(nameof(Settings));
         }
         catch (EngineError e) { Say(e); }
@@ -215,6 +217,11 @@ public sealed class AppModel : Observable
 
     private void SyncCategories(Snapshot snap)
     {
+        if (Settings is { } st && !st.Categories.SequenceEqual(snap.Categories))
+        {
+            Settings = st with { Categories = snap.Categories };
+            Changed(nameof(Settings));
+        }
         var names = snap.Categories.Select(c => c.Name).ToList();
         if (Categories.SequenceEqual(names)) return;
         Categories.Clear();
@@ -334,8 +341,33 @@ public sealed class AppModel : Observable
         var changed = edit(s);
         Settings = changed;
         Changed(nameof(Settings));
-        Run(() => Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(changed)))));
+        Run(async () =>
+        {
+            if (await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(changed))))) RestartPending = true;
+        });
     }
+
+    private bool restartPending;
+    /// <summary>Changes saved that hold only once the app is started again (the network's).</summary>
+    public bool RestartPending { get => restartPending; private set => Set(ref restartPending, value); }
+
+    /// <summary>A category made, or its folder changed (null: with the other downloads).</summary>
+    public void SaveCategory(string name, string? folder) =>
+        Run(() => Backend.Send("save_category", Wire.Args(("name", name), ("folder", folder))));
+
+    public void RenameCategory(string from, string to) =>
+        Run(() => Backend.Send("rename_category", Wire.Args(("from", from), ("to", to))));
+
+    public void RemoveCategory(string name) =>
+        Run(() => Backend.Send("remove_category", Wire.Args(("name", name))));
+
+    /// <summary>The recent folders forgotten: one, or all (null).</summary>
+    public void ForgetFolders(string? folder) =>
+        Run(async () =>
+        {
+            await Backend.Send("forget_folders", Wire.Args(("folder", folder)));
+            await LoadSettings();
+        });
 
     // --- Files and players ---------------------------------------------------------------
 

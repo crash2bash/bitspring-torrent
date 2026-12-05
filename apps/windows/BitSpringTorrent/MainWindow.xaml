@@ -532,6 +532,9 @@
             <DropDownButton x:Name="SetButton" Grid.Column="8" Height="28" CornerRadius="4" FontFamily="{StaticResource Text}" FontSize="13" Content="{x:Bind Model.Session.Limits, Mode=OneWay}" />
         </Grid>
 
+        <!-- A page in place of the list: the settings, the rules. -->
+        <Grid x:Name="PageHost" Grid.Row="1" Grid.RowSpan="3" Background="{StaticResource GroundBrush}" Visibility="Collapsed" />
+
         <!-- Something that happened, for a few seconds -->
         <InfoBar
             Grid.Row="2"

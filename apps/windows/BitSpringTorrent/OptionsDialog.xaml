@@ -13,13 +13,14 @@
             <TextBlock x:Name="SpeedWord" FontFamily="{StaticResource TextBold}" FontSize="14" />
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="128" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="64" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="76" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ToggleSwitch x:Name="DownOn" OnContent="" OffContent="" MinWidth="0" Toggled="OnDownOn" />
-                <TextBlock x:Name="DownWord" Margin="52,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" />
-                <Slider x:Name="DownSlider" Grid.Column="1" Minimum="0" StepFrequency="1" IsThumbToolTipEnabled="False" VerticalAlignment="Center" ValueChanged="OnDown">
+                <ToggleSwitch x:Name="DownOn" OnContent="" OffContent="" MinWidth="0" Width="44" Toggled="OnDownOn" />
+                <TextBlock x:Name="DownWord" Grid.Column="1" VerticalAlignment="Center" />
+                <Slider x:Name="DownSlider" Grid.Column="2" Minimum="0" StepFrequency="1" IsThumbToolTipEnabled="False" VerticalAlignment="Center" ValueChanged="OnDown">
                     <Slider.Resources>
                         <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FFC9A45C" />
                         <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FFD4B371" />
@@ -29,17 +30,18 @@
                         <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FFB8944E" />
                     </Slider.Resources>
                 </Slider>
-                <TextBlock x:Name="DownValue" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="{StaticResource FiguresBold}" FontSize="14.5" Foreground="{StaticResource BrassBrush}" />
+                <TextBlock x:Name="DownValue" Grid.Column="3" MinWidth="72" TextAlignment="Right" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="{StaticResource FiguresBold}" FontSize="14.5" Foreground="{StaticResource BrassBrush}" />
             </Grid>
             <Grid ColumnSpacing="12">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="128" />
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="64" />
                     <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="76" />
+                    <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <ToggleSwitch x:Name="UpOn" OnContent="" OffContent="" MinWidth="0" Toggled="OnUpOn" />
-                <TextBlock x:Name="UpWord" Margin="52,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False" />
-                <Slider x:Name="UpSlider" Grid.Column="1" Minimum="0" StepFrequency="1" IsThumbToolTipEnabled="False" VerticalAlignment="Center" ValueChanged="OnUp">
+                <ToggleSwitch x:Name="UpOn" OnContent="" OffContent="" MinWidth="0" Width="44" Toggled="OnUpOn" />
+                <TextBlock x:Name="UpWord" Grid.Column="1" VerticalAlignment="Center" />
+                <Slider x:Name="UpSlider" Grid.Column="2" Minimum="0" StepFrequency="1" IsThumbToolTipEnabled="False" VerticalAlignment="Center" ValueChanged="OnUp">
                     <Slider.Resources>
                         <SolidColorBrush x:Key="SliderTrackValueFill" Color="#FF5FB3A3" />
                         <SolidColorBrush x:Key="SliderTrackValueFillPointerOver" Color="#FF6FC2B2" />
@@ -49,7 +51,7 @@
                         <SolidColorBrush x:Key="SliderThumbBackgroundPressed" Color="#FF52A091" />
                     </Slider.Resources>
                 </Slider>
-                <TextBlock x:Name="UpValue" Grid.Column="2" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="{StaticResource FiguresBold}" FontSize="14.5" Foreground="{StaticResource PatinaBrush}" />
+                <TextBlock x:Name="UpValue" Grid.Column="3" MinWidth="72" TextAlignment="Right" HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="{StaticResource FiguresBold}" FontSize="14.5" Foreground="{StaticResource PatinaBrush}" />
             </Grid>
             <TextBlock x:Name="ShareLine" Style="{StaticResource Quiet}" FontSize="12.5" TextWrapping="Wrap" />
         </StackPanel>

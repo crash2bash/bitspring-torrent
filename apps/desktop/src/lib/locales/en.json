@@ -576,5 +576,8 @@
   "win.engineFailed": "The engine did not start: {why}. What you see is sample data.",
   "win.done": "Done",
   "win.options": "Options…",
-  "win.ownLimits": "Its own speed limits"
+  "win.ownLimits": "Its own speed limits",
+  "win.on": "On",
+  "win.off": "Off",
+  "win.languageNext": "The language changes the next time the app is started."
 }
