@@ -119,9 +119,11 @@ struct AddSheet: View {
                 HStack(spacing: 10) {
                     footNote
                     Spacer(minLength: 8)
+                    // Once it is being added there is no taking it back from here.
                     Button(s.t("common.cancel")) { flow.cancel() }
                         .buttonStyle(PillButton())
                         .keyboardShortcut(.cancelAction)
+                        .disabled(flow.stage == .adding)
                     if p.playFile != nil, p.files.contains(where: { $0.kind == .video && flow.chosen.contains($0.index) }) {
                         Button {
                             flow.commit(watch: true)

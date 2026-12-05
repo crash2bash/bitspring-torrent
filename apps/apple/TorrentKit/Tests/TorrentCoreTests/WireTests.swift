@@ -107,3 +107,33 @@ private let locales = URL(filePath: #filePath).deletingLastPathComponent()
     view = try await demo.call("get_settings")
     #expect(view.settings.recentFolders.isEmpty)
 }
+
+/// A change of one hour on the grid leaves a stretch set to the minute elsewhere as it was.
+@Test func anHourChangedKeepsTheMinutesElsewhere() {
+    let monday = [true, false, false, false, false, false, false]
+    let s = Schedule(on: true, spans: [Span(days: monday, from: 9 * 60 + 5, to: 9 * 60 + 20)])
+    var grid = s.hourGrid()
+    grid[4][10] = true
+    let e = s.edited(to: grid)
+    #expect(e.holds(minuteOfWeek: 9 * 60 + 10))
+    #expect(!e.holds(minuteOfWeek: 9 * 60 + 25))
+    #expect(!e.holds(minuteOfWeek: 9 * 60 + 2))
+    #expect(e.holds(minuteOfWeek: 4 * 1440 + 10 * 60 + 59))
+    #expect(!e.holds(minuteOfWeek: 4 * 1440 + 11 * 60))
+}
+
+/// Hours alike on several days stay one stretch, so the engine's 64 hold after an edit.
+@Test func theSameHoursOnSeveralDaysStayOneStretch() {
+    let weekdays = [true, true, true, true, true, false, false]
+    var spans: [Span] = []
+    for hour in 0..<10 {
+        let from = UInt16(hour * 60 + 5)
+        spans.append(Span(days: weekdays, from: from, to: from + 15))
+    }
+    let s = Schedule(on: true, spans: spans)
+    var grid = s.hourGrid()
+    grid[6][22] = true
+    let e = s.edited(to: grid)
+    #expect(e.spans.count == 11)
+    #expect(e.holds(minuteOfWeek: 2 * 1440 + 3 * 60 + 10))
+}

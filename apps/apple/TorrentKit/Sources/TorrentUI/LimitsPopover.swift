@@ -114,7 +114,8 @@ struct LimitScale: View {
 
     var body: some View {
         let index = dragging ?? Double(Self.index(of: value))
-        let shown = Self.value(at: Int(index.rounded()))
+        // The limit as it is set, whatever step the stop stands nearest; a step's while dragged.
+        let shown = dragging == nil ? value : Self.value(at: Int(index.rounded()))
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
                 Text(title).font(Look.font(.regular, 13)).foregroundStyle(Look.mist)
@@ -146,7 +147,7 @@ struct LimitScale: View {
 
 /// The week as seven rows of 24 hours, lit where the second set holds. A click switches an
 /// hour; a drag paints the hours it passes with what the first one became.
-private struct Week: View {
+struct Week: View {
     let schedule: Schedule
     let locale: String
     let save: (Schedule) -> Void
@@ -184,7 +185,7 @@ private struct Week: View {
                     next[d][h] = to
                     grid = next
                 }.onEnded { _ in
-                    if let grid { save(Self.schedule(of: grid, on: schedule.on)) }
+                    if let grid { save(schedule.edited(to: grid)) }
                     paint = nil
                     // The new hours stay drawn until the settings come back with them.
                     Task { try? await Task.sleep(for: .seconds(1.5)); grid = nil }
@@ -201,9 +202,7 @@ private struct Week: View {
         }
     }
 
-    static func grid(of schedule: Schedule) -> [[Bool]] {
-        (0..<7).map { d in (0..<24).map { h in schedule.holds(minuteOfWeek: d * 1440 + h * 60 + 30) } }
-    }
+    static func grid(of schedule: Schedule) -> [[Bool]] { schedule.hourGrid() }
 
     /// A stretch for each run of hours in a day (a run to midnight ends at 00:00).
     static func schedule(of grid: [[Bool]], on: Bool) -> Schedule {

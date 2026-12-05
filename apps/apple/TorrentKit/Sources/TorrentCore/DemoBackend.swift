@@ -9,6 +9,8 @@ public final class DemoBackend: Backend, @unchecked Sendable {
     private var settings: Settings
     private var alt = false
     private var feedsView = DemoBackend.demoFeeds()
+    /// A row to make an added torrent of, whatever is left of the list.
+    private let template: TorrentSummary
     private let began = Date()
 
     public init() {
@@ -38,6 +40,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             t("8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3", 10, "LibreOffice 25.8 for macOS", "Apps", .completed, size: 0.305, done: 1),
             t("91a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4", 11, "Tears of Steel 4K", "Films", .error, size: 6.4, done: 0.42, error: "The disk “Media 2” is not connected"),
         ]
+        template = torrents[7]
         // Big Buck Bunny: what the card's pages show (design: Card).
         torrents[1].tags = ["blender", "4k"]
         torrents[1].seeding = .own(ratio: 2, minutes: nil)
@@ -210,6 +213,10 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return Data("null".utf8)
         case "take_notices":
             return Data("[]".utf8)
+        case "outside_link":
+            return try encode(a["link"] as? String ?? "")
+        case "to_open":
+            return Data("null".utf8)
         case "announce", "add_trackers", "remove_trackers", "add_web_seeds", "remove_web_seeds":
             return Data("1".utf8)
         case "set_torrent_limits":
@@ -314,7 +321,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             return Data("[]".utf8)
         case "add":
             if !torrents.contains(where: { $0.id == sintel.id }) {
-                var x = torrents[7]
+                var x = template
                 x.id = sintel.id
                 x.order = torrents.count
                 x.name = sintel.name

@@ -284,7 +284,7 @@ private struct Matches: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(Array(editor.matches.enumerated()), id: \.element.id) { i, m in
+                        ForEach(Array(editor.matches.enumerated()), id: \.element.key) { i, m in
                             row(m)
                                 .overlay(alignment: .top) { if i > 0 { Rectangle().fill(Color.white.opacity(0.05)).frame(height: 1) } }
                         }
@@ -303,7 +303,7 @@ private struct Matches: View {
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Color(hex: 0x04080C, opacity: 0.42)))
         .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Color.white.opacity(0.06), lineWidth: 1))
-        .animation(Motion.content, value: editor.matches)
+        .animation(Motion.content, value: editor.matches.map(\.key))
     }
 
     private func row(_ m: RuleMatch) -> some View {

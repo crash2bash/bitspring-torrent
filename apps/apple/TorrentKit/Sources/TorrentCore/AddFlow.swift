@@ -35,7 +35,14 @@ public final class AddFlow: Identifiable {
     public var folder: String? {
         didSet { if folder != oldValue { lookForExisting() } }
     }
-    public var category: String?
+    /// The category: with no folder chosen, a category's own folder is where it goes (as the
+    /// engine's add has it), so a change of it is a change of where.
+    public var category: String? {
+        didSet { if category != oldValue && folder == nil { lookForExisting() } }
+    }
+    /// The files already there are being looked for in a new place: nothing is added meanwhile.
+    public private(set) var checkingExisting = false
+    private var existingAsked = 0
     public var inOrder = false
     public var startNow = true
     public var overExisting = false
@@ -65,6 +72,9 @@ public final class AddFlow: Identifiable {
         AddFlow(model: model)
     }
 
+    /// Stops looking for what is already there (the sheet is going).
+    func forget() { existingAsked += 1 }
+
     /// Looks at what was typed.
     public func lookAtLink() {
         let typed = link.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -87,7 +97,13 @@ public final class AddFlow: Identifiable {
                 let p: Preview = try await model.backend.call("preview", A(source: source))
                 preview = p
                 chosen = Set(p.files.map(\.index))
-                existing = p.existingFiles
+                // The engine looked in the download folder; a category's own folder (one the
+                // list was narrowed to) is looked in now, before anything can be added.
+                if base == nil {
+                    existing = p.existingFiles
+                } else {
+                    lookForExisting()
+                }
                 // What is to be watched comes in order, from its first minute on.
                 inOrder = p.playFile != nil && p.files.contains { $0.kind == .video }
                 stage = .ready
@@ -97,13 +113,29 @@ public final class AddFlow: Identifiable {
         }
     }
 
+    /// Asks which files are in the place it would now go. Consent to continue over files
+    /// is for the files it was given for: it is taken back at once, and an answer about an
+    /// earlier place is dropped.
     private func lookForExisting() {
         guard let preview, let model else { return }
+        overExisting = false
+        existing = []
+        checkingExisting = true
+        existingAsked += 1
+        let asked = existingAsked
         struct A: Encodable { let id: String; let folder: String? }
         Task {
-            existing = (try? await model.backend.call("existing_files", A(id: preview.id, folder: folder))) ?? []
-            if existing.isEmpty { overExisting = false }
+            let found: [Int] = (try? await model.backend.call("existing_files", A(id: preview.id, folder: base))) ?? []
+            guard asked == existingAsked else { return }
+            existing = found
+            checkingExisting = false
         }
+    }
+
+    /// The folder it goes into, as the engine's add decides it: the one chosen, else the
+    /// category's own, else (nil) the download folder.
+    private var base: String? {
+        folder ?? category.flatMap { name in model?.snapshot?.categories.first { $0.name == name }?.folder }
     }
 
     /// The bytes of what is chosen.
@@ -111,10 +143,10 @@ public final class AddFlow: Identifiable {
         preview?.files.filter { chosen.contains($0.index) }.reduce(0) { $0 + $1.length } ?? 0
     }
 
-    /// Where it goes: the folder chosen, or the engine's.
-    public var shownFolder: String { folder ?? preview?.outputFolder ?? "" }
+    /// Where it goes: the folder chosen, the category's, or the engine's.
+    public var shownFolder: String { base ?? preview?.outputFolder ?? "" }
 
-    public var canAdd: Bool { stage == .ready && !chosen.isEmpty && (existing.isEmpty || overExisting) }
+    public var canAdd: Bool { stage == .ready && !checkingExisting && !chosen.isEmpty && (existing.isEmpty || overExisting) }
 
     /// Adds it; `watch`: and starts the player on its film as soon as it is in.
     public func commit(watch: Bool = false) {
@@ -147,10 +179,17 @@ public final class AddFlow: Identifiable {
                 if outcome.alreadyPresent {
                     model.say(model.strings.t("mac.already", ["name": preview.name]))
                 }
-                if watch, let file = preview.playFile {
-                    model.play(outcome.id, file: file)
+                if watch {
+                    // The film of what was chosen, as the engine picks it for the added torrent
+                    // (the preview's was picked before files were left out).
+                    struct D: Encodable { let id: String }
+                    let details: TorrentDetails? = try? await model.backend.call("details", D(id: outcome.id))
+                    let first = preview.files.filter { chosen.contains($0.index) && $0.kind == .video }.map(\.index).min()
+                    if let file = details?.playFile ?? first { model.play(outcome.id, file: file) }
                 }
                 await model.refresh()
+                // It may have been saved into a folder the next sheet offers as a recent one.
+                await model.loadSettings()
             } catch {
                 stage = .failed((error as? EngineError)?.message ?? error.localizedDescription)
             }
@@ -159,8 +198,13 @@ public final class AddFlow: Identifiable {
 
     public func cancel() {
         guard let model else { return }
-        model.adding = nil
-        Task { try? await model.backend.send("cancel_pending") }
+        forget()
+        // The engine calls off every description it waits for: the next sheet's (a torrent
+        // that came meanwhile) starts only once that is done.
+        Task {
+            try? await model.backend.send("cancel_pending")
+            if model.adding === self { model.adding = nil }
+        }
     }
 
     /// Back from a failure to typing a link again.

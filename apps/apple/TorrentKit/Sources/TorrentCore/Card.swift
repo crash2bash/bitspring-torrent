@@ -160,12 +160,10 @@ extension AppModel {
     // MARK: Files
 
     /// Opens a file with what the system opens it with: only once it is all on disk, and only
-    /// what is looked at, listened to or read (the Tauri app's may_open.rs), never a program.
+    /// what is looked at, listened to or read, never a program nor a link to elsewhere. The
+    /// engine decides it on the disk itself (may_open.rs, the Tauri app's rules), so a file
+    /// replaced since it was downloaded is not opened for what it was.
     public func open(_ id: String, _ file: FileEntry) {
-        guard FileKinds.mayOpen(file) else {
-            say(strings.t("files.runs"))
-            return
-        }
         guard file.progressBytes >= file.length else {
             say(strings.t("mac.files.notYet"))
             return
@@ -173,10 +171,12 @@ extension AppModel {
         struct A: Encodable { let id: String; let path: String }
         Task {
             do {
-                let place: String = try await backend.call("place_of", A(id: id, path: file.path))
-                let url = URL(filePath: place)
-                guard FileManager.default.fileExists(atPath: place) else { throw EngineError("it is not on disk yet") }
-                NSWorkspace.shared.open(url)
+                let place: String? = try await backend.call("to_open", A(id: id, path: file.path))
+                guard let place else {
+                    say(strings.t("files.runs"))
+                    return
+                }
+                NSWorkspace.shared.open(URL(filePath: place))
             } catch {
                 say(error)
             }

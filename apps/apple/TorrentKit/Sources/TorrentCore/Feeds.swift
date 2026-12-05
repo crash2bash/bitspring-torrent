@@ -279,6 +279,12 @@ public final class RuleEditor: Identifiable {
     /// Downloads a match now, through the add sheet.
     public func take(_ m: RuleMatch) {
         guard let model, let feed = model.feeds?.feeds.first(where: { $0.url == m.feed }), let item = feed.items.first(where: { $0.id == m.id }) else { return }
+        guard item.torrent != nil else {
+            model.say(model.strings.t("feeds.nothing"))
+            return
+        }
+        // The rule as it is being written comes back once the add sheet is done with.
+        model.suspendedRule = self
         model.rule = nil
         model.download(Entry(feed: feed, item: item))
     }

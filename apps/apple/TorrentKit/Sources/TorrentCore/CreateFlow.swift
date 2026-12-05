@@ -152,6 +152,8 @@ public final class CreateFlow: Identifiable {
     private var began: Date?
     private var stopping = false
     private var reading: Task<Void, Never>?
+    /// Which choice of what to make it of the latest measurement is for.
+    private var measuring = 0
 
     init(model: AppModel) {
         self.model = model
@@ -164,13 +166,21 @@ public final class CreateFlow: Identifiable {
         guard stage == .setting, let model else { return }
         let at = url.path(percentEncoded: false)
         problem = nil
+        // What was chosen before is let go of at once: nothing is made of it while the new one
+        // is measured, and a measurement that comes back after a newer choice is dropped.
+        path = nil
+        measured = nil
+        measuring += 1
+        let asked = measuring
         struct A: Encodable { let path: String }
         Task {
             do {
                 let m: SourceMeasure = try await model.backend.call("measure_source", A(path: at))
+                guard asked == measuring else { return }
                 path = at
                 measured = m
             } catch {
+                guard asked == measuring else { return }
                 problem = (error as? EngineError)?.message ?? error.localizedDescription
             }
         }
@@ -193,13 +203,28 @@ public final class CreateFlow: Identifiable {
     public var file: URL? {
         let name = (measured?.name ?? "torrent") + ".torrent"
         let fm = FileManager.default
+        // A place picked without a save panel never writes over a file that is there: the next
+        // free name is taken ("Sintel 2.torrent"). One chosen in a save panel was confirmed there.
         switch place {
-        case .beside: return path.map { URL(filePath: $0).deletingLastPathComponent().appending(path: name) }
-        case .desktop: return fm.urls(for: .desktopDirectory, in: .userDomainMask).first?.appending(path: name)
-        case .downloads: return fm.urls(for: .downloadsDirectory, in: .userDomainMask).first?.appending(path: name)
+        case .beside: return path.map { Self.free(URL(filePath: $0).deletingLastPathComponent(), name) }
+        case .desktop: return fm.urls(for: .desktopDirectory, in: .userDomainMask).first.map { Self.free($0, name) }
+        case .downloads: return fm.urls(for: .downloadsDirectory, in: .userDomainMask).first.map { Self.free($0, name) }
         case .chosen(let url): return url
         case .nowhere: return nil
         }
+    }
+
+    /// `name` in `folder`, or with " 2", " 3"... before its ending if that is taken.
+    static func free(_ folder: URL, _ name: String) -> URL {
+        let fm = FileManager.default
+        let stem = (name as NSString).deletingPathExtension, ext = (name as NSString).pathExtension
+        var url = folder.appending(path: name)
+        var n = 2
+        while fm.fileExists(atPath: url.path(percentEncoded: false)) {
+            url = folder.appending(path: "\(stem) \(n).\(ext)")
+            n += 1
+        }
+        return url
     }
 
     // MARK: Making it

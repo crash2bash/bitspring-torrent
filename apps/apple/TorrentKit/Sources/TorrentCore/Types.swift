@@ -478,4 +478,49 @@ public struct RuleMatch: Codable, Sendable, Hashable, Identifiable {
     public var episode: String?
     /// It would be passed by as an episode the rule has downloaded already.
     public var had: Bool
+
+    /// Unique among the matches: two feeds may carry an entry of the same id.
+    public var key: String { feed + "\n" + id }
+}
+
+extension Schedule {
+    /// The week as seven days of 24 hours, an hour lit where the second set holds at its half.
+    public func hourGrid() -> [[Bool]] {
+        (0..<7).map { d in (0..<24).map { h in holds(minuteOfWeek: d * 1440 + h * 60 + 30) } }
+    }
+
+    /// The schedule with the hours changed on the grid changed, and nothing else: stretches
+    /// set to the minute (the web interface's editor makes them, the engine keeps them) stay as
+    /// they are wherever the grid was not touched.
+    public func edited(to grid: [[Bool]]) -> Schedule {
+        let before = hourGrid()
+        let day = 24 * 60
+        var minutes = (0..<(7 * day)).map { holds(minuteOfWeek: $0) }
+        for d in 0..<7 {
+            for h in 0..<24 where grid[d][h] != before[d][h] {
+                for m in 0..<60 { minutes[d * day + h * 60 + m] = grid[d][h] }
+            }
+        }
+        // Runs of each day, the same hours on several days made one stretch of those days, so
+        // the engine's limit of 64 stretches holds as it held before.
+        var spans: [Span] = []
+        for d in 0..<7 {
+            var m = 0
+            while m < day {
+                guard minutes[d * day + m] else { m += 1; continue }
+                var end = m
+                while end < day && minutes[d * day + end] { end += 1 }
+                let (from, to) = (UInt16(m), UInt16(end == day ? 0 : end))
+                if let i = spans.firstIndex(where: { $0.from == from && $0.to == to }) {
+                    spans[i].days[d] = true
+                } else {
+                    var days = Array(repeating: false, count: 7)
+                    days[d] = true
+                    spans.append(Span(days: days, from: from, to: to))
+                }
+                m = end
+            }
+        }
+        return Schedule(on: on, spans: spans)
+    }
 }

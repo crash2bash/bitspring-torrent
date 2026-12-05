@@ -35,7 +35,7 @@ struct TorrentApp: App {
             started = .ready(model, backend)
             AppDelegate.receive { urls in
                 for url in urls {
-                    model.add(url.isFileURL ? .path(url.path(percentEncoded: false)) : .link(url.absoluteString))
+                    model.receive(url.isFileURL ? .path(url.path(percentEncoded: false)) : .link(url.absoluteString))
                 }
             }
             NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in

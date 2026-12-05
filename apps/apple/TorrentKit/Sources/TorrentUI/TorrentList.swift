@@ -83,11 +83,12 @@ struct TorrentList: View {
             .focusEffectDisabled()
             .focused($focused)
             .onKeyPress(.delete) {
-                if !model.selection.isEmpty { model.removing = Array(model.selection) }
+                let ids = model.chosenInSight.map(\.id)
+                if !ids.isEmpty { model.removing = ids }
                 return .handled
             }
             .onKeyPress(.space) {
-                let chosen = model.chosen
+                let chosen = model.chosenInSight
                 if chosen.contains(where: { $0.state.isRunning }) { model.pause(chosen.map(\.id)) } else { model.resume(chosen.map(\.id)) }
                 return .handled
             }
@@ -432,7 +433,9 @@ struct RowMenu: View {
 
     var body: some View {
         let s = model.strings
-        let ids = model.selection.contains(t.id) ? Array(model.selection) : [t.id]
+        // The rows picked that are in sight: a filter or a search may hide some of them, and
+        // what is done here (Remove above all) is done to what is seen.
+        let ids = model.selection.contains(t.id) ? model.chosenInSight.map(\.id) : [t.id]
         let these = model.torrents.filter { ids.contains($0.id) }
         if these.contains(where: { !$0.state.isRunning }) {
             Button(s.t("action.resume")) { model.resume(ids) }

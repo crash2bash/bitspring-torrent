@@ -252,7 +252,7 @@ struct Toast: View {
     var body: some View {
         Text(text)
             .font(Look.font(.medium, 13.5))
-            .lineLimit(2)
+            .lineLimit(12)
             .multilineTextAlignment(.center)
             .padding(.horizontal, 18)
             .padding(.vertical, 10)

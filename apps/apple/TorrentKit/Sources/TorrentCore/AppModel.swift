@@ -64,8 +64,27 @@ public final class AppModel {
     }
     public private(set) var details: TorrentDetails?
     public private(set) var history: [SpeedSample] = []
-    /// The add sheet, while it is open.
-    public var adding: AddFlow?
+    /// The add sheet, while it is open. When it goes, the next torrent the system handed over
+    /// meanwhile is shown.
+    public var adding: AddFlow? {
+        didSet {
+            if adding == nil, let back = suspendedRule {
+                suspendedRule = nil
+                // Once the add sheet has gone.
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(350))
+                    self.rule = back
+                }
+                return
+            }
+            if adding == nil, !incoming.isEmpty {
+                let next = incoming.removeFirst()
+                Task { @MainActor in self.add(next) }
+            }
+        }
+    }
+    /// Torrents the system handed over while the add sheet was busy with another: one at a time.
+    public private(set) var incoming: [Source] = []
     /// The sheet that makes a torrent, while it is open.
     public var creating: CreateFlow?
     /// The limits' popover is open.
@@ -84,8 +103,24 @@ public final class AppModel {
     public var feedURL: String?
     public var feedFilter: FeedFilter = .all
     public var feedSearch = ""
-    /// The rule being made or changed, while its sheet is open.
-    public var rule: RuleEditor?
+    /// The rule being made or changed, while its sheet is open. Torrents handed over while it
+    /// was put away for an add sheet are shown once it closes.
+    public var rule: RuleEditor? {
+        didSet {
+            if rule == nil, adding == nil, suspendedRule == nil, !incoming.isEmpty {
+                let next = incoming.removeFirst()
+                Task { @MainActor in self.add(next) }
+            }
+        }
+    }
+    /// The files chosen in a torrent's card that the engine has not answered with yet.
+    var fileChoice: [String: Set<Int>] = [:]
+    /// How many file choices of each torrent are on their way to the engine.
+    var fileWrites: [String: Int] = [:]
+    /// File choices go to the engine one after another.
+    var fileQueue: Task<Void, Never>?
+    /// The rule's sheet, put away while the add sheet takes one of its matches; back after.
+    var suspendedRule: RuleEditor?
     /// A move that found files of the torrent's names where it was to go: asked about.
     public var pendingMove: PendingMove?
     /// The unread count the feeds were last asked at.
@@ -137,8 +172,9 @@ public final class AppModel {
             await loadFeeds()
         }
         ticks += 1
-        if ticks % 3 == 0, let notices: [Notice] = try? await backend.call("take_notices"), let last = notices.last {
-            say(last.text(strings))
+        // Each thing the engine did by itself is told: several at once in one line each.
+        if ticks % 3 == 0, let notices: [Notice] = try? await backend.call("take_notices"), !notices.isEmpty {
+            say(notices.map { $0.text(strings) }.joined(separator: "\n"), for: notices.count > 1 ? 10 : 5)
         }
     }
 
@@ -154,6 +190,7 @@ public final class AppModel {
         struct A: Encodable { let id: String }
         if let d: TorrentDetails = try? await backend.call("details", A(id: id)), d.summary.id == focus {
             details = d
+            showChoice(id)
         }
     }
 
@@ -182,6 +219,9 @@ public final class AppModel {
     public var focused: TorrentSummary? { torrents.first { $0.id == focus } }
 
     public var chosen: [TorrentSummary] { torrents.filter { selection.contains($0.id) } }
+
+    /// The torrents picked that the list shows now.
+    public var chosenInSight: [TorrentSummary] { visible.filter { selection.contains($0.id) } }
 
     public func pick(_ id: String, extend: Bool = false, range: Bool = false) {
         if range, let anchor = focus, let a = visible.firstIndex(where: { $0.id == anchor }), let b = visible.firstIndex(where: { $0.id == id }) {
@@ -223,23 +263,50 @@ public final class AppModel {
         run { try await self.backend.send("set_category", A(ids: ids, category: name)) }
     }
 
-    /// A file's priority, or (`nil`) the file left out of the download.
+    /// A file's priority, or (`nil`) the file left out of the download. Each change is made
+    /// from the files chosen with the changes before it (not from the last answer of the
+    /// engine, which may not have them yet), shown at once, and sent after the one before.
     public func setFile(_ id: String, _ file: FileEntry, priority: Priority?) {
         guard let d = details, d.summary.id == id else { return }
-        run {
-            if let priority {
-                if !file.included {
-                    struct F: Encodable { let id: String; let files: [Int] }
-                    let files = d.files.filter { $0.included || $0.index == file.index }.map(\.index)
-                    try await self.backend.send("set_files", F(id: id, files: files))
-                }
-                struct P: Encodable { let id: String; let files: [Int]; let priority: Priority }
-                try await self.backend.send("set_file_priority", P(id: id, files: [file.index], priority: priority))
-            } else {
-                struct F: Encodable { let id: String; let files: [Int] }
-                try await self.backend.send("set_files", F(id: id, files: d.files.filter { $0.included && $0.index != file.index }.map(\.index)))
-            }
+        let before = fileChoice[id] ?? Set(d.files.filter(\.included).map(\.index))
+        var after = before
+        if priority == nil { after.remove(file.index) } else { after.insert(file.index) }
+        if after != before {
+            fileChoice[id] = after
+            showChoice(id)
         }
+        fileWrites[id, default: 0] += 1
+        let previous = fileQueue
+        fileQueue = Task {
+            defer { self.fileWrites[id, default: 1] -= 1 }
+            await previous?.value
+            do {
+                if after != before {
+                    struct F: Encodable { let id: String; let files: [Int] }
+                    try await self.backend.send("set_files", F(id: id, files: after.sorted()))
+                }
+                if let priority {
+                    struct P: Encodable { let id: String; let files: [Int]; let priority: Priority }
+                    try await self.backend.send("set_file_priority", P(id: id, files: [file.index], priority: priority))
+                }
+            } catch {
+                fileChoice[id] = nil
+                say(error)
+            }
+            await refresh()
+        }
+    }
+
+    /// The details as the files chosen here have them, until the engine's say the same.
+    func showChoice(_ id: String) {
+        guard var d = details, d.summary.id == id, let want = fileChoice[id] else { return }
+        // Let go only once every write queued for it is done and the engine says the same.
+        if fileWrites[id, default: 0] == 0, Set(d.files.filter(\.included).map(\.index)) == want {
+            fileChoice[id] = nil
+            return
+        }
+        for i in d.files.indices { d.files[i].included = want.contains(d.files[i].index) }
+        details = d
     }
 
     // MARK: Limits
@@ -344,15 +411,36 @@ public final class AppModel {
         let flow = AddFlow(model: self, source: source)
         adding = flow
         flow.look()
+        Task { await loadSettings() }
+    }
+
+    /// What the system handed over (a magnet link from a browser, a .torrent file from Finder):
+    /// a stranger's link loses the trackers and web seeds it may not make this machine ask
+    /// (the engine's outside.rs, as the Tauri app does), and waits its turn while the add sheet
+    /// shows another.
+    public func receive(_ source: Source) {
+        Task {
+            var source = source
+            if case .link(let link) = source {
+                struct A: Encodable { let link: String }
+                guard let kept: String = try? await backend.call("outside_link", A(link: link)) else { return }
+                source = .link(kept)
+            }
+            if adding == nil {
+                add(source)
+            } else {
+                incoming.append(source)
+            }
+        }
     }
 
     // MARK: Words for the user
 
-    public func say(_ text: String) {
+    public func say(_ text: String, for seconds: Double = 5) {
         toast = text
         toastTask?.cancel()
         toastTask = Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(seconds))
             if !Task.isCancelled { toast = nil }
         }
     }
