@@ -4,9 +4,9 @@
   "version": "0.2.0",
   "identifier": "dev.bitspring.torrent",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "node scripts/target.mjs && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": "node scripts/target.mjs && npm run build",
     "frontendDist": "../build"
   },
   "app": {
@@ -18,9 +18,6 @@
         "height": 760,
         "minWidth": 380,
         "minHeight": 520,
-        "titleBarStyle": "Overlay",
-        "hiddenTitle": true,
-        "trafficLightPosition": { "x": 21, "y": 30 },
         "backgroundColor": "#16232a",
         "dragDropEnabled": true
       }
@@ -35,12 +32,8 @@
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.icns"
+      "icons/128x128@2x.png"
     ],
-    "macOS": {
-      "signingIdentity": "-"
-    },
     "android": {
       "minSdkVersion": 28
     },

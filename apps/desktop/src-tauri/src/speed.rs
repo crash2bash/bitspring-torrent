@@ -1,6 +1,6 @@
-//! The download speed where it shows without the window: on the app's icon in the Dock on a
-//! Mac, in the window's title on Linux. A taskbar icon has no room for text; the
-//! title is what the taskbar shows for a window, on hover and in its list of windows.
+//! The download speed where it shows without the window: in the window's title on Linux. A
+//! taskbar icon has no room for text; the title is what the taskbar shows for a window, on
+//! hover and in its list of windows.
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -101,16 +101,11 @@ fn put(app: &tauri::AppHandle, speed: Option<&str>) {
     use tauri::Manager;
 
     let Some(window) = app.get_webview_window("main") else { return };
-    #[cfg(target_os = "macos")]
-    let _ = window.set_badge_label(speed.map(str::to_owned));
-    #[cfg(not(target_os = "macos"))]
-    {
-        let name = app.config().product_name.clone().unwrap_or_default();
-        let _ = window.set_title(&match speed {
-            Some(speed) => format!("{speed} · {name}"),
-            None => name,
-        });
-    }
+    let name = app.config().product_name.clone().unwrap_or_default();
+    let _ = window.set_title(&match speed {
+        Some(speed) => format!("{speed} · {name}"),
+        None => name,
+    });
 }
 
 #[cfg(test)]

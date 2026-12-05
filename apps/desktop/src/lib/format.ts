@@ -41,8 +41,8 @@ export function speed(bytesPerSecond: number): string {
   return bytesPerSecond > 0 ? t("unit.perSecond", { size: size(bytesPerSecond) }) : "";
 }
 
-/** The parts `speed()` is made of, for the backend, which writes the speed on the Dock icon
-    (in the window's title on Linux) and has no translations of its own. */
+/** The parts `speed()` is made of, for the backend, which writes the speed in the window's
+    title on Linux and has no translations of its own. */
 export function speedWording() {
   // A phone's notification of work going on unseen: each count in the forms the
   // language has for it (the backend picks the form, knowing the language).

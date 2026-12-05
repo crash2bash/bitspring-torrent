@@ -30,37 +30,16 @@ pub fn find(chosen: Option<&Path>) -> Result<PathBuf, String> {
         .ok_or_else(|| "BitSpring Video was not found. Choose the player in the settings.".to_owned())
 }
 
-/// Where BitSpring Video is, when nobody said: the Mac's two Applications folders, then every
-/// folder programs are looked for in.
+/// Where BitSpring Video is, when nobody said: every folder programs are looked for in.
 fn usual_places() -> Vec<PathBuf> {
-    let mut places = Vec::new();
-    if cfg!(target_os = "macos") {
-        places.push(PathBuf::from("/Applications/BitSpring Video.app"));
-        if let Some(home) = std::env::var_os("HOME") {
-            places.push(Path::new(&home).join("Applications/BitSpring Video.app"));
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        places.extend(std::env::split_paths(&path).map(|folder| folder.join(PROGRAM)));
-    }
-    places
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).map(|folder| folder.join(PROGRAM)).collect())
+        .unwrap_or_default()
 }
 
-/// The file to run for `place`: itself, or for a Mac application (a folder ending in `.app`)
-/// the program inside it.
+/// The file to run for `place`: itself, when it is a file.
 fn program_of(place: &Path) -> Option<PathBuf> {
-    if place.is_file() {
-        return Some(place.to_owned());
-    }
-    let inside = place.join("Contents/MacOS");
-    let named = inside.join(PROGRAM);
-    if named.is_file() {
-        return Some(named);
-    }
-    // Another player, chosen in the settings: its bundle holds one program.
-    let mut programs = std::fs::read_dir(inside).ok()?.filter_map(|e| Some(e.ok()?.path())).filter(|p| p.is_file());
-    let only = programs.next()?;
-    programs.next().is_none().then_some(only)
+    place.is_file().then(|| place.to_owned())
 }
 
 /// Starts `player` with `address` to play, and leaves it running.
@@ -147,18 +126,12 @@ mod tests {
     }
 
     #[test]
-    fn the_program_inside_a_mac_application() {
-        let dir = scratch("bundle");
-        let ours = script(&dir.join("BitSpring Video.app/Contents/MacOS").join(PROGRAM), "true");
-        assert_eq!(find(Some(&dir.join("BitSpring Video.app"))).unwrap(), ours);
-        // A program file is taken as it is.
-        assert_eq!(find(Some(&ours)).unwrap(), ours);
-        // Another player's bundle: the one program in it.
-        let other = script(&dir.join("Other.app/Contents/MacOS/other-player"), "true");
-        assert_eq!(find(Some(&dir.join("Other.app"))).unwrap(), other);
-        // Two programs and neither is ours: not guessed at.
-        script(&dir.join("Other.app/Contents/MacOS/helper"), "true");
-        assert!(find(Some(&dir.join("Other.app"))).is_err());
-        assert!(find(Some(&dir.join("gone.app"))).unwrap_err().contains("gone.app"));
+    fn a_chosen_player_is_taken_as_it_is() {
+        let dir = scratch("chosen");
+        let player = script(&dir.join(PROGRAM), "true");
+        assert_eq!(find(Some(&player)).unwrap(), player);
+        assert!(find(Some(&dir.join("gone"))).unwrap_err().contains("gone"));
+        // A folder is not a program.
+        assert!(find(Some(&dir)).is_err());
     }
 }

@@ -722,9 +722,9 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building the application")
         .run(|app, event| match event {
-            // The Mac and Android say what to open this way, whether the app was running or
-            // was started for it.
-            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
+            // Android (and iOS) say what to open this way, whether the app was running or was
+            // started for it.
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             RunEvent::Opened { urls } => incoming::deliver(app, urls.iter().map(|u| u.as_str()), None),
             // Android takes the window of an app swiped away from the recent ones; while
             // something downloads (the background service runs), the app goes on without it,

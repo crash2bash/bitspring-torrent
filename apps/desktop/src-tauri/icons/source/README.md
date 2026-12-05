@@ -18,7 +18,8 @@ macOS, needs swift, sips and npx tauri). It:
 
 1. draws the four masters;
 2. runs `tauri icon` on the mac, windows and full-bleed masters, then takes 32x32, 64x64, 128x128,
-   128x128@2x, icon.png and icon.icns from the Mac set; icon.ico from the Windows set (into
+   128x128@2x and icon.png (Linux) from the Mac set, and its icon.icns into `apps/apple/macOS`
+   for the native Mac app; icon.ico from the Windows set (into
    `apps/windows/BitSpringTorrent/Assets`, for the native Windows app); the Android ic_launcher
    and ic_launcher_round PNGs, and the iPhone AppIcon PNGs from the full-bleed set;
 3. re-encodes the iPhone PNGs without alpha (the App Store refuses an icon with an alpha channel);

@@ -204,7 +204,7 @@ Needs Rust and Node.js. From `apps/desktop`:
 ```
 npm ci
 npx tauri dev                 # run the desktop app
-npx tauri build               # installer for this computer (not Windows: see below)
+npx tauri build               # installer for Linux (the Mac and Windows have their own apps)
 npx tauri android build       # Android (needs ANDROID_HOME, NDK_HOME and a JDK; see below)
 npm run dev                   # the interface alone in a browser, on stand-in data
 ```

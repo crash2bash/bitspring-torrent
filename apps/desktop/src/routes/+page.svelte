@@ -22,8 +22,6 @@
 
   const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
   const mobile = /Android|iPhone|iPad/.test(ua);
-  // The Mac window has no title bar of its own: the toolbar is one, with room for its buttons.
-  const mac = inTauri && !mobile && /Mac/.test(ua);
 
   // What the engine says comes whole each time and is never changed here: held as it is,
   // without a proxy over each of thousands of torrents and their fields.
@@ -889,7 +887,6 @@
 
 <div
   class="app"
-  class:mac
   class:mobile
   class:with-details={focus != null}
   style:--w-size={px(columns.widths.size)}
@@ -1335,10 +1332,6 @@
   .lights {
     height: 12px;
     flex: none;
-  }
-  /* The window's own buttons sit on this panel's upper left corner. */
-  .mac .lights {
-    height: 46px;
   }
   nav {
     display: flex;
@@ -2014,8 +2007,7 @@
       background: none;
       box-shadow: none;
     }
-    .lights,
-    .mac .lights {
+    .lights {
       display: none;
     }
     nav {

@@ -28,8 +28,7 @@ targets:
     sources:
       - path: macOS
         excludes: [Info.plist, Info-Debug.plist]
-      - path: ../desktop/src-tauri/icons/icon.icns
-        buildPhase: resources
+        # icon.icns in it is the app's icon (made by build-icons.sh, beside Tauri's).
       # The shared words, as they are: read at runtime (TorrentCore's Strings).
       - path: ../desktop/src/lib/locales
         type: folder
