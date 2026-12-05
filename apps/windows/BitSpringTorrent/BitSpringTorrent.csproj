@@ -23,11 +23,15 @@
     <!-- Program.cs has Main: one window for the whole session, a second start hands its
          links to the first. -->
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- The symbols stay with the build (obj), not in the folder that ships. -->
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
     <Version>0.2.0</Version>
     <Product>BitSpring Torrent</Product>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.*" />
+    <!-- Only the WinUI part of the Windows App SDK (and what it needs): the whole SDK would
+         carry its machine-learning runtimes along (ONNX Runtime, DirectML: some 40 MB). -->
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.*" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.*" />
   </ItemGroup>
   <ItemGroup>
