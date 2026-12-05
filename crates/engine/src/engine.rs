@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -145,6 +145,10 @@ pub struct Engine {
     /// What the session was started with; network settings changed since need a restart.
     started_with: Settings,
     settings: RwLock<Settings>,
+    /// One change of the settings at a time, held from reading them to saving what was made
+    /// of them: two changes at once would each start from what was there before the other,
+    /// and the one saved last would undo the other. See [`Engine::settings_to_change`].
+    changing_settings: Mutex<()>,
     resolved: Mutex<HashMap<String, Arc<Resolved>>>,
     cancel_resolving: Notify,
     streams: Option<StreamServer>,
@@ -177,6 +181,10 @@ pub struct Engine {
     keeping: tokio::sync::Mutex<()>,
     stopped: AtomicBool,
 }
+
+/// The hold on the settings of one who is changing them: see [`Engine::settings_to_change`].
+/// Taken by reference where the settings are saved, so they are saved by nobody else.
+struct ChangingSettings<'a>(#[allow(dead_code)] MutexGuard<'a, ()>);
 
 impl Engine {
     /// Starts the session and picks up the torrents of the last run where they were left.
@@ -222,6 +230,7 @@ impl Engine {
             settings_file,
             started_with: settings.clone(),
             settings: RwLock::new(settings),
+            changing_settings: Mutex::default(),
             resolved: Mutex::default(),
             cancel_resolving: Notify::new(),
             streams,
@@ -933,9 +942,9 @@ impl Engine {
     /// Puts a folder somebody chose to save into at the top of those offered next time.
     /// Not being able to write that down is no reason to fail what was done.
     fn remember_folder(&self, folder: &Path) {
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         if settings.remember_folder(folder)
-            && let Err(e) = self.apply_settings(settings)
+            && let Err(e) = self.apply_settings(&held, settings)
         {
             tracing::warn!("remembering {}: {e:#}", folder.display());
         }
@@ -943,12 +952,12 @@ impl Engine {
 
     /// Takes a folder off those saved into of late, or all of them (`None`).
     pub fn forget_folders(&self, folder: Option<&str>) -> anyhow::Result<()> {
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         match folder {
             Some(folder) => settings.recent_folders.retain(|f| f != Path::new(folder)),
             None => settings.recent_folders.clear(),
         }
-        self.apply_settings(settings).map(|_| ())
+        self.apply_settings(&held, settings).map(|_| ())
     }
 
     /// The torrent's description, from a .torrent file or, for a magnet link, from the network.
@@ -1453,21 +1462,21 @@ impl Engine {
         if let Some(folder) = &folder {
             anyhow::ensure!(folder.is_absolute(), "not a folder: {}", folder.display());
         }
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         match settings.categories.iter_mut().find(|c| c.name == name) {
             Some(category) => category.folder = folder,
             None => settings.categories.push(Category { name, folder }),
         }
-        self.apply_settings(settings).map(|_| ())
+        self.apply_settings(&held, settings).map(|_| ())
     }
 
     /// Gives a category another name. The torrents in it stay in it.
     pub fn rename_category(&self, from: &str, to: &str) -> anyhow::Result<()> {
         let to = label(to)?;
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         anyhow::ensure!(from == to || !settings.categories.iter().any(|c| c.name == to), "there is a category \"{to}\" already");
         settings.categories.iter_mut().find(|c| c.name == from).context("no such category")?.name = to.clone();
-        self.apply_settings(settings)?;
+        self.apply_settings(&held, settings)?;
         self.book.recategorize(from, Some(&to));
         Ok(())
     }
@@ -1475,9 +1484,9 @@ impl Engine {
     /// Does away with a category. The torrents in it are in none, and are otherwise as
     /// they were.
     pub fn remove_category(&self, name: &str) -> anyhow::Result<()> {
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         settings.categories.retain(|c| c.name != name);
-        self.apply_settings(settings)?;
+        self.apply_settings(&held, settings)?;
         self.book.recategorize(name, None);
         Ok(())
     }
@@ -1552,26 +1561,26 @@ impl Engine {
     /// The speed limits over all torrents, without the rest of the settings: those of
     /// the set that holds now, the usual one or the second.
     pub fn set_speed_limits(&self, download: Option<u32>, upload: Option<u32>) -> anyhow::Result<()> {
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         let (download, upload) = (download.filter(|&l| l > 0), upload.filter(|&l| l > 0));
         if settings.alt_limits {
             (settings.alt_download_limit, settings.alt_upload_limit) = (download, upload);
         } else {
             (settings.download_limit, settings.upload_limit) = (download, upload);
         }
-        self.update_settings(settings).map(|_| ())
+        self.update_held_settings(&held, settings).map(|_| ())
     }
 
     /// Switches to the second set of speed limits, or back to the usual one, by hand. It
     /// holds until it is switched again, by hand or by the clock at the next moment its
     /// schedule begins or ends a stretch.
     pub fn set_alt_limits(&self, second: bool) -> anyhow::Result<()> {
-        let mut settings = self.settings();
+        let (held, mut settings) = self.settings_to_change();
         if settings.alt_limits == second {
             return Ok(());
         }
         settings.alt_limits = second;
-        self.apply_settings(settings).map(|_| ())
+        self.apply_settings(&held, settings).map(|_| ())
     }
 
     /// Looks at the clock, and switches the set of speed limits if this is a moment its
@@ -1862,9 +1871,23 @@ impl Engine {
         self.settings.read().unwrap().clone()
     }
 
+    /// The settings as they are, to be changed and given to [`Engine::apply_settings`], and
+    /// the hold that keeps every other change waiting until the hold is let go of.
+    fn settings_to_change(&self) -> (ChangingSettings<'_>, Settings) {
+        // Nothing is kept under the lock, so one a panic let go of is as good as any.
+        let held = ChangingSettings(self.changing_settings.lock().unwrap_or_else(PoisonError::into_inner));
+        (held, self.settings())
+    }
+
     /// Saves the settings and applies what can be applied to a running session (speed limits,
     /// the queue, the download folder of new torrents). Returns whether the rest needs a restart.
-    pub fn update_settings(&self, mut new: Settings) -> anyhow::Result<bool> {
+    pub fn update_settings(&self, new: Settings) -> anyhow::Result<bool> {
+        let (held, _) = self.settings_to_change();
+        self.update_held_settings(&held, new)
+    }
+
+    /// [`Engine::update_settings`], by one who holds the settings already.
+    fn update_held_settings(&self, held: &ChangingSettings, mut new: Settings) -> anyhow::Result<bool> {
         new.alt_schedule.check()?;
         // Each watched folder once, and a folder that can be found.
         let mut folders = HashSet::new();
@@ -1888,11 +1911,12 @@ impl Engine {
                 new.alt_limits = says;
             }
         }
-        self.apply_settings(new)
+        self.apply_settings(held, new)
     }
 
     /// [`Engine::update_settings`], with which set of speed limits holds taken from `new` too.
-    fn apply_settings(&self, new: Settings) -> anyhow::Result<bool> {
+    /// Only one who holds the settings (see [`Engine::settings_to_change`]) saves them.
+    fn apply_settings(&self, _held: &ChangingSettings, new: Settings) -> anyhow::Result<bool> {
         if new.download_folder.as_os_str().is_empty() {
             bail!("the download folder is empty");
         }
@@ -2462,5 +2486,72 @@ mod tests {
         assert!(normalize_link("https://example.org/a.torrent").is_ok());
         assert!(normalize_link("/home/me/a.torrent").is_err());
         assert!(normalize_link("").is_err());
+    }
+
+    /// Settings changed from many threads at once, as the apps' calls come (the Mac app's
+    /// door and Tauri both run them side by side): no change fails, each is made to what
+    /// the one before it left, and the file on disk has every one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_changed_from_many_threads_at_once() {
+        const THREADS: usize = 4;
+        const ROUNDS: usize = 25;
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-settings", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let folder = |name: String| dir.join(name);
+        // Off the network, which none of this needs; and folders saved into before, to be forgotten.
+        let mut first = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (first.dht, first.upnp, first.local_discovery) = (false, false, false);
+        first.recent_folders = (0..THREADS).map(|t| folder(format!("old {t}"))).collect();
+        first.save(&state.join("settings.json")).unwrap();
+        let engine = Engine::start(Paths { state: state.clone(), default_downloads: dir.join("downloads") }).await.unwrap();
+
+        let errors = Mutex::new(Vec::new());
+        tokio::task::block_in_place(|| {
+            std::thread::scope(|scope| {
+                for t in 0..THREADS {
+                    let (engine, errors, folder) = (&engine, &errors, &folder);
+                    scope.spawn(move || {
+                        let failed = |what: &str, e: anyhow::Error| errors.lock().unwrap().push(format!("{what} on thread {t}: {e:#}"));
+                        for k in 0..ROUNDS {
+                            // As the settings window does: all of them, one of them changed.
+                            let mut settings = engine.settings();
+                            settings.seed_minutes = Some((t * ROUNDS + k) as u32 + 1);
+                            if let Err(e) = engine.update_settings(settings) {
+                                failed("update_settings", e);
+                            }
+                            // As adding a torrent to a folder of its own does.
+                            engine.remember_folder(&folder(format!("new {t}")));
+                            if let Err(e) = engine.forget_folders(Some(&folder(format!("old {t}")).to_string_lossy())) {
+                                failed("forget_folders", e);
+                            }
+                            if let Err(e) = engine.save_category(&format!("category {t}-{k}"), None) {
+                                failed("save_category", e);
+                            }
+                        }
+                    });
+                }
+            })
+        });
+        let errors = errors.into_inner().unwrap();
+        assert!(errors.is_empty(), "{} calls failed; the first: {}", errors.len(), errors[0]);
+
+        let saved = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        assert_eq!(saved, engine.settings(), "what is on disk is what the engine has");
+        let mut recent = saved.recent_folders.clone();
+        recent.sort();
+        assert_eq!(recent, (0..THREADS).map(|t| folder(format!("new {t}"))).collect::<Vec<_>>(), "every folder remembered, every old one forgotten");
+        let mut categories: Vec<_> = saved.categories.iter().map(|c| c.name.clone()).collect();
+        categories.sort();
+        let mut every: Vec<_> = (0..THREADS).flat_map(|t| (0..ROUNDS).map(move |k| format!("category {t}-{k}"))).collect();
+        every.sort();
+        assert_eq!(categories, every, "no category lost");
+        assert!(saved.seed_minutes.is_some_and(|m| (1..=(THREADS * ROUNDS) as u32).contains(&m)));
+        let left: Vec<_> = std::fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name()).filter(|n| n.to_string_lossy().ends_with(".tmp")).collect();
+        assert!(left.is_empty(), "files written to be renamed are all renamed: {left:?}");
+
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

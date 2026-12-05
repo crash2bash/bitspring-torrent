@@ -1,6 +1,9 @@
 //! The settings a person changes, kept in `settings.json` in the state folder.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -142,10 +145,18 @@ impl Settings {
 
     pub(crate) fn save(&self, file: &Path) -> anyhow::Result<()> {
         // Written beside and renamed over, so a crash mid-write leaves the old file whole.
-        let tmp = file.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, file).with_context(|| format!("replacing {}", file.display()))
+        // Each write has a file of its own: two at once (or two programs on one state
+        // folder) would otherwise rename the same file, and the second find it gone.
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let n = WRITES.fetch_add(1, Ordering::Relaxed);
+        let tmp = file.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
+        let written = std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("writing {}", tmp.display()))
+            .and_then(|()| std::fs::rename(&tmp, file).with_context(|| format!("replacing {}", file.display())));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     /// Puts a folder files were just saved into at the top of the recent ones. The
