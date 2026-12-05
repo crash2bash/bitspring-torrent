@@ -225,7 +225,9 @@ private struct EntryRow: View {
             if let t = item.torrent {
                 Button(s.t(t.lowercased().hasPrefix("magnet:") ? "feeds.copyMagnet" : "feeds.copyLink")) { model.copy(t) }
             }
-            if let page = item.page, let url = URL(string: page) {
+            // Only a web page, as the web interface has it: the feed says what the address is,
+            // and a browser is what opens it (the engine keeps no other kind, this is twice sure).
+            if let page = item.page, let url = URL(string: page), ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host() != nil {
                 Button(s.t("feeds.openPage")) { NSWorkspace.shared.open(url) }
             }
         }
