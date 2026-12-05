@@ -1,0 +1,17 @@
+{
+  "v": 3,
+  "createdOnFiles": { "v": 1, "at": "2026-12-05T07:40:00+04:00" },
+  "title": "BitSpring Torrent for Mac",
+  "launch": { "view": "canvas" },
+  "pages": [],
+  "boards": {
+    "Main.dc.html": { "x": 0, "y": 0, "w": 1280, "h": 800, "title": "Transfers", "radius": 12, "is_interactive": true },
+    "AddSheet.dc.html": { "x": 1360, "y": 0, "w": 1280, "h": 800, "title": "Add a torrent", "radius": 12 },
+    "Limits.dc.html": { "x": 0, "y": 920, "w": 1280, "h": 800, "title": "Speed limits", "radius": 12 }
+  },
+  "order": ["Main.dc.html", "AddSheet.dc.html", "Limits.dc.html"],
+  "notes": {
+    "title": { "x": 0, "y": -300, "text": "BitSpring Torrent for Mac", "kind": "title1", "maxW": 2640 }
+  },
+  "designSystems": []
+}

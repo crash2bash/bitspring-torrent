@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: speed limits</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.lm{--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--ink:#121d23;--edge:rgba(255,255,255,.13);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;border-radius:12px;font-family:"Barlow",system-ui,sans-serif;color:var(--porcelain);-webkit-font-smoothing:antialiased}
+.lm *{box-sizing:border-box}
+:where(.lm) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.lm svg{display:block}
+.under{position:absolute;inset:0}
+.away{position:absolute;inset:60px 0 0 0;background:rgba(5,9,12,.28)}
+.pop{position:absolute;left:428px;bottom:88px;width:408px;border-radius:20px;padding:18px 20px 16px;
+  background:rgba(24,32,40,.82);backdrop-filter:blur(36px) saturate(170%);-webkit-backdrop-filter:blur(36px) saturate(170%);
+  border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 24px 60px rgba(0,0,0,.5)}
+.pop::after{content:"";position:absolute;right:56px;bottom:-7px;width:14px;height:14px;transform:rotate(45deg);background:rgb(27,35,43);border-right:1px solid var(--edge);border-bottom:1px solid var(--edge)}
+.pop h2{margin:0;font-family:var(--display);font-weight:600;font-size:21px;line-height:1.1}
+.pop > p{margin:4px 0 0;font-size:13px;color:var(--mist)}
+.sets{margin-top:14px;display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.set{border-radius:14px;padding:12px 14px 11px;text-align:left;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08)}
+.set.on{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.2);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.set b{display:flex;align-items:center;gap:8px;font-weight:500;font-size:14px}
+.set b i{width:14px;height:14px;border-radius:50%;border:1.5px solid rgba(255,255,255,.35)}
+.set.on b i{border:4px solid var(--porcelain)}
+.set span{display:flex;gap:12px;margin-top:4px;font-family:var(--display);font-weight:500;font-size:13.5px;font-variant-numeric:tabular-nums}
+.set .d{color:var(--brass)}.set .u{color:var(--patina)}
+.set:not(.on) span{opacity:.8}
+.scale{margin-top:16px}
+.scale .top{display:flex;justify-content:space-between;align-items:baseline;font-size:13px;color:var(--mist)}
+.scale .top b{font-family:var(--display);font-weight:600;font-size:16px;font-variant-numeric:tabular-nums}
+.scale.d .top b{color:var(--brass)}.scale.u .top b{color:var(--patina)}
+.track{position:relative;height:22px;margin-top:4px}
+.rail{position:absolute;left:0;right:0;top:10px;height:3px;border-radius:2px;background:rgba(255,255,255,.12)}
+.fill{position:absolute;left:0;top:10px;height:3px;border-radius:2px}
+.scale.d .fill{background:var(--brass)}.scale.u .fill{background:var(--patina)}
+.knob{position:absolute;top:4px;width:15px;height:15px;margin-left:-7.5px;border-radius:50%;background:var(--porcelain);box-shadow:0 1px 4px rgba(0,0,0,.5)}
+.ticks{display:flex;justify-content:space-between;font-size:11px;color:var(--mist-dim);font-family:var(--display);font-weight:500}
+.sched{margin-top:16px;padding-top:12px;box-shadow:inset 0 1px 0 rgba(255,255,255,.07)}
+.sched .top{display:flex;justify-content:space-between;align-items:center;font-size:13px;color:var(--mist)}
+.sched .top b{font-weight:500;color:var(--porcelain);font-size:14px}
+.sw{width:36px;height:21px;border-radius:999px;background:var(--porcelain);position:relative}
+.sw::after{content:"";position:absolute;top:2px;left:17px;width:17px;height:17px;border-radius:50%;background:var(--ink)}
+.week{margin-top:10px;display:grid;grid-template-columns:28px minmax(0,1fr);row-gap:2px;align-items:center}
+.day{font-size:11.5px;color:var(--mist-dim)}
+.hours{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:2px;height:10px}
+.hours i{border-radius:2px;background:rgba(255,255,255,.07)}
+.hours i.s{background:rgba(232,237,234,.62)}
+.hours i.now{box-shadow:0 0 0 1.5px var(--porcelain)}
+.clock{grid-column:2;display:flex;justify-content:space-between;margin-top:3px;font-size:11px;color:var(--mist-dim);font-family:var(--display);font-weight:500}
+.hint{margin:10px 0 0;font-size:12.5px;color:var(--mist)}
+</style>
+</helmet>
+<div class="lm">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="away"></div>
+
+  <section class="pop" role="dialog" aria-labelledby="lim-title">
+    <h2 id="lim-title">Speed limits</h2>
+    <p>The usual set holds now. At 23:00 the second set takes over.</p>
+
+    <div class="sets" role="radiogroup" aria-label="Limit sets">
+      <button class="set on" role="radio" aria-checked="true"><b><i></i>Usual</b><span><em class="d" style="font-style:normal">↓ 25 MB/s</em><em class="u" style="font-style:normal">↑ no limit</em></span></button>
+      <button class="set" role="radio" aria-checked="false"><b><i></i>Second</b><span><em class="d" style="font-style:normal">↓ 2 MB/s</em><em class="u" style="font-style:normal">↑ 500 KB/s</em></span></button>
+    </div>
+
+    <div class="scale d">
+      <div class="top"><span>Download, usual set</span><b>25 MB/s</b></div>
+      <div class="track" role="slider" aria-label="Download limit" aria-valuetext="25 MB/s"><span class="rail"></span><span class="fill" style="width:66%"></span><span class="knob" style="left:66%"></span></div>
+      <div class="ticks"><span>1</span><span>5</span><span>10</span><span>25</span><span>50</span><span>100 MB/s</span><span>none</span></div>
+    </div>
+    <div class="scale u">
+      <div class="top"><span>Upload, usual set</span><b>No limit</b></div>
+      <div class="track" role="slider" aria-label="Upload limit" aria-valuetext="No limit"><span class="rail"></span><span class="fill" style="width:100%"></span><span class="knob" style="left:100%"></span></div>
+      <div class="ticks"><span>100 KB/s</span><span>500</span><span>1 MB/s</span><span>5</span><span>10</span><span>none</span></div>
+    </div>
+
+    <div class="sched">
+      <div class="top"><b>Second set by the clock</b><span class="sw" role="switch" aria-checked="true" aria-label="Second set by the clock"></span></div>
+      <div class="week" role="img" aria-label="Second set holds from 23:00 to 07:00 on weekdays and from 01:00 to 09:00 at the weekend">
+        <sc-for list="{{ week }}" as="d" hint-placeholder-count="7">
+          <span class="day">{{ d.name }}</span>
+          <span class="hours"><sc-for list="{{ d.hours }}" as="h" hint-placeholder-count="24"><i class="{{ h }}"></i></sc-for></span>
+        </sc-for>
+        <div class="clock"><span>0</span><span>6</span><span>12</span><span>18</span><span>24</span></div>
+      </div>
+      <p class="hint">Drag across the hours to change them. A peer finishing a piece is never cut off mid-way.</p>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() {
+    var names = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    var week = names.map(function (name, d) {
+      var weekend = d >= 5, hours = [], h;
+      for (h = 0; h < 24; h++) {
+        var second = weekend ? (h >= 1 && h < 9) : (h >= 23 || h < 7);
+        if (d === 5 && h === 0) second = true;
+        var cls = second ? 's' : '';
+        if (d === 4 && h === 14) cls += ' now';
+        hours.push(cls);
+      }
+      return { name: name, hours: hours };
+    });
+    return { off: false, week: week };
+  }
+}
+</script>
+</body>
+</html>

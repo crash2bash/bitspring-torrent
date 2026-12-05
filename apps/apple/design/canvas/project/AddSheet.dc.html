@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: add a torrent</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.as{--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--ink:#121d23;--edge:rgba(255,255,255,.13);--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;border-radius:12px;font-family:"Barlow",system-ui,sans-serif;color:var(--porcelain);-webkit-font-smoothing:antialiased}
+.as *{box-sizing:border-box}
+:where(.as) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.as svg{display:block}
+.i{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.under{position:absolute;inset:0}
+.scrim{position:absolute;inset:60px 0 0 0;background:rgba(5,9,12,.5);backdrop-filter:blur(3px);-webkit-backdrop-filter:blur(3px)}
+.sheet{position:absolute;left:50%;top:66px;width:640px;margin-left:-320px;border-radius:22px;padding:22px 24px 20px;
+  background:rgba(24,32,40,.80);backdrop-filter:blur(36px) saturate(170%);-webkit-backdrop-filter:blur(36px) saturate(170%);
+  border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 30px 80px rgba(0,0,0,.55)}
+.top{display:flex;gap:14px;align-items:flex-start}
+.badge{width:44px;height:44px;border-radius:12px;display:grid;place-items:center;flex:none;color:var(--brass);background:rgba(201,164,92,.12);box-shadow:inset 0 0 0 1px rgba(201,164,92,.35)}
+.badge .i{width:20px;height:20px}
+.top h2{margin:0;font-family:var(--display);font-weight:600;font-size:24px;line-height:1.1}
+.top p{margin:4px 0 0;font-size:13.5px;color:var(--mist)}
+.top p b{font-weight:500;color:var(--porcelain)}
+.where{margin-top:18px;display:grid;grid-template-columns:auto minmax(0,1fr) auto auto;gap:10px 12px;align-items:center}
+.lbl{font-size:13px;color:var(--mist)}
+.key{display:flex;align-items:center;gap:9px;height:34px;padding:0 13px;border-radius:999px;font-size:13.5px;font-weight:500;background:rgba(255,255,255,.06);border:1px solid var(--edge);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
+.key small{font-weight:400;color:var(--mist);font-size:12.5px;margin-left:auto}
+.key.wide{min-width:0}
+.key .grow{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.box{margin-top:18px;border-radius:14px;background:rgba(4,8,12,.42);box-shadow:inset 0 0 0 1px rgba(255,255,255,.06),inset 0 6px 16px rgba(0,0,0,.25);padding:6px 6px 6px}
+.boxhead{display:flex;align-items:baseline;justify-content:space-between;padding:6px 10px 8px;font-size:12.5px;color:var(--mist-dim)}
+.boxhead b{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--mist)}
+.f{display:grid;grid-template-columns:18px 14px 16px minmax(0,1fr) 70px 34px;gap:0 9px;align-items:center;height:36px;padding:0 10px;font-size:13.5px;border-radius:8px}
+.f+.f{box-shadow:inset 0 1px 0 rgba(255,255,255,.05)}
+.f.in1{padding-left:34px}
+.f .nm{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.f .nm small{color:var(--mist-dim);font-size:12.5px;margin-left:8px}
+.f .sz{font-family:var(--display);font-weight:500;color:var(--mist);text-align:right;font-variant-numeric:tabular-nums}
+.f .kind{color:var(--mist-dim)}
+.f.off .nm{color:var(--mist-dim)}
+.f.off .sz{color:var(--mist-dim)}
+.cb{width:16px;height:16px;border-radius:4.5px;border:1px solid rgba(255,255,255,.28);display:grid;place-items:center}
+.cb.on{background:var(--porcelain);border-color:var(--porcelain);color:var(--ink)}
+.cb.mid{background:var(--porcelain);border-color:var(--porcelain);color:var(--ink)}
+.cb .i{width:11px;height:11px;stroke-width:2.2}
+.tw{color:var(--mist-dim)}
+.tw .i{width:12px;height:12px}
+.prio{display:flex;gap:2px;justify-content:flex-end}
+.prio i{width:6px;height:11px;border-radius:1.5px;background:rgba(255,255,255,.12)}
+.prio i.on{background:var(--porcelain)}
+.opts{margin-top:14px;display:flex;flex-direction:column}
+.opt{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:16px;padding:9px 4px}
+.opt+.opt{box-shadow:inset 0 1px 0 rgba(255,255,255,.06)}
+.opt b{display:block;font-weight:500;font-size:14px}
+.opt span{display:block;font-size:12.5px;color:var(--mist)}
+.opt.na b,.opt.na span{color:var(--mist-dim)}
+.sw{width:36px;height:21px;border-radius:999px;background:rgba(255,255,255,.14);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);position:relative}
+.sw::after{content:"";position:absolute;top:2px;left:2px;width:17px;height:17px;border-radius:50%;background:#c7d0d0;box-shadow:0 1px 3px rgba(0,0,0,.4)}
+.sw.on{background:var(--porcelain)}
+.sw.on::after{left:17px;background:var(--ink)}
+.sw.na{opacity:.45}
+.foot{margin-top:16px;display:flex;align-items:center;gap:10px}
+.foot .note{font-size:12.5px;color:var(--mist);margin-right:auto}
+.foot .note b{font-family:var(--display);font-weight:500;color:var(--porcelain)}
+.btn{height:38px;padding:0 20px;border-radius:999px;display:flex;align-items:center;gap:8px;font-size:14px;font-weight:500}
+.btn.ghost{background:rgba(255,255,255,.06);border:1px solid var(--edge)}
+.btn.watch{color:var(--brass);border:1.5px solid var(--brass);background:rgba(201,164,92,.08);box-shadow:0 0 22px rgba(201,164,92,.2)}
+.btn.watch svg{width:11px;height:11px;fill:currentColor}
+.btn.main{background:var(--porcelain);color:var(--ink);padding:0 26px}
+</style>
+</helmet>
+<div class="as">
+  <div class="under" aria-hidden="true"><dc-import name="Main" live="{{ off }}" hint-size="1280px,800px"></dc-import></div>
+  <div class="scrim"></div>
+
+  <section class="sheet" role="dialog" aria-modal="true" aria-labelledby="add-title">
+    <div class="top">
+      <div class="badge"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h10v5a5 5 0 01-10 0z"/><path d="M5 7h3M12 7h3"/></svg></div>
+      <div>
+        <h2 id="add-title">Sintel, 4K master</h2>
+        <p>From a magnet link. The list of files came from <b>312 peers</b> in 2 seconds.</p>
+      </div>
+    </div>
+
+    <div class="where">
+      <span class="lbl">Save to</span>
+      <button class="key wide"><svg class="i" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h5l1.6 1.8H17V15H3z"/></svg><span class="grow">Media / Films</span><small>1.2 TB free</small></button>
+      <span class="lbl">Category</span>
+      <button class="key">Films<svg class="i" style="width:12px;height:12px" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+    </div>
+
+    <div class="box">
+      <div class="boxhead"><span>Files</span><span><b>4.6 GB</b> of 5.3 GB chosen</span></div>
+      <div class="f">
+        <span class="cb mid"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 6h6"/></svg></span>
+        <span class="tw"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3"/></svg></span>
+        <span class="kind"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/></svg></span>
+        <span class="nm">Sintel 4K<small>5 items</small></span><span class="sz">5.3 GB</span><span></span>
+      </div>
+      <div class="f in1">
+        <span class="cb on"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2l2.2 2.2 4.6-4.8"/></svg></span><span></span>
+        <span class="kind"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/><path d="M6.8 6.2v3.6L9.8 8z"/></svg></span>
+        <span class="nm">sintel_4096x1744.mkv</span><span class="sz">4.6 GB</span>
+        <span class="prio" aria-label="High priority"><i class="on"></i><i class="on"></i><i class="on"></i></span>
+      </div>
+      <div class="f in1 off">
+        <span class="cb"></span><span></span>
+        <span class="kind"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/><path d="M6.8 6.2v3.6L9.8 8z"/></svg></span>
+        <span class="nm">sintel_1080p.mkv</span><span class="sz">640 MB</span>
+        <span class="prio" aria-label="Skipped"><i></i><i></i><i></i></span>
+      </div>
+      <div class="f in1">
+        <span class="cb on"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2l2.2 2.2 4.6-4.8"/></svg></span>
+        <span class="tw"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 3l3 3-3 3"/></svg></span>
+        <span class="kind"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/></svg></span>
+        <span class="nm">Subtitles<small>12 languages</small></span><span class="sz">84 KB</span>
+        <span class="prio" aria-label="Normal priority"><i class="on"></i><i></i><i></i></span>
+      </div>
+      <div class="f in1">
+        <span class="cb on"><svg class="i" viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 6.2l2.2 2.2 4.6-4.8"/></svg></span><span></span>
+        <span class="kind"><svg class="i" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M2.5 11l3.5-3.5 3 3 2-2 2.5 2.5"/></svg></span>
+        <span class="nm">poster_4k.png</span><span class="sz">6.2 MB</span>
+        <span class="prio" aria-label="Normal priority"><i class="on"></i><i></i><i></i></span>
+      </div>
+    </div>
+
+    <div class="opts">
+      <div class="opt"><div><b>Download in order</b><span>From the first minute on, so the film can be watched while it arrives.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Download in order"></span></div>
+      <div class="opt na"><div><b>Rarest pieces first</b><span>Off while downloading in order.</span></div><span class="sw na" role="switch" aria-checked="false" aria-disabled="true" aria-label="Rarest pieces first"></span></div>
+      <div class="opt"><div><b>Start right away</b><span>Otherwise it waits in the list, paused.</span></div><span class="sw on" role="switch" aria-checked="true" aria-label="Start right away"></span></div>
+    </div>
+
+    <div class="foot">
+      <span class="note">After adding, <b>1.2 TB</b> stays free on Media.</span>
+      <button class="btn ghost">Cancel</button>
+      <button class="btn watch"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 1.2v9.6L10.6 6z"/></svg>Add and watch</button>
+      <button class="btn main">Add</button>
+    </div>
+  </section>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  renderVals() { return { off: false }; }
+}
+</script>
+</body>
+</html>

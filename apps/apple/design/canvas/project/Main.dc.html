@@ -1,0 +1,368 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>BitSpring Torrent: transfers</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&amp;family=Barlow+Semi+Condensed:wght@500;600&amp;display=swap">
+<style>
+body{margin:0;background:#0b1217}
+a{color:#b2bfc3}a:hover{color:#e8edea}
+.bt{--ground:#0b1217;--porcelain:#e8edea;--mist:#b2bfc3;--mist-dim:#7f9197;--brass:#c9a45c;--patina:#5fb3a3;--alarm:#e5625e;--edge:rgba(255,255,255,.13);--rim:inset 0 1px 0 rgba(255,255,255,.22),inset 0 -1px 0 rgba(255,255,255,.05);--font:"Barlow",system-ui,sans-serif;--display:"Barlow Semi Condensed","Barlow",sans-serif;
+  position:relative;width:1280px;height:800px;overflow:hidden;background:var(--ground);color:var(--porcelain);font-family:var(--font);-webkit-font-smoothing:antialiased;border-radius:12px}
+.bt *{box-sizing:border-box}
+:where(.bt) button{font:inherit;color:inherit;background:none;border:0;padding:0;cursor:default}
+.bt svg{display:block}
+.ico{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+/* the backdrop: lit by what the client is doing. Brass where pieces arrive, patina where they leave. */
+.ambient{position:absolute;inset:0;pointer-events:none}
+.ambient::before{content:"";position:absolute;inset:-80px;filter:blur(30px);background:
+  radial-gradient(640px 480px at 260px 240px,rgba(201,164,92,.20),transparent 70%),
+  radial-gradient(760px 520px at 1120px 160px,rgba(34,58,96,.42),transparent 72%),
+  radial-gradient(700px 520px at 1040px 820px,rgba(95,179,163,.16),transparent 70%),
+  radial-gradient(900px 700px at 560px 900px,rgba(20,34,48,.9),transparent 70%)}
+.glass{background:rgba(22,30,38,.42);backdrop-filter:blur(26px) saturate(160%);-webkit-backdrop-filter:blur(26px) saturate(160%);border:1px solid var(--edge);box-shadow:var(--rim),0 8px 24px rgba(0,0,0,.22)}
+/* header */
+.hd{position:absolute;left:0;right:0;top:0;height:60px;display:flex;align-items:center;gap:14px;padding:0 16px 0 20px}
+.lights{display:flex;gap:8px;margin-right:6px}
+.lights i{width:12px;height:12px;border-radius:50%;background:#3a4349;box-shadow:inset 0 0 0 .5px rgba(255,255,255,.12)}
+.wordmark{font-family:var(--display);font-weight:600;font-size:19px;letter-spacing:.02em;margin-right:8px}
+.tabs{display:flex;padding:3px;border-radius:999px}
+.tabs button{display:flex;align-items:center;gap:7px;padding:6px 15px;border-radius:999px;font-size:14px;font-weight:500;color:var(--mist)}
+.tabs button small{font-size:12.5px;font-weight:500;color:var(--mist-dim);font-family:var(--display)}
+.tabs .on{background:rgba(255,255,255,.14);color:var(--porcelain);box-shadow:inset 0 1px 0 rgba(255,255,255,.16)}
+.tabs .on small{color:var(--mist)}
+.spacer{flex:1}
+.key{display:flex;align-items:center;gap:9px;height:36px;padding:0 14px;border-radius:999px;font-size:14px;font-weight:500}
+.key small{font-size:13px;font-weight:400;color:var(--mist)}
+.round{width:36px;padding:0;justify-content:center}
+/* the list */
+.body{position:absolute;inset:60px 0 0 0;display:grid;grid-template-columns:minmax(0,1fr) 372px;gap:36px;padding:14px 36px 0 44px}
+.listcol{display:flex;flex-direction:column;min-width:0}
+.bar{display:flex;align-items:center;gap:12px}
+.bar .tabs button{padding:5px 12px;font-size:13.5px}
+.field{display:flex;align-items:center;gap:8px;height:34px;padding:0 13px;border-radius:999px;font-size:13.5px;color:var(--mist-dim);width:190px}
+.bar .key{height:34px;font-size:13.5px;font-weight:400;color:var(--mist)}
+.err{color:var(--alarm)!important}
+.thead,.row{display:grid;grid-template-columns:18px minmax(0,1fr) 62px 112px 38px 70px 70px 50px;column-gap:12px;align-items:center}
+.thead{margin-top:18px;padding:0 12px 7px 10px;font-size:12px;color:var(--mist-dim);box-shadow:inset 0 -1px 0 rgba(255,255,255,.08)}
+.thead span{white-space:nowrap}
+.r{text-align:right}
+.rows{margin-top:4px}
+.row{height:40px;padding:0 12px 0 10px;border-radius:9px;font-size:14px}
+.row+.row{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.row.on{background:rgba(255,255,255,.075);box-shadow:none}
+.row.on+.row{box-shadow:none}
+.st{display:grid;place-items:center;color:var(--mist-dim)}
+.st svg{width:15px;height:15px}
+.st.down{color:var(--brass)}.st.up{color:var(--patina)}.st.done{color:var(--porcelain)}.st.bad{color:var(--alarm)}
+.nm{display:flex;align-items:baseline;gap:9px;min-width:0}
+.nm b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nm small{flex:none;font-size:12.5px;color:var(--mist-dim)}
+.row.dim .nm b{color:var(--mist)}
+.fig{font-family:var(--display);font-weight:500;font-size:13.5px;color:var(--mist);text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.fig.dn{color:var(--brass)}.fig.upf{color:var(--patina)}
+.problem{grid-column:6 / span 3;font-size:13px;color:var(--alarm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.strip{display:grid;grid-template-columns:repeat(32,minmax(0,1fr));gap:1.5px;height:8px}
+.strip i{border-radius:1px;background:rgba(255,255,255,.09)}
+.strip i.h{background:var(--brass)}
+.strip i.s{background:color-mix(in srgb,var(--brass) 72%,var(--porcelain))}
+.strip i.p{background:rgba(201,164,92,.38)}
+/* the mini bar: the session, floating over the list's foot */
+.fade{position:absolute;left:0;bottom:0;width:calc(100% - 408px);height:140px;background:linear-gradient(180deg,transparent,rgba(11,18,23,.94) 62%);pointer-events:none}
+.mini{position:absolute;left:44px;width:792px;bottom:18px;height:58px;border-radius:20px;display:flex;align-items:center;gap:16px;padding:0 10px 0 16px;background:rgba(18,26,33,.62)}
+.spark{width:120px;height:30px;flex:none}
+.sp{display:flex;flex-direction:column;line-height:1.2}
+.sp b{font-family:var(--display);font-weight:600;font-size:17px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.sp b small{font-size:12.5px;font-weight:500;color:var(--mist);margin-left:3px}
+.sp span{font-size:12px;color:var(--mist-dim);white-space:nowrap}
+.sp.d b{color:var(--brass)}.sp.u b{color:var(--patina)}
+.sep{width:1px;height:26px;background:rgba(255,255,255,.12);flex:none}
+.net{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mist);white-space:nowrap}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--patina);box-shadow:0 0 8px rgba(95,179,163,.7);flex:none}
+.mini .key{height:38px;font-size:13.5px}
+/* the inspector: what one torrent is doing, read like an instrument */
+.insp{display:flex;flex-direction:column;min-width:0;padding-top:2px}
+.crumbs{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--mist)}
+.crumbs svg{width:13px;height:13px}
+.insp h1{margin:8px 0 0;font-family:var(--display);font-weight:600;font-size:28px;line-height:1.08;letter-spacing:.005em}
+.facts{display:flex;gap:14px;margin:6px 0 0;font-size:13.5px;color:var(--mist)}
+.facts b{font-weight:500;color:var(--porcelain)}
+.instrument{margin-top:16px;border-radius:22px;padding:13px 16px 14px}
+.state{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:600;color:var(--brass)}
+.state .dot{background:var(--brass);box-shadow:0 0 8px rgba(201,164,92,.7)}
+.state em{margin-left:auto;font-style:normal;font-weight:400;font-size:13px;color:var(--mist)}
+.display{margin-top:11px;border-radius:13px;padding:13px 15px 12px;background:linear-gradient(180deg,rgba(3,7,12,.78),rgba(6,11,16,.66));box-shadow:inset 0 1px 0 rgba(0,0,0,.6),inset 0 0 0 1px rgba(255,255,255,.05),inset 0 10px 24px rgba(0,0,0,.35)}
+.readout{display:flex;align-items:flex-end;justify-content:space-between;gap:12px}
+.rate{font-family:var(--display);font-weight:600;font-size:50px;line-height:.96;color:var(--porcelain);font-variant-numeric:tabular-nums;white-space:nowrap}
+.rate small{font-size:18px;font-weight:500;color:var(--mist);margin-left:5px}
+.side{text-align:right;font-size:13px;color:var(--mist);line-height:1.35;padding-bottom:3px}
+.side b{font-family:var(--display);font-weight:600;font-size:17px;color:var(--porcelain);font-variant-numeric:tabular-nums}
+.side .upf{color:var(--patina);font-family:var(--display);font-weight:500;font-variant-numeric:tabular-nums}
+.mosaic{margin-top:13px;display:grid;grid-template-columns:repeat(46,minmax(0,1fr));grid-auto-rows:5px;gap:1.5px}
+.mosaic i{border-radius:1px;background:rgba(255,255,255,.085);transition:background-color .5s ease}
+.mosaic i.h{background:var(--brass)}
+.mosaic i.f{background:rgba(201,164,92,.42);box-shadow:inset 0 0 0 1px rgba(232,215,170,.55)}
+.legend{display:flex;justify-content:space-between;margin-top:10px;font-size:12px;color:var(--mist-dim)}
+.legend b{font-family:var(--display);font-weight:500;font-size:13px;color:var(--mist);font-variant-numeric:tabular-nums}
+.promise{margin:10px 0 0;font-size:13px;color:var(--brass)}
+.acts{margin-top:14px;display:flex;gap:9px}
+.watch{flex:1;height:40px;border-radius:999px;display:flex;align-items:center;justify-content:center;gap:9px;font-size:14.5px;font-weight:500;color:var(--brass)!important;border:1.5px solid var(--brass)!important;background:color-mix(in srgb,var(--brass) 9%,rgba(22,30,38,.5))!important;box-shadow:0 0 26px rgba(201,164,92,.22),inset 0 1px 0 rgba(255,255,255,.12)}
+.watch svg{width:12px;height:12px;fill:currentColor}
+.acts .key{height:40px}
+.acts .round{width:40px}
+.sub{margin-top:16px;align-self:flex-start}
+.sub button{padding:5px 12px;font-size:13px}
+.files{margin-top:8px}
+.file{display:grid;grid-template-columns:16px minmax(0,1fr) auto 34px;gap:10px;align-items:center;height:38px;padding:0 4px 0 6px;font-size:13.5px}
+.file+.file{box-shadow:inset 0 1px 0 rgba(255,255,255,.055)}
+.file svg{width:15px;height:15px;color:var(--mist-dim)}
+.file b{font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.file .fig{font-size:13px}
+.prio{display:flex;gap:2px;justify-content:flex-end}
+.prio i{width:6px;height:11px;border-radius:1.5px;background:rgba(255,255,255,.12)}
+.prio i.on{background:var(--porcelain)}
+.file.off b{color:var(--mist-dim);text-decoration:line-through;text-decoration-color:rgba(255,255,255,.25)}
+</style>
+</helmet>
+<div class="bt">
+  <div class="ambient"></div>
+
+  <header class="hd">
+    <div class="lights" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="wordmark">BitSpring Torrent</div>
+    <nav class="tabs glass" aria-label="Screens">
+      <button class="on">Transfers</button>
+      <button>Feeds <small>3 new</small></button>
+    </nav>
+    <div class="spacer"></div>
+    <button class="key glass"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>Add</button>
+    <button class="key glass"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 3.5h10v5a5 5 0 01-10 0z"/><path d="M5 7h3M12 7h3"/></svg>Magnet</button>
+    <button class="key round glass" aria-label="Settings"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="2.6"/><path d="M10 2.5v2.2M10 15.3v2.2M2.5 10h2.2M15.3 10h2.2M4.7 4.7l1.6 1.6M13.7 13.7l1.6 1.6M4.7 15.3l1.6-1.6M13.7 6.3l1.6-1.6"/></svg></button>
+  </header>
+
+  <section class="body">
+    <div class="listcol">
+      <div class="bar">
+        <nav class="tabs glass" aria-label="Show">
+          <button class="on">All <small>12</small></button>
+          <button>Downloading <small>4</small></button>
+          <button>Seeding <small>4</small></button>
+          <button>Paused <small>2</small></button>
+          <button class="err">Errors <small class="err">1</small></button>
+        </nav>
+        <div class="field glass"><svg class="ico" style="width:14px;height:14px" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>Search</div>
+        <button class="key glass">Any category<svg class="ico" style="width:12px;height:12px" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+      </div>
+
+      <div class="thead">
+        <span></span><span>Name</span><span class="r">Size</span><span>Pieces</span><span class="r">Done</span><span class="r">Down</span><span class="r">Up</span><span class="r">Left</span>
+      </div>
+      <div class="rows" role="listbox" aria-label="All torrents">
+        <sc-for list="{{ rows }}" as="row" hint-placeholder-count="12">
+          <div class="row {{ row.cls }}" role="option">
+            <span class="st {{ row.tone }}"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="{{ row.icon }}"/></svg></span>
+            <span class="nm"><b>{{ row.name }}</b><small>{{ row.cat }}</small></span>
+            <span class="fig">{{ row.size }}</span>
+            <span class="strip" aria-hidden="true"><sc-for list="{{ row.cells }}" as="c" hint-placeholder-count="32"><i class="{{ c }}"></i></sc-for></span>
+            <span class="fig">{{ row.pct }}</span>
+            <sc-if value="{{ row.err }}" hint-placeholder-val="{{ false }}"><span class="problem">{{ row.problem }}</span></sc-if>
+            <sc-if value="{{ row.ok }}" hint-placeholder-val="{{ true }}">
+              <span class="fig dn">{{ row.down }}</span>
+              <span class="fig upf">{{ row.up }}</span>
+              <span class="fig">{{ row.eta }}</span>
+            </sc-if>
+          </div>
+        </sc-for>
+      </div>
+    </div>
+
+    <aside class="insp" aria-label="Big Buck Bunny 4K 60 fps">
+      <div class="crumbs"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 4.5h4l1.5 1.5h5.5v6.5h-11z"/></svg>Films<span style="color:var(--mist-dim)">in</span>Media / Films</div>
+      <h1>Big Buck Bunny 4K 60 fps</h1>
+      <p class="facts"><span><b>10.3 GB</b></span><span>3 files</span><span>added today at 06:52</span></p>
+
+      <div class="instrument glass">
+        <div class="state"><i class="dot"></i>Downloading in order<em>{{ peers }}</em></div>
+        <div class="display">
+          <div class="readout">
+            <div class="rate">{{ speed }}<small>MB/s</small></div>
+            <div class="side"><b>{{ left }}</b> left<br><span class="upf">↑ {{ upSpeed }}</span> to others</div>
+          </div>
+          <div class="mosaic" role="img" aria-label="{{ mosaicLabel }}">
+            <sc-for list="{{ mosaic }}" as="c" hint-placeholder-count="414"><i class="{{ c }}"></i></sc-for>
+          </div>
+          <div class="legend"><span>Received <b>{{ got }} of 10.3 GB</b></span><span>Sent <b>96 MB</b></span><span>Ratio <b>0.04</b></span></div>
+        </div>
+        <p class="promise">{{ ahead }}</p>
+      </div>
+
+      <div class="acts">
+        <button class="watch"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 1.2v9.6L10.6 6z"/></svg>Watch in BitSpring Video</button>
+        <button class="key round glass" aria-label="Pause"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M7.5 5v10M12.5 5v10"/></svg></button>
+        <button class="key round glass" aria-label="Show in Finder"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 6h5l1.6 1.8H17V15H3z"/></svg></button>
+        <button class="key round glass" aria-label="More"><svg class="ico" viewBox="0 0 20 20" aria-hidden="true"><path d="M5.5 10h.01M10 10h.01M14.5 10h.01" stroke-width="2.4"/></svg></button>
+      </div>
+
+      <nav class="tabs glass sub" aria-label="Torrent">
+        <button class="on">Files <small>3</small></button>
+        <button>Peers <small>37</small></button>
+        <button>Trackers <small>4</small></button>
+        <button>Info</button>
+      </nav>
+      <div class="files">
+        <div class="file"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3.5" width="11" height="9" rx="1.5"/><path d="M6.8 6.2v3.6L9.8 8z"/></svg><b>bbb_sunflower_2160p_60fps.mp4</b><span class="fig">10.2 GB</span><span class="prio" aria-label="High priority"><i class="on"></i><i class="on"></i><i class="on"></i></span></div>
+        <div class="file"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 2.5h5.5l2.5 2.5v8.5H4z"/><path d="M6 8h4M6 10.5h3"/></svg><b>bbb_subtitles_en.srt</b><span class="fig">48 KB</span><span class="prio" aria-label="Normal priority"><i class="on"></i><i></i><i></i></span></div>
+        <div class="file off"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.5"/><path d="M2.5 11l3.5-3.5 3 3 2-2 2.5 2.5"/></svg><b>making_of_1080p.mp4</b><span class="fig">96 MB</span><span class="prio" aria-label="Skipped"><i></i><i></i><i></i></span></div>
+      </div>
+    </aside>
+  </section>
+
+  <div class="fade"></div>
+  <div class="mini glass">
+    <svg class="spark" viewBox="0 0 120 30" aria-hidden="true">
+      <path d="{{ sparkDownArea }}" fill="rgba(201,164,92,.18)"/>
+      <path d="{{ sparkDown }}" fill="none" stroke="#c9a45c" stroke-width="1.5" stroke-linejoin="round"/>
+      <path d="{{ sparkUp }}" fill="none" stroke="#5fb3a3" stroke-width="1.5" stroke-linejoin="round"/>
+    </svg>
+    <div class="sp d"><b>↓ {{ total }}<small>MB/s</small></b><span>of 25 MB/s</span></div>
+    <div class="sp u"><b>↑ 2.4<small>MB/s</small></b><span>no limit</span></div>
+    <i class="sep"></i>
+    <span class="net"><i class="dot"></i>Port 51413 open</span>
+    <span class="net">DHT: 1 284 nodes</span>
+    <span class="net">142 peers</span>
+    <div class="spacer"></div>
+    <button class="key glass">Usual limits<svg class="ico" style="width:12px;height:12px" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 10l4-4 4 4"/></svg></button>
+  </div>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"live":{"editor":"boolean","default":true},"$preview":{"width":1280,"height":800}}'>
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = { tick: 0 };
+  }
+  componentDidMount() {
+    var still = false;
+    try { still = window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (e) {}
+    if ((this.props.live ?? true) && !still) {
+      this.timer = setInterval(() => this.setState({ tick: this.state.tick + 1 }), 1100);
+    }
+  }
+  componentWillUnmount() { clearInterval(this.timer); }
+
+  rand(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // A row's strip: 32 cells. Scattered for rarest-first, a run from the start for in-order.
+  strip(kind, frac, seed) {
+    var r = this.rand(seed), out = [], i;
+    for (i = 0; i < 32; i++) {
+      if (kind === 'full') out.push(seed % 2 ? 'h' : 's');
+      else if (kind === 'order') out.push(i < Math.round(frac * 32) ? 'h' : (i === Math.round(frac * 32) ? 'p' : ''));
+      else out.push(r() < frac ? 'h' : (r() < 0.06 ? 'p' : ''));
+    }
+    if (kind === 'full') { for (i = 0; i < 32; i++) out[i] = 'h'; }
+    return out;
+  }
+
+  sparkPath(vals, close) {
+    var n = vals.length, d = '', i;
+    for (i = 0; i < n; i++) {
+      var x = (i / (n - 1)) * 120, y = 28 - vals[i] * 26;
+      d += (i ? 'L' : 'M') + x.toFixed(1) + ' ' + y.toFixed(1);
+    }
+    return close ? d + 'L120 30L0 30Z' : d;
+  }
+
+  renderVals() {
+    var t = this.state.tick;
+    var ICON = {
+      down: 'M8 2.5v10M3.8 8.3L8 12.5l4.2-4.2',
+      up: 'M8 13.5v-10M3.8 7.7L8 3.5l4.2 4.2',
+      pause: 'M5.8 3.5v9M10.2 3.5v9',
+      done: 'M3 8.4l3.2 3.1L13 4.6',
+      queue: 'M3.5 5.5h9M3.5 10.5h5.5',
+      bad: 'M8 2.8l5.8 10.4H2.2zM8 6.8v2.9M8 11.4v.1'
+    };
+    var self = this;
+    function row(o) {
+      return {
+        cls: (o.on ? 'on ' : '') + (o.dim ? 'dim' : ''),
+        tone: o.tone, icon: ICON[o.tone === 'down' ? 'down' : o.tone === 'up' ? 'up' : o.tone === 'done' ? 'done' : o.tone === 'bad' ? 'bad' : o.q ? 'queue' : 'pause'],
+        name: o.name, cat: o.cat, size: o.size, pct: o.pct,
+        cells: self.strip(o.kind, o.frac, o.seed),
+        down: o.down || '', up: o.up || '', eta: o.eta || '',
+        err: !!o.problem, ok: !o.problem, problem: o.problem || ''
+      };
+    }
+    var bbbFrac = Math.min(0.98, 0.214 + t * 0.003);
+    var rows = [
+      row({ tone: 'down', name: 'Ubuntu 25.10 Desktop amd64', cat: 'Linux', size: '5.9 GB', pct: '53%', kind: 'rare', frac: 0.53, seed: 11, down: '8.6 MB/s', up: '1.1 MB/s', eta: '6 min' }),
+      row({ tone: 'down', on: true, name: 'Big Buck Bunny 4K 60 fps', cat: 'Films', size: '10.3 GB', pct: Math.round(bbbFrac * 100) + '%', kind: 'order', frac: bbbFrac, seed: 3, down: this.speed(t) + ' MB/s', up: '480 KB/s', eta: this.left(t) }),
+      row({ tone: 'down', name: 'Prelinger Archives: 1950s Industrial Films', cat: 'Archive', size: '38.2 GB', pct: '7%', kind: 'rare', frac: 0.07, seed: 29, down: '2.1 MB/s', up: '96 KB/s', eta: '5 h' }),
+      row({ tone: 'down', name: 'NASA Apollo 11 Mission Audio', cat: 'Archive', size: '26.0 GB', pct: '81%', kind: 'rare', frac: 0.81, seed: 41, down: '1.3 MB/s', up: '310 KB/s', eta: '1 h' }),
+      row({ tone: 'up', name: 'Fedora Workstation 43 Live x86_64', cat: 'Linux', size: '2.4 GB', pct: '100%', kind: 'full', frac: 1, seed: 5, up: '1.2 MB/s', eta: '' }),
+      row({ tone: 'up', name: 'Debian 13.2 netinst amd64', cat: 'Linux', size: '754 MB', pct: '100%', kind: 'full', frac: 1, seed: 7, up: '220 KB/s' }),
+      row({ tone: 'up', name: 'Linux Mint 22.3 Cinnamon', cat: 'Linux', size: '2.9 GB', pct: '100%', kind: 'full', frac: 1, seed: 9, up: '64 KB/s' }),
+      row({ tone: 'up', name: 'Sintel 1080p', cat: 'Films', size: '1.1 GB', pct: '100%', kind: 'full', frac: 1, seed: 13, up: '18 KB/s' }),
+      row({ tone: 'pause', dim: true, name: 'Wikipedia in English, November 2026 (Kiwix)', cat: 'Archive', size: '109 GB', pct: '64%', kind: 'rare', frac: 0.64, seed: 17 }),
+      row({ tone: 'pause', q: true, dim: true, name: 'Arch Linux 2026.12.01', cat: 'Linux', size: '1.4 GB', pct: '0%', kind: 'rare', frac: 0, seed: 19, eta: 'queued' }),
+      row({ tone: 'done', name: 'LibreOffice 25.8 for macOS', cat: 'Apps', size: '312 MB', pct: '100%', kind: 'full', frac: 1, seed: 23 }),
+      row({ tone: 'bad', name: 'Tears of Steel 4K', cat: 'Films', size: '6.4 GB', pct: '42%', kind: 'rare', frac: 0.42, seed: 31, problem: 'The disk "Media 2" is not connected' })
+    ];
+
+    // The selected torrent's pieces, in order: a run from the start, a few in flight at its
+    // head, and the odd piece further on that a peer offered first.
+    var N = 414, have = Math.min(N - 6, 88 + t), mosaic = [], r = this.rand(77), i;
+    for (i = 0; i < N; i++) {
+      var x = r();
+      if (i < have) mosaic.push('h');
+      else if (i < have + 4) mosaic.push(i === have + 3 && t % 2 ? '' : 'f');
+      else if (i < have + 40 && x < 0.18) mosaic.push('h');
+      else mosaic.push('');
+    }
+
+    var down = [], up = [];
+    for (i = 0; i < 40; i++) {
+      var k = i + t;
+      down.push(0.55 + 0.25 * Math.sin(k / 3.1) + 0.12 * Math.sin(k / 1.3));
+      up.push(0.18 + 0.06 * Math.sin(k / 2.2));
+    }
+
+    return {
+      rows: rows,
+      mosaic: mosaic,
+      mosaicLabel: Math.round((have / N) * 100) + '% received, from the start',
+      speed: this.speed(t),
+      upSpeed: '480 KB/s',
+      left: this.left(t),
+      peers: '37 of 214 peers',
+      got: (10.3 * have / N).toFixed(1),
+      ahead: 'Ready to watch: ' + (9 + Math.floor(t / 4)) + ' min from the start are here',
+      total: (16.8 + 1.4 * Math.sin(t / 2)).toFixed(1),
+      sparkDown: this.sparkPath(down, false),
+      sparkDownArea: this.sparkPath(down, true),
+      sparkUp: this.sparkPath(up, false)
+    };
+  }
+
+  speed(t) { return (6.1 + 0.5 * Math.sin(t / 1.7)).toFixed(1); }
+  left(t) { return Math.max(1, 23 - Math.floor(t / 6)) + ' min'; }
+}
+</script>
+</body>
+</html>
