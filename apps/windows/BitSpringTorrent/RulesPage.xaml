@@ -103,7 +103,11 @@
                         <CheckBox x:Name="EpisodesBox" Click="OnChecks" />
                         <CheckBox x:Name="PausedBox" Click="OnChecks" />
                     </StackPanel>
-                    <ComboBox x:Name="FeedBox" Grid.Row="4" HorizontalAlignment="Stretch" SelectionChanged="OnFeedPicked" />
+                    <!-- The feeds it looks at: all of them, or any several (the web interface's checkboxes). -->
+                    <StackPanel Grid.Row="4" Spacing="8">
+                        <TextBlock x:Name="FeedWord" />
+                        <DropDownButton x:Name="FeedBox" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+                    </StackPanel>
                     <ComboBox x:Name="CategoryBox" Grid.Row="4" Grid.Column="1" HorizontalAlignment="Stretch" SelectionChanged="OnCategoryPicked" />
                     <Grid Grid.Row="5" Grid.ColumnSpan="2" ColumnSpacing="8">
                         <Grid.ColumnDefinitions>

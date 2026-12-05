@@ -102,12 +102,12 @@ public sealed partial class LimitsPanel : UserControl
     // The scales: the value shows as it moves, and is saved once it has stood still a moment
     // (a drag is one change, not ten).
     private readonly DispatcherQueueTimer settle = DispatcherQueue.GetForCurrentThread().CreateTimer();
-    private Action? pending;
+    // Each scale's change waits apart, with its set as it was when it moved: the other scale
+    // moved meanwhile never takes its place.
+    private Func<Settings, Settings>? pendingDown, pendingUp;
 
-    private void Soon(Action save)
+    private void Soon()
     {
-        if (filling) return;
-        pending = save;
         settle.Interval = TimeSpan.FromMilliseconds(500);
         settle.IsRepeating = false;
         settle.Tick -= OnSettled;
@@ -118,35 +118,29 @@ public sealed partial class LimitsPanel : UserControl
 
     private void OnSettled(DispatcherQueueTimer sender, object args)
     {
-        var save = pending;
-        pending = null;
-        save?.Invoke();
+        Func<Settings, Settings> down = pendingDown ?? (s => s), up = pendingUp ?? (s => s);
+        pendingDown = pendingUp = null;
+        Changed(s => up(down(s)));
     }
 
     private void OnDownMoving(object sender, RangeBaseValueChangedEventArgs e)
     {
-        DownValue.Text = Limits.Text(Limits.Value((int)e.NewValue), S);
-        Soon(SaveDown);
+        var v = Limits.Value((int)e.NewValue);
+        DownValue.Text = Limits.Text(v, S);
+        if (filling) return;
+        var second = Second;
+        pendingDown = s => second ? s with { AltDownloadLimit = v } : s with { DownloadLimit = v };
+        Soon();
     }
 
     private void OnUpMoving(object sender, RangeBaseValueChangedEventArgs e)
     {
-        UpValue.Text = Limits.Text(Limits.Value((int)e.NewValue), S);
-        Soon(SaveUp);
-    }
-
-    private void SaveDown()
-    {
-        var v = Limits.Value((int)DownSlider.Value);
+        var v = Limits.Value((int)e.NewValue);
+        UpValue.Text = Limits.Text(v, S);
+        if (filling) return;
         var second = Second;
-        Changed(s => second ? s with { AltDownloadLimit = v } : s with { DownloadLimit = v });
-    }
-
-    private void SaveUp()
-    {
-        var v = Limits.Value((int)UpSlider.Value);
-        var second = Second;
-        Changed(s => second ? s with { AltUploadLimit = v } : s with { UploadLimit = v });
+        pendingUp = s => second ? s with { AltUploadLimit = v } : s with { UploadLimit = v };
+        Soon();
     }
 
     private void OnClock(object sender, RoutedEventArgs e)

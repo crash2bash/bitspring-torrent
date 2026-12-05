@@ -46,7 +46,13 @@ public sealed partial class SettingsPage : UserControl
             Sections.Items.Add(new ListViewItem { Content = line, Tag = key });
         }
         Sections.SelectedIndex = 0;
-        model.PropertyChanged += OnModel;
+        // The model outlives the page: it is followed only while the page is in the window.
+        Loaded += (_, _) =>
+        {
+            model.PropertyChanged -= OnModel;
+            model.PropertyChanged += OnModel;
+        };
+        Unloaded += (_, _) => model.PropertyChanged -= OnModel;
     }
 
     /// <summary>A section to open at, for screenshots: one of the keys above.</summary>
@@ -384,7 +390,7 @@ public sealed partial class SettingsPage : UserControl
             XamlRoot = XamlRoot, Title = title, Content = box, RequestedTheme = ElementTheme.Dark,
             PrimaryButtonText = S.T("win.done"), CloseButtonText = S.T("common.cancel"), DefaultButton = ContentDialogButton.Primary,
         };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary ? box.Text.Trim() : null;
+        return await MainWindow.Present(dialog) == ContentDialogResult.Primary ? box.Text.Trim() : null;
     }
 }
 

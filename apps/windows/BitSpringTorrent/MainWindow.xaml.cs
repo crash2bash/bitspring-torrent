@@ -430,7 +430,7 @@ public sealed partial class MainWindow : Window
             DefaultButton = ContentDialogButton.Primary,
             RequestedTheme = ElementTheme.Dark,
         };
-        switch (await dialog.ShowAsync())
+        switch (await Present(dialog))
         {
             case ContentDialogResult.Primary: Model.Remove(ids, false); break;
             case ContentDialogResult.Secondary: Model.Remove(ids, true); break;
@@ -527,7 +527,8 @@ public sealed partial class MainWindow : Window
         if (e.Key != Windows.System.VirtualKey.Enter || Model.Focus is not { } id) return;
         var tag = TagBox.Text.Trim();
         if (tag.Length == 0) return;
-        Model.SetTags(Model.Chosen.Count > 0 ? Model.Chosen : [id], [tag], []);
+        // On the rows picked when the inspector's torrent is one of them, otherwise on it alone.
+        Model.SetTags(Model.Chosen.Contains(id) ? Model.Chosen : [id], [tag], []);
         TagBox.Text = "";
         e.Handled = true;
     }
@@ -596,7 +597,7 @@ public sealed partial class MainWindow : Window
                 DefaultButton = ContentDialogButton.Close,
                 RequestedTheme = ElementTheme.Dark,
             };
-            return await ask.ShowAsync() == ContentDialogResult.Primary;
+            return await Present(ask) == ContentDialogResult.Primary;
         });
 
     // --- The speed limits ---------------------------------------------------------------------
@@ -712,8 +713,18 @@ public sealed partial class MainWindow : Window
 
     private IntPtr Hwnd => WinRT.Interop.WindowNative.GetWindowHandle(this);
 
-    /// <summary>One dialog at a time: torrents handed over together are added one after another.</summary>
-    private readonly SemaphoreSlim dialogs = new(1, 1);
+    /// <summary>One dialog at a time (WinUI shows one on a window and refuses a second): torrents
+    /// handed over together are added one after another, and a link that comes while a question
+    /// is open waits for it.</summary>
+    private static readonly SemaphoreSlim dialogs = new(1, 1);
+
+    /// <summary>A dialog of a question, in its turn among the others.</summary>
+    public static async Task<ContentDialogResult> Present(ContentDialog dialog)
+    {
+        await dialogs.WaitAsync();
+        try { return await dialog.ShowAsync(); }
+        finally { dialogs.Release(); }
+    }
 
     /// <summary>The window is laid out: a dialog has somewhere to open (links handed over at
     /// the start come before that).</summary>

@@ -185,7 +185,7 @@ public sealed class AppModel : Observable
         {
             var view = await Backend.Call<SettingsView>("get_settings");
             Settings = view.Settings;
-            RestartPending |= view.RestartPending;
+            RestartPending = view.RestartPending;
             Changed(nameof(Settings));
         }
         catch (EngineError e) { Say(e); }
@@ -237,7 +237,13 @@ public sealed class AppModel : Observable
 
     public TorrentSummary? Focused => Torrents.FirstOrDefault(t => t.Id == focus);
 
-    public List<string> Chosen => Selection.Count > 0 ? [.. Selection] : focus != null ? [focus] : [];
+    /// <summary>What the list's commands act on: the rows picked, never the inspector's torrent
+    /// when a filter or a search has taken its row away.</summary>
+    public List<string> Chosen => [.. Selection];
+
+    /// <summary>A category's own folder, where the engine saves its torrents; null for none.</summary>
+    public string? FolderOf(string? category) =>
+        category == null ? null : Snapshot?.Categories.FirstOrDefault(c => c.Name == category)?.Folder;
 
     /// <summary>The list's selection, as the list has it now.</summary>
     public void Picked(IEnumerable<string> ids, string? last)
@@ -247,12 +253,15 @@ public sealed class AppModel : Observable
     }
 
     /// <summary>A torrent just added: shown, picked, in the inspector.</summary>
-    public void Added(string id)
+    public Task Added(string id) => Do(async () =>
     {
         Filter = Filter.All;
-        Picked([id], id);
-        _ = Refresh();
-    }
+        // Its row first, then the pick: the list selects a row it has.
+        await Refresh();
+        if (Rows.Any(r => r.Id == id)) Picked([id], id);
+        // Hidden by a search or a category: in the inspector, with nothing picked in the list.
+        else Picked([], id);
+    });
 
     // --- What can be done to torrents ----------------------------------------------------
 
@@ -427,9 +436,18 @@ public sealed class AppModel : Observable
         Changed(nameof(Settings));
         Run(async () =>
         {
-            if (await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(changed))))) RestartPending = true;
+            // One save at a time, each of the settings as they are by then: a quicker answer
+            // to an older save never undoes a later change.
+            await saving.WaitAsync();
+            try
+            {
+                if (Settings is { } now) RestartPending = await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(now))));
+            }
+            finally { saving.Release(); }
         });
     }
+
+    private readonly SemaphoreSlim saving = new(1, 1);
 
     private bool restartPending;
     /// <summary>Changes saved that hold only once the app is started again (the network's).</summary>

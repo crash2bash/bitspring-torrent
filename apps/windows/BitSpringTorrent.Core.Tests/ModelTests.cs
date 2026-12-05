@@ -130,6 +130,51 @@ public sealed class AddFlowTests
         Assert.Equal("5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4", m.Focus);
         Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
     }
+
+    /// <summary>The stand-in, with files of the torrent's names in every folder but its own.</summary>
+    private sealed class Crowded : IBackend
+    {
+        private readonly DemoBackend demo = new();
+        public Task<string> Invoke(string command, string argsJson) =>
+            command != "existing_files" ? demo.Invoke(command, argsJson)
+            : Task.FromResult(argsJson.Contains("\"folder\":null") ? "[]" : "[0,1]");
+        public void Shutdown() { }
+    }
+
+    [Fact]
+    public async Task Taking_the_files_found_in_one_folder_is_not_taking_another_folders()
+    {
+        var m = new AppModel(new Crowded(), new Strings(Repo.Locales, "en"), new NoShell());
+        await m.Refresh();
+        var flow = new AddFlow(m) { Link = "magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4" };
+        await flow.LookAtLink();
+        flow.Folder = @"D:\One";
+        await Task.Delay(50);
+        Assert.True(flow.HasExisting);
+        Assert.False(flow.CanAdd);
+        flow.OverExisting = true;
+        Assert.True(flow.CanAdd);
+        flow.Folder = @"D:\Two";
+        await Task.Delay(50);
+        Assert.False(flow.OverExisting);
+        Assert.False(flow.CanAdd);
+    }
+
+    [Fact]
+    public async Task A_folder_left_out_takes_its_folders_with_it_and_watch_follows_the_choice()
+    {
+        var m = new AppModel(new DemoBackend(), new Strings(Repo.Locales, "en"), new NoShell());
+        await m.Refresh();
+        var flow = new AddFlow(m) { Link = "magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4" };
+        await flow.LookAtLink();
+        flow.Choose(flow.Lines[0], false);
+        Assert.False(flow.Lines.Single(l => l.Name == "Subtitles").Chosen);
+        Assert.False(flow.CanWatch);
+        // The engine's pick left out, the other film chosen: that one is watched.
+        var other = flow.Lines.Single(l => l.Name == "sintel_1080p.mkv");
+        flow.Choose(other, true);
+        Assert.Equal(other.Index, flow.Film);
+    }
 }
 
 /// <summary>The feeds and their rules on the stand-in engine.</summary>

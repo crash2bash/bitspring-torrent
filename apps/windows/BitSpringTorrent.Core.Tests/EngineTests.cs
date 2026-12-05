@@ -65,7 +65,8 @@ public sealed class EngineTests(EngineFixture engine)
     {
         var magnet = "magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=http%3A%2F%2F127.0.0.1%3A8080%2F&tr=udp%3A%2F%2Ftracker.example%3A1337";
         var opened = await e.Call<List<Source>>("incoming", Wire.Args(
-            ("items", Wire.List([magnet, "--verbose", "film.torrent"])),
+            // A file on another machine is not opened: on Windows it would be read from the share.
+            ("items", Wire.List([magnet, "--verbose", "file://remote-host/share/a.torrent", "film.torrent"])),
             ("folder", "/home/me")));
         Assert.Equal(2, opened.Count);
         Assert.Equal("link", opened[0].Kind);

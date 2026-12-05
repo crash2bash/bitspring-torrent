@@ -40,6 +40,7 @@ $size = Get-ChildItem $out -Recurse -File | Measure-Object Length -Sum
 Write-Host ("== {0}: {1} files, {2:N1} MB" -f $out, $size.Count, ($size.Sum / 1MB))
 
 if ($Run) {
-  $arguments = if ($Demo) { @("--demo") } else { @() }
-  Start-Process (Join-Path $out "BitSpringTorrent.exe") -ArgumentList $arguments
+  # Start-Process refuses an empty -ArgumentList: given only when there is one.
+  $program = Join-Path $out "BitSpringTorrent.exe"
+  if ($Demo) { Start-Process $program -ArgumentList "--demo" } else { Start-Process $program }
 }

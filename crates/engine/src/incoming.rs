@@ -38,7 +38,13 @@ pub fn source_of(item: &str, folder: Option<&Path>) -> Option<Opened> {
         return Some(Opened::Path(item.to_owned()));
     }
     let path = if lower.starts_with("file://") {
-        Url::parse(item).ok()?.to_file_path().ok()?
+        let url = Url::parse(item).ok()?;
+        // A file on another machine (file://host/share/...), which Windows would turn into a
+        // share's path and go and read: only this machine's files are opened.
+        if url.host_str().is_some_and(|host| !host.is_empty()) {
+            return None;
+        }
+        url.to_file_path().ok()?
     } else if item.contains("://") {
         // An address of a kind we do not open, whatever its last letters are.
         return None;

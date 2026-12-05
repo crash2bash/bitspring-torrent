@@ -107,3 +107,16 @@ public sealed partial class RustBackend : IBackend
         catch (JsonException) { return json; }
     }
 }
+
+/// <summary>No engine: it could not be started (the DLL missing, its state unreadable). The
+/// window comes up empty, and whatever is asked of it answers why, rather than the stand-in's
+/// torrents seeming to take a real link.</summary>
+public sealed class UnavailableBackend(string why) : IBackend
+{
+    private static readonly string Empty = System.Text.Json.JsonSerializer.Serialize(new Snapshot(), Wire.Default.Snapshot);
+
+    public Task<string> Invoke(string command, string argsJson) =>
+        command == "snapshot" ? Task.FromResult(Empty) : Task.FromException<string>(new EngineError(why));
+
+    public void Shutdown() { }
+}

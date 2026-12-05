@@ -43,6 +43,9 @@ public sealed class CreateFlow(AppModel model) : Observable
     /// <summary>Looks at what is at the path: its name, its size, how many files.</summary>
     public async Task Measure(string at)
     {
+        // Only the answer about the path chosen last counts: a big folder measured slowly
+        // never describes, or gets made in place of, the one picked after it.
+        var measuring = ++measures;
         Path = at.Trim();
         Measured = null;
         MeasuredText = "";
@@ -50,11 +53,16 @@ public sealed class CreateFlow(AppModel model) : Observable
         if (Path.Length == 0) return;
         try
         {
-            Measured = await model.Backend.Call<SourceMeasure>("measure_source", Wire.Args(("path", Path)));
+            var m = await model.Backend.Call<SourceMeasure>("measure_source", Wire.Args(("path", Path)));
+            if (measuring != measures) return;
+            Measured = m;
             Describe();
         }
-        catch (EngineError e) { Error = e.Message; }
+        catch (EngineError e) when (measuring == measures) { Error = e.Message; }
+        catch (EngineError) { }
     }
+
+    private int measures;
 
     private void Describe()
     {
@@ -91,7 +99,7 @@ public sealed class CreateFlow(AppModel model) : Observable
             model.Say(made.Seeding
                 ? S.Plural("create.doneSeeding", (int)made.Pieces, ("name", made.Name))
                 : S.Plural("create.done", (int)made.Pieces, ("name", made.Name)));
-            if (made.Seeding) model.Added(made.Id);
+            if (made.Seeding) await model.Added(made.Id);
             return made;
         }
         catch (EngineError e)

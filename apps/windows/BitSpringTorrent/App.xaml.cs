@@ -36,7 +36,7 @@ public partial class App : Application
             // The window still comes up, and says why there is nothing in it.
             Note($"Engine: {e}");
             failed = e.Message;
-            backend = new DemoBackend();
+            backend = new UnavailableBackend(strings.T("win.engineFailed", ("why", failed)));
         }
         var model = new AppModel(backend, strings, new Shell());
         window = new MainWindow(model, launch);

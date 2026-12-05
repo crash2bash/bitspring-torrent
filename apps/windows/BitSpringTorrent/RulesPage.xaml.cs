@@ -45,7 +45,7 @@ public sealed partial class RulesPage : UserControl
         EpisodesBox.Content = S.T("rules.episodes");
         ToolTipService.SetToolTip(EpisodesBox, S.T("rules.episodesHint"));
         PausedBox.Content = S.T("rules.paused");
-        FeedBox.Header = S.T("rules.feeds");
+        FeedWord.Text = S.T("rules.feeds");
         CategoryBox.Header = S.T("category.of");
         FolderBox.Header = S.T("rules.folder");
         FolderBox.PlaceholderText = S.T("rules.folderAuto");
@@ -76,10 +76,7 @@ public sealed partial class RulesPage : UserControl
         RegexBox.IsChecked = r.Regex;
         EpisodesBox.IsChecked = r.OncePerEpisode;
         PausedBox.IsChecked = r.Paused;
-        FeedBox.Items.Clear();
-        FeedBox.Items.Add(new ComboBoxItem { Content = S.T("rules.allFeeds"), Tag = "" });
-        foreach (var f in Feeds.View.Feeds) FeedBox.Items.Add(new ComboBoxItem { Content = f.Name, Tag = f.Url });
-        FeedBox.SelectedIndex = r.Feeds.Count == 1 ? Math.Max(0, Feeds.View.Feeds.FindIndex(f => f.Url == r.Feeds[0]) + 1) : 0;
+        ShowFeeds();
         CategoryBox.Items.Clear();
         CategoryBox.Items.Add(new ComboBoxItem { Content = S.T("category.none"), Tag = "" });
         foreach (var c in model.Categories) CategoryBox.Items.Add(new ComboBoxItem { Content = c, Tag = c });
@@ -139,9 +136,36 @@ public sealed partial class RulesPage : UserControl
         Change(r => r with { Regex = regex, OncePerEpisode = episodes, Paused = paused });
     }
 
-    private void OnFeedPicked(object sender, SelectionChangedEventArgs e)
+    /// <summary>The feeds' button and its menu as the draft has them: none chosen is all of
+    /// them; a rule carried over that looks at several keeps them all.</summary>
+    private void ShowFeeds()
     {
-        if (FeedBox.SelectedItem is ComboBoxItem { Tag: string url }) Change(r => r with { Feeds = url.Length == 0 ? [] : [url] });
+        var chosen = Feeds.Draft.Feeds;
+        var menu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.BottomEdgeAlignedLeft };
+        var all = new ToggleMenuFlyoutItem { Text = S.T("rules.allFeeds"), IsChecked = chosen.Count == 0 };
+        all.Click += (_, _) =>
+        {
+            Change(r => r with { Feeds = [] });
+            ShowFeeds();
+        };
+        menu.Items.Add(all);
+        if (Feeds.View.Feeds.Count > 0) menu.Items.Add(new MenuFlyoutSeparator());
+        foreach (var f in Feeds.View.Feeds)
+        {
+            var url = f.Url;
+            var item = new ToggleMenuFlyoutItem { Text = f.Name, IsChecked = chosen.Contains(url) };
+            item.Click += (_, _) =>
+            {
+                var on = item.IsChecked;
+                Change(r => r with { Feeds = on ? [.. r.Feeds.Where(u => u != url), url] : [.. r.Feeds.Where(u => u != url)] });
+                ShowFeeds();
+            };
+            menu.Items.Add(item);
+        }
+        FeedBox.Flyout = menu;
+        FeedBox.Content = chosen.Count == 0
+            ? S.T("rules.allFeeds")
+            : string.Join(", ", chosen.Select(u => Feeds.View.Feeds.FirstOrDefault(f => f.Url == u)?.Name ?? u));
     }
 
     private void OnCategoryPicked(object sender, SelectionChangedEventArgs e)

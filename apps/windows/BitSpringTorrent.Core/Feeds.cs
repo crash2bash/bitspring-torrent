@@ -147,8 +147,13 @@ public sealed class Feeds : Observable
         return t.Date == DateTime.Today ? t.ToString("HH:mm", s.Culture) : t.ToString("MMM d", s.Culture);
     }
 
+    private int lookups;
+
     private async Task WhichRule()
     {
+        // Only the lookup for the entry picked last speaks: a slower one for the entry before
+        // never names its rule under this one.
+        var lookup = ++lookups;
         Taker = "";
         if (Entry is not { } e) return;
         foreach (var rule in View.Rules.Where(r => r.On))
@@ -156,6 +161,7 @@ public sealed class Feeds : Observable
             try
             {
                 var m = await model.Backend.Call<List<RuleMatch>>("match_rule", Wire.Args(("rule", Wire.Node(rule))));
+                if (lookup != lookups) return;
                 if (m.Any(x => x.Id == e.Id && x.Feed == e.Feed && !x.Had))
                 {
                     Taker = S.T("win.ruleTakes", ("rule", rule.Name));
@@ -259,7 +265,13 @@ public sealed class Feeds : Observable
 
     public Task SetOn(string name, bool on) =>
         View.Rules.FirstOrDefault(r => r.Name == name) is { } r
-            ? Do(() => model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(r with { On = on })), ("was", name))))
+            ? Do(async () =>
+            {
+                await model.Backend.Send("save_rule", Wire.Args(("rule", Wire.Node(r with { On = on })), ("was", name)));
+                // The rule open in the editor keeps its switch: a later Save of other edits
+                // never turns back on what was just turned off.
+                if (Was == name) draft = draft with { On = on };
+            })
             : Task.CompletedTask;
 
     public Task SetOptions(uint everyMinutes, bool auto) =>

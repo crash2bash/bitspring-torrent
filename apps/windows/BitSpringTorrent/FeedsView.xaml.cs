@@ -47,9 +47,33 @@ public sealed partial class FeedsView : UserControl
         if (e.PropertyName is nameof(Core.Feeds.Entry) or nameof(Core.Feeds.Taker)) ShowEntry();
     }
 
+    /// <summary>The entry the card shows; its row is changed in place (read, added) when the
+    /// feeds come again, and the card follows it.</summary>
+    private Core.EntryRow? shown;
+
+    private bool redraw;
+
+    /// <summary>A row's update changes several of its fields: the card is drawn once after them.</summary>
+    private void OnShownChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (redraw) return;
+        redraw = true;
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            redraw = false;
+            ShowEntry();
+        });
+    }
+
     private void ShowEntry()
     {
         TakerBox.Visibility = Feeds.Taker.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (!ReferenceEquals(shown, Feeds.Entry))
+        {
+            if (shown != null) shown.PropertyChanged -= OnShownChanged;
+            shown = Feeds.Entry;
+            if (shown != null) shown.PropertyChanged += OnShownChanged;
+        }
         if (Feeds.Entry is not { } e) return;
         if (EntryList.SelectedItem != e) EntryList.SelectedItem = e;
         var i = e.Item;

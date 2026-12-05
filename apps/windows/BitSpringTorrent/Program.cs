@@ -65,7 +65,11 @@ public static class Program
     /// <summary>What a second start hands over: its items and the folder it was started in.</summary>
     public sealed record Handover(List<string> Items, string Folder);
 
-    private static string Pipe => Launch.Demo || Launch.State != null ? "BitSpringTorrent.Handover.Scratch." + Environment.ProcessId : "BitSpringTorrent.Handover";
+    /// <summary>Pipes are seen from every session of the machine, the mutex only in this one:
+    /// the session's number in the name keeps each start talking to its own session's app.</summary>
+    private static string Pipe => Launch.Demo || Launch.State != null
+        ? "BitSpringTorrent.Handover.Scratch." + Environment.ProcessId
+        : "BitSpringTorrent.Handover." + System.Diagnostics.Process.GetCurrentProcess().SessionId;
 
     [DllImport("user32.dll")]
     private static extern bool AllowSetForegroundWindow(int processId);
@@ -128,11 +132,19 @@ public static class Program
                 await pipe.WaitForConnectionAsync(stop);
                 using var reader = new StreamReader(pipe, Encoding.UTF8);
                 var text = await reader.ReadToEndAsync(stop);
-                if (System.Text.Json.JsonSerializer.Deserialize(text, AppJson.Default.Handover) is { } h) await take(h);
+                // Taken without waiting: its dialogs may stay open a while, and the next start
+                // must find the pipe listening meanwhile.
+                if (System.Text.Json.JsonSerializer.Deserialize(text, AppJson.Default.Handover) is { } h) _ = Take(take, h);
             }
             catch (OperationCanceledException) { return; }
             catch (Exception e) when (e is IOException or System.Text.Json.JsonException) { }
         }
+    }
+
+    private static async Task Take(Func<Handover, Task> take, Handover h)
+    {
+        try { await take(h); }
+        catch (Exception e) { App.Note("handover: " + e.Message); }
     }
 }
 

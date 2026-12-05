@@ -109,6 +109,8 @@ public sealed class AddFlow : Observable
         {
             if (!Set(ref folder, value)) return;
             Changed(nameof(ShownFolder));
+            // Taking the files found in one folder says nothing of another's: asked anew.
+            OverExisting = false;
             Sums();
             _ = LookForExisting();
         }
@@ -116,7 +118,21 @@ public sealed class AddFlow : Observable
     public string ShownFolder => Folder ?? Preview?.OutputFolder ?? "";
 
     private string? category;
-    public string? Category { get => category; set => Set(ref category, value); }
+    /// <summary>The category; one with a folder of its own is where its torrents are saved,
+    /// as the engine would save it without a folder given (the web interface's pickCategory).</summary>
+    public string? Category
+    {
+        get => category;
+        set
+        {
+            if (Set(ref category, value)) UseCategoryFolder();
+        }
+    }
+
+    private void UseCategoryFolder()
+    {
+        if (Preview != null && model.FolderOf(category) is { } own) Folder = own;
+    }
 
     private bool inOrder, startNow = true, overExisting;
     public bool InOrder { get => inOrder; set => Set(ref inOrder, value); }
@@ -138,10 +154,22 @@ public sealed class AddFlow : Observable
 
     public ulong ChosenBytes => roots.SelectMany(r => r.Files()).Where(f => f.Chosen == true).Aggregate(0UL, (a, f) => a + f.Bytes);
 
-    public bool CanAdd => Stage == AddStage.Ready && ChosenBytes > 0 && (existing.Count == 0 || OverExisting);
+    public bool CanAdd => Stage == AddStage.Ready && !checking && ChosenBytes > 0 && (existing.Count == 0 || OverExisting);
 
     /// <summary>Has a film to watch while it arrives.</summary>
-    public bool CanWatch => Preview?.PlayFile != null;
+    public bool CanWatch => Film is not null;
+
+    /// <summary>The file "Add and watch" starts the player on: the engine's pick if it is among
+    /// the files chosen, otherwise the largest video that is.</summary>
+    public int? Film
+    {
+        get
+        {
+            var chosen = roots.SelectMany(r => r.Files()).Where(f => f.Chosen == true).ToList();
+            if (Preview?.PlayFile is { } pick && chosen.Any(f => f.Index == pick)) return pick;
+            return chosen.Where(f => f.Video).OrderByDescending(f => f.Bytes).FirstOrDefault()?.Index;
+        }
+    }
 
     /// <summary>The folders this machine has saved into lately, for the folder's menu.</summary>
     public IReadOnlyList<string> Recent => model.Settings?.RecentFolders ?? [];
@@ -178,6 +206,7 @@ public sealed class AddFlow : Observable
             foreach (var n in new[] { nameof(Title), nameof(From), nameof(ShownFolder), nameof(Existing), nameof(HasExisting), nameof(CanWatch) }) Changed(n);
             Sums();
             Stage = AddStage.Ready;
+            UseCategoryFolder();
         }
         catch (EngineError e)
         {
@@ -195,14 +224,26 @@ public sealed class AddFlow : Observable
         Stage = AddStage.Typing;
     }
 
+    private bool checking;
+    private int checks;
+
+    /// <summary>The files of the torrent's names in the folder now chosen. Add waits for the
+    /// answer, and only the answer for the latest folder counts.</summary>
     private async Task LookForExisting()
     {
         if (Preview is not { } p) return;
+        var check = ++checks;
+        checking = true;
+        Changed(nameof(CanAdd));
+        List<int> found;
         try
         {
-            existing = await model.Backend.Call<List<int>>("existing_files", Wire.Args(("id", p.Id), ("folder", Folder)));
+            found = await model.Backend.Call<List<int>>("existing_files", Wire.Args(("id", p.Id), ("folder", Folder)));
         }
-        catch (EngineError) { existing = []; }
+        catch (EngineError) { found = []; }
+        if (check != checks) return;
+        existing = found;
+        checking = false;
         if (existing.Count == 0) OverExisting = false;
         Changed(nameof(Existing));
         Changed(nameof(HasExisting));
@@ -278,9 +319,11 @@ public sealed class AddFlow : Observable
     public void Choose(FileNode node, bool on)
     {
         foreach (var f in node.Files()) f.Chosen = on;
-        if (node.IsFolder) node.Chosen = on;
+        // Every folder under it is all in or all out with it.
+        foreach (var dir in Folders(node)) dir.Chosen = on;
         for (var p = node.Parent; p != null; p = p.Parent) FixFolder(p);
         Sums();
+        Changed(nameof(CanWatch));
     }
 
     public void SetPriority(FileNode file, Priority p)
@@ -336,6 +379,7 @@ public sealed class AddFlow : Observable
     public async Task<bool> Commit(bool watch = false)
     {
         if (Preview is not { } p || !CanAdd) return false;
+        var film = watch ? Film : null;
         Stage = AddStage.Adding;
         var files = roots.SelectMany(r => r.Files()).ToList();
         var chosen = files.Where(f => f.Chosen == true).Select(f => f.Index).OrderBy(i => i).ToList();
@@ -358,10 +402,10 @@ public sealed class AddFlow : Observable
                 try { await model.Backend.Send("set_file_priority", Wire.Args(("id", outcome.Id), ("files", Wire.List(raised)), ("priority", Wire.Node(priority)))); }
                 catch (EngineError) { }
             }
-            model.Added(outcome.Id);
+            await model.Added(outcome.Id);
             Done?.Invoke();
             if (outcome.AlreadyPresent) model.Say(S.T("mac.already", ("name", p.Name)));
-            if (watch && p.PlayFile is { } film) model.Play(outcome.Id, film);
+            if (watch && film is { } f) model.Play(outcome.Id, f);
             return true;
         }
         catch (EngineError e)
