@@ -5,6 +5,11 @@
 //! one of the torrent's, by the name it has, in the order of their names: but not
 //! what is only a way to somewhere else (a link is not followed, and what it leads to
 //! is somebody else's to give out), and not what is hidden, unless that is asked for.
+//!
+//! A folder may be written to by others while it is read. What is opened is held to be
+//! what was listed only if the disk says it is the same thing: a file put in the place
+//! of another between the listing and the reading, or a link put there to lead out of
+//! the folder, stops the making, and nothing of where it led is in any torrent.
 
 use std::{
     fs::{self, File},
@@ -61,13 +66,13 @@ pub fn make(
     // What was named is what is meant, link or not; what is under it is another matter.
     let single_file = fs::metadata(path)?.is_file();
     let limits = Limits::default();
-    let files = match single_file {
-        true => vec![(vec![name.clone()], fs::metadata(path)?.len())],
+    let found = match single_file {
+        true => vec![Found { parts: vec![name.clone()], length: fs::metadata(path)?.len(), known: None }],
         false => listed(path, making.hidden, limits.max_files)?,
     };
     let plan = Plan {
         name,
-        files,
+        files: found.iter().map(|found| (found.parts.clone(), found.length)).collect(),
         single_file,
         piece_length: making.piece_length,
         private: making.private,
@@ -80,13 +85,13 @@ pub fn make(
     };
     let mut maker = Maker::new(plan.clone(), &limits).map_err(|error| bad(error.to_string()))?;
     let mut buffer = vec![0; AT_ONCE];
-    for (parts, length) in &plan.files {
+    for Found { parts, length, known } in &found {
         let at = match single_file {
             true => path.to_owned(),
             false => parts.iter().fold(path.to_owned(), |at, part| at.join(part)),
         };
         let changed = || bad(format!("{} changed while it was read", at.display()));
-        let mut file = File::open(&at)?;
+        let mut file = opened(&at, *known)?;
         let mut left = *length;
         while left > 0 {
             let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -109,24 +114,85 @@ pub fn make(
     maker.finish().map_err(|error| bad(error.to_string()))
 }
 
+/// A file that was found under a folder: where it is in it, how long it is, and what
+/// the disk knows it by.
+struct Found {
+    parts: Vec<String>,
+    length: u64,
+    known: Option<Known>,
+}
+
+/// What the disk knows a file or a folder by, whatever name leads to it: so that what
+/// is opened by a name can be told from something else put under that name since.
+type Known = (u64, u64);
+
+#[cfg(unix)]
+fn known(meta: &fs::Metadata) -> Known {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Where the disk has no number for it that can be asked for: when it was made, which
+/// something put in its place was not.
+#[cfg(windows)]
+fn known(meta: &fs::Metadata) -> Known {
+    use std::os::windows::fs::MetadataExt;
+    (meta.creation_time(), u64::from(meta.is_dir()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn known(meta: &fs::Metadata) -> Known {
+    (u64::from(meta.is_file()), u64::from(meta.is_dir()))
+}
+
+fn changed(at: &Path) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, format!("{} changed while it was read", at.display()))
+}
+
+/// Opens a file to read it. One that was listed under a folder is the file that was
+/// listed, or is not read: not a link put in its place, and not another file.
+fn opened(at: &Path, listed: Option<Known>) -> io::Result<File> {
+    let file = File::open(at)?;
+    if let Some(listed) = listed {
+        // Of what is open, which is what will be read whatever becomes of the name;
+        // and of the name, which is to lead nowhere else even now.
+        let open = file.metadata()?;
+        if !open.is_file() || known(&open) != listed || !fs::symlink_metadata(at)?.is_file() {
+            return Err(changed(at));
+        }
+    }
+    Ok(file)
+}
+
 /// The files under a folder, each by where it is in it and how long it is, in the order
 /// of their names. No more than `most`: a torrent of more is not read by anybody.
-fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<(Vec<String>, u64)>> {
+fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<Found>> {
     let mut files = Vec::new();
     let mut to_go = vec![(folder.to_owned(), Vec::<String>::new())];
     while let Some((at, parts)) = to_go.pop() {
-        for entry in fs::read_dir(&at)? {
+        // The folder that was named is what is meant, link or not; one found under it
+        // is a folder, as it was when it was found, and what is gone through is that
+        // folder and not where a link put in its place since would lead.
+        let before = if parts.is_empty() { fs::metadata(&at)? } else { fs::symlink_metadata(&at)? };
+        let entries = fs::read_dir(&at)?;
+        if !before.is_dir() || known(&fs::metadata(&at)?) != known(&before) {
+            return Err(changed(&at));
+        }
+        for entry in entries {
             let entry = entry?;
             let name = entry.file_name();
+            // Of the entry itself, and not of what it may lead to.
+            let kind = entry.file_type()?;
+            // What is left out is left out whatever it is called: only what goes in
+            // the torrent needs a name that can be written in one.
+            let left_out = name.as_encoded_bytes().first() == Some(&b'.') && !hidden;
+            if left_out || !(kind.is_dir() || kind.is_file()) {
+                continue;
+            }
             let Some(name) = name.to_str() else {
                 let what = format!("{} has a name that cannot be written in a torrent", entry.path().display());
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
             };
-            if name.starts_with('.') && !hidden {
-                continue;
-            }
-            // Of the entry itself, and not of what it may lead to.
-            let kind = entry.file_type()?;
             let mut parts = parts.clone();
             parts.push(name.to_owned());
             if kind.is_dir() {
@@ -136,12 +202,13 @@ fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<(Vec<Strin
                     let what = format!("more than {most} files, which is more than a torrent is read with");
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
                 }
-                files.push((parts, entry.metadata()?.len()));
+                let meta = entry.metadata()?;
+                files.push(Found { parts, length: meta.len(), known: Some(known(&meta)) });
             }
         }
     }
     // The same torrent of the same folder, whatever order the disk gives its names in.
-    files.sort();
+    files.sort_by(|one, other| one.parts.cmp(&other.parts));
     Ok(files)
 }
 
@@ -207,6 +274,26 @@ mod tests {
         let names: Vec<String> = torrent.info.files.iter().map(|file| file.path.join("/")).collect();
         assert_eq!(names, [".git/config", ".hidden", "b.bin", "empty", "sub/a.bin", "sub/deeper/c"]);
         assert_eq!(make(&folder, making.clone(), |_, _| true).unwrap().0, file);
+
+        // A file put in the place of one that was listed is not the one that was listed,
+        // though it be as long; nor is a link put there, whatever it leads to.
+        let found = listed(&folder, false, 100).unwrap();
+        let b_bin = found.iter().find(|found| found.parts == ["b.bin"]).unwrap();
+        assert!(opened(&folder.join("b.bin"), b_bin.known).is_ok());
+        #[cfg(unix)]
+        {
+            fs::write(dir.join("another"), &b).unwrap();
+            fs::rename(folder.join("b.bin"), dir.join("kept")).unwrap();
+            fs::rename(dir.join("another"), folder.join("b.bin")).unwrap();
+            assert_eq!(opened(&folder.join("b.bin"), b_bin.known).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            fs::remove_file(folder.join("b.bin")).unwrap();
+            std::os::unix::fs::symlink(dir.join("kept"), folder.join("b.bin")).unwrap();
+            assert_eq!(opened(&folder.join("b.bin"), b_bin.known).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(opened(&folder.join("b.bin"), None).is_ok(), "what was named is what is meant, link or not");
+            fs::remove_file(folder.join("b.bin")).unwrap();
+            fs::rename(dir.join("kept"), folder.join("b.bin")).unwrap();
+            assert!(opened(&folder.join("b.bin"), b_bin.known).is_ok());
+        }
 
         // One file is a torrent of that file, by its name.
         let (_, one) = make(&folder.join("sub/a.bin"), making.clone(), |_, _| true).unwrap();

@@ -161,7 +161,9 @@ nobody again.
 again by the same reader that reads everybody's, before a byte of the files is
 hashed and again when all of them are: a name that the reader would have to make
 safe, or move out of another's way, is not what was meant, and is refused by the
-reader's own rules and not by a copy of them. Pieces are a power of two and no
+reader's own rules and not by a copy of them. So is a file by a name the reader
+takes for filler, a tracker or web server whose address it would leave out, and a
+torrent that is its trackers' affair alone and names none. Pieces are a power of two and no
 less than a block, and when nobody says how long, the shortest that makes no more
 than some two thousand of them, up to sixteen megabytes.
 

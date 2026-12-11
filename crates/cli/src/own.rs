@@ -7,7 +7,7 @@
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
 //!     bst own [the same] [--files 0,2] ...
-//!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--web-seed URL]...
+//!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
@@ -49,7 +49,8 @@
 //! names (those that begin with a dot only with `--hidden`; nothing a link leads to), and
 //! writes it beside where we are as `NAME.torrent`, or to `--out`: never over a file
 //! that is there. Pieces are as long as `--piece` says, in KiB and a power of two, or as
-//! suits how much there is. Each `--tracker` is tried when the one before it fails.
+//! suits how much there is. The trackers named with `--tracker` stand in for one another;
+//! after `--tier` come others, which are asked as well as those before it.
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
@@ -129,13 +130,25 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 let kib: u32 = said("a number of KiB")?.parse().context("--piece needs a number of KiB")?;
                 making.piece_length = kib.checked_mul(1024).context("--piece is more than a piece can be")?;
             }
-            "--tracker" => making.trackers.push(vec![said("a tracker's address")?]),
+            // Those named one after another stand in for one another; `--tier`
+            // begins others, that are asked as well as those before.
+            "--tracker" => {
+                let tracker = said("a tracker's address")?;
+                match making.trackers.last_mut() {
+                    Some(tier) => tier.push(tracker),
+                    None => making.trackers.push(vec![tracker]),
+                }
+            }
+            "--tier" => making.trackers.push(Vec::new()),
             "--web-seed" => making.web_seeds.push(said("a web server's address")?),
             "--source" => making.source = Some(said("a word")?),
             "--comment" => making.comment = Some(said("something to say")?),
             "--private" => making.private = true,
             "--hidden" => making.hidden = true,
             other if other.starts_with("--") => anyhow::bail!("bst own make does not know {other}"),
+            other if path.is_some() => {
+                anyhow::bail!("bst own make makes a torrent of one file or folder, and {other} is another")
+            }
             other => path = Some(PathBuf::from(other)),
         }
     }
@@ -161,12 +174,18 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let (bytes, torrent) = reading.await?.context("making the torrent")?;
     let info = &torrent.info;
     // Made, and never written over what is there: not ours to take the place of.
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&out);
-    if let Ok(file) = &mut file {
-        std::io::Write::write_all(file, &bytes)?;
-        file.sync_all()?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&out)
+        .with_context(|| format!("writing {}", out.display()))?;
+    let written = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        // Half a torrent under its name is no torrent, and is in the way of another try.
+        drop(file);
+        let _ = std::fs::remove_file(&out);
     }
-    file.with_context(|| format!("writing {}", out.display()))?;
+    written.with_context(|| format!("writing {}", out.display()))?;
     let mib = info.layout.size() as f64 / (1024.0 * 1024.0);
     let files = info.files.iter().filter(|file| !file.padding).count();
     println!(

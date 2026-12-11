@@ -62,6 +62,10 @@ pub enum Error {
     TooLarge,
     #[error("{0:?} is no name for a torrent or a file of one: it would not be read as it is written")]
     Name(String),
+    #[error("{0:?} is no address of a tracker or of a web server that would be read as one")]
+    Address(String),
+    #[error("a torrent whose peers are to be looked for at its trackers alone, and no tracker is named")]
+    PrivateWithoutTracker,
     #[error("what was made would not be read: {0}")]
     Unreadable(#[from] metainfo::Error),
     #[error("more bytes than the files were said to have: {of}")]
@@ -109,10 +113,30 @@ impl Maker {
         if !plan.piece_length.is_power_of_two() || plan.piece_length < BLOCK {
             return Err(Error::PieceLength(plan.piece_length));
         }
+        // A tracker is asked over HTTP or UDP, and anything else is nobody to ask.
+        let trackers = || plan.trackers.iter().flatten();
+        let asked = |tracker: &&String| {
+            let scheme = tracker.split_once("://").filter(|(_, rest)| !rest.is_empty()).map(|(scheme, _)| scheme);
+            scheme.is_some_and(|scheme| ["http", "https", "udp"].iter().any(|known| scheme.eq_ignore_ascii_case(known)))
+        };
+        if let Some(tracker) = trackers().find(|tracker| !asked(tracker)) {
+            return Err(Error::Address(tracker.clone()));
+        }
+        if plan.private && trackers().next().is_none() {
+            return Err(Error::PrivateWithoutTracker);
+        }
+        // More pieces than are read, or more of their hashes than a torrent is long,
+        // is said before room is made for them, and not by trying.
+        let pieces = size.div_ceil(u64::from(plan.piece_length));
+        if pieces > u64::from(limits.max_pieces) {
+            return Err(metainfo::Error::TooManyPieces { limit: limits.max_pieces }.into());
+        }
+        let hashes = usize::try_from(pieces).ok().and_then(|pieces| pieces.checked_mul(20)).ok_or(Error::TooLarge)?;
+        if hashes > limits.max_bytes {
+            return Err(metainfo::Error::TooLong { size: hashes, limit: limits.max_bytes }.into());
+        }
         let maker = Maker { plan, limits: *limits, size, fed: 0, piece: PieceHasher::new(), pieces: Vec::new() };
         // As it will be, but for the hashes: of the right number, and all noughts.
-        let pieces = size.div_ceil(u64::from(maker.plan.piece_length));
-        let hashes = usize::try_from(pieces).ok().and_then(|pieces| pieces.checked_mul(20)).ok_or(Error::TooLarge)?;
         maker.read_back(&maker.written(&vec![0; hashes]))?;
         Ok(maker)
     }
@@ -221,6 +245,19 @@ impl Maker {
         let (info, plan) = (&torrent.info, &self.plan);
         if info.name != plan.name || info.written_name.is_some() {
             return Err(Error::Name(plan.name.clone()));
+        }
+        // A file by a name that filler has been given is read as filler, which is
+        // nowhere on anybody's disk: what is in it would be hashed and never given.
+        if let Some(filler) = info.files.iter().find(|file| file.padding) {
+            return Err(Error::Name(filler.path.join("/")));
+        }
+        // Every tracker and every web server that was named is one when it is read:
+        // none is left out for not being an address, with nobody the wiser.
+        let read = |address: &&String| {
+            torrent.announce.iter().flatten().chain(&torrent.web_seeds).any(|read| read == *address)
+        };
+        if let Some(address) = plan.trackers.iter().flatten().chain(&plan.web_seeds).find(|address| !read(address)) {
+            return Err(Error::Address(address.clone()));
         }
         if !plan.single_file {
             // Each where it was said to go, by the name it was said to have: one that
@@ -347,6 +384,39 @@ mod tests {
             let bad = Plan { piece_length: length, ..plan(&[(&["a"], 5)]) };
             assert_eq!(made(bad), Err(Error::PieceLength(length)));
         }
+        // A file by a name that is read as filler between files, in a folder or alone.
+        let filler = "_____padding_file_0_if you see this file, please update to BitComet 0.85 or above____";
+        assert_eq!(made(plan(&[(&["a"], 5), (&[filler], 6)])), Err(Error::Name(filler.to_owned())));
+        // Addresses that are none: of a tracker, which is asked over HTTP or UDP, and
+        // of a web server, which the reader would leave out and say nothing.
+        for tracker in ["tracker.example", "ftp://tracker.example/announce", "udp://", " http://tracker.example"] {
+            let bad = Plan {
+                trackers: vec![vec!["udp://good.example:1".to_owned()], vec![tracker.to_owned()]],
+                ..plan(&[(&["a"], 5)])
+            };
+            assert_eq!(made(bad), Err(Error::Address(tracker.to_owned())), "{tracker:?}");
+        }
+        let bad = Plan {
+            web_seeds: vec!["https://seed.example/".to_owned(), "seed.example".to_owned()],
+            ..plan(&[(&["a"], 5)])
+        };
+        assert_eq!(made(bad), Err(Error::Address("seed.example".to_owned())));
+        // One whose peers are looked for at its trackers alone, with no tracker.
+        let alone = Plan { private: true, trackers: vec![vec![]], ..plan(&[(&["a"], 5)]) };
+        assert_eq!(made(alone), Err(Error::PrivateWithoutTracker));
+        // More pieces than are read is said without making room for their hashes:
+        // a tebibyte in pieces of sixteen thousand bytes would be a gigabyte of them.
+        let many = plan(&[(&["a"], 1 << 40)]);
+        assert!(matches!(
+            Maker::new(many, &Limits::default()),
+            Err(Error::Unreadable(metainfo::Error::TooManyPieces { .. }))
+        ));
+        let short = Limits { max_bytes: 1000, ..Limits::default() };
+        let long = plan(&[(&["a"], 100 * u64::from(BLOCK))]);
+        assert!(matches!(
+            Maker::new(long, &short),
+            Err(Error::Unreadable(metainfo::Error::TooLong { size: 2000, limit: 1000 }))
+        ));
         // More than can be counted, and more pieces than are taken.
         assert_eq!(made(plan(&[(&["a"], u64::MAX), (&["b"], 1)])), Err(Error::TooLarge));
         let few = Limits { max_pieces: 2, ..Limits::default() };

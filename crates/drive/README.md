@@ -201,7 +201,9 @@ says whether pieces come rarest first or from the first to the last.
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
-is somebody else's to give out. What begins with a dot is left out unless asked
+is somebody else's to give out. Nor is one that is put in a file's place, or a
+folder's, while the folder is read: what is opened is read only if the disk says it
+is the very thing that was listed, and otherwise the making stops. What begins with a dot is left out unless asked
 for, being what programs leave about for themselves. A file that is not as long
 when it has been read as when it was listed stops the making: the lengths are in
 the torrent, and one that is wrong puts every file after it in the wrong place. It
