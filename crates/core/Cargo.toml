@@ -1,0 +1,21 @@
+[package]
+name = "torrent-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BitSpring Torrent's own BitTorrent: what the protocol is and what to do next, with no sockets, files or clocks of its own"
+publish = false
+
+# Nothing here may open a socket, touch a file or ask the time: what a torrent does next is
+# decided from what it is told has happened, so the same code runs against the network and
+# against a simulated one where a whole swarm lives through an hour in a second, the same
+# way every time. An async runtime among these dependencies would be the end of that.
+[dependencies]
+# Piece hashes (v1) and block hashes (v2). Both pick the processor's own instructions
+# (SHA-NI, ARMv8) when they are there.
+sha1 = "0.11"
+sha2 = "0.11"
+thiserror = "2"
+# Tables and nothing else: which characters are a letter and its accent, by which two
+# spellings of one name are known for the one file a Mac would make of them.
+unicode-normalization = "0.1"

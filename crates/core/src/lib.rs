@@ -1,0 +1,24 @@
+//! BitSpring Torrent's own BitTorrent.
+//!
+//! What the protocol is, and what a torrent should do next: reading `.torrent` files and
+//! magnet links, the messages peers exchange, which block to ask which peer for. It decides
+//! from what it is told has happened and answers with what should be done; the sockets, the
+//! files and the clock belong to whoever drives it. That is what lets a whole swarm be run
+//! in a test, in simulated time, the same way every time.
+
+pub mod bencode;
+pub mod bitfield;
+pub mod hash;
+pub mod ids;
+pub mod layout;
+pub mod magnet;
+pub mod merkle;
+pub mod metainfo;
+pub mod pace;
+pub mod picker;
+pub mod time;
+pub mod wire;
+
+pub use bitfield::Bitfield;
+pub use ids::{InfoHash, PeerId, Protocol, Sha1Digest, Sha256Digest};
+pub use layout::{BLOCK, Block, Layout};

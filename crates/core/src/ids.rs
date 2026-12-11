@@ -1,0 +1,176 @@
+//! The names things go by: a torrent's hash, a peer's id.
+
+use std::fmt;
+
+/// Twenty bytes of SHA-1: a v1 torrent's hash, a v1 piece's hash.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha1Digest(pub [u8; 20]);
+
+/// Thirty-two bytes of SHA-256: a v2 torrent's hash, a block's hash, a file's root.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Sha256Digest(pub [u8; 32]);
+
+impl Sha256Digest {
+    /// The twenty bytes a v2 torrent goes by wherever there is room for twenty only:
+    /// handshakes, trackers, the DHT.
+    pub fn truncated(&self) -> [u8; 20] {
+        let mut short = [0; 20];
+        short.copy_from_slice(&self.0[..20]);
+        short
+    }
+}
+
+/// What a torrent is known by. A hybrid one is two torrents of the same files, one for
+/// peers that know only v1 and one for those that know v2, and is known by both hashes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InfoHash {
+    V1(Sha1Digest),
+    V2(Sha256Digest),
+    Hybrid { v1: Sha1Digest, v2: Sha256Digest },
+}
+
+impl InfoHash {
+    pub fn v1(&self) -> Option<Sha1Digest> {
+        match self {
+            InfoHash::V1(v1) | InfoHash::Hybrid { v1, .. } => Some(*v1),
+            InfoHash::V2(_) => None,
+        }
+    }
+
+    pub fn v2(&self) -> Option<Sha256Digest> {
+        match self {
+            InfoHash::V2(v2) | InfoHash::Hybrid { v2, .. } => Some(*v2),
+            InfoHash::V1(_) => None,
+        }
+    }
+
+    /// The one name the rest of the program has for the torrent: its v1 hash if it has
+    /// one, its shortened v2 hash if not. Forty hex digits either way, as the apps expect.
+    pub fn id(&self) -> [u8; 20] {
+        match self {
+            InfoHash::V1(v1) | InfoHash::Hybrid { v1, .. } => v1.0,
+            InfoHash::V2(v2) => v2.truncated(),
+        }
+    }
+
+    /// The names it goes by among peers: one swarm for a plain torrent, two for a hybrid.
+    pub fn swarms(&self) -> impl Iterator<Item = [u8; 20]> {
+        let v1 = self.v1().map(|h| h.0);
+        let v2 = self.v2().map(|h| h.truncated());
+        v1.into_iter().chain(v2)
+    }
+
+    /// Whether a peer that names `swarm` in its handshake means this torrent, and if it
+    /// does, whether it means the v2 one.
+    pub fn answers_to(&self, swarm: &[u8; 20]) -> Option<Protocol> {
+        if self.v1().is_some_and(|h| h.0 == *swarm) {
+            Some(Protocol::V1)
+        } else if self.v2().is_some_and(|h| h.truncated() == *swarm) {
+            Some(Protocol::V2)
+        } else {
+            None
+        }
+    }
+}
+
+/// Which of a torrent's two forms a connection speaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Protocol {
+    V1,
+    V2,
+}
+
+/// What a peer calls itself in a handshake. Ours says which client and version we are,
+/// truthfully: trackers that keep a list of clients they let in go by it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PeerId(pub [u8; 20]);
+
+impl PeerId {
+    /// An id in the form most clients use, `-XXnnnn-` and twelve bytes of chance:
+    /// `client` is two letters, `version` four digits, `random` whatever the caller drew.
+    pub fn ours(client: [u8; 2], version: [u8; 4], random: [u8; 12]) -> PeerId {
+        let mut id = [0; 20];
+        id[0] = b'-';
+        id[1..3].copy_from_slice(&client);
+        id[3..7].copy_from_slice(&version);
+        id[7] = b'-';
+        id[8..].copy_from_slice(&random);
+        PeerId(id)
+    }
+}
+
+/// Bytes as hex digits, small letters.
+pub fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 15)] as char);
+    }
+    out
+}
+
+/// Exactly `N` bytes from `2 * N` hex digits, of either case.
+pub fn from_hex<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let hex = hex.as_bytes();
+    if hex.len() != N * 2 {
+        return None;
+    }
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let mut out = [0; N];
+    for (byte, [high, low]) in out.iter_mut().zip(hex.as_chunks::<2>().0) {
+        *byte = digit(*high)? << 4 | digit(*low)?;
+    }
+    Some(out)
+}
+
+macro_rules! shown_as_hex {
+    ($($name:ident),*) => {$(
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&to_hex(&self.0))
+            }
+        }
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), to_hex(&self.0))
+            }
+        }
+    )*};
+}
+shown_as_hex!(Sha1Digest, Sha256Digest, PeerId);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_there_and_back() {
+        let bytes: [u8; 20] = from_hex("08ADA5a7a6183aae1e09d831df6748d566095a10").unwrap();
+        assert_eq!(to_hex(&bytes), "08ada5a7a6183aae1e09d831df6748d566095a10");
+        assert_eq!(from_hex::<20>("08ada5"), None);
+        assert_eq!(from_hex::<2>("zz00"), None);
+        assert_eq!(from_hex::<2>("+f00"), None);
+    }
+
+    #[test]
+    fn a_hybrid_torrent_is_in_two_swarms() {
+        let v1 = Sha1Digest([1; 20]);
+        let v2 = Sha256Digest([2; 32]);
+        let hybrid = InfoHash::Hybrid { v1, v2 };
+        assert_eq!(hybrid.swarms().collect::<Vec<_>>(), [[1; 20], [2; 20]]);
+        assert_eq!(hybrid.id(), [1; 20]);
+        assert_eq!(hybrid.answers_to(&[2; 20]), Some(Protocol::V2));
+        assert_eq!(hybrid.answers_to(&[1; 20]), Some(Protocol::V1));
+        assert_eq!(hybrid.answers_to(&[3; 20]), None);
+        assert_eq!(InfoHash::V2(v2).id(), [2; 20]);
+        assert_eq!(InfoHash::V2(v2).swarms().count(), 1);
+        assert_eq!(InfoHash::V1(v1).answers_to(&[2; 20]), None);
+    }
+
+    #[test]
+    fn our_peer_id() {
+        let id = PeerId::ours(*b"BS", *b"0200", [b'x'; 12]);
+        assert_eq!(&id.0, b"-BS0200-xxxxxxxxxxxx");
+    }
+}
