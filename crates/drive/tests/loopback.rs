@@ -27,7 +27,7 @@ use torrent_core::{
         UT_PEX,
     },
 };
-use torrent_drive::{Add, Client, Config, Handle, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, Handle, Start, Stats, TrackerState};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -224,11 +224,15 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
 }
 
 async fn client() -> Client {
+    client_with(None).await
+}
+
+async fn client_with(dht: Option<DhtConfig>) -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
     // Everything here is on one machine, and is believed about it as nothing outside would be.
     let trust = Trust { this_machine: true };
     let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
-    Client::start(Config { listen, torrent, ..Config::default() }).await.unwrap()
+    Client::start(Config { listen, torrent, dht, ..Config::default() }).await.unwrap()
 }
 
 fn adding(torrent: &[u8], dir: &Path, start: Start) -> Add {
@@ -599,6 +603,69 @@ async fn a_torrent_known_only_by_its_hash_is_asked_of_peers_and_then_fetched() {
     asked_again.stop().await;
     back.stop().await;
     for dir in [seed_dir, leech_dir, third_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
+    let (seed_dir, leech_dir) = (scratch("dht-seed"), scratch("dht-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(700_001, 5)), (&["b.bin"], bytes(90_000, 6))];
+    let torrent = make(&seed_dir.join("files"), "found", &files, 32 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+
+    // Four nodes, all on this machine: the first is the one the others begin from, and
+    // keeps what it comes to know in a file. Nothing outside is asked.
+    let on_this_machine =
+        |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, read_only: false };
+    let kept = seed_dir.join("state").join("dht.nodes");
+    let seeding = client_with(Some(on_this_machine(Vec::new(), Some(kept.clone())))).await;
+    let router = vec![format!("127.0.0.1:{}", seeding.port())];
+    let bystanders = [
+        client_with(Some(on_this_machine(router.clone(), None))).await,
+        client_with(Some(on_this_machine(router.clone(), None))).await,
+    ];
+    let leeching = client_with(Some(on_this_machine(router.clone(), None))).await;
+    assert_eq!((seeding.dht_nodes(), client().await.dht_nodes()), (Some(0), None));
+
+    // One has the torrent, and says so to the nodes it knows, once it knows any.
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let told = until(&mut seed, |stats| stats.dht.is_some_and(|(_, told)| told > 0)).await;
+    assert!(told.trackers.is_empty() && told.peers == 0);
+
+    // Another has its hash and nothing else: no tracker, no peer. It is found all the same.
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let mut leech = leeching.add(Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"))).await.unwrap();
+    whole(&mut leech).await;
+    assert!(leech.stats().dht.is_some());
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/found"), &leech_dir.join("files/found"), &files);
+
+    // The nodes known are written down when a client is closed, for another time.
+    let known = async {
+        while seeding.dht_nodes().unwrap() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(LONG, known).await.expect("the three that asked it are nodes it knows");
+    assert!(!kept.exists());
+    seeding.close().await;
+    assert!(fs::metadata(&kept).unwrap().len() > 30);
+    drop((bystanders, leeching));
+
+    // A torrent that is its tracker's affair alone is not looked for there, nor said to be had.
+    let private_dir = scratch("dht-private");
+    let private = make_as(&private_dir.join("files"), "kept-close", &files, 32 * 1024, &[], true);
+    let alone = client_with(Some(on_this_machine(router, None))).await;
+    let mut quiet = alone.add(adding(&private, &private_dir, Start::Check)).await.unwrap();
+    whole(&mut quiet).await;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(quiet.stats().dht, None);
+    quiet.stop().await;
+    for dir in [seed_dir, leech_dir, private_dir] {
         fs::remove_dir_all(dir).unwrap();
     }
 }

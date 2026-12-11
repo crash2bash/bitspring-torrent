@@ -67,6 +67,9 @@ pub struct Config {
     pub exchange: bool,
     /// Whose word is taken for where peers are, of those peers tell of.
     pub trust: Trust,
+    /// The port our node of the DHT is at, if there is one and this torrent may be looked
+    /// for there: peers that have a node are told, and what they tell of theirs is passed on.
+    pub dht_port: Option<u16>,
     /// What chance starts from: the same number, the same choices.
     pub seed: u64,
 }
@@ -87,6 +90,7 @@ impl Default for Config {
             description: None,
             exchange: false,
             trust: Trust::default(),
+            dht_port: None,
             seed: 0,
         }
     }
@@ -103,6 +107,8 @@ pub struct Hello {
     pub addr: Option<SocketAddr>,
     /// We went to it: where the connection is from is where it can be reached.
     pub dialed: bool,
+    /// It says it has a node of the DHT (BEP 5).
+    pub dht: bool,
 }
 
 /// A message of ours, owning what it carries.
@@ -121,6 +127,7 @@ pub enum Outgoing {
     Cancel(BlockRequest),
     Reject(BlockRequest),
     HashReject(HashRequest),
+    Port(u16),
     Extended { id: u8, payload: Vec<u8> },
 }
 
@@ -141,6 +148,7 @@ impl Outgoing {
             Outgoing::Cancel(request) => Message::Cancel(*request),
             Outgoing::Reject(request) => Message::RejectRequest(*request),
             Outgoing::HashReject(request) => Message::HashReject(*request),
+            Outgoing::Port(port) => Message::Port(*port),
             Outgoing::Extended { id, payload } => Message::Extended { id: *id, payload },
         }
     }
@@ -189,6 +197,10 @@ pub enum Output {
     Peers {
         from: PeerKey,
         addrs: Vec<SocketAddr>,
+    },
+    /// A peer says it has a node of the DHT, there: one to ask, and to know if it answers.
+    Node {
+        addr: SocketAddr,
     },
     /// Everything that was wanted is here.
     Finished,
@@ -313,6 +325,8 @@ struct Peer {
     described: u32,
     /// What it has been told of the other peers.
     told: Told,
+    /// It has said where its node of the DHT is; it is heard once.
+    told_of_node: bool,
 }
 
 impl Peer {
@@ -541,6 +555,7 @@ impl Torrent {
             metadata_id: None,
             described: 0,
             told: Told::default(),
+            told_of_node: false,
         };
         if hello.extended {
             let mut m = Vec::new();
@@ -569,6 +584,9 @@ impl Torrent {
         } else if !have.none() {
             say(&mut self.out, key, &mut peer, now, Outgoing::Bitfield(have.to_wire()));
         }
+        if let Some(port) = self.config.dht_port.filter(|_| hello.dht) {
+            say(&mut self.out, key, &mut peer, now, Outgoing::Port(port));
+        }
         self.peers.insert(key, peer);
     }
 
@@ -585,7 +603,18 @@ impl Torrent {
         let Some(peer) = self.peers.get_mut(&key) else { return Verdict::Done };
         peer.heard = now;
         match *message {
-            Message::KeepAlive | Message::Port(_) | Message::SuggestPiece(_) | Message::Unknown { .. } => {}
+            Message::KeepAlive | Message::SuggestPiece(_) | Message::Unknown { .. } => {}
+            Message::Port(port) => {
+                // Its node is where the peer is, at the port it says; and that is taken
+                // as any stranger's word for where to go is.
+                let node = peer.from.map(|from| SocketAddr::new(from.ip(), port));
+                if let Some(addr) = node.filter(|_| self.config.dht_port.is_some() && !peer.told_of_node)
+                    && self.config.trust.worth_going(addr, Some(addr.ip()))
+                {
+                    peer.told_of_node = true;
+                    self.out.push_back(Output::Node { addr });
+                }
+            }
             Message::Hashes { .. } | Message::HashReject(_) => {}
             Message::Choke => {
                 peer.choking_us = true;
@@ -1338,8 +1367,8 @@ mod tests {
         Time::from_micros(millis * 1000)
     }
 
-    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false };
-    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false };
+    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false, dht: false };
+    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false, dht: false };
 
     fn empty() -> Torrent {
         Torrent::new(layout(), &Bitfield::new(PIECES), Config::default())
@@ -1464,6 +1493,34 @@ mod tests {
         torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
         drain(&mut torrent);
         assert_eq!(ask(&mut torrent, 0), []);
+    }
+
+    #[test]
+    fn peers_that_have_a_node_of_the_dht_are_told_of_ours_and_theirs_is_passed_on() {
+        let config = Config { dht_port: Some(6881), ..Config::default() };
+        let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
+        let from = |last: u8| Some(SocketAddr::from(([10, 0, 0, last], 50_000)));
+        torrent.peer_connected(PeerKey(1), Hello { addr: from(1), dht: true, ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(2), Hello { addr: from(2), ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(3), Hello { dht: true, ..FAST }, at(0));
+        let outputs = drain(&mut torrent);
+        assert_eq!(said(&outputs, 1).last(), Some(&Outgoing::Port(6881)));
+        assert!(!said(&outputs, 2).contains(&Outgoing::Port(6881)), "it has none, and is not told of ours");
+        // Where its node is, is where it is, at the port it says: once, and not at a
+        // port of the system's, and not when nobody knows where it is.
+        torrent.message(PeerKey(1), &Message::Port(80), at(1));
+        torrent.message(PeerKey(3), &Message::Port(7000), at(1));
+        assert_eq!(drain(&mut torrent), []);
+        torrent.message(PeerKey(1), &Message::Port(7000), at(1));
+        torrent.message(PeerKey(1), &Message::Port(7001), at(1));
+        assert_eq!(drain(&mut torrent), [Output::Node { addr: SocketAddr::from(([10, 0, 0, 1], 7000)) }]);
+
+        // A torrent that is not to be looked for there says nothing of a node and hears nothing.
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), Hello { addr: from(1), dht: true, ..FAST }, at(0));
+        assert!(!said(&drain(&mut torrent), 1).contains(&Outgoing::Port(6881)));
+        torrent.message(PeerKey(1), &Message::Port(7000), at(1));
+        assert_eq!(drain(&mut torrent), []);
     }
 
     #[test]
@@ -2247,7 +2304,9 @@ mod tests {
             // Every other time, with a description to give and peers to tell of.
             let open = seed % 2 == 0;
             let description: Option<Arc<[u8]>> = open.then(|| vec![7u8; 40_000].into());
-            let config = Config { seed, exchange: open, description, listen_port: Some(6881), ..Config::default() };
+            let dht_port = open.then_some(6881);
+            let config =
+                Config { seed, exchange: open, description, listen_port: Some(6881), dht_port, ..Config::default() };
             let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
             let mut now = 0u64;
             let mut there: BTreeSet<u32> = BTreeSet::new();
@@ -2294,7 +2353,7 @@ mod tests {
                     2 => MetadataMessage::Data { piece: 0, total_size: 9, data: &[1; 9] }.encode(),
                     _ => vec![chance.below(256) as u8; chance.below(40) as usize],
                 };
-                match chance.below(23) {
+                match chance.below(24) {
                     0 => {
                         let from = SocketAddr::from(([10, 0, 0, peer as u8], 6881));
                         let hello = Hello {
@@ -2302,6 +2361,7 @@ mod tests {
                             extended: chance.below(2) == 0,
                             addr: (chance.below(3) > 0).then_some(from),
                             dialed: chance.below(2) == 0,
+                            dht: chance.below(2) == 0,
                         };
                         torrent.peer_connected(key, hello, at(now));
                         there.insert(peer);
@@ -2336,6 +2396,7 @@ mod tests {
                     17 => drop(torrent.message(key, &Message::AllowedFast(piece), at(now))),
                     18 => drop(torrent.message(key, &Message::Extended { id: 0, payload: &reqq }, at(now))),
                     19 => drop(torrent.message(key, &Message::Extended { id: under, payload: &about }, at(now))),
+                    20 => drop(torrent.message(key, &Message::Port(chance.below(65536) as u16), at(now))),
                     // Mostly a block that was asked for, of whoever it was asked of.
                     _ => {
                         let owed =

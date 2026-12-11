@@ -39,6 +39,7 @@ use torrent_core::{
 
 use crate::{
     announce::{Counters, Phase, Tier, Tracker, TrackerState, chance},
+    dht::{self, Command, DhtConfig, Found},
     disk::{Disk, Done, Held, Job, Start},
     peer::{self, FromPeer, Line, ToPeer},
 };
@@ -54,6 +55,8 @@ pub struct Config {
     pub dials_at_once: usize,
     /// How each torrent is to behave.
     pub torrent: torrent_core::torrent::Config,
+    /// The node of the DHT, if there is to be one: at the port peers come to, over UDP.
+    pub dht: Option<DhtConfig>,
 }
 
 impl Default for Config {
@@ -63,6 +66,7 @@ impl Default for Config {
             most_peers: 50,
             dials_at_once: 8,
             torrent: torrent_core::torrent::Config::default(),
+            dht: None,
         }
     }
 }
@@ -163,6 +167,9 @@ pub struct Stats {
     /// Why the connection that ended last ended, as the socket had it.
     pub last_parting: Option<String>,
     pub trackers: Vec<Tracker>,
+    /// How the last search of the DHT for it ended: the nodes asked, and the nodes told
+    /// that we have it.
+    pub dht: Option<(usize, usize)>,
 }
 
 pub(crate) enum Event {
@@ -181,6 +188,8 @@ pub(crate) enum Event {
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
+    /// What the node of the DHT found out for this torrent.
+    Dht(Found),
     Stop,
 }
 
@@ -189,7 +198,9 @@ struct Shared {
     port: u16,
     key: u32,
     config: Config,
-    torrents: Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>,
+    torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>>,
+    /// The node of the DHT, if there is one.
+    dht: Option<mpsc::Sender<Command>>,
 }
 
 impl Shared {
@@ -203,6 +214,7 @@ impl Shared {
 pub struct Client {
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
+    dht: Option<(watch::Receiver<usize>, JoinHandle<()>)>,
 }
 
 /// How many peers that came may be saying who they are at once. More are not let in:
@@ -291,8 +303,26 @@ impl Client {
             b"0123456789abcdefghijklmnopqrstuvwxyz"[(byte % 36) as usize]
         });
         let peer_id = PeerId::ours(*b"BS", *b"0200", random);
-        let shared =
-            Arc::new(Shared { peer_id, port, key: chance() as u32, config, torrents: Mutex::new(HashMap::new()) });
+        let torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>> = Arc::default();
+        // The node of the DHT is at the same port, over UDP: a peer is told of the one
+        // port, and a router that lets the one through lets the other.
+        let mut node = None;
+        if let Some(dht) = config.dht.clone() {
+            let torrents = torrents.clone();
+            let found = move |swarm: [u8; 20], found: Found| {
+                let torrent = torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&swarm).cloned();
+                if let Some(torrent) = torrent {
+                    let _ = torrent.try_send(Event::Dht(found));
+                }
+            };
+            let at = SocketAddr::new(config.listen.ip(), port);
+            node = Some(dht::start(at, dht, config.torrent.trust, found).await?);
+        }
+        let (commands, node) = match node {
+            Some(node) => (Some(node.commands), Some((node.known, node.task))),
+            None => (None, None),
+        };
+        let shared = Arc::new(Shared { peer_id, port, key: chance() as u32, config, torrents, dht: commands });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
             let shared = shared.clone();
@@ -317,7 +347,21 @@ impl Client {
                 }
             }
         });
-        Ok(Client { shared, accepting })
+        Ok(Client { shared, accepting, dht: node })
+    }
+
+    /// The nodes of the DHT that are known, if there is a node here.
+    pub fn dht_nodes(&self) -> Option<usize> {
+        self.dht.as_ref().map(|(known, _)| *known.borrow())
+    }
+
+    /// Closes the port, and writes down the nodes of the DHT that are known for another
+    /// time. Dropping a client closes the port and writes nothing.
+    pub async fn close(mut self) {
+        if let (Some(commands), Some((_, task))) = (&self.shared.dht, self.dht.take()) {
+            let _ = commands.send(Command::Stop).await;
+            let _ = task.await;
+        }
     }
 
     /// The port peers come to.
@@ -438,6 +482,9 @@ impl Client {
             counters: counters_out,
             states,
             tiers,
+            search_at: Instant::now(),
+            searched: None,
+            search_soon: SEARCHED_OF_NOBODY,
         };
         // How it stands is known from the start, not from the first second on.
         running.tell();
@@ -450,6 +497,9 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.accepting.abort();
+        if let Some((_, task)) = &self.dht {
+            task.abort();
+        }
     }
 }
 
@@ -574,6 +624,7 @@ impl Whole {
             listen_port: Some(shared.port),
             description: to_give.then(|| Arc::from(info.raw.as_slice())),
             exchange: open,
+            dht_port: (open && shared.dht.is_some()).then_some(shared.port),
             ..shared.config.torrent.clone()
         };
         let torrent = Torrent::new(layout, have, config);
@@ -631,7 +682,18 @@ struct Running {
     counters: watch::Sender<Counters>,
     states: Arc<Mutex<Vec<Tracker>>>,
     tiers: Vec<JoinHandle<()>>,
+    /// When the DHT is next to be searched, and how the last search ended.
+    search_at: Instant,
+    searched: Option<(usize, usize)>,
+    /// How soon it is searched again when nobody could be told that we have the torrent.
+    search_soon: Duration,
 }
+
+/// How long after a search of the DHT the next one is: with peers, with none, and (at
+/// first; then twice as long each time) when nobody could be told that we have the torrent.
+const SEARCHED_EVERY: Duration = Duration::from_secs(15 * 60);
+const SEARCHED_WITH_NONE: Duration = Duration::from_secs(2 * 60);
+const SEARCHED_OF_NOBODY: Duration = Duration::from_secs(10);
 
 impl Running {
     fn now(&self) -> Time {
@@ -645,9 +707,29 @@ impl Running {
         }
     }
 
+    /// Whether this torrent is one to look for in the DHT: there is a node, and the
+    /// torrent is not its tracker's affair alone. One not known yet is looked for.
+    fn in_the_dht(&self) -> bool {
+        self.shared.dht.is_some() && !matches!(&self.what, What::Here(whole) if whole.info.private)
+    }
+
     fn ours(&self) -> Handshake {
         let v2 = matches!(&self.what, What::Here(whole) if whole.info.version == Version::Hybrid);
-        Handshake { reserved: Reserved::ours(false, v2), info_hash: self.swarm, peer_id: self.shared.peer_id }
+        let reserved = Reserved::ours(self.in_the_dht(), v2);
+        Handshake { reserved, info_hash: self.swarm, peer_id: self.shared.peer_id }
+    }
+
+    /// Has the DHT searched for who has this torrent, and told that we have, when it is time.
+    fn search(&mut self) {
+        let standing = matches!(self.what, What::Still) || self.error.is_some();
+        if standing || !self.in_the_dht() || Instant::now() < self.search_at {
+            return;
+        }
+        let with_none = self.lines.is_empty() && self.known.is_empty() && self.hearsay.is_empty();
+        self.search_at = Instant::now() + if with_none { SEARCHED_WITH_NONE } else { SEARCHED_EVERY };
+        if let Some(dht) = &self.shared.dht {
+            let _ = dht.try_send(Command::Search { swarm: self.swarm, port: Some(self.shared.port) });
+        }
     }
 
     async fn run(mut self, mut coming: mpsc::Receiver<Event>) {
@@ -677,6 +759,7 @@ impl Running {
                         What::Opening(..) | What::Still => {}
                         What::Here(whole) => whole.torrent.tick(now),
                     }
+                    self.search();
                     self.act();
                     self.tell();
                 }
@@ -756,6 +839,20 @@ impl Running {
                 }
             }
             Event::Found(peers) => self.found(peers, false),
+            // What nodes say of who has a torrent is the word of strangers.
+            Event::Dht(Found::Peers(peers)) => self.found(peers, true),
+            Event::Dht(Found::Searched { asked, told }) => {
+                self.searched = Some((asked, told));
+                // Nobody was told that we have it: the node knew nobody yet, or nobody
+                // answered. Until somebody is, nobody will find us there; so it is
+                // tried again soon, and each time less soon.
+                if told == 0 {
+                    self.search_at = self.search_at.min(Instant::now() + self.search_soon);
+                    self.search_soon = (self.search_soon * 2).min(SEARCHED_WITH_NONE);
+                } else {
+                    self.search_soon = SEARCHED_OF_NOBODY;
+                }
+            }
             Event::Stop => return false,
         }
         true
@@ -872,6 +969,7 @@ impl Running {
             extended: theirs.reserved.extension_protocol(),
             addr: Some(addr),
             dialed: we_went,
+            dht: theirs.reserved.dht(),
         };
         let now = self.now();
         match &mut self.what {
@@ -971,6 +1069,11 @@ impl Running {
                 }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
+                Output::Node { addr } => {
+                    if let Some(dht) = &self.shared.dht {
+                        let _ = dht.try_send(Command::Node(addr));
+                    }
+                }
                 Output::Finished => {
                     self.phase.send_if_modified(|phase| {
                         let fetching = *phase == Phase::Fetching;
@@ -1023,6 +1126,7 @@ impl Running {
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),
             trackers: self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+            dht: self.searched,
             ..Stats::default()
         };
         match &self.what {

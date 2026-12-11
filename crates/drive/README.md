@@ -13,6 +13,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `peer` | A peer over TCP: the handshake, a task that reads whole messages off the socket and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
 | `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
+| `dht` | The client's node of the DHT: one UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
 
 **A piece is never read back to be checked.** Its blocks stay in memory, each in the
 message it came in, are hashed there when the last has come, and are written in one go if
@@ -42,6 +43,15 @@ such a tracker is one that does not answer, and the others are asked as ever.
 and the user's have been; one peer is heard twice a minute at most. A torrent marked
 private tells nobody of its peers and gives nobody its description.
 
+**The DHT is one more way to hear of peers, and off unless asked for.** `Config::dht`
+is `None` until whoever makes the client says where to begin from (`ROUTERS` are the nodes
+most begin from); `bst own` does, and `--no-dht` does not. A torrent is searched for when
+it starts, every quarter of an hour after, every two minutes while it has nobody, and
+sooner than that until some node has been told we have it. What the DHT finds waits with
+what peers say, behind what trackers and the user gave. Peers that have a node are told
+where ours is, and theirs is asked whether it is there. A torrent marked private is
+neither looked for nor said to be had.
+
 ## What it does, measured
 
 `tests/loopback.rs` is two clients of ours and a tracker written for the test, on this
@@ -64,6 +74,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Peers written by hand are told of one another, each where it says it listens and none of
   itself; a client told of a peer by a peer goes to it, and has the torrent from a seed it
   heard of no other way. A private torrent's client offers neither lists nor description.
+- Four clients with a node of the DHT each, three of them begun from the first: one has
+  a torrent with no tracker in it, another has its hash and nothing else, and has the
+  torrent a second later. The nodes the first came to know are in a file when it is closed.
+  A private torrent's client asks the DHT nothing.
 - A tracker over TLS on this machine is asked and answers; sent on within the same place it
   is followed, sent on to plain HTTP it is not; and with a certificate nobody vouches for
   it is not spoken to at all.
@@ -73,9 +87,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: encryption, the DHT, local discovery, web seeds,
-  port forwarding, uTP, limits of speed. Until there is a DHT, a magnet link with no
-  tracker and no peer in it has nobody to ask.
+- The rest of step 3 of the core's list: encryption, local discovery, web seeds, port
+  forwarding, uTP, limits of speed.
+- Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
+  (BEP 42), and the real network. Everything above was measured on this machine; no
+  router outside has been asked anything yet.
+- A seed going to the peers it hears of: one that has everything waits to be come to.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
 - Peers a magnet link names by name and not by number (`x.pe=host:port`).

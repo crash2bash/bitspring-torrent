@@ -8,9 +8,11 @@
 
 mod announce;
 mod client;
+mod dht;
 mod disk;
 mod peer;
 
 pub use announce::{Tracker, TrackerState};
 pub use client::{Add, Client, Config, Error, Handle, Stats};
+pub use dht::{DhtConfig, ROUTERS};
 pub use disk::Start;

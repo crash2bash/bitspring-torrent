@@ -42,6 +42,8 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
+| `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
+| `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
@@ -55,6 +57,22 @@ gives everything that reads a stranger's bytes thousands of torrents, links and 
 broken on purpose, and asks only that nothing panics, hangs or takes memory on a stranger's
 word, and that what is taken for good is safe to use. `HOSTILE_ROUNDS=400000 cargo test -p
 torrent-core --release --test hostile` is the thorough run.
+
+`tests/dht.rs` is three hundred nodes of the DHT on a network that is made up, where
+packets take a while and one in fifty is lost. Each begins from one router, and a minute
+on knows at least a bucket's worth of others and none knows all. One says it has a
+torrent, to the eight nodes nearest it, asking under forty on the way; seven others, from
+wherever, each find it by asking under forty. Then a third of the nodes die and five of
+the rest answer every search with nodes ever nearer that are not there: it is found all
+the same, each search ends, and twenty minutes on no living node knows a dead one. Twenty-three
+minutes of that network take five seconds.
+
+**What a node of the DHT is told is weighed.** An answer is taken only from the address
+that was asked, saying back a transaction nobody could guess; a node is counted as known
+only once it has answered; that somebody has a torrent is believed only with a token that
+was given to the address it speaks from, in the last ten minutes; where nodes and peers
+are said to be is weighed by `reach`; a search ends after two hundred nodes or a minute,
+whatever it is told; and no more than 16 kB of answers are sent in a second, whoever asks.
 
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What
@@ -84,15 +102,15 @@ wants nothing gives the turn back at once, so there are never more turns than we
 
 1. ~~A torrent that downloads, in simulation.~~ Here: `torrent` and `sim`. Left for when
    there is something to drive them: the hash trees of v2 asked of peers and served to
-   them, and what `suggest` and `port` say acted on.
+   them, and what `suggest` says acted on.
 2. ~~The same torrent on a real network.~~ Here: `torrent-drive` (`crates/drive`), which
    has the sockets, the disk and the clock: TCP, HTTP and UDP trackers, pieces hashed in
    memory and written in one go, and a journal of what was written so that a torrent taken
    up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
-   (`metadata`), peer exchange (`exchange`). Still to come: encryption, the DHT, local
-   discovery, web seeds, port forwarding, uTP and holepunching, speed limits, streams,
+   (`metadata`), peer exchange (`exchange`), the DHT (`dht`). Still to come: encryption,
+   local discovery, web seeds, port forwarding, uTP and holepunching, speed limits, streams,
    moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.

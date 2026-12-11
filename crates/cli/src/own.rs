@@ -3,9 +3,17 @@
 //!
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
+//!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
+//!
+//! Peers are looked for in the DHT as well as asked of trackers, unless `--no-dht` or the
+//! torrent is private: a node of it is kept at the port peers come to, begun from the
+//! routers everybody begins from, or from those `--router` names and no others. The nodes
+//! it comes to know are kept in `--state` for another time. `--this-machine` is for
+//! trying things out with everything on one machine: peers and nodes at this machine's
+//! own address are then believed about one another, as otherwise they are not.
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
@@ -22,7 +30,7 @@ use torrent_core::{
     metainfo::{Limits, Metainfo},
     torrent::Holdup,
 };
-use torrent_drive::{Add, Client, Config, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, ROUTERS, Start, Stats, TrackerState};
 
 fn why(holdup: Holdup) -> String {
     match holdup {
@@ -70,6 +78,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut state = None;
     let mut config = Config::default();
     let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
+    let (mut dht, mut routers) = (true, Vec::new());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
@@ -80,6 +89,9 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 config.listen.set_port(port);
             }
             "--check" => start = Start::Check,
+            "--no-dht" => dht = false,
+            "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
+            "--this-machine" => config.torrent.trust.this_machine = true,
             "--peer" => peers.push(
                 args.next()
                     .context("--peer needs an address")?
@@ -101,6 +113,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             .join("own"),
     };
     let (files, state) = (std::path::absolute(&downloads)?, std::path::absolute(state)?);
+    let nodes = state.join("dht.nodes");
     // A file that is there is a file, whatever it is called; what is not is a link, or a hash.
     let mut add = if std::path::Path::new(&file).is_file() {
         let bytes = std::fs::read(&file).with_context(|| format!("reading {file}"))?;
@@ -118,11 +131,19 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     add.start = start;
     add.peers.extend(peers);
 
+    if dht {
+        if routers.is_empty() {
+            routers = ROUTERS.map(str::to_owned).to_vec();
+        }
+        let one_per_address = !config.torrent.trust.this_machine;
+        config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, read_only: false });
+    }
     let client = Client::start(config).await.context("opening the port peers come to")?;
     println!("peers come to port {}; files go to {}", client.port(), downloads.display());
     let handle = client.add(add).await?;
 
     let mut trackers = Vec::new();
+    let mut searched = None;
     let (mut was_described, mut was_whole) = (false, handle.stats().finished);
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -156,6 +177,13 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             }
             trackers = stats.trackers.clone();
         }
+        if stats.dht != searched {
+            searched = stats.dht;
+            if let Some((asked, told)) = searched {
+                let known = client.dht_nodes().unwrap_or(0);
+                println!("  the DHT: {asked} nodes asked who has it, {told} told that we have; {known} nodes known");
+            }
+        }
         if stats.described && !was_described {
             was_described = true;
             let name = stats.name.as_deref().unwrap_or("it");
@@ -172,5 +200,6 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     }
     println!("telling the trackers, and making what was written safe");
     handle.stop().await;
+    client.close().await;
     Ok(())
 }
