@@ -21,6 +21,7 @@ use torrent_core::{
     exchange, hash,
     magnet::Magnet,
     metainfo::{Limits, Metainfo},
+    reach::Trust,
     wire::{
         BlockRequest, Decoder, ExtendedHandshake, Handshake, Message, PexFlags, PexMessage, Reserved, UT_METADATA,
         UT_PEX,
@@ -224,7 +225,10 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
 
 async fn client() -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
-    Client::start(Config { listen, ..Config::default() }).await.unwrap()
+    // Everything here is on one machine, and is believed about it as nothing outside would be.
+    let trust = Trust { this_machine: true };
+    let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
+    Client::start(Config { listen, torrent, ..Config::default() }).await.unwrap()
 }
 
 fn adding(torrent: &[u8], dir: &Path, start: Start) -> Add {
@@ -330,6 +334,25 @@ async fn a_torrent_goes_from_one_client_to_another_and_is_not_checked_when_taken
 
     fs::remove_dir_all(seed_dir).unwrap();
     fs::remove_dir_all(leech_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn journals_are_not_kept_where_a_torrent_writes() {
+    let dir = scratch("inside");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(5000, 1))];
+    let torrent = make(&dir.join("files"), "stuff", &files, 16 * 1024, &[]);
+    let torrent = || Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let client = client().await;
+    // A torrent could name a file as a journal is named, and what it has would be
+    // taken on its own word another time. However the folder is spelt.
+    let inside = [dir.join("files"), dir.join("files").join("state"), dir.join("state").join("..").join("files")];
+    for state in inside {
+        let refused = client.add(Add::new(torrent(), dir.join("files"), state.clone())).await;
+        assert!(refused.is_err_and(|error| error.to_string().contains("journals")), "{state:?}");
+    }
+    let taken = client.add(Add::new(torrent(), dir.join("files"), dir.join("state"))).await.unwrap();
+    taken.stop().await;
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

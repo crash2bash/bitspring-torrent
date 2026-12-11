@@ -181,8 +181,6 @@ pub(crate) enum Event {
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
-    /// The disk of a torrent whose description has just come is open, or is not.
-    Opened(io::Result<(Disk, Bitfield)>),
     Stop,
 }
 
@@ -517,7 +515,9 @@ impl Handle {
 
 struct Conn {
     line: Line,
+    /// Where the connection is from: where the peer is, if we went to it.
     addr: SocketAddr,
+    we_went: bool,
     id: PeerId,
 }
 
@@ -567,10 +567,12 @@ impl Whole {
         // A torrent marked private is its tracker's affair: its peers are not told of
         // one another, nor is anybody with only its hash told what it is.
         let open = !info.private;
+        // A description longer than any that is asked for is one nobody could take.
+        let to_give = open && info.raw.len() <= metadata::LONGEST as usize;
         let config = torrent_core::torrent::Config {
             seed: chance(),
             listen_port: Some(shared.port),
-            description: open.then(|| Arc::from(info.raw.as_slice())),
+            description: to_give.then(|| Arc::from(info.raw.as_slice())),
             exchange: open,
             ..shared.config.torrent.clone()
         };
@@ -590,8 +592,10 @@ enum What {
     /// Only its hash is known: what it is, is being asked of peers.
     Asking(Fetch),
     /// What it is has come, and its disk is being opened. Nobody is connected.
-    Opening(Arc<Info>),
+    Opening(Arc<Info>, JoinHandle<io::Result<(Disk, Bitfield)>>),
     Here(Box<Whole>),
+    /// Its disk could not be opened, or it is being wound up: nothing more is done.
+    Still,
 }
 
 struct Running {
@@ -670,11 +674,28 @@ impl Running {
                     let now = self.now();
                     match &mut self.what {
                         What::Asking(fetch) => fetch.tick(now),
-                        What::Opening(_) => {}
+                        What::Opening(..) | What::Still => {}
                         What::Here(whole) => whole.torrent.tick(now),
                     }
                     self.act();
                     self.tell();
+                }
+                opened = async {
+                    match &mut self.what {
+                        What::Opening(_, opening) => opening.await,
+                        _ => std::future::pending().await,
+                    }
+                } => {
+                    let opened = opened.unwrap_or_else(|_| Err(io::Error::other("the disk's thread could not be started")));
+                    match (opened, &self.what) {
+                        (Ok((disk, have)), What::Opening(info, _)) => self.begin(info.clone(), disk, &have),
+                        (Err(error), _) => {
+                            // Not to be waited on again: it has said all it will.
+                            self.what = What::Still;
+                            self.stand_still(error.to_string());
+                        }
+                        (Ok(_), _) => {}
+                    }
                 }
             }
             self.act();
@@ -726,12 +747,6 @@ impl Running {
             }
             // Nothing can be kept and nothing given: the torrent stands still, and says why.
             Event::Disk(Done::Failed(why)) => self.stand_still(why),
-            Event::Opened(Ok((disk, have))) => {
-                if let What::Opening(info) = &self.what {
-                    self.begin(info.clone(), disk, &have);
-                }
-            }
-            Event::Opened(Err(error)) => self.stand_still(error.to_string()),
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false),
             Event::Dialed { addr, result } => {
                 self.dialing.remove(&addr);
@@ -785,22 +800,33 @@ impl Running {
         };
         // Whoever is connected was greeted as by one who knows nothing, and has said what
         // it has to one who could not tell what that meant. They are let go and gone back
-        // to, first of all: they are known to be there.
-        let were: Vec<SocketAddr> = self.lines.drain().map(|(_, conn)| conn.addr).collect();
+        // to, first of all: they are known to be there. One that came to us is gone back
+        // to where it says it listens, which is not where it came from.
+        let listens = |key: &PeerKey| match &self.what {
+            What::Asking(fetch) => fetch.listens(*key),
+            _ => None,
+        };
+        let mut were = Vec::new();
+        for (key, conn) in &self.lines {
+            if conn.we_went {
+                were.push(conn.addr);
+            } else if let Some(port) = listens(key) {
+                were.push(SocketAddr::new(conn.addr.ip(), port));
+            }
+        }
+        self.lines.clear();
         for addr in were.into_iter().rev() {
             if self.queued.insert(addr) {
                 self.known.push_front(addr);
             }
         }
         self.name = Some(info.name.clone());
-        self.what = What::Opening(info.clone());
         let (swarm, dir, state, start) = (self.swarm, self.dir.clone(), self.state.clone(), self.start);
-        let events = self.events.clone();
-        tokio::task::spawn_blocking(move || {
-            let opened = keep_description(&state, &swarm, &bytes)
-                .and_then(|()| open(info, swarm, dir, state, start, events.clone()));
-            let _ = events.blocking_send(Event::Opened(opened));
+        let (events, opened) = (self.events.clone(), info.clone());
+        let opening = tokio::task::spawn_blocking(move || {
+            keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, swarm, dir, state, start, events))
         });
+        self.what = What::Opening(info, opening);
         self.tell();
     }
 
@@ -826,7 +852,7 @@ impl Running {
         }
         let twice = self.lines.values().any(|conn| conn.id == theirs.peer_id);
         let full = self.lines.len() >= self.shared.config.most_peers;
-        let opening = matches!(self.what, What::Opening(_));
+        let opening = matches!(self.what, What::Opening(..));
         if twice || full || opening || self.error.is_some() || self.banned.contains(&addr.ip()) {
             return;
         }
@@ -839,7 +865,7 @@ impl Running {
         }
         let wrap = move |what| Event::Peer(key, what);
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
-        self.lines.insert(key, Conn { line, addr, id: theirs.peer_id });
+        self.lines.insert(key, Conn { line, addr, we_went, id: theirs.peer_id });
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
             fast: theirs.reserved.fast(),
@@ -849,8 +875,8 @@ impl Running {
         };
         let now = self.now();
         match &mut self.what {
-            What::Asking(fetch) => fetch.peer_connected(key, hello),
-            What::Opening(_) => {}
+            What::Asking(fetch) => fetch.peer_connected(key, hello, now),
+            What::Opening(..) | What::Still => {}
             What::Here(whole) => whole.torrent.peer_connected(key, hello, now),
         }
     }
@@ -874,7 +900,7 @@ impl Running {
             let now = self.now();
             match &mut self.what {
                 What::Asking(fetch) => fetch.peer_closed(key),
-                What::Opening(_) => {}
+                What::Opening(..) | What::Still => {}
                 What::Here(whole) => whole.torrent.peer_closed(key, now),
             }
         }
@@ -905,6 +931,7 @@ impl Running {
             match fetch.poll() {
                 Some(metadata::Output::Send { peer, message }) => self.say(peer, message),
                 Some(metadata::Output::Lied { peer }) => self.shut_out(peer, true),
+                Some(metadata::Output::NoUse { peer }) => self.shut_out(peer, false),
                 Some(metadata::Output::Done(bytes)) => self.described(bytes),
                 None => break,
             }
@@ -962,7 +989,7 @@ impl Running {
     fn dial(&mut self) {
         let wanted = match &self.what {
             What::Asking(_) => true,
-            What::Opening(_) => false,
+            What::Opening(..) | What::Still => false,
             What::Here(whole) => !whole.torrent.is_finished(),
         };
         let config = &self.shared.config;
@@ -1000,7 +1027,7 @@ impl Running {
         };
         match &self.what {
             What::Asking(fetch) => stats.describing = fetch.progress(),
-            What::Opening(_) => {}
+            What::Opening(..) | What::Still => {}
             What::Here(whole) => {
                 let size = whole.info.layout.size();
                 let (downloaded, uploaded) = (whole.torrent.downloaded(), whole.torrent.uploaded());
@@ -1041,7 +1068,18 @@ impl Running {
         for tier in self.tiers.drain(..) {
             let _ = tier.await;
         }
-        if let Some(disk) = self.whole().and_then(|whole| whole.disk.take()) {
+        // A disk that is still being opened is waited for, and closed as any other: the
+        // torrent is not given up while something of it is still writing.
+        let disk = match std::mem::replace(&mut self.what, What::Still) {
+            What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, _)| disk),
+            What::Here(mut whole) => {
+                let disk = whole.disk.take();
+                self.what = What::Here(whole);
+                disk
+            }
+            What::Asking(_) | What::Still => None,
+        };
+        if let Some(disk) = disk {
             let _ = tokio::task::spawn_blocking(move || disk.close()).await;
         }
         self.shared.torrents().remove(&self.swarm);

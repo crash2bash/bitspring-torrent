@@ -187,6 +187,13 @@ impl ExtendedHandshake {
     pub fn id_of(&self, name: &str) -> Option<u8> {
         self.m.iter().find(|(known, _)| known == name).map(|(_, id)| *id).filter(|id| *id != 0)
     }
+
+    /// What this handshake says of an extension: nothing, which leaves it as an earlier
+    /// handshake had it (a peer may send another that names only what has changed); or
+    /// the id it is to be sent by from now on, which is none if it has been turned off.
+    pub fn said_of(&self, name: &str) -> Option<Option<u8>> {
+        self.m.iter().find(|(known, _)| known == name).map(|(_, id)| Some(*id).filter(|id| *id != 0))
+    }
 }
 
 /// An address of four bytes or of sixteen. An IPv4 one written as IPv6 is that IPv4 one.

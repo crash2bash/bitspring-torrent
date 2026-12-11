@@ -36,6 +36,8 @@ pub const OUR_ID: u8 = 1;
 const AT_ONCE: u32 = 2;
 /// How long a piece asked for is waited for before it is asked of another.
 const WITHIN: Duration = Duration::from_secs(20);
+/// How long a peer has to say whether it has the description to give.
+const SAID_WITHIN: Duration = Duration::from_secs(20);
 
 /// Something for the driver to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +49,12 @@ pub enum Output {
     /// Close the connection: the peer gave, all by itself, something that was not the
     /// description. It is forgotten here already, and is not one to go back to.
     Lied {
+        peer: PeerKey,
+    },
+    /// Close the connection: there is nothing to be had of this peer now. It has no
+    /// description to give, or would not, or did not say. It is forgotten here already;
+    /// it has done no wrong, and room is made for one that can give.
+    NoUse {
         peer: PeerKey,
     },
     /// The description, whole, with the hash the link has. Nothing more comes after it.
@@ -62,7 +70,11 @@ enum Slot {
 
 #[derive(Debug, Default)]
 struct Peer {
-    extended: bool,
+    since: Time,
+    /// It has said what extensions it knows.
+    greeted: bool,
+    /// The port it says it listens on.
+    listens: Option<u16>,
     /// The number it wants pieces of the description sent under, if it has them to give.
     their_id: Option<u8>,
     /// How long it says the description is.
@@ -132,17 +144,29 @@ impl Fetch {
         self.size.map(|_| (here, self.slots.len() as u32))
     }
 
-    pub fn peer_connected(&mut self, key: PeerKey, hello: Hello) {
-        self.peers.insert(key, Peer { extended: hello.extended, ..Peer::default() });
-        if hello.extended {
-            let ours = ExtendedHandshake {
-                m: vec![(UT_METADATA.to_owned(), OUR_ID)],
-                client: Some(self.client.clone()),
-                listen_port: self.listen_port,
-                ..ExtendedHandshake::default()
-            };
-            self.out
-                .push_back(Output::Send { peer: key, message: Outgoing::Extended { id: 0, payload: ours.encode() } });
+    /// The port a peer says it listens on: where to go back to one that came to us.
+    pub fn listens(&self, key: PeerKey) -> Option<u16> {
+        self.peers.get(&key).and_then(|peer| peer.listens)
+    }
+
+    pub fn peer_connected(&mut self, key: PeerKey, hello: Hello, now: Time) {
+        if !hello.extended {
+            // One that knows no extensions has no way to give a description.
+            self.out.push_back(Output::NoUse { peer: key });
+            return;
+        }
+        self.peers.insert(key, Peer { since: now, ..Peer::default() });
+        let ours = ExtendedHandshake {
+            m: vec![(UT_METADATA.to_owned(), OUR_ID)],
+            client: Some(self.client.clone()),
+            listen_port: self.listen_port,
+            ..ExtendedHandshake::default()
+        };
+        self.out.push_back(Output::Send { peer: key, message: Outgoing::Extended { id: 0, payload: ours.encode() } });
+        // Between two that know the fast extension, what one has is the first thing said
+        // (BEP 6); and of a torrent we cannot so much as count the pieces of, it is nothing.
+        if hello.fast {
+            self.out.push_back(Output::Send { peer: key, message: Outgoing::HaveNone });
         }
     }
 
@@ -162,12 +186,22 @@ impl Fetch {
             return;
         }
         let Message::Extended { id, payload } = *message else { return };
-        let Some(peer) = self.peers.get_mut(&key).filter(|peer| peer.extended) else { return };
+        let Some(peer) = self.peers.get_mut(&key) else { return };
         match id {
             0 => {
                 let Ok(theirs) = ExtendedHandshake::decode(payload) else { return };
-                peer.their_id = theirs.id_of(UT_METADATA);
-                peer.size = theirs.metadata_size.filter(|size| (1..=LONGEST).contains(size));
+                // A later handshake may name only what has changed: what it leaves
+                // unsaid stays as it was.
+                peer.greeted = true;
+                if let Some(change) = theirs.said_of(UT_METADATA) {
+                    peer.their_id = change;
+                }
+                if let Some(size) = theirs.metadata_size {
+                    peer.size = Some(size).filter(|size| (1..=LONGEST).contains(size));
+                }
+                if let Some(port) = theirs.listen_port.filter(|port| *port != 0) {
+                    peer.listens = Some(port);
+                }
             }
             OUR_ID => match MetadataMessage::decode(payload) {
                 Ok(MetadataMessage::Data { piece, data, .. }) => self.came(key, piece, data),
@@ -277,8 +311,24 @@ impl Fetch {
         }
     }
 
+    /// Lets go of the peers there is nothing to be had of: one that has said it has no
+    /// description to give, one that would not give or did not answer, one that has not
+    /// said either way in the time it had. They hold places that others could have.
+    fn weed(&mut self, now: Time) {
+        let no_use = |peer: &Peer| {
+            let cannot = peer.greeted && (peer.their_id.is_none() || peer.size.is_none());
+            cannot || peer.unwilling || (!peer.greeted && now.since(peer.since) > SAID_WITHIN)
+        };
+        let going: Vec<PeerKey> = self.peers.iter().filter(|(_, peer)| no_use(peer)).map(|(key, _)| *key).collect();
+        for key in going {
+            self.peer_closed(key);
+            self.out.push_back(Output::NoUse { peer: key });
+        }
+    }
+
     /// Asks whoever can give for what is missing.
     fn ask(&mut self, now: Time) {
+        self.weed(now);
         // Nobody is left who could give a description of the length that was settled on,
         // and somebody is here who could give one of another: it is settled again. With
         // nobody at all, what has come is kept for whoever comes next.
@@ -347,8 +397,10 @@ impl Fetch {
 /// The piece of a description a peer asked for, as the message to answer with; a refusal
 /// if there is no such piece. `id` is the number the peer wants it sent under.
 pub fn serve(info: &[u8], piece: u32, id: u8) -> Outgoing {
-    let from = piece as usize * PIECE as usize;
-    let message = match info.get(from..) {
+    // The number is the peer's, and may be any: where the piece begins is worked out in
+    // numbers wide enough for the largest of them, wherever this runs.
+    let from = usize::try_from(u64::from(piece) * u64::from(PIECE)).ok();
+    let message = match from.and_then(|from| info.get(from..)) {
         Some(rest) if !rest.is_empty() && info.len() <= LONGEST as usize => {
             let data = &rest[..rest.len().min(PIECE as usize)];
             MetadataMessage::Data { piece, total_size: info.len() as u32, data }
@@ -361,7 +413,7 @@ pub fn serve(info: &[u8], piece: u32, id: u8) -> Outgoing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::Sha1Digest;
+    use crate::{bencode, ids::Sha1Digest};
 
     const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false };
 
@@ -400,7 +452,7 @@ mod tests {
     /// A peer comes that has the description to give, of the length it says, and wants
     /// to be asked under `id`.
     fn comes(fetch: &mut Fetch, key: u32, id: u8, size: u32, now: Time) {
-        fetch.peer_connected(PeerKey(key), FAST);
+        fetch.peer_connected(PeerKey(key), FAST, now);
         let theirs = ExtendedHandshake {
             m: vec![(UT_METADATA.to_owned(), id)],
             metadata_size: Some(size),
@@ -538,38 +590,45 @@ mod tests {
         let outputs = drain(&mut fetch);
         assert_eq!(outputs[0], Output::Lied { peer: PeerKey(2) });
         assert_eq!((asked(&outputs, 3, 3), fetch.progress()), (vec![0, 1], Some((0, 2))));
-        // A piece that is not as long as its place is not taken.
+        // A piece that is not as long as its place is not taken, and whoever sent it is
+        // let go: what it was asked for is asked of the other.
         gives(&mut fetch, 3, &info[..PIECE as usize - 1], 0, at(2));
         assert_eq!(fetch.progress(), Some((0, 2)));
-        assert_eq!(asked(&drain(&mut fetch), 4, 3), [0]);
+        let outputs = drain(&mut fetch);
+        assert_eq!(outputs[0], Output::NoUse { peer: PeerKey(3) });
+        assert_eq!(asked(&outputs, 4, 3), [0, 1]);
     }
 
     #[test]
-    fn a_peer_that_will_not_give_or_does_not_answer_is_passed_by() {
+    fn a_peer_that_will_not_give_or_does_not_answer_is_let_go() {
         let info = description(3 * PIECE as usize);
         let mut fetch = fetch_of(&info);
+        let no_use = |peer: u32| Output::NoUse { peer: PeerKey(peer) };
         comes(&mut fetch, 1, 3, info.len() as u32, at(0));
         assert_eq!(asked(&drain(&mut fetch), 1, 3), [0, 1]);
         let refusal = MetadataMessage::Reject { piece: 0 }.encode();
         fetch.message(PeerKey(1), &Message::Extended { id: OUR_ID, payload: &refusal }, at(1));
-        assert_eq!(drain(&mut fetch), []);
-        // Another is asked for what was refused, and after twenty seconds for what the
-        // first was asked and never gave.
+        assert_eq!(drain(&mut fetch), [no_use(1)]);
+        // Another is asked for all the first was; it gives one piece and not the next.
         comes(&mut fetch, 2, 5, info.len() as u32, at(1));
-        assert_eq!(asked(&drain(&mut fetch), 2, 5), [0, 2]);
+        assert_eq!(asked(&drain(&mut fetch), 2, 5), [0, 1]);
         gives(&mut fetch, 2, &info, 0, at(2));
-        gives(&mut fetch, 2, &info, 2, at(2));
-        assert_eq!(drain(&mut fetch), []);
-        fetch.tick(at(20));
-        assert_eq!(drain(&mut fetch), []);
+        assert_eq!(asked(&drain(&mut fetch), 2, 5), [2]);
         fetch.tick(at(21));
-        assert_eq!(asked(&drain(&mut fetch), 2, 5), [1]);
-        // One that leaves gives back what it was asked for.
-        comes(&mut fetch, 3, 7, info.len() as u32, at(21));
-        fetch.peer_closed(PeerKey(2));
+        assert_eq!(drain(&mut fetch), []);
+        // Twenty seconds on it is let go as well; what it gave is kept.
         fetch.tick(at(22));
-        assert_eq!(asked(&drain(&mut fetch), 3, 7), [1]);
-        gives(&mut fetch, 3, &info, 1, at(23));
+        assert_eq!((drain(&mut fetch), fetch.progress()), (vec![no_use(2)], Some((1, 3))));
+        comes(&mut fetch, 3, 7, info.len() as u32, at(22));
+        assert_eq!(asked(&drain(&mut fetch), 3, 7), [1, 2]);
+        // One that leaves gives back what it was asked for.
+        comes(&mut fetch, 4, 7, info.len() as u32, at(22));
+        assert_eq!(asked(&drain(&mut fetch), 4, 7), []);
+        fetch.peer_closed(PeerKey(3));
+        fetch.tick(at(23));
+        assert_eq!(asked(&drain(&mut fetch), 4, 7), [1, 2]);
+        gives(&mut fetch, 4, &info, 1, at(24));
+        gives(&mut fetch, 4, &info, 2, at(24));
         assert_eq!(drain(&mut fetch), [Output::Done(info)]);
     }
 
@@ -591,27 +650,59 @@ mod tests {
     }
 
     #[test]
-    fn peers_that_cannot_give_are_not_asked_and_one_that_asks_us_is_told_no() {
+    fn peers_that_cannot_give_are_let_go_and_one_that_asks_us_is_told_no() {
         let info = description(100);
         let mut fetch = fetch_of(&info);
-        // One that knows no extensions is said nothing to.
-        fetch.peer_connected(PeerKey(1), Hello { extended: false, ..FAST });
-        assert_eq!(drain(&mut fetch), []);
+        let no_use = |peer: u32| Output::NoUse { peer: PeerKey(peer) };
+        // One that knows no extensions is said nothing to, and holds no place.
+        fetch.peer_connected(PeerKey(1), Hello { extended: false, ..FAST }, at(0));
+        assert_eq!(drain(&mut fetch), [no_use(1)]);
         // One that has no description either: it has the extension and no length to say.
-        fetch.peer_connected(PeerKey(2), FAST);
+        // It is told what we have, which is nothing, as the fast extension has it.
+        fetch.peer_connected(PeerKey(2), FAST, at(0));
+        let outputs = drain(&mut fetch);
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs[1], Output::Send { peer: PeerKey(2), message: Outgoing::HaveNone });
         let theirs = ExtendedHandshake { m: vec![(UT_METADATA.to_owned(), 8)], ..ExtendedHandshake::default() };
         fetch.message(PeerKey(2), &Message::Extended { id: 0, payload: &theirs.encode() }, at(0));
-        let outputs = drain(&mut fetch);
-        assert_eq!((outputs.len(), asked(&outputs, 2, 8)), (1, vec![]));
-        let request = MetadataMessage::Request { piece: 0 }.encode();
-        fetch.message(PeerKey(2), &Message::Extended { id: OUR_ID, payload: &request }, at(1));
-        let refusal = Outgoing::Extended { id: 8, payload: MetadataMessage::Reject { piece: 0 }.encode() };
-        assert_eq!(drain(&mut fetch), [Output::Send { peer: PeerKey(2), message: refusal }]);
-        // Rubbish under our number, and everything that is not about the description.
-        fetch.message(PeerKey(2), &Message::Extended { id: OUR_ID, payload: b"nothing" }, at(1));
-        fetch.message(PeerKey(2), &Message::HaveAll, at(1));
-        fetch.message(PeerKey(9), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
+        assert_eq!(drain(&mut fetch), [no_use(2)]);
+        // One that says nothing of itself at all has twenty seconds to.
+        fetch.peer_connected(PeerKey(3), Hello { fast: false, ..FAST }, at(1));
+        assert_eq!(drain(&mut fetch).len(), 1);
+        fetch.tick(at(21));
         assert_eq!(drain(&mut fetch), []);
+        fetch.tick(at(22));
+        assert_eq!(drain(&mut fetch), [no_use(3)]);
+
+        // One that can give and asks us all the same is told we have none to give.
+        comes(&mut fetch, 4, 8, 100, at(30));
+        assert_eq!(asked(&drain(&mut fetch), 4, 8), [0]);
+        let request = MetadataMessage::Request { piece: 0 }.encode();
+        fetch.message(PeerKey(4), &Message::Extended { id: OUR_ID, payload: &request }, at(31));
+        let refusal = Outgoing::Extended { id: 8, payload: MetadataMessage::Reject { piece: 0 }.encode() };
+        assert_eq!(drain(&mut fetch), [Output::Send { peer: PeerKey(4), message: refusal }]);
+        // Rubbish under our number, and everything that is not about the description.
+        fetch.message(PeerKey(4), &Message::Extended { id: OUR_ID, payload: b"nothing" }, at(31));
+        fetch.message(PeerKey(4), &Message::HaveAll, at(31));
+        fetch.message(PeerKey(9), &Message::Extended { id: 0, payload: &theirs.encode() }, at(31));
+        assert_eq!(drain(&mut fetch), []);
+
+        // A later handshake that names only what has changed leaves the rest as it was;
+        // one that turns the extension off is one that has nothing to give any more.
+        let only_this = bencode::Item::dict([("reqq", bencode::Item::Int(100))]).encode();
+        fetch.message(PeerKey(4), &Message::Extended { id: 0, payload: &only_this }, at(32));
+        assert_eq!((drain(&mut fetch), fetch.listens(PeerKey(4))), (vec![], None));
+        let port = ExtendedHandshake { listen_port: Some(7000), ..ExtendedHandshake::default() };
+        fetch.message(PeerKey(4), &Message::Extended { id: 0, payload: &port.encode() }, at(32));
+        assert_eq!((drain(&mut fetch), fetch.listens(PeerKey(4))), (vec![], Some(7000)));
+        gives(&mut fetch, 4, &info, 0, at(33));
+        assert_eq!(drain(&mut fetch), [Output::Done(info.clone())]);
+        let mut fetch = fetch_of(&info);
+        comes(&mut fetch, 5, 8, 100, at(0));
+        drain(&mut fetch);
+        let off = ExtendedHandshake { m: vec![(UT_METADATA.to_owned(), 0)], ..ExtendedHandshake::default() };
+        fetch.message(PeerKey(5), &Message::Extended { id: 0, payload: &off.encode() }, at(1));
+        assert_eq!(drain(&mut fetch), [no_use(5)]);
     }
 
     #[test]

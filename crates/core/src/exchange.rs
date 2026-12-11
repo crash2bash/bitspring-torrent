@@ -16,7 +16,7 @@ use std::{
 };
 
 use crate::{
-    reach,
+    reach::Trust,
     time::Time,
     wire::{PexFlags, PexMessage},
 };
@@ -58,12 +58,14 @@ impl Told {
     }
 
     /// What to tell it now: who of `there` it has not been told of, and who it was told
-    /// of that is there no more. `itself` is where it is, which it need not be told.
+    /// of that is there no more. `for_it` says which of them are for this peer to know:
+    /// not itself, and not what is on a network it is not on. One that was told and is
+    /// not for it to know any more is told gone.
     /// The number to send under and the message; nothing if nothing has changed.
     pub fn tell(
         &mut self,
         there: &BTreeMap<SocketAddr, PexFlags>,
-        itself: Option<SocketAddr>,
+        for_it: impl Fn(&SocketAddr) -> bool,
         now: Time,
     ) -> Option<(u8, Vec<u8>)> {
         let id = self.their_id?;
@@ -73,11 +75,12 @@ impl Told {
             if message.added.len() == AT_ONCE || self.told.len() >= MOST_TOLD {
                 break;
             }
-            if Some(*addr) != itself && self.told.insert(*addr) {
+            if for_it(addr) && self.told.insert(*addr) {
                 message.added.push((*addr, *flags));
             }
         }
-        message.dropped.extend(self.told.iter().filter(|addr| !there.contains_key(addr)).take(AT_ONCE));
+        let gone = |addr: &&SocketAddr| !there.contains_key(addr) || !for_it(addr);
+        message.dropped.extend(self.told.iter().filter(gone).take(AT_ONCE));
         for addr in &message.dropped {
             self.told.remove(addr);
         }
@@ -86,15 +89,15 @@ impl Told {
 
     /// The peer told us of peers: those it added, if it has not spoken too soon and what
     /// it sent is a list at all. `from` is where the peer itself is: what it tells of is
-    /// kept only if anybody could go there, or the peer is from the same kind of place
-    /// ([`reach::worth_going`]).
-    pub fn heard(&mut self, payload: &[u8], from: Option<IpAddr>, now: Time) -> Vec<SocketAddr> {
+    /// kept only if anybody could go there, or it is on the peer's own small network
+    /// ([`Trust::worth_going`]).
+    pub fn heard(&mut self, payload: &[u8], from: Option<IpAddr>, trust: Trust, now: Time) -> Vec<SocketAddr> {
         if self.heard.is_some_and(|heard| now.since(heard) < NOT_SOONER) {
             return Vec::new();
         }
         let Ok(message) = PexMessage::decode(payload) else { return Vec::new() };
         self.heard = Some(now);
-        message.added.into_iter().map(|(addr, _)| addr).filter(|addr| reach::worth_going(*addr, from)).collect()
+        message.added.into_iter().map(|(addr, _)| addr).filter(|addr| trust.worth_going(*addr, from)).collect()
     }
 }
 
@@ -119,21 +122,21 @@ mod tests {
         let mut told = Told::default();
         // One that takes no lists is told nothing, ever.
         assert!(!told.is_due(at(0)));
-        assert_eq!(told.tell(&there(&[1, 2]), None, at(0)), None);
+        assert_eq!(told.tell(&there(&[1, 2]), |_| true, at(0)), None);
         told.knows(Some(7), at(1));
         assert!(told.is_due(at(1)));
         // Everybody there but itself, with what each is.
-        let (id, payload) = told.tell(&there(&[1, 2, 3]), Some(addr(3)), at(1)).unwrap();
+        let (id, payload) = told.tell(&there(&[1, 2, 3]), |it| *it != addr(3), at(1)).unwrap();
         let message = PexMessage::decode(&payload).unwrap();
         assert_eq!(id, 7);
         assert_eq!(message.added, [(addr(1), PexFlags(0)), (addr(2), PexFlags(PexFlags::SEED))]);
         assert_eq!(message.dropped, []);
         // Not again for a minute, and nothing when nothing has changed.
         assert!(!told.is_due(at(60)) && told.is_due(at(61)));
-        assert_eq!(told.tell(&there(&[1, 2, 3]), Some(addr(3)), at(61)), None);
+        assert_eq!(told.tell(&there(&[1, 2, 3]), |it| *it != addr(3), at(61)), None);
         assert!(!told.is_due(at(120)) && told.is_due(at(121)));
         // One came and one went.
-        let (_, payload) = told.tell(&there(&[2, 3, 4]), Some(addr(3)), at(121)).unwrap();
+        let (_, payload) = told.tell(&there(&[2, 3, 4]), |it| *it != addr(3), at(121)).unwrap();
         let message = PexMessage::decode(&payload).unwrap();
         assert_eq!((message.added, message.dropped), (vec![(addr(4), PexFlags(PexFlags::SEED))], vec![addr(1)]));
         // Saying again that it takes lists does not bring the next time forward.
@@ -148,15 +151,15 @@ mod tests {
         let everybody: Vec<u8> = (1..=120).collect();
         let mut heard_of = BTreeSet::new();
         for (round, expected) in [(0, 50), (1, 50), (2, 20)] {
-            let (_, payload) = told.tell(&there(&everybody), None, at(round * 61)).unwrap();
+            let (_, payload) = told.tell(&there(&everybody), |_| true, at(round * 61)).unwrap();
             let message = PexMessage::decode(&payload).unwrap();
             assert_eq!(message.added.len(), expected);
             heard_of.extend(message.added.into_iter().map(|(addr, _)| addr));
         }
         assert_eq!(heard_of.len(), 120);
-        assert_eq!(told.tell(&there(&everybody), None, at(200)), None);
+        assert_eq!(told.tell(&there(&everybody), |_| true, at(200)), None);
         // Everybody gone: fifty at a time as well.
-        let (_, payload) = told.tell(&there(&[]), None, at(300)).unwrap();
+        let (_, payload) = told.tell(&there(&[]), |_| true, at(300)).unwrap();
         assert_eq!(PexMessage::decode(&payload).unwrap().dropped.len(), 50);
     }
 
@@ -174,13 +177,13 @@ mod tests {
         };
         // From one on a network of somebody's own: its neighbours, and whoever is abroad.
         let neighbour = Some(IpAddr::from([10, 0, 0, 77]));
-        assert_eq!(told.heard(&said.encode(), neighbour, at(0)), [addr(1), abroad]);
+        assert_eq!(told.heard(&said.encode(), neighbour, Trust::default(), at(0)), [addr(1), abroad]);
         // Again at once, and it is not listened to; what is no list does not count as speaking.
-        assert_eq!(told.heard(&said.encode(), neighbour, at(29)), []);
-        assert_eq!(told.heard(&said.encode(), neighbour, at(30)), [addr(1), abroad]);
-        assert_eq!(told.heard(b"not a list", neighbour, at(100)), []);
+        assert_eq!(told.heard(&said.encode(), neighbour, Trust::default(), at(29)), []);
+        assert_eq!(told.heard(&said.encode(), neighbour, Trust::default(), at(30)), [addr(1), abroad]);
+        assert_eq!(told.heard(b"not a list", neighbour, Trust::default(), at(100)), []);
         // From one abroad, or from nobody knows where: only who is abroad.
-        assert_eq!(told.heard(&said.encode(), Some(IpAddr::from([8, 8, 8, 8])), at(101)), [abroad]);
-        assert_eq!(told.heard(&said.encode(), None, at(200)), [abroad]);
+        assert_eq!(told.heard(&said.encode(), Some(IpAddr::from([8, 8, 8, 8])), Trust::default(), at(101)), [abroad]);
+        assert_eq!(told.heard(&said.encode(), None, Trust::default(), at(200)), [abroad]);
     }
 }

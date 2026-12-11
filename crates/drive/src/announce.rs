@@ -96,8 +96,16 @@ async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) ->
     // In a task of its own: where the system's way of checking a certificate has not been
     // set up (on Android it is the app that hands it over), asking it is a panic, and
     // that is to be one tracker not answering and not the end of asking the others.
-    let greeting = tokio::spawn(async move { tls.connect(name, stream).await });
-    let stream = match greeting.await {
+    // And not left behind when whoever asked has stopped waiting: a server that takes
+    // the connection and never finishes greeting would keep a socket each time it is tried.
+    struct Ended(tokio::task::JoinHandle<io::Result<tokio_rustls::client::TlsStream<TcpStream>>>);
+    impl Drop for Ended {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut greeting = Ended(tokio::spawn(async move { tls.connect(name, stream).await }));
+    let stream = match (&mut greeting.0).await {
         Ok(stream) => stream.map_err(said)?,
         Err(_) => return Err("certificates cannot be checked here".to_owned()),
     };

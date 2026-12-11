@@ -110,6 +110,9 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     } else {
         let magnet = magnet::parse_any(&file)
             .map_err(|error| anyhow::anyhow!("{file} is no file that is there, and no magnet link: {error}"))?;
+        if magnet.select_only.is_some() {
+            println!("the link names files to have and no others: that is not done yet, and all of it is fetched");
+        }
         Add::magnet(&magnet, files, state)
     };
     add.start = start;

@@ -30,6 +30,7 @@ use crate::{
     metadata,
     pace::{self, Allowance, Pace, Tuning},
     picker::{Order, PeerKey, Picker},
+    reach::Trust,
     time::Time,
     wire::{BlockRequest, ExtendedHandshake, HashRequest, Message, MetadataMessage, PexFlags, UT_METADATA, UT_PEX},
 };
@@ -64,6 +65,8 @@ pub struct Config {
     /// Peers are told of one another, and heard when they tell of others (BEP 11). Not
     /// for a torrent marked private, whose peers are its tracker's to give.
     pub exchange: bool,
+    /// Whose word is taken for where peers are, of those peers tell of.
+    pub trust: Trust,
     /// What chance starts from: the same number, the same choices.
     pub seed: u64,
 }
@@ -83,6 +86,7 @@ impl Default for Config {
             listen_port: None,
             description: None,
             exchange: false,
+            trust: Trust::default(),
             seed: 0,
         }
     }
@@ -695,14 +699,19 @@ impl Torrent {
                         peer.pace.set_their_limit(limit);
                     }
                     peer.upload_only = theirs.upload_only;
-                    peer.metadata_id = theirs.id_of(UT_METADATA);
+                    // A later handshake may name only what has changed.
+                    if let Some(change) = theirs.said_of(UT_METADATA) {
+                        peer.metadata_id = change;
+                    }
                     if !peer.dialed
                         && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
                     {
                         peer.addr = Some(SocketAddr::new(from.ip(), port));
                     }
-                    if self.config.exchange {
-                        peer.told.knows(theirs.id_of(UT_PEX), now);
+                    if self.config.exchange
+                        && let Some(change) = theirs.said_of(UT_PEX)
+                    {
+                        peer.told.knows(change, now);
                     }
                 }
             }
@@ -723,7 +732,7 @@ impl Torrent {
                 }
             }
             Message::Extended { id: exchange::OUR_ID, payload } if self.config.exchange => {
-                let addrs = peer.told.heard(payload, peer.from.map(|from| from.ip()), now);
+                let addrs = peer.told.heard(payload, peer.from.map(|from| from.ip()), self.config.trust, now);
                 if !addrs.is_empty() {
                     self.out.push_back(Output::Peers { from: key, addrs });
                 }
@@ -877,9 +886,12 @@ impl Torrent {
                 there.insert(addr, PexFlags(seed | reachable));
             }
         }
+        let trust = self.config.trust;
         for (key, peer) in &mut self.peers {
+            let (itself, at) = (peer.addr, peer.from.map(|from| from.ip()));
+            let for_it = |addr: &SocketAddr| Some(*addr) != itself && trust.worth_telling(*addr, at);
             if peer.told.is_due(now)
-                && let Some((id, payload)) = peer.told.tell(&there, peer.addr, now)
+                && let Some((id, payload)) = peer.told.tell(&there, for_it, now)
             {
                 say(&mut self.out, *key, peer, now, Outgoing::Extended { id, payload });
             }
@@ -1464,6 +1476,9 @@ mod tests {
         torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1, 6881)), dialed: true, ..FAST }, at(0));
         torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), ..FAST }, at(0));
         torrent.peer_connected(PeerKey(3), Hello { addr: Some(addr(3, 50_001)), ..FAST }, at(0));
+        // And one from abroad, who is not on the network the others are on.
+        let abroad = SocketAddr::from(([8, 8, 8, 8], 50_002));
+        torrent.peer_connected(PeerKey(4), Hello { addr: Some(abroad), ..FAST }, at(0));
         let hello = said(&drain(&mut torrent), 1);
         let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
         assert_eq!(ExtendedHandshake::decode(payload).unwrap().id_of(UT_PEX), Some(exchange::OUR_ID));
@@ -1473,9 +1488,12 @@ mod tests {
             upload_only: port == Some(7000),
             ..ExtendedHandshake::default()
         };
-        for (key, port) in [(1, None), (2, Some(7000)), (3, None)] {
+        for (key, port) in [(1, None), (2, Some(7000)), (3, None), (4, None)] {
             torrent.message(PeerKey(key), &Message::Extended { id: 0, payload: &takes(port).encode() }, at(1));
         }
+        // A later handshake that names only what has changed leaves the rest as it was.
+        let only_this = Item::dict([("reqq", Item::Int(100))]).encode();
+        torrent.message(PeerKey(3), &Message::Extended { id: 0, payload: &only_this }, at(2));
         torrent.tick(at(1000));
         let outputs = drain(&mut torrent);
         let told = |to: u32| {
@@ -1492,6 +1510,8 @@ mod tests {
         assert_eq!(told(1), [vec![second]]);
         assert_eq!(told(2), [vec![first]]);
         assert_eq!(told(3), [vec![first, second]]);
+        // What is on a network of the user's own is not told to one outside it.
+        assert_eq!(told(4), Vec::<Vec<(SocketAddr, PexFlags)>>::new());
         // Nothing has changed a minute on; then one goes.
         torrent.tick(at(62_000));
         assert!(

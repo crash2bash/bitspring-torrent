@@ -387,14 +387,18 @@ impl Disk {
     ) -> io::Result<(Disk, Bitfield)> {
         let mut files = Files::new(dir, &info)?;
         // A torrent names its own files, and may name one as the journal is named, or a
-        // folder as the folder the journal is in: it is not let write there.
-        if let Some(kept_in) = journal.parent()
-            && files.paths.iter().flatten().any(|path| path.starts_with(kept_in))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the torrent has a file where the journals are kept: they are to be kept somewhere else",
-            ));
+        // folder as the folder the journal is in. So the journals are not kept anywhere
+        // under where torrents write; asked of the file system and not of the names,
+        // which may be spelt two ways for one folder.
+        if let Some(kept_in) = journal.parent() {
+            fs::create_dir_all(dir)?;
+            fs::create_dir_all(kept_in)?;
+            if fs::canonicalize(kept_in)?.starts_with(fs::canonicalize(dir)?) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "journals are kept inside the folder the torrent's files go in: they are to be kept somewhere else",
+                ));
+            }
         }
         let pieces = info.piece_count();
         let have = match start {
