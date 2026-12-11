@@ -1928,8 +1928,19 @@ mod tests {
 
     #[test]
     fn whatever_is_said_to_it_it_keeps_its_count_and_what_it_was_given() {
-        for seed in 1..=rounds(8) {
+        // The two are brought together over a way that loses nothing, and then it
+        // loses what it will: that they may not come together at all, where what
+        // each asks and answers is lost three times running, is another test's.
+        let together = |seed: u64| {
             let mut pair = Pair::new(Way::rough(10 * MS, 30), Way::rough(10 * MS, 30), seed);
+            let lost = std::mem::take(&mut pair.there.lost);
+            pair.back.lost = 0;
+            pair.open();
+            (pair.there.lost, pair.back.lost) = (lost, lost);
+            pair
+        };
+        for seed in 1..=rounds(8) {
+            let mut pair = together(seed);
             let mut chance = Chance(seed * 1001);
             let (from_a, from_b) = (chance.bytes(200_000), chance.bytes(200_000));
             let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
@@ -1959,8 +1970,7 @@ mod tests {
             // One who can see it is believed: what it says is taken for the other
             // end's, and what is read is no longer what was said. But nothing falls,
             // and no more is kept than may be.
-            let mut pair = Pair::new(Way::rough(10 * MS, 30), Way::rough(10 * MS, 30), seed);
-            pair.open();
+            let mut pair = together(seed);
             let mut read = Vec::new();
             for round in 0..3000 {
                 pair.a.give(&from_a[..1 + round % 3000]);

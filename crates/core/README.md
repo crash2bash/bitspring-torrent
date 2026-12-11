@@ -45,6 +45,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `portmap` | A port of the router's, asked for so that peers can come: NAT-PMP (RFC 6886) and UPnP, the bytes to send and the reading of what comes back, and whether what answers is somewhere a router of ours could be |
+| `punch` | Two peers behind routers, brought together by one that both are connected to (holepunching, BEP 55): who told of whom, what was asked of whom, and how often anything is done at one peer's word. The torrent does the rest, since it knows its peers |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
 | `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
 | `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
@@ -130,6 +131,19 @@ is called and not by how it is spelt out; that it did as asked is its answer to
 what was asked, not anything said with a `200`; and a port is ours to give back only
 if the gateway says it is sent on to us (`sent_on_to`).
 
+**A hole in a router is made at a third peer's word.** Two peers each behind a router
+reach one another only if each sends to the other at the one moment, and a peer both
+are connected to says when (`punch`). Every part of that is somebody's word for
+something. One that could not be reached is asked for only of a peer that told of it
+and said it knows how, once in ten minutes, and what that peer answers is what was
+asked for half a minute and once. One that says to go somewhere nobody asked for is
+the peer in the middle of somebody else's asking, or says it is: it is heard ten times
+a minute, sends us nowhere we would not go on a peer's word anyway, and what is sent
+there is a few packets that ask for a connection. In the middle, two are told to go to
+one another only if both are connected here and both know how, neither is told of
+what is on a network the other is not on, and one peer is heard ten times a minute. A
+torrent that is its tracker's affair alone takes no part: this tells peers of peers.
+
 **A connection over UDP is anybody's to speak into.** There is no handshake under uTP
 that only the two ends could have made: whoever knows the two addresses and the
 connection's number can send what looks like the other end's. So `utp` takes word of
@@ -197,8 +211,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
-   discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), and uTP
-   (`utp`). Still to come: holepunching, speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
+   discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
+   (`utp`), and holepunching (`punch`). Still to come: speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

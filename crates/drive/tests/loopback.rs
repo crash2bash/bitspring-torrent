@@ -22,10 +22,12 @@ use torrent_core::{
     exchange, hash, lsd,
     magnet::Magnet,
     metainfo::{Limits, Metainfo, sanitise},
+    punch,
     reach::Trust,
+    utp,
     wire::{
-        BlockRequest, Decoder, ExtendedHandshake, Handshake, Message, PexFlags, PexMessage, Reserved, UT_METADATA,
-        UT_PEX,
+        BlockRequest, Decoder, ExtendedHandshake, Handshake, HolepunchMessage, Message, PexFlags, PexMessage, Reserved,
+        UT_HOLEPUNCH, UT_METADATA, UT_PEX,
     },
 };
 use torrent_drive::{
@@ -1078,6 +1080,99 @@ async fn a_torrent_goes_over_utp_where_that_is_the_way_and_over_tcp_where_either
     for dir in dirs.into_iter().chain([empty_dir]) {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_cannot_be_reached_is_asked_for_of_the_peer_that_told_of_it_and_gone_to_when_that_one_says() {
+    let dir = scratch("punch");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], bytes(100_000, 31))];
+    let torrent = described("punch", &files, 32 * 1024, &[], false);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    // What a peer of these says of itself: where it listens, and that it knows how
+    // peers are brought together, under a number of its own.
+    let knows = |port: Option<u16>| {
+        let m = vec![(UT_PEX.to_owned(), 3), (UT_HOLEPUNCH.to_owned(), 7)];
+        ExtendedHandshake { m, listen_port: port, ..ExtendedHandshake::default() }.encode()
+    };
+    let word = |message: HolepunchMessage| message.encode();
+    // Somewhere on this machine that hears what comes over UDP and answers nothing,
+    // and where nobody listens over TCP: one behind a router that lets nothing in.
+    let behind_a_router = async || loop {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let at = socket.local_addr().unwrap();
+        if TcpListener::bind(at).await.is_ok() {
+            break (socket, at);
+        }
+    };
+    // The number of the next connection over uTP that is asked for there.
+    let asked_for = async |socket: &UdpSocket| {
+        let mut packet = [0; 2048];
+        loop {
+            let (length, _) = timeout(LONG, socket.recv_from(&mut packet)).await.expect("something").unwrap();
+            if let Some(packet) = utp::Packet::read(&packet[..length]).filter(|packet| packet.kind == utp::Kind::Syn) {
+                break packet.conn;
+            }
+        }
+    };
+
+    let client = client().await;
+    assert!(client.utp());
+    let mut leech = client.add(adding(&torrent, &dir, Start::Journal)).await.unwrap();
+    let mut between = Stranger::shake_as(client.port(), swarm, b'm').await;
+    let theirs = ExtendedHandshake::decode(&between.hear_extended(0).await).unwrap();
+    assert_eq!(theirs.id_of(UT_HOLEPUNCH), Some(punch::OUR_ID));
+    between.say(Message::Extended { id: 0, payload: &knows(None) }).await;
+    between.say(Message::HaveNone).await;
+
+    // The peer between tells of one that knows how, and that one cannot be reached:
+    // over TCP nobody is there, and over uTP nobody answers. So the peer that told of
+    // it is asked to bring us together.
+    let (unreached, there) = behind_a_router().await;
+    let both = PexFlags(PexFlags::SUPPORTS_HOLEPUNCH | PexFlags::SUPPORTS_UTP);
+    let list = PexMessage { added: vec![(there, both)], dropped: vec![] };
+    between.say(Message::Extended { id: exchange::OUR_ID, payload: &list.encode() }).await;
+    let first = asked_for(&unreached).await;
+    let asked = HolepunchMessage::decode(&between.hear_extended(7).await).unwrap();
+    assert_eq!(asked, HolepunchMessage::Rendezvous(there));
+    // It says to go now, and the client goes: over uTP, anew.
+    let go = word(HolepunchMessage::Connect(there));
+    between.say(Message::Extended { id: punch::OUR_ID, payload: &go }).await;
+    let again = async { while asked_for(&unreached).await == first {} };
+    timeout(LONG, again).await.expect("a connection asked for anew");
+
+    // The client did not ask for this one: it is the one that could not be reached,
+    // and goes where the peer between says, so that whoever is there gets through.
+    let (asks_for_us, asking_at) = behind_a_router().await;
+    let go = word(HolepunchMessage::Connect(asking_at));
+    between.say(Message::Extended { id: punch::OUR_ID, payload: &go }).await;
+    asked_for(&asks_for_us).await;
+
+    // And between two of its own peers that both know how, each of which says where it
+    // listens, the client is the one that tells them to go to one another.
+    let (one_at, other_at) = (SocketAddr::from(([127, 0, 0, 1], 40_011)), SocketAddr::from(([127, 0, 0, 1], 40_012)));
+    let mut one = Stranger::shake_as(client.port(), swarm, b'o').await;
+    one.say(Message::Extended { id: 0, payload: &knows(Some(one_at.port())) }).await;
+    one.say(Message::HaveNone).await;
+    let mut other = Stranger::shake_as(client.port(), swarm, b'p').await;
+    other.say(Message::Extended { id: 0, payload: &knows(Some(other_at.port())) }).await;
+    other.say(Message::HaveNone).await;
+    until(&mut leech, |stats| stats.peers == 3).await;
+    let ask = word(HolepunchMessage::Rendezvous(other_at));
+    one.say(Message::Extended { id: punch::OUR_ID, payload: &ask }).await;
+    let told = HolepunchMessage::decode(&other.hear_extended(7).await).unwrap();
+    assert_eq!(told, HolepunchMessage::Connect(one_at));
+    let told = HolepunchMessage::decode(&one.hear_extended(7).await).unwrap();
+    assert_eq!(told, HolepunchMessage::Connect(other_at));
+    // One that is not here cannot be brought to anybody, and that is said.
+    let nobody = SocketAddr::from(([127, 0, 0, 1], 40_013));
+    let ask = word(HolepunchMessage::Rendezvous(nobody));
+    one.say(Message::Extended { id: punch::OUR_ID, payload: &ask }).await;
+    let told = HolepunchMessage::decode(&one.hear_extended(7).await).unwrap();
+    assert_eq!(told, HolepunchMessage::Error { addr: nobody, code: HolepunchMessage::NOT_CONNECTED });
+
+    leech.stop().await;
+    client.close().await;
+    let _ = fs::remove_dir_all(dir);
 }
 
 /// The files of a torrent as a web server has them: each by where it is asked for.

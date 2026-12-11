@@ -22,6 +22,7 @@ pub mod mse;
 pub mod pace;
 pub mod picker;
 pub mod portmap;
+pub mod punch;
 pub mod reach;
 pub mod sim;
 pub mod time;

@@ -832,7 +832,13 @@ struct Dial {
     task: tokio::task::AbortHandle,
     /// On a stranger's word alone.
     stranger: bool,
+    /// Through a hole in its router, at the moment it goes to us through ours.
+    punched: bool,
 }
+
+/// How many peers are gone to through holes at once, besides those gone to otherwise:
+/// a hole is there for a moment, and whoever is to go through it does not wait a turn.
+const HOLES_AT_ONCE: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Tried {
@@ -887,6 +893,8 @@ impl Whole {
             listen_port: Some(shared.port),
             description: to_give.then(|| Arc::from(info.raw.as_slice())),
             exchange: open,
+            // A hole in a router is made over uTP, by two that were told of one another.
+            holepunch: open && shared.going.utp.is_some(),
             dht: open && shared.dht.is_some(),
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
             ..shared.config.torrent.clone()
@@ -1203,7 +1211,15 @@ impl Running {
             Event::Dialed { addr, result } => match (self.dialing.remove(&addr), result) {
                 (None, _) => {}
                 (Some(dial), Ok((stream, theirs))) => self.meet(stream, theirs, addr, true, dial.stranger),
-                (Some(_), Err(_)) => self.leave_alone(addr),
+                (Some(dial), Err(_)) => {
+                    self.leave_alone(addr);
+                    // It may be behind a router that lets nothing in: one that told
+                    // of it may bring us together. Not twice over for the one peer.
+                    let now = self.now();
+                    if let Some(whole) = self.whole().filter(|_| !dial.punched) {
+                        whole.torrent.unreachable(addr, now);
+                    }
+                }
             },
             Event::Found(peers) => self.found(peers, false),
             // What nodes say of who has a torrent is the word of strangers; and of a
@@ -1612,6 +1628,7 @@ impl Running {
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied),
                 Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
+                Output::Punch { addr } => self.punch(addr),
                 Output::Node { addr } => {
                     if let Some(dht) = &self.shared.dht {
                         let _ = dht.try_send(Command::Node(addr));
@@ -1662,8 +1679,34 @@ impl Running {
                 let _ = events.send(Event::Dialed { addr, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
-            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger });
+            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger, punched: false });
         }
+    }
+
+    /// Goes to a peer now, over uTP and nothing else: it is going to us at this
+    /// moment, and each gets through the other's router as the answer to what the
+    /// other sent. It waits no turn, a hole being there for a moment; but there are no
+    /// more of these at once than a few, each being at a peer's word.
+    fn punch(&mut self, addr: SocketAddr) {
+        let config = &self.shared.config;
+        let Some(utp) = self.shared.going.utp.clone() else { return };
+        if self.error.is_some()
+            || self.banned.contains(&addr.ip())
+            || self.dialing.contains_key(&addr)
+            || self.lines.values().any(|conn| conn.addr == addr)
+            || self.lines.len() + self.dialing.len() >= config.most_peers
+            || self.dialing.values().filter(|dial| dial.punched).count() >= HOLES_AT_ONCE
+        {
+            return;
+        }
+        let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
+        let going = Going { tcp: false, utp: Some(utp) };
+        let task = tokio::spawn(async move {
+            let result = peer::dial(addr, ours, encryption, going).await;
+            let _ = events.send(Event::Dialed { addr, result }).await;
+        });
+        let stranger = !self.vouched.contains(&addr);
+        self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger, punched: true });
     }
 
     /// Says how the torrent stands, to whoever watches and to the trackers.

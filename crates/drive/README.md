@@ -148,6 +148,17 @@ client is none the worse (`Client::utp`). A socket of the newer kind of address 
 takes the older kind too goes to both. A client that is let go of and not closed
 leaves the connections of its torrents as they are, over uTP as over TCP.
 
+**One behind a router that lets nothing in is reached with the help of a peer that
+knows both.** Where peers are told of one another and uTP is spoken, a peer that could
+not be reached is asked for of the peer that told of it; when that one says to go,
+the client goes at once, over uTP and nothing else, as the other is going to it: each
+gets through the other's router as the answer to what the other sent
+(`torrent_core::punch` says whose word is taken for what). It waits no turn among the
+peers being gone to, a hole being there for a moment, and there are eight such at once
+and no more. The same is done for others: two peers of ours that both know how are
+told to go to one another when one asks. Where the two then each have a connection to
+the other, one is kept, as below.
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -219,6 +230,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   no peers. A peer where nobody listens over TCP is reached over uTP at once. One
   that guesses at the answer is heard three times, and a ninth that asks from one
   address is not answered.
+- A peer that tells of one nobody answers for, over TCP or uTP, is asked to bring the
+  client and that one together; when it says to go, the client asks for a connection
+  over uTP anew; told to go where it did not ask, it goes too; and between two peers
+  of its own it tells each to go to the other, and one that asks for somebody who is
+  not there why not. (The peers are written for the test: there is no router on one
+  machine to make a hole in.)
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -230,7 +247,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: holepunching, limits of speed.
+- The rest of step 3 of the core's list: limits of speed.
+- Of holepunching: trying it through real routers, which wants two networks; asking
+  again by another peer when the first that was asked says nothing at all; and going
+  through a hole before a peer has failed to be reached, where it is told of as one
+  that cannot be.
 - No more than so many peers from one address, over TCP or uTP: those that come are
   held in bounds all together (so many saying who they are at once, so many to a
   torrent), and not each address by itself.

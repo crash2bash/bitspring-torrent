@@ -30,9 +30,13 @@ use crate::{
     metadata,
     pace::{self, Allowance, Pace, Tuning},
     picker::{Order, PeerKey, Picker},
+    punch::{self, Punch, Sometimes},
     reach::Trust,
     time::Time,
-    wire::{BlockRequest, ExtendedHandshake, HashRequest, Message, MetadataMessage, PexFlags, UT_METADATA, UT_PEX},
+    wire::{
+        BlockRequest, ExtendedHandshake, HashRequest, HolepunchMessage, Message, MetadataMessage, PexFlags,
+        UT_HOLEPUNCH, UT_METADATA, UT_PEX,
+    },
 };
 
 /// The numbers a torrent goes by.
@@ -65,6 +69,10 @@ pub struct Config {
     /// Peers are told of one another, and heard when they tell of others (BEP 11). Not
     /// for a torrent marked private, whose peers are its tracker's to give.
     pub exchange: bool,
+    /// Peers behind routers are brought together, and we with them (BEP 55, `punch`):
+    /// for whoever drives this to say, since it wants uTP to go by, and not for a
+    /// torrent marked private, since it tells peers of one another.
+    pub holepunch: bool,
     /// Whose word is taken for where peers are, of those peers tell of.
     pub trust: Trust,
     /// This torrent may be looked for in the DHT, and there is a node to look with: where
@@ -92,6 +100,7 @@ impl Default for Config {
             listen_port: None,
             description: None,
             exchange: false,
+            holepunch: false,
             trust: Trust::default(),
             dht: false,
             dht_port: None,
@@ -209,6 +218,12 @@ pub enum Output {
     Peers {
         from: PeerKey,
         addrs: Vec<SocketAddr>,
+    },
+    /// Go to the peer there now, over uTP and nothing else: it is going to us at this
+    /// moment, and each of the two gets through the other's router as the answer to
+    /// what the other sent (`punch`).
+    Punch {
+        addr: SocketAddr,
     },
     /// A peer says it has a node of the DHT, there: one to ask, and to know if it answers.
     Node {
@@ -339,6 +354,12 @@ struct Peer {
     described: u32,
     /// What it has been told of the other peers.
     told: Told,
+    /// The number it wants word of holes to be made sent under, if it knows of them.
+    holepunch_id: Option<u8>,
+    /// How often it has asked to be brought together with another, and how often it
+    /// has said to go somewhere that was not asked for.
+    asked_of_us: Sometimes,
+    sent_us: Sometimes,
     /// It has said where its node of the DHT is; it is heard once.
     told_of_node: bool,
 }
@@ -379,6 +400,8 @@ pub struct Torrent {
     last_tick: Option<Time>,
     chance: u64,
     scratch: Vec<Block>,
+    /// Who told of whom that may be behind a router, and what was asked of whom.
+    punch: Punch,
 }
 
 fn say(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time, message: Outgoing) {
@@ -413,6 +436,7 @@ impl Torrent {
             optimistic_until: Time::START,
             last_tick: None,
             scratch: Vec::new(),
+            punch: Punch::default(),
         }
     }
 
@@ -570,6 +594,9 @@ impl Torrent {
             metadata_id: None,
             described: 0,
             told: Told::default(),
+            holepunch_id: None,
+            asked_of_us: Sometimes::default(),
+            sent_us: Sometimes::default(),
             told_of_node: false,
         };
         if hello.extended {
@@ -579,6 +606,9 @@ impl Torrent {
             }
             if self.config.exchange {
                 m.push((UT_PEX.to_owned(), exchange::OUR_ID));
+            }
+            if self.config.holepunch {
+                m.push((UT_HOLEPUNCH.to_owned(), punch::OUR_ID));
             }
             let ours = ExtendedHandshake {
                 m,
@@ -757,6 +787,11 @@ impl Torrent {
                     {
                         peer.told.knows(change, now);
                     }
+                    if self.config.holepunch
+                        && let Some(change) = theirs.said_of(UT_HOLEPUNCH)
+                    {
+                        peer.holepunch_id = change;
+                    }
                 }
             }
             Message::Extended { id: metadata::OUR_ID, payload } => {
@@ -776,9 +811,45 @@ impl Torrent {
                 }
             }
             Message::Extended { id: exchange::OUR_ID, payload } if self.config.exchange => {
-                let addrs = peer.told.heard(payload, peer.from.map(|from| from.ip()), self.config.trust, now);
-                if !addrs.is_empty() {
+                let told = peer.told.heard_with(payload, peer.from.map(|from| from.ip()), self.config.trust, now);
+                // One that knows how peers are brought together, and says another
+                // does, is who to ask if that other cannot be reached.
+                if self.config.holepunch && peer.holepunch_id.is_some() {
+                    for (addr, _) in told.iter().filter(|(_, flags)| flags.supports_holepunch()) {
+                        self.punch.heard_of(*addr, key);
+                    }
+                }
+                if !told.is_empty() {
+                    let addrs = told.into_iter().map(|(addr, _)| addr).collect();
                     self.out.push_back(Output::Peers { from: key, addrs });
+                }
+            }
+            Message::Extended { id: punch::OUR_ID, payload } if self.config.holepunch => {
+                let from = peer.from.map(|from| from.ip());
+                match HolepunchMessage::decode(payload) {
+                    Ok(HolepunchMessage::Rendezvous(target)) => {
+                        if peer.asked_of_us.may(now) {
+                            self.bring_together(key, target, now);
+                        }
+                    }
+                    // Where a peer says to go is taken as anything it says of where
+                    // peers are; where it was not asked for, a few times a minute.
+                    Ok(HolepunchMessage::Connect(addr)) => {
+                        let asked = self.punch.told(addr, key, now);
+                        let there = self.peers.values().any(|peer| peer.addr == Some(addr) || peer.from == Some(addr));
+                        if self.config.trust.worth_going(addr, from)
+                            && !there
+                            && (asked || self.peers.get_mut(&key).is_some_and(|peer| peer.sent_us.may(now)))
+                        {
+                            self.out.push_back(Output::Punch { addr });
+                        }
+                    }
+                    Ok(HolepunchMessage::Error { addr, .. }) => {
+                        if self.punch.refused(addr, key) {
+                            self.ask_for(addr, now);
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
             Message::Extended { .. } => {}
@@ -928,7 +999,8 @@ impl Torrent {
                 let seed = if peer.seed || peer.upload_only { PexFlags::SEED } else { 0 };
                 let reachable = if peer.dialed { PexFlags::REACHABLE } else { 0 };
                 let utp = if peer.utp { PexFlags::SUPPORTS_UTP } else { 0 };
-                there.insert(addr, PexFlags(seed | reachable | utp));
+                let holepunch = if peer.holepunch_id.is_some() { PexFlags::SUPPORTS_HOLEPUNCH } else { 0 };
+                there.insert(addr, PexFlags(seed | reachable | utp | holepunch));
             }
         }
         let trust = self.config.trust;
@@ -943,11 +1015,85 @@ impl Torrent {
         }
     }
 
+    // ---- Peers behind routers ----
+
+    /// A peer that was heard of could not be reached. If a peer that told of it is
+    /// here, and both know how, that one is asked to bring us together (`punch`):
+    /// what comes of it is [`Output::Punch`].
+    pub fn unreachable(&mut self, addr: SocketAddr, now: Time) {
+        if self.config.holepunch {
+            self.ask_for(addr, now);
+        }
+    }
+
+    fn ask_for(&mut self, addr: SocketAddr, now: Time) {
+        let peers = &self.peers;
+        let there = |key| peers.get(&key).is_some_and(|peer| peer.holepunch_id.is_some());
+        if let Some(middle) = self.punch.unreachable(addr, now, there)
+            && let Some(peer) = self.peers.get_mut(&middle)
+            && let Some(id) = peer.holepunch_id
+        {
+            let payload = HolepunchMessage::Rendezvous(addr).encode();
+            say(&mut self.out, middle, peer, now, Outgoing::Extended { id, payload });
+        }
+    }
+
+    /// A peer asks to be brought together with the peer at `target`. If that one is
+    /// here and both know how, each is told to go to the other now; if not, the one
+    /// that asked is told why not.
+    fn bring_together(&mut self, asking: PeerKey, target: SocketAddr, now: Time) {
+        // Where a peer can be gone to over uTP: where it came from, if it came so,
+        // and else where it is known to listen.
+        let reached = |peer: &Peer| if !peer.dialed && peer.utp { peer.from } else { peer.addr };
+        let Some(asker) = self.peers.get(&asking) else { return };
+        let Some(asker_id) = asker.holepunch_id else { return };
+        let (asker_at, asker_from) = (reached(asker), asker.from.map(|from| from.ip()));
+        let trust = self.config.trust;
+        let found = self
+            .peers
+            .iter()
+            .find(|(key, peer)| **key != asking && (peer.addr == Some(target) || peer.from == Some(target)));
+        let outcome = if target.port() == 0 || target.ip().is_unspecified() {
+            Err(HolepunchMessage::NO_SUCH_PEER)
+        } else if asker_at == Some(target) || asker.addr == Some(target) || asker.from == Some(target) {
+            Err(HolepunchMessage::NO_SELF)
+        } else {
+            match found {
+                None => Err(HolepunchMessage::NOT_CONNECTED),
+                Some((key, other)) => match (other.holepunch_id, reached(other), asker_at) {
+                    // Neither is told of what is on a network the other is not on.
+                    (Some(id), Some(other_at), Some(asker_at))
+                        if trust.worth_telling(asker_at, other.from.map(|from| from.ip()))
+                            && trust.worth_telling(other_at, asker_from) =>
+                    {
+                        Ok((*key, id, other_at, asker_at))
+                    }
+                    (Some(_), ..) => Err(HolepunchMessage::NOT_CONNECTED),
+                    (None, ..) => Err(HolepunchMessage::NO_SUPPORT),
+                },
+            }
+        };
+        let to_asker = match outcome {
+            Ok((other, id, other_at, asker_at)) => {
+                if let Some(peer) = self.peers.get_mut(&other) {
+                    let payload = HolepunchMessage::Connect(asker_at).encode();
+                    say(&mut self.out, other, peer, now, Outgoing::Extended { id, payload });
+                }
+                HolepunchMessage::Connect(other_at)
+            }
+            Err(code) => HolepunchMessage::Error { addr: target, code },
+        };
+        if let Some(peer) = self.peers.get_mut(&asking) {
+            say(&mut self.out, asking, peer, now, Outgoing::Extended { id: asker_id, payload: to_asker.encode() });
+        }
+    }
+
     // ---- Peers going ----
 
     /// Forgets a peer: what it owed can be asked of others, and what only it had is rarer.
     fn forget(&mut self, key: PeerKey) -> bool {
         let Some(peer) = self.peers.remove(&key) else { return false };
+        self.punch.gone(key);
         for block in &peer.owed {
             self.picker.gave_up(*block, key);
         }
@@ -1547,6 +1693,120 @@ mod tests {
         assert!(!said(&drain(&mut torrent), 1).contains(&Outgoing::Port(6881)));
         torrent.message(PeerKey(1), &Message::Port(7000), at(1));
         assert_eq!(drain(&mut torrent), []);
+    }
+
+    #[test]
+    fn two_that_cannot_reach_one_another_are_brought_together_by_one_both_are_connected_to() {
+        use crate::wire::PexMessage;
+        let config = Config { exchange: true, holepunch: true, ..Config::default() };
+        let new = || Torrent::new(layout(), &Bitfield::new(PIECES), config.clone());
+        let world = |last: u8, port: u16| SocketAddr::from(([8, 8, last, 1], port));
+        let (us_at, middle_at, other_at, deaf_at) = (world(1, 6881), world(2, 6881), world(3, 6881), world(4, 6881));
+        let knows = |under: Option<u8>, listen_port: Option<u16>| {
+            let m = under.into_iter().map(|under| (UT_HOLEPUNCH.to_owned(), under)).collect();
+            ExtendedHandshake { m, listen_port, ..ExtendedHandshake::default() }.encode()
+        };
+        let word = |message: HolepunchMessage| message.encode();
+        let under = |id: u8, message: HolepunchMessage| Outgoing::Extended { id, payload: message.encode() };
+        let holes = |outputs: &[Output]| {
+            let hole = |output: &Output| match output {
+                Output::Punch { addr } => Some(*addr),
+                _ => None,
+            };
+            outputs.iter().filter_map(hole).collect::<Vec<_>>()
+        };
+
+        // We could not reach one a peer told of. The peer that told of it is asked to
+        // bring us together, if it said that one knows how: once, and nobody of one
+        // that was not said to.
+        let mut ours = new();
+        ours.peer_connected(PeerKey(1), Hello { addr: Some(middle_at), dialed: true, ..FAST }, at(0));
+        let hello = said(&drain(&mut ours), 1);
+        let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
+        assert_eq!(ExtendedHandshake::decode(payload).unwrap().id_of(UT_HOLEPUNCH), Some(punch::OUR_ID));
+        ours.message(PeerKey(1), &Message::Extended { id: 0, payload: &knows(Some(4), None) }, at(1));
+        let both = PexFlags(PexFlags::SUPPORTS_HOLEPUNCH | PexFlags::SUPPORTS_UTP);
+        let list = PexMessage { added: vec![(other_at, both), (deaf_at, PexFlags(0))], dropped: vec![] }.encode();
+        ours.message(PeerKey(1), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(2));
+        assert_eq!(drain(&mut ours), [Output::Peers { from: PeerKey(1), addrs: vec![other_at, deaf_at] }]);
+        ours.unreachable(deaf_at, at(10_000));
+        assert_eq!(drain(&mut ours), []);
+        ours.unreachable(other_at, at(10_000));
+        assert_eq!(said(&drain(&mut ours), 1), [under(4, HolepunchMessage::Rendezvous(other_at))]);
+        ours.unreachable(other_at, at(11_000));
+        assert_eq!(drain(&mut ours), []);
+        // It says to go there now, and there we go: once.
+        let go = word(HolepunchMessage::Connect(other_at));
+        ours.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &go }, at(11_000));
+        assert_eq!(drain(&mut ours), [Output::Punch { addr: other_at }]);
+
+        // In the middle: one that came over TCP and says where it listens, one that
+        // came over uTP, and one we went to that knows nothing of this.
+        let mut middle = new();
+        middle.peer_connected(PeerKey(1), Hello { addr: Some(world(1, 50_000)), ..FAST }, at(0));
+        middle.peer_connected(PeerKey(2), Hello { addr: Some(other_at), utp: true, ..FAST }, at(0));
+        middle.peer_connected(PeerKey(3), Hello { addr: Some(deaf_at), dialed: true, ..FAST }, at(0));
+        for (key, under, port) in [(1, Some(5), Some(6881)), (2, Some(6), None), (3, None, None)] {
+            middle.message(PeerKey(key), &Message::Extended { id: 0, payload: &knows(under, port) }, at(1));
+        }
+        drain(&mut middle);
+        let asks = |middle: &mut Torrent, target: SocketAddr, now: u64| {
+            let ask = word(HolepunchMessage::Rendezvous(target));
+            middle.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &ask }, at(now));
+            let outputs = drain(middle);
+            (said(&outputs, 1), said(&outputs, 2), said(&outputs, 3))
+        };
+        // Each is told where the other is: the one that came over uTP is where it
+        // came from, and the other where it says it listens.
+        let told = asks(&mut middle, other_at, 5);
+        let to_asker = vec![under(5, HolepunchMessage::Connect(other_at))];
+        assert_eq!(told, (to_asker, vec![under(6, HolepunchMessage::Connect(us_at))], vec![]));
+        // And where it cannot be done, the one that asked is told why not.
+        for (target, code) in [
+            (world(9, 6881), HolepunchMessage::NOT_CONNECTED),
+            (us_at, HolepunchMessage::NO_SELF),
+            (deaf_at, HolepunchMessage::NO_SUPPORT),
+            (world(3, 0), HolepunchMessage::NO_SUCH_PEER),
+        ] {
+            let told = asks(&mut middle, target, 6);
+            assert_eq!(told, (vec![under(5, HolepunchMessage::Error { addr: target, code })], vec![], vec![]));
+        }
+        // One peer is heard a few times a minute, and no more.
+        let heard = (0..50).filter(|_| !asks(&mut middle, other_at, 7).0.is_empty()).count();
+        assert_eq!(heard, 5);
+        assert_eq!(asks(&mut middle, other_at, 60_005).0.len(), 1);
+
+        // The one that could not be reached asked for nothing, and goes where the peer
+        // in the middle says: a few times a minute, not where it is already, and not
+        // where a peer out in the world has no business sending it.
+        let mut other = new();
+        other.peer_connected(PeerKey(1), Hello { addr: Some(middle_at), dialed: true, ..FAST }, at(0));
+        other.message(PeerKey(1), &Message::Extended { id: 0, payload: &knows(Some(4), None) }, at(1));
+        drain(&mut other);
+        let sent = |other: &mut Torrent, addr: SocketAddr, now: u64| {
+            let go = word(HolepunchMessage::Connect(addr));
+            other.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &go }, at(now));
+            holes(&drain(other))
+        };
+        assert_eq!(sent(&mut other, us_at, 5), [us_at]);
+        assert_eq!(sent(&mut other, middle_at, 5), []);
+        assert_eq!(sent(&mut other, SocketAddr::from(([192, 168, 1, 1], 6881)), 5), []);
+        assert_eq!((0..50).map(|_| sent(&mut other, us_at, 6).len()).sum::<usize>(), 9);
+        // One that says it cannot, where nothing was asked of it, changes nothing.
+        let cannot = word(HolepunchMessage::Error { addr: us_at, code: HolepunchMessage::NOT_CONNECTED });
+        other.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &cannot }, at(7));
+        assert_eq!(drain(&mut other), []);
+
+        // A torrent that is its tracker's affair alone takes no part in any of it.
+        let mut closed = empty();
+        closed.peer_connected(PeerKey(1), Hello { addr: Some(middle_at), dialed: true, ..FAST }, at(0));
+        let hello = said(&drain(&mut closed), 1);
+        let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
+        assert_eq!(ExtendedHandshake::decode(payload).unwrap().id_of(UT_HOLEPUNCH), None);
+        closed.message(PeerKey(1), &Message::Extended { id: 0, payload: &knows(Some(4), None) }, at(1));
+        closed.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &go }, at(2));
+        closed.unreachable(other_at, at(3));
+        assert_eq!(drain(&mut closed), []);
     }
 
     #[test]
@@ -2363,6 +2623,8 @@ mod tests {
             let config = Config {
                 seed,
                 exchange: open,
+                holepunch: open,
+                trust: Trust { this_machine: true },
                 description,
                 listen_port: Some(6881),
                 dht: open,
@@ -2399,19 +2661,32 @@ mod tests {
                 // What a peer says of itself, with the numbers it wants things sent under;
                 // and something under one of ours, that is or is not what goes there.
                 let reqq = Item::dict([
-                    ("m", Item::dict([(UT_METADATA, Item::Int(3)), (UT_PEX, Item::Int(i64::from(chance.below(3))))])),
+                    (
+                        "m",
+                        Item::dict([
+                            (UT_HOLEPUNCH, Item::Int(i64::from(chance.below(3)))),
+                            (UT_METADATA, Item::Int(3)),
+                            (UT_PEX, Item::Int(i64::from(chance.below(3)))),
+                        ]),
+                    ),
                     ("p", Item::Int(i64::from(chance.below(70_000)))),
                     ("reqq", Item::Int(i64::from(chance.below(5)))),
                 ])
                 .encode();
-                let under = [metadata::OUR_ID, exchange::OUR_ID, 9][chance.below(3) as usize];
-                let about = match chance.below(4) {
+                let under = [metadata::OUR_ID, exchange::OUR_ID, punch::OUR_ID, 9][chance.below(4) as usize];
+                // Somebody: one of those that may be there, where it came from or
+                // where it listens, or nobody at all.
+                let port = [0, 6881, 6881, 2000][chance.below(4) as usize];
+                let somebody = SocketAddr::from(([10, 0, 0, chance.below(7) as u8], port));
+                let about = match chance.below(7) {
                     0 => MetadataMessage::Request { piece: chance.below(5) }.encode(),
                     1 => {
-                        let somebody = SocketAddr::from(([10, 0, 0, chance.below(4) as u8], chance.below(3) as u16));
-                        crate::wire::PexMessage { added: vec![(somebody, PexFlags(0))], dropped: vec![somebody] }
-                            .encode()
+                        let flags = PexFlags(chance.below(32) as u8);
+                        crate::wire::PexMessage { added: vec![(somebody, flags)], dropped: vec![somebody] }.encode()
                     }
+                    3 => HolepunchMessage::Rendezvous(somebody).encode(),
+                    4 => HolepunchMessage::Connect(somebody).encode(),
+                    5 => HolepunchMessage::Error { addr: somebody, code: chance.below(6) }.encode(),
                     2 => MetadataMessage::Data { piece: 0, total_size: 9, data: &[1; 9] }.encode(),
                     _ => vec![chance.below(256) as u8; chance.below(40) as usize],
                 };
@@ -2459,6 +2734,7 @@ mod tests {
                     17 => drop(torrent.message(key, &Message::AllowedFast(piece), at(now))),
                     18 => drop(torrent.message(key, &Message::Extended { id: 0, payload: &reqq }, at(now))),
                     19 => drop(torrent.message(key, &Message::Extended { id: under, payload: &about }, at(now))),
+                    20 if chance.below(2) == 0 => torrent.unreachable(somebody, at(now)),
                     20 => drop(torrent.message(key, &Message::Port(chance.below(65536) as u16), at(now))),
                     // Mostly a block that was asked for, of whoever it was asked of.
                     _ => {

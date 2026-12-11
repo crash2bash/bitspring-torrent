@@ -427,7 +427,7 @@ impl Swarm {
                     this.kept.remove(&piece);
                 }
                 // Everybody here is connected to whom they are going to be.
-                Output::Peers { .. } | Output::Node { .. } | Output::Lied { .. } => {}
+                Output::Peers { .. } | Output::Node { .. } | Output::Lied { .. } | Output::Punch { .. } => {}
                 Output::Discard { piece, remember } => {
                     let blocks = this.kept.remove(&piece);
                     if let Some(blocks) = blocks.filter(|_| remember) {
