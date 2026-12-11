@@ -14,7 +14,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Weak,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
 };
@@ -41,6 +41,8 @@ const MOST_READERS: usize = 64;
 pub(crate) struct Reader {
     file: usize,
     at: AtomicU64,
+    /// The torrent has stopped where it stands, and says so to every reader.
+    stopped: AtomicBool,
 }
 
 type Given = oneshot::Sender<io::Result<Vec<u8>>>;
@@ -78,7 +80,7 @@ impl Readers {
         if self.readers.len() >= MOST_READERS {
             return Err("too many are reading this torrent's files".to_owned());
         }
-        let reader = Arc::new(Reader { file, at: AtomicU64::new(0) });
+        let reader = Arc::new(Reader { file, at: AtomicU64::new(0), stopped: AtomicBool::new(false) });
         self.readers.push(Arc::downgrade(&reader));
         Ok((reader, extent.length))
     }
@@ -140,10 +142,13 @@ impl Readers {
         })
     }
 
-    /// Nothing more will come: those that wait are told so, by there being nobody to
-    /// answer them.
+    /// Nothing more will come, and nothing more can be read: those that wait are told
+    /// so by there being nobody to answer them, and the others when they next read.
     pub(crate) fn let_go(&mut self) {
         self.waiting.clear();
+        for reader in self.readers.iter().filter_map(Weak::upgrade) {
+            reader.stopped.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -197,7 +202,7 @@ impl AsyncRead for FileStream {
         let this = &mut *self;
         // The torrent stopped, nothing more is read: not what is held of it either,
         // which whoever reads would take for a file that is still coming.
-        if this.events.is_closed() {
+        if this.events.is_closed() || this.reader.stopped.load(Ordering::Relaxed) {
             return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "the torrent was stopped")));
         }
         loop {
@@ -241,6 +246,11 @@ impl AsyncSeek for FileStream {
         let Some(to) = to else {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "before the beginning of the file"));
         };
+        // What was asked for from where it was is waited for no more, and is not read
+        // of the disk for nobody.
+        if self.coming.as_ref().is_some_and(|(from, _)| *from != to) {
+            self.coming = None;
+        }
         // Past the end is somewhere to be, as it is in any file: there is nothing there.
         self.at = to;
         self.reader.at.store(to, Ordering::Relaxed);
@@ -328,6 +338,10 @@ mod tests {
         assert!(readers.open(&layout, 0).is_err());
         drop(many);
         assert!(readers.open(&layout, 0).is_ok());
+        // The torrent stopped where it stands, every reader there is knows of it.
+        assert!(!first.stopped.load(Ordering::Relaxed));
+        readers.let_go();
+        assert!(first.stopped.load(Ordering::Relaxed) && readers.waiting.is_empty());
         drop(first);
         assert_eq!(readers.pressing(&layout, &have), Some(&[][..]));
         assert_eq!(readers.pressing(&layout, &have), None);

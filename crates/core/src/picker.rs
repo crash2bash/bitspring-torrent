@@ -415,12 +415,21 @@ impl Picker {
             return;
         }
         let target = out.len().saturating_add(want);
+        // Where a piece stands among those a stream waits for, if it is one of them.
+        let pressing = |piece: &u32| self.urgent.iter().position(|urgent| urgent == piece);
         let mut begun: Vec<(bool, u32, u32)> = self
             .partials
             .iter()
             .filter(|(piece, partial)| has.get(**piece) && partial.done + partial.free < partial.slots.len() as u32)
-            .filter(|(piece, _)| !urgent_only || self.urgent.contains(piece))
-            .map(|(piece, partial)| (!self.urgent.contains(piece), partial.slots.len() as u32 - partial.done, *piece))
+            // What is wanted no more is taken if it comes, and not asked for again.
+            .filter(|(piece, _)| self.pieces[**piece as usize].priority > SKIP)
+            .filter_map(|(piece, partial)| match (urgent_only, pressing(piece)) {
+                // Among those alone, in the order they are waited for: the piece being
+                // read before the one after it, however near to whole that one is.
+                (true, Some(place)) => Some((false, place as u32, *piece)),
+                (true, None) => None,
+                (false, place) => Some((place.is_none(), partial.slots.len() as u32 - partial.done, *piece)),
+            })
             .collect();
         begun.sort_unstable();
         for (_, _, piece) in begun {
@@ -969,6 +978,18 @@ mod tests {
         picker.set_urgent(&[begun]);
         picker.pick_urgent_again(B, &all, 9, looked_at, &mut again);
         assert_eq!(*offered.borrow(), [Block { piece: begun, index: 0 }]);
+        // In the order they are waited for, and not the nearest to whole first.
+        offered.borrow_mut().clear();
+        picker.set_urgent(&[begun, whole]);
+        picker.pick_urgent_again(B, &all, 9, looked_at, &mut again);
+        assert_eq!(offered.borrow().iter().map(|block| block.piece).collect::<Vec<_>>(), [begun, whole, whole]);
+        // And a piece that is wanted no more is asked of nobody again, either way.
+        offered.borrow_mut().clear();
+        picker.set_priority(begun, SKIP);
+        picker.pick_urgent_again(B, &all, 9, looked_at, &mut again);
+        picker.pick_again(B, &all, 9, looked_at, &mut again);
+        assert!(offered.borrow().iter().all(|block| block.piece == whole) && offered.borrow().len() == 4);
+        picker.set_priority(begun, NORMAL);
         picker.set_urgent(&[]);
         assert!(again.is_empty());
         let mut asked_about = Vec::new();

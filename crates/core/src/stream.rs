@@ -153,7 +153,9 @@ mod tests {
         // In a torrent of as many pieces as there can be, one reader at the very end
         // and one with turns left after it has had its last.
         let vast = Layout::end_to_end(1, [u64::from(u32::MAX)]).unwrap();
-        let (last, none) = (u32::MAX - 1, Bitfield::new(u32::MAX));
+        // Nothing is here, by a bitfield of no pieces at all: one of all of them would
+        // be half a gigabyte of noughts.
+        let (last, none) = (u32::MAX - 1, Bitfield::new(0));
         let pressing = urgent(&vast, &none, &[at(0, u64::from(last)), at(0, 7)], ahead(4));
         assert_eq!(pressing, [last, 7, 8, 9, 10]);
     }
