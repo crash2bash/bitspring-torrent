@@ -1546,6 +1546,64 @@ async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn how_it_stands_with_each_peer_is_said_while_a_torrent_comes() {
+    let (seed_dir, leech_dir) = (scratch("peers-seed"), scratch("peers-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 9))];
+    let torrent = make(&seed_dir.join("files"), "shown", &files, 32 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!(seed.peers().await, Ok(Vec::new()));
+
+    // The other is told where the first is, and takes it slowly enough to be looked at.
+    let leeching = client().await;
+    let from = Add {
+        peers: vec![([127, 0, 0, 1], seeding.port()).into()],
+        limits: SpeedLimits::of(128 * 1024, 0),
+        ..adding(&torrent, &leech_dir, Start::Journal)
+    };
+    let mut leech = leeching.add(from).await.unwrap();
+    let stats = until(&mut leech, |stats| stats.downloaded > 0 && stats.peers == 1).await;
+
+    // The one it is taken from: gone to, called what it calls itself, with all of it.
+    let peers = leech.peers().await.unwrap();
+    let [peer] = &peers[..] else { panic!("{peers:?}") };
+    assert_eq!((peer.addr.port(), peer.we_went, peer.id), (seeding.port(), true, seeding.peer_id()));
+    assert!(peer.client.as_deref().is_some_and(|client| client.starts_with("BitSpring")), "{:?}", peer.client);
+    let view = peer.view.as_ref().unwrap();
+    assert_eq!((view.has, view.seed, view.uploaded), (stats.pieces, true, 0));
+    assert!(view.downloaded > 0 && view.interesting && !view.choking_us, "{view:?}");
+    // The one that came for it, to the other: with less than all, and given some.
+    let given = async {
+        loop {
+            let peers = seed.peers().await.unwrap();
+            let [peer] = &peers[..] else { panic!("{peers:?}") };
+            assert_eq!((peer.we_went, peer.id), (false, leeching.peer_id()));
+            let view = peer.view.as_ref().unwrap();
+            assert!(!view.seed && view.has < stats.pieces && view.downloaded == 0, "{view:?}");
+            if view.uploaded > 0 && view.interested_in_us && !view.choked_by_us {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, given).await.expect("in a minute");
+
+    // As fast as it will go, it is all here; and two that have it all have nothing
+    // to say to each other, and are peers no more.
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.peers == 0).await;
+    assert_eq!(leech.peers().await, Ok(Vec::new()));
+    leech.stop().await;
+    same(&seed_dir.join("files/shown"), &leech_dir.join("files/shown"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_that_finds_nobody_is_given_a_tracker_while_it_runs_and_finds_them_through_it() {
     let (seed_dir, leech_dir) = (scratch("trackers-seed"), scratch("trackers-leech"));
     let (first, swarms) = http_tracker().await;

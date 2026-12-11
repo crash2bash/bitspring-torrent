@@ -109,6 +109,33 @@ impl Default for Config {
     }
 }
 
+/// How it stands with one peer, for showing to a person: [`Torrent::peer`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerView {
+    /// What it calls itself, if it has said: its own word, no longer than a name may be
+    /// and with nothing in it that is not for showing.
+    pub client: Option<String>,
+    /// Bytes a second coming from it, and going to it.
+    pub down_rate: f64,
+    pub up_rate: f64,
+    /// Bytes of blocks it gave that were needed, and bytes of blocks given it.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// How many pieces it has.
+    pub has: u32,
+    /// It has all of them.
+    pub seed: bool,
+    /// It wants nothing of anybody, by its own word.
+    pub upload_only: bool,
+    pub choking_us: bool,
+    pub interested_in_us: bool,
+    pub choked_by_us: bool,
+    /// We have told it we want something it has.
+    pub interesting: bool,
+    /// Blocks asked of it that have not come.
+    pub owed: usize,
+}
+
 /// What the two handshakes agreed on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Hello {
@@ -345,6 +372,11 @@ struct Peer {
     uploaded_since_tick: u64,
     /// Bytes a second we send it, smoothed.
     up_rate: f64,
+    /// Bytes of blocks it gave that were needed, and bytes of blocks given it.
+    downloaded: u64,
+    uploaded: u64,
+    /// What it calls itself, if it has said.
+    client: Option<String>,
     heard: Time,
     said: Time,
     connected: Time,
@@ -512,6 +544,26 @@ impl Torrent {
     /// Bytes a second coming from a peer, and going to it.
     pub fn rates(&self, peer: PeerKey) -> Option<(f64, f64)> {
         self.peers.get(&peer).map(|peer| (peer.pace.rate(), peer.up_rate))
+    }
+
+    /// How it stands with a peer, for showing to a person.
+    pub fn peer(&self, peer: PeerKey) -> Option<PeerView> {
+        let peer = self.peers.get(&peer)?;
+        Some(PeerView {
+            client: peer.client.clone(),
+            down_rate: peer.pace.rate(),
+            up_rate: peer.up_rate,
+            downloaded: peer.downloaded,
+            uploaded: peer.uploaded,
+            has: if peer.seed { self.layout.piece_count() } else { peer.has.count() },
+            seed: peer.seed,
+            upload_only: peer.upload_only,
+            choking_us: peer.choking_us,
+            interested_in_us: peer.interested_in_us,
+            choked_by_us: peer.choked_by_us,
+            interesting: peer.interesting,
+            owed: peer.owed.len(),
+        })
     }
 
     /// Why nothing is coming in, if nothing is and something is wanted. The first reason
@@ -737,6 +789,9 @@ impl Torrent {
             uploading: 0,
             uploaded_since_tick: 0,
             up_rate: 0.0,
+            downloaded: 0,
+            uploaded: 0,
+            client: None,
             heard: now,
             said: now,
             connected: now,
@@ -912,6 +967,9 @@ impl Torrent {
                     }
                     peer.upload_only = theirs.upload_only;
                     // A later handshake may name only what has changed.
+                    if let Some(client) = theirs.client.as_ref().filter(|client| !client.trim().is_empty()) {
+                        peer.client = Some(client.clone());
+                    }
                     if let Some(change) = theirs.said_of(UT_METADATA) {
                         peer.metadata_id = change;
                     }
@@ -1017,6 +1075,7 @@ impl Torrent {
         let Some(peer) = self.peers.get_mut(&key) else { return };
         peer.uploading = peer.uploading.saturating_sub(1);
         peer.uploaded_since_tick += u64::from(request.length);
+        peer.uploaded += u64::from(request.length);
         peer.said = now;
         self.uploaded += u64::from(request.length);
         self.pump(key);
@@ -1509,6 +1568,9 @@ impl Torrent {
             return Verdict::Done;
         };
         self.downloaded += u64::from(length);
+        if let Some(peer) = self.peers.get_mut(&key) {
+            peer.downloaded += u64::from(length);
+        }
         for other in arrival.cancel.into_iter().flatten() {
             let Some(peer) = self.peers.get_mut(&other) else { continue };
             if let Some(at) = peer.owed.iter().position(|owed| *owed == block) {
@@ -2421,6 +2483,34 @@ mod tests {
             })
             .collect();
         assert_eq!(told, [None, Some(1)]);
+    }
+
+    #[test]
+    fn how_it_stands_with_a_peer_is_said_for_showing() {
+        let mut torrent = empty();
+        assert_eq!(torrent.peer(PeerKey(1)), None);
+        seed_joins(&mut torrent, 1, Hello { extended: true, ..OLD }, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        let view = torrent.peer(PeerKey(1)).unwrap();
+        assert_eq!((view.client.as_deref(), view.has, view.seed, view.downloaded), (None, PIECES, true, 0));
+        assert!(view.interesting && view.choked_by_us && !view.choking_us && view.owed == asked.len());
+        // What it calls itself, once it has said; and what it says later without a
+        // name, or with one of nothing, leaves that as it was.
+        let greeting =
+            |client: Option<&str>| ExtendedHandshake { client: client.map(str::to_owned), ..Default::default() };
+        for (says, called) in
+            [(Some("Some Client 1.2"), "Some Client 1.2"), (None, "Some Client 1.2"), (Some("  "), "Some Client 1.2")]
+        {
+            let payload = greeting(says).encode();
+            torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &payload }, at(1));
+            assert_eq!(torrent.peer(PeerKey(1)).unwrap().client.as_deref(), Some(called));
+        }
+        // A block it gave that was needed is counted as its; one that was not, is not.
+        assert!(matches!(give(&mut torrent, 1, asked[0], at(2)), Verdict::Keep(_)));
+        give(&mut torrent, 1, asked[0], at(3));
+        let view = torrent.peer(PeerKey(1)).unwrap();
+        assert_eq!((view.downloaded, view.uploaded), (u64::from(asked[0].length), 0));
+        assert_eq!(torrent.downloaded(), view.downloaded);
     }
 
     #[test]

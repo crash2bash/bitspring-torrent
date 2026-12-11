@@ -37,7 +37,7 @@ use torrent_core::{
     mse,
     picker::{HIGHEST, NORMAL, Order, PeerKey, SKIP},
     time::Time,
-    torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
+    torrent::{Hello, Holdup, Output, PeerView, Torrent, Verdict, Why},
     wire::{Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, Reserved, normalised},
 };
 
@@ -281,6 +281,8 @@ pub(crate) enum Event {
     /// Whoever has the torrent has trackers for it, or wants some of its own asked no
     /// more, or all of them asked now.
     Trackers(OfTrackers, oneshot::Sender<Result<usize, String>>),
+    /// Whoever has the torrent wants to know how it stands with each of its peers.
+    Peers(oneshot::Sender<Vec<PeerInfo>>),
     /// Whoever has the torrent has web seeds for it (`true`), or wants some of its own
     /// asked no more.
     Seeds(bool, Vec<String>, oneshot::Sender<Result<usize, String>>),
@@ -975,6 +977,16 @@ impl Handle {
         self.of_trackers(OfTrackers::Now).await
     }
 
+    /// How it stands with each of the torrent's peers now, in the order they were
+    /// connected with: for showing. It is asked when it is wanted, and not said with
+    /// the rest once a second, there being as many as fifty of them.
+    pub async fn peers(&self) -> Result<Vec<PeerInfo>, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Peers(answer)).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())
+    }
+
     /// Gives the torrent more web seeds (BEP 19) while it runs, asked from now as
     /// those it came with are. One it has already is not taken twice, and no more
     /// are kept than of those it came with. Says how many were new; and takes none
@@ -1150,6 +1162,26 @@ impl WebSeed {
             () => WebSeedState::Waiting,
         }
     }
+}
+
+/// How it stands with one peer of a torrent: [`Handle::peers`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerInfo {
+    /// Where the connection is from: where the peer is, if we went to it.
+    pub addr: SocketAddr,
+    pub id: PeerId,
+    /// What it calls itself, or failing that what its id is read as. Its own word
+    /// either way: for showing, and nothing to go by.
+    pub client: Option<String>,
+    /// We went to it: it did not come to us.
+    pub we_went: bool,
+    /// The connection is over uTP.
+    pub utp: bool,
+    /// What is said over it is hidden from whoever is between.
+    pub hidden: bool,
+    /// What goes between it and us, and what each wants of the other: once it is
+    /// known what the torrent is, and not while that is still asked of peers.
+    pub view: Option<PeerView>,
 }
 
 /// How it stands with a web seed of a torrent.
@@ -1768,6 +1800,7 @@ impl Running {
             Event::Recheck(answer) => self.recheck(answer),
             Event::Move { to, answer } => self.move_to(to, answer),
             Event::Trackers(ask, answer) => drop(answer.send(self.ask_trackers(ask))),
+            Event::Peers(answer) => drop(answer.send(self.peers())),
             Event::Seeds(true, urls, answer) => drop(answer.send(self.add_seeds(urls))),
             Event::Seeds(false, urls, answer) => drop(answer.send(Ok(self.remove_seeds(&urls)))),
             Event::Stop => return false,
@@ -2138,6 +2171,25 @@ impl Running {
         self.tell_the_network();
         self.tell();
         let _ = answer.send(Ok(()));
+    }
+
+    /// How it stands with each peer, in the order they were connected with. Web
+    /// servers asked as peers are not peers: [`Stats::seeds`] has those.
+    fn peers(&self) -> Vec<PeerInfo> {
+        let torrent = match &self.what {
+            What::Here(whole) => Some(&whole.torrent),
+            _ => None,
+        };
+        let mut peers: Vec<(&PeerKey, &Conn)> = self.lines.iter().filter(|(_, conn)| conn.seed.is_none()).collect();
+        peers.sort_by_key(|(key, _)| key.0);
+        let said = |(key, conn): (&PeerKey, &Conn)| {
+            let view = torrent.and_then(|torrent| torrent.peer(*key));
+            // What it calls itself, sooner than what its id is read as.
+            let client = view.as_ref().and_then(|view| view.client.clone()).or_else(|| conn.id.client());
+            let Conn { addr, id, we_went, utp, hidden, .. } = *conn;
+            PeerInfo { addr, id, client, we_went, utp, hidden, view }
+        };
+        peers.into_iter().map(said).collect()
     }
 
     /// Takes on web seeds, asked from now as those the torrent came with are. Says how

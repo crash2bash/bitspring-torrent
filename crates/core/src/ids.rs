@@ -97,6 +97,44 @@ impl PeerId {
         id[8..].copy_from_slice(&random);
         PeerId(id)
     }
+
+    /// What client goes by this id, where the id says so in the form most use
+    /// (`-XXnnnn-`) and the two letters are ones known: its name, and its version as
+    /// far as four characters say it. It is the peer's own word, and a peer may go by
+    /// any id it likes: something to show a person, and nothing to go by.
+    pub fn client(&self) -> Option<String> {
+        let [b'-', a, b, version @ .., b'-'] = self.0.first_chunk::<8>()? else { return None };
+        let name = match &[*a, *b] {
+            b"AZ" => "Vuze",
+            b"BC" => "BitComet",
+            b"BI" => "BiglyBT",
+            b"BS" => "BitSpring",
+            b"BT" => "BitTorrent",
+            b"DE" => "Deluge",
+            b"FD" => "Free Download Manager",
+            b"FG" => "FlashGet",
+            b"KT" => "KTorrent",
+            b"LT" => "libtorrent",
+            b"lt" => "libTorrent",
+            b"PI" => "PicoTorrent",
+            b"qB" => "qBittorrent",
+            b"SD" => "Thunder",
+            b"TL" => "Tribler",
+            b"TR" => "Transmission",
+            b"UM" => "µTorrent Mac",
+            b"UT" => "µTorrent",
+            b"UW" => "µTorrent Web",
+            b"WW" => "WebTorrent",
+            b"XL" => "Xunlei",
+            _ => return None,
+        };
+        // Three numbers, each a digit or a letter standing for more than nine; and a
+        // fourth where it is a digit and not nought, which with most is a build.
+        let [major, minor, patch, build] = version.map(|c| (c as char).to_digit(36));
+        let (Some(major), Some(minor), Some(patch)) = (major, minor, patch) else { return Some(name.to_owned()) };
+        let build = build.filter(|build| (1..=9).contains(build)).map(|build| format!(".{build}")).unwrap_or_default();
+        Some(format!("{name} {major}.{minor}.{patch}{build}"))
+    }
 }
 
 /// Bytes as hex digits, small letters.
@@ -172,5 +210,23 @@ mod tests {
     fn our_peer_id() {
         let id = PeerId::ours(*b"BS", *b"0200", [b'x'; 12]);
         assert_eq!(&id.0, b"-BS0200-xxxxxxxxxxxx");
+        assert_eq!(id.client().as_deref(), Some("BitSpring 0.2.0"));
+    }
+
+    #[test]
+    fn a_client_is_known_by_its_id_where_the_id_says_and_the_letters_are_known() {
+        let called = |id: &[u8; 20]| PeerId(*id).client();
+        assert_eq!(called(b"-qB46A0-abcdefghijkl").as_deref(), Some("qBittorrent 4.6.10"));
+        assert_eq!(called(b"-TR4040-abcdefghijkl").as_deref(), Some("Transmission 4.0.4"));
+        assert_eq!(called(b"-UT355W-abcdefghijkl").as_deref(), Some("µTorrent 3.5.5"));
+        assert_eq!(called(b"-lt0D80-abcdefghijkl").as_deref(), Some("libTorrent 0.13.8"));
+        assert_eq!(called(b"-DE2112-abcdefghijkl").as_deref(), Some("Deluge 2.1.1.2"));
+        // A version that is none is no reason not to say whose it is.
+        assert_eq!(called(b"-AZ5.7!-abcdefghijkl").as_deref(), Some("Vuze"));
+        // Letters nobody is known by, another form, and no form at all.
+        assert_eq!(called(b"-ZZ1234-abcdefghijkl"), None);
+        assert_eq!(called(b"M4-3-6--abcdefghijkl"), None);
+        assert_eq!(called(b"-qB4630+abcdefghijkl"), None);
+        assert_eq!(called(&[0; 20]), None);
     }
 }

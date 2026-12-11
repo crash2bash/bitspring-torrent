@@ -261,6 +261,15 @@ is the one it was: one that gave what was not the torrent's is not asked again f
 having been given twice. `Stats::seeds` says how it stands with each: waiting, being
 asked, no use so many times in a row, or found to have lied.
 
+**How it stands with each peer is said when it is asked.** `Handle::peers` gives,
+of every peer the torrent is connected with: where it is, whether we went to it or
+it came, whether that is over uTP and whether hidden; what it calls itself, or
+failing that what its id is read as (`-qB46A0-` is qBittorrent 4.6.10), which is
+its own word either way and for showing only; and, once it is known what the torrent
+is, how fast it gives and takes, how much it has given that was needed and been
+given, how many pieces it has, and what each of us wants of the other. Web servers
+asked as peers are not among them: `Stats::seeds` has those.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -308,6 +317,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   byte fetched for nothing. Taken up again it is all there by the journal's word. With a
   file cut short, the 33 pieces past its new end are fetched again and no others.
 - A tracker that is not there, in a tier before one over UDP that is, keeps nothing waiting.
+- A torrent taken slowly from one client by another: each says how it stands with
+  the other while it comes, who went to whom, what the other is called, how much was
+  given and taken; and two that have it all are peers no more.
 - A torrent nobody has and that names no web server is given one that lies, finds it
   out, and is given one that has the files, from which it takes them all; the one
   that lied, taken away and given again, is not asked again.
@@ -468,6 +480,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
   files, so that each begins a piece; and hashing on more threads than one.
+- Of peers: which country each is in, and what part of what we asked of it has
+  come; and of those that have gone, anything.
 - Of trackers: saying when each is asked next; moving one to another tier, and
   asking all of a tier or only the first tier with one that answers, which are
   the user's to choose in the engine we have now; and telling apart, of one that
