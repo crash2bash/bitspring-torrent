@@ -382,6 +382,32 @@ impl Picker {
         peer: PeerKey,
         has: &Bitfield,
         want: usize,
+        worth: impl FnMut(Block, PeerKey) -> bool,
+        out: &mut Vec<Block>,
+    ) {
+        self.again(peer, has, want, false, worth, out);
+    }
+
+    /// As [`Picker::pick_again`], of the pieces a stream waits for and of no others:
+    /// for before anything new is asked for, when a block of any other piece asked
+    /// twice would be a block of what is waited for not asked at all.
+    pub fn pick_urgent_again(
+        &mut self,
+        peer: PeerKey,
+        has: &Bitfield,
+        want: usize,
+        worth: impl FnMut(Block, PeerKey) -> bool,
+        out: &mut Vec<Block>,
+    ) {
+        self.again(peer, has, want, true, worth, out);
+    }
+
+    fn again(
+        &mut self,
+        peer: PeerKey,
+        has: &Bitfield,
+        want: usize,
+        urgent_only: bool,
         mut worth: impl FnMut(Block, PeerKey) -> bool,
         out: &mut Vec<Block>,
     ) {
@@ -393,6 +419,7 @@ impl Picker {
             .partials
             .iter()
             .filter(|(piece, partial)| has.get(**piece) && partial.done + partial.free < partial.slots.len() as u32)
+            .filter(|(piece, _)| !urgent_only || self.urgent.contains(piece))
             .map(|(piece, partial)| (!self.urgent.contains(piece), partial.slots.len() as u32 - partial.done, *piece))
             .collect();
         begun.sort_unstable();
@@ -931,6 +958,19 @@ mod tests {
         let mut again = Vec::new();
         picker.pick_again(A, &all, 9, |_, _| true, &mut again);
         assert!(again.is_empty(), "not of the peer that already owes it");
+        // Of what a stream waits for and of nothing else, where that is what is asked.
+        let offered = std::cell::RefCell::new(Vec::new());
+        let looked_at = |block, _| {
+            offered.borrow_mut().push(block);
+            false
+        };
+        picker.pick_urgent_again(B, &all, 9, looked_at, &mut again);
+        assert_eq!(*offered.borrow(), []);
+        picker.set_urgent(&[begun]);
+        picker.pick_urgent_again(B, &all, 9, looked_at, &mut again);
+        assert_eq!(*offered.borrow(), [Block { piece: begun, index: 0 }]);
+        picker.set_urgent(&[]);
+        assert!(again.is_empty());
         let mut asked_about = Vec::new();
         picker.pick_again(
             B,

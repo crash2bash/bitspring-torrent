@@ -195,6 +195,11 @@ impl FileStream {
 impl AsyncRead for FileStream {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        // The torrent stopped, nothing more is read: not what is held of it either,
+        // which whoever reads would take for a file that is still coming.
+        if this.events.is_closed() {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, "the torrent was stopped")));
+        }
         loop {
             if this.at >= this.length || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));

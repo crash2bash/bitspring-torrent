@@ -58,13 +58,14 @@ pub fn urgent(layout: &Layout, have: &Bitfield, readers: &[Reader], ahead: Ahead
     let mut out = Vec::new();
     let longest = windows.iter().map(|(first, end)| end.saturating_sub(*first)).max().unwrap_or(0);
     for turn in 0..longest {
-        for (first, end) in &windows {
+        // One that has had all its turns has no more, however many another has.
+        for (first, _) in windows.iter().filter(|(first, end)| turn < end.saturating_sub(*first)) {
             let piece = first + turn;
-            if piece < *end && !have.get(piece) && !out.contains(&piece) {
+            if out.len() >= ahead.in_all {
+                return out;
+            }
+            if !have.get(piece) && !out.contains(&piece) {
                 out.push(piece);
-                if out.len() >= ahead.in_all {
-                    return out;
-                }
             }
         }
     }
@@ -148,5 +149,12 @@ mod tests {
         let pressing = urgent(&layout, &none, &many, ahead(1 << 20));
         assert_eq!(pressing, [5, 6, 7, 8, 9, 10, 11, 12]);
         assert_eq!(urgent(&layout, &none, &many, Ahead { in_all: 3, ..ahead(1 << 20) }), [5, 6, 7]);
+        assert_eq!(urgent(&layout, &none, &many, Ahead { in_all: 0, ..ahead(1 << 20) }), []);
+        // In a torrent of as many pieces as there can be, one reader at the very end
+        // and one with turns left after it has had its last.
+        let vast = Layout::end_to_end(1, [u64::from(u32::MAX)]).unwrap();
+        let (last, none) = (u32::MAX - 1, Bitfield::new(u32::MAX));
+        let pressing = urgent(&vast, &none, &[at(0, u64::from(last)), at(0, 7)], ahead(4));
+        assert_eq!(pressing, [last, 7, 8, 9, 10]);
     }
 }

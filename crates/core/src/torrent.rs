@@ -1343,13 +1343,16 @@ impl Torrent {
             now,
             asker: key,
             pressing: true,
+            urgent: true,
         };
-        // What a player is waiting for and somebody is slow with comes before anything new.
+        // What a player is waiting for and somebody is slow with comes before anything
+        // new: that and nothing else, or what was waited for before it went elsewhere
+        // in its file would be asked twice in place of what it waits for now.
         if self.streaming {
             hedge.ask(&mut self.picker, has, room.min(HEDGES_AT_ONCE), &mut picked, &mut twice);
         }
         self.picker.pick(key, has, room - picked.len(), order, &mut picked);
-        let hedge = Hedge { pressing: self.picker.all_asked(), ..hedge };
+        let hedge = Hedge { pressing: self.picker.all_asked(), urgent: false, ..hedge };
         // And a peer left with nothing new to give helps with what others are late with;
         // or, once everything has been asked of somebody, with what it would be quicker
         // with. Sooner than that, quicker is not reason enough: what it sends twice it
@@ -1557,6 +1560,8 @@ struct Hedge<'a> {
     asker: PeerKey,
     /// Whether being quicker is reason enough, or only the owner being late.
     pressing: bool,
+    /// Only of the pieces a stream waits for.
+    urgent: bool,
 }
 
 impl Hedge<'_> {
@@ -1586,7 +1591,11 @@ impl Hedge<'_> {
             }
             worth
         };
-        picker.pick_again(self.asker, has, want, worth, picked);
+        if self.urgent {
+            picker.pick_urgent_again(self.asker, has, want, worth, picked);
+        } else {
+            picker.pick_again(self.asker, has, want, worth, picked);
+        }
     }
 }
 

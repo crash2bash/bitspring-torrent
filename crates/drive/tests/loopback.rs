@@ -1313,20 +1313,30 @@ async fn a_file_is_read_from_anywhere_in_it_while_the_torrent_comes_and_what_is_
     let mut read = Vec::new();
     timeout(LONG, other.read_to_end(&mut read)).await.expect("in a minute").unwrap();
     assert!(read == first);
+    // One reads the film through as fast as it comes, piece upon piece the moment each
+    // is found right: and reads what was found right, not what was in its place.
+    let mut through = leech.stream(1).await.unwrap();
+    let through = tokio::spawn(async move {
+        let mut read = Vec::new();
+        through.read_to_end(&mut read).await.map(|_| read)
+    });
     leech.set_limits(SpeedLimits::default());
     leeching.set_limits(SpeedLimits::default());
     whole(&mut leech).await;
+    assert!(timeout(LONG, through).await.expect("in a minute").unwrap().unwrap() == film);
     stream.rewind().await.unwrap();
     let mut read = Vec::new();
     stream.read_to_end(&mut read).await.unwrap();
     assert!(read == film);
     assert_eq!(leech.stats().wasted, 0);
 
-    // The torrent stopped, there is nothing more to read, and it is said.
+    // The torrent stopped, there is nothing more to read, and it is said: by one that
+    // holds what it had read already as by one that holds nothing.
     stream.rewind().await.unwrap();
+    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 1);
     let mut late = leech.stream(1).await.unwrap();
     leech.stop().await;
-    assert!(stream.read_exact(&mut [0; 600_000]).await.is_err());
+    assert!(stream.read(&mut [0; 1]).await.is_err());
     assert!(late.read(&mut [0; 16]).await.is_err());
     seed.stop().await;
     leeching.close().await;

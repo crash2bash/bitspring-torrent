@@ -530,6 +530,11 @@ impl Worker {
                 Ok(Some(Done::Read { peer, request, data }))
             }
             Job::Give { piece, begin, length, answer } => {
+                // Whoever asked has gone elsewhere in the file, or away: nothing is read
+                // for nobody, ahead of what somebody waits for.
+                if answer.is_closed() {
+                    return Ok(None);
+                }
                 let mut data = vec![0; length as usize];
                 match self.files.read(piece, begin, &mut data) {
                     Ok(()) => {

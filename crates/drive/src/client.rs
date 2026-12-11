@@ -1414,6 +1414,10 @@ impl Running {
 
     /// Something that reads a file of the torrent asks for it, or for bytes of it.
     fn reading(&mut self, ask: Ask) {
+        // Whatever the torrent has said and has not been done yet is done first: a
+        // piece it has just found right is asked to be written before it is asked to
+        // be read, or what is read is what was in its place before.
+        self.act();
         let cannot = match (&self.what, &self.error) {
             (_, Some(error)) => Some(error.clone()),
             (What::Here(_), None) => None,
