@@ -195,6 +195,13 @@ impl Picker {
         self.wanted.ones().filter(|piece| self.pieces[*piece as usize].peers == 0).count() as u32
     }
 
+    /// Whether there is nothing left to ask anybody for: every block that is wanted and
+    /// not here has been asked of some peer. From then on, how soon the torrent is whole
+    /// is how soon the slowest of those peers answers.
+    pub fn all_asked(&self) -> bool {
+        self.occupied.iter().all(|word| *word == 0)
+    }
+
     /// Pieces begun and not yet checked.
     pub fn partial_count(&self) -> usize {
         self.partials.len()
@@ -483,6 +490,18 @@ impl Picker {
         self.have.set(piece, true);
         self.urgent.retain(|p| *p != piece);
         self.refresh(piece);
+    }
+
+    /// Who each block of a begun piece came from, by the block's number; nobody for a block
+    /// that is not here. Asked before [`Picker::piece_failed`], which forgets it, by whoever
+    /// means to find out later which of them it was that lied.
+    pub fn senders(&self, piece: u32) -> Vec<Option<PeerKey>> {
+        let Some(partial) = self.partials.get(&piece) else { return Vec::new() };
+        let sender = |slot: &Slot| match slot {
+            Slot::Done(peer) => Some(*peer),
+            _ => None,
+        };
+        partial.slots.iter().map(sender).collect()
     }
 
     /// A whole piece was checked and is wrong: all of it is to be fetched again. Gives the

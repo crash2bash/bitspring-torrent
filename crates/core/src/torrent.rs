@@ -1,0 +1,1897 @@
+//! One torrent among its peers: what each of them has said, what was asked of whom, and
+//! what to say next.
+//!
+//! Nothing here reads a socket or a disk. Whoever drives it says what happened (a peer
+//! connected, said this, went away; a piece was hashed and is right; a second passed) and
+//! takes from [`Torrent::poll`] what is to be done about it: a message to send, a block to
+//! read and upload, a piece to hash, a peer to drop. The bytes of blocks never come through
+//! here, only their numbers: the driver holds them, and is told which to keep.
+//!
+//! A peer is asked for as much as a few seconds of its own speed ([`crate::pace`]), of the
+//! blocks the swarm can least afford to lose ([`crate::picker`]). A block a peer is slow
+//! with is asked of a second one, within a small allowance, in place of waiting for it. A
+//! piece that hashes wrong is fetched again from peers that had no part in it, and when it
+//! then comes right, the blocks that differ say who lied: nobody is dropped on suspicion.
+//!
+//! Who is uploaded to is the old rule and a fair one: the peers that give the most, and
+//! one more by chance, so that a newcomer with nothing to give yet gets a start.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
+
+use crate::{
+    bitfield::Bitfield,
+    layout::{BLOCK, Block, Layout},
+    pace::{self, Allowance, Pace, Tuning},
+    picker::{Order, PeerKey, Picker},
+    time::Time,
+    wire::{BlockRequest, ExtendedHandshake, HashRequest, Message},
+};
+
+/// The numbers a torrent goes by.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// How much is asked of a peer, and when it is late.
+    pub tuning: Tuning,
+    /// How many peers are uploaded to at once.
+    pub upload_slots: usize,
+    /// How often who is uploaded to is looked at again.
+    pub choke_every: Duration,
+    /// How long the peer uploaded to by chance keeps its turn.
+    pub optimistic_every: Duration,
+    /// How many requests of a peer's are kept waiting; more are refused. Peers are told.
+    pub request_queue: u32,
+    /// How many blocks for one peer the driver is given to read and send at a time. The
+    /// rest wait here, where a peer that changes its mind can still take them back.
+    pub uploads_at_once: u32,
+    /// A peer that has been sent nothing for this long is sent a message that says nothing.
+    pub keep_alive: Duration,
+    /// A peer that has sent nothing at all for this long is gone, whatever its socket says.
+    pub dead_after: Duration,
+    /// What we are called, in the extended handshake.
+    pub client: String,
+    /// What chance starts from: the same number, the same choices.
+    pub seed: u64,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            tuning: Tuning::default(),
+            upload_slots: 4,
+            choke_every: Duration::from_secs(10),
+            optimistic_every: Duration::from_secs(30),
+            request_queue: 500,
+            uploads_at_once: 4,
+            keep_alive: Duration::from_secs(100),
+            dead_after: Duration::from_secs(240),
+            client: "BitSpring".to_owned(),
+            seed: 0,
+        }
+    }
+}
+
+/// What the two handshakes agreed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Hello {
+    /// Both sides know the fast extension (BEP 6).
+    pub fast: bool,
+    /// Both sides know the extension protocol (BEP 10).
+    pub extended: bool,
+}
+
+/// A message of ours, owning what it carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outgoing {
+    KeepAlive,
+    Choke,
+    Unchoke,
+    Interested,
+    NotInterested,
+    Have(u32),
+    Bitfield(Vec<u8>),
+    HaveAll,
+    HaveNone,
+    Request(BlockRequest),
+    Cancel(BlockRequest),
+    Reject(BlockRequest),
+    HashReject(HashRequest),
+    Extended { id: u8, payload: Vec<u8> },
+}
+
+impl Outgoing {
+    /// The message as it is encoded.
+    pub fn as_message(&self) -> Message<'_> {
+        match self {
+            Outgoing::KeepAlive => Message::KeepAlive,
+            Outgoing::Choke => Message::Choke,
+            Outgoing::Unchoke => Message::Unchoke,
+            Outgoing::Interested => Message::Interested,
+            Outgoing::NotInterested => Message::NotInterested,
+            Outgoing::Have(piece) => Message::Have(*piece),
+            Outgoing::Bitfield(bits) => Message::Bitfield(bits),
+            Outgoing::HaveAll => Message::HaveAll,
+            Outgoing::HaveNone => Message::HaveNone,
+            Outgoing::Request(request) => Message::Request(*request),
+            Outgoing::Cancel(request) => Message::Cancel(*request),
+            Outgoing::Reject(request) => Message::RejectRequest(*request),
+            Outgoing::HashReject(request) => Message::HashReject(*request),
+            Outgoing::Extended { id, payload } => Message::Extended { id: *id, payload },
+        }
+    }
+}
+
+/// Something for the driver to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Output {
+    Send {
+        peer: PeerKey,
+        message: Outgoing,
+    },
+    /// Read these bytes and send them to the peer as a `piece` message, then say so with
+    /// [`Torrent::sent`].
+    Upload {
+        peer: PeerKey,
+        request: BlockRequest,
+    },
+    /// Every block of the piece is with the driver: hash it and say what came of it with
+    /// [`Torrent::checked`].
+    Check {
+        piece: u32,
+    },
+    /// The piece is right: write it where it belongs.
+    Save {
+        piece: u32,
+    },
+    /// The piece is wrong: let go of its blocks. If `remember`, keep a hash of each first:
+    /// when the piece comes right, the blocks that are then different are the ones that
+    /// were wrong, and [`Checked::Good`] says which.
+    Discard {
+        piece: u32,
+        remember: bool,
+    },
+    /// These blocks of the piece are wrong, the others stand: let go of these.
+    DiscardBlocks {
+        piece: u32,
+        blocks: Vec<u32>,
+    },
+    /// Close the connection. The peer is forgotten here already.
+    Close {
+        peer: PeerKey,
+        why: Why,
+    },
+    /// Everything that was wanted is here.
+    Finished,
+}
+
+/// Why a peer was dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Why {
+    /// It said what the protocol does not let it say.
+    Broke(Rule),
+    /// It sent bytes that were not the torrent's. Not one to connect to again.
+    Lied,
+    /// It said nothing for too long.
+    Silent,
+    /// It has everything and so have we.
+    NothingToTrade,
+}
+
+/// A rule of the protocol that a peer broke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rule {
+    /// What it has, said whole a second time or after saying it piece by piece.
+    BitfieldLate,
+    /// A bitfield that is not as long as the torrent has pieces.
+    BitfieldLength,
+    /// A piece the torrent does not have.
+    NoSuchPiece,
+    /// Bytes that are no block of the torrent's: nothing we would have asked for.
+    NotABlock,
+}
+
+/// What became of a piece that was hashed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Checked {
+    /// It is right. `differed` are the blocks that are not what they were when the piece
+    /// was last found wrong, if the driver was told to remember that; else none.
+    Good { differed: Vec<u32> },
+    /// It is wrong, and there is no saying where.
+    Bad,
+    /// These blocks of it are wrong and the rest are right, which a v2 torrent can tell.
+    BadBlocks(Vec<u32>),
+}
+
+/// What to do with the bytes of a message just handed in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing: they have been dealt with, or are of no use.
+    Done,
+    /// They are this block, and it was needed: keep it until its piece is checked.
+    Keep(Block),
+}
+
+/// The one reason nothing is coming in, when nothing is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Holdup {
+    /// There is nobody to ask.
+    NoPeers,
+    /// Nobody connected has any of what is missing: this many wanted pieces are with no
+    /// peer at all.
+    NobodyHasIt { pieces: u32 },
+    /// Peers have it and none of them lets us ask.
+    AllChoking { peers: u32 },
+    /// It has been asked for, and the peers asked have stopped answering.
+    PeersSilent { peers: u32 },
+    /// It is all here and being hashed.
+    Checking { pieces: u32 },
+}
+
+/// A peer is new, and likelier to be given a turn by chance, for this long.
+const NEW: Duration = Duration::from_secs(60);
+/// The most blocks asked of a second peer in one go.
+const HEDGES_AT_ONCE: usize = 16;
+/// The most pieces a peer's word is taken for that it may be asked while it chokes us.
+const MOST_ALLOWED_FAST: usize = 64;
+
+#[derive(Debug)]
+struct Peer {
+    fast: bool,
+    /// The pieces it has. All of them for a seed.
+    has: Bitfield,
+    /// It has everything, and the picker counts it apart.
+    seed: bool,
+    /// It has said what it has, whole or piece by piece: it cannot say it whole again.
+    announced: bool,
+    choking_us: bool,
+    interested_in_us: bool,
+    choked_by_us: bool,
+    /// We have told it we are interested.
+    interesting: bool,
+    /// It wants nothing of anybody, by its own word.
+    upload_only: bool,
+    pace: Pace,
+    /// What we asked of it and have not had, in the order asked.
+    owed: VecDeque<Block>,
+    /// Pieces it lets us ask for while it chokes us.
+    may_ask_choked: BTreeSet<u32>,
+    /// It refused a request since the last tick, and is not asked again until the next.
+    refused: bool,
+    their_requests: VecDeque<BlockRequest>,
+    /// Blocks the driver has been told to send it and has not said it sent.
+    uploading: u32,
+    uploaded_since_tick: u64,
+    /// Bytes a second we send it, smoothed.
+    up_rate: f64,
+    heard: Time,
+    said: Time,
+    connected: Time,
+}
+
+/// One torrent and the peers it is connected to.
+pub struct Torrent {
+    config: Config,
+    layout: Arc<Layout>,
+    picker: Picker,
+    peers: BTreeMap<PeerKey, Peer>,
+    out: VecDeque<Output>,
+    order: Order,
+    /// Something is waiting to play what is being fetched.
+    streaming: bool,
+    /// Pieces with the driver to be hashed.
+    checking: BTreeSet<u32>,
+    /// For a piece that was found wrong and has not come right yet: who sent each block
+    /// of it then.
+    suspects: BTreeMap<u32, Vec<Option<PeerKey>>>,
+    allowance: Allowance,
+    downloaded: u64,
+    wasted: u64,
+    uploaded: u64,
+    said_finished: bool,
+    next_choke: Option<Time>,
+    optimistic: Option<PeerKey>,
+    optimistic_until: Time,
+    last_tick: Option<Time>,
+    chance: u64,
+    scratch: Vec<Block>,
+}
+
+fn say(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time, message: Outgoing) {
+    peer.said = now;
+    out.push_back(Output::Send { peer: key, message });
+}
+
+impl Torrent {
+    /// A torrent of which the pieces in `have` are here already.
+    pub fn new(layout: Arc<Layout>, have: &Bitfield, config: Config) -> Torrent {
+        let picker = Picker::new(layout.clone(), have, config.seed);
+        let said_finished = picker.is_finished();
+        Torrent {
+            // Never nothing, which chance of this kind does not get away from.
+            chance: config.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            config,
+            layout,
+            picker,
+            peers: BTreeMap::new(),
+            out: VecDeque::new(),
+            order: Order::Rarest,
+            streaming: false,
+            checking: BTreeSet::new(),
+            suspects: BTreeMap::new(),
+            allowance: Allowance::default(),
+            downloaded: 0,
+            wasted: 0,
+            uploaded: 0,
+            said_finished,
+            next_choke: None,
+            optimistic: None,
+            optimistic_until: Time::START,
+            last_tick: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The next thing for the driver to do, if there is one. To be emptied after every
+    /// call that tells the torrent something.
+    pub fn poll(&mut self) -> Option<Output> {
+        self.out.pop_front()
+    }
+
+    // ---- What is known ----
+
+    pub fn layout(&self) -> &Arc<Layout> {
+        &self.layout
+    }
+
+    pub fn picker(&self) -> &Picker {
+        &self.picker
+    }
+
+    /// The pieces that are here and checked.
+    pub fn have(&self) -> &Bitfield {
+        self.picker.have()
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.picker.is_finished()
+    }
+
+    pub fn peer_count(&self) -> usize {
+        self.peers.len()
+    }
+
+    /// Bytes of blocks that came and were needed.
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded
+    }
+
+    /// Bytes that came for nothing: blocks sent twice or not asked for, and pieces that
+    /// were not what they should have been.
+    pub fn wasted(&self) -> u64 {
+        self.wasted
+    }
+
+    pub fn uploaded(&self) -> u64 {
+        self.uploaded
+    }
+
+    /// Bytes that were asked of a second peer while the first still owed them.
+    pub fn asked_twice(&self) -> u64 {
+        self.allowance.spent()
+    }
+
+    /// Bytes a second coming from a peer, and going to it.
+    pub fn rates(&self, peer: PeerKey) -> Option<(f64, f64)> {
+        self.peers.get(&peer).map(|peer| (peer.pace.rate(), peer.up_rate))
+    }
+
+    /// Why nothing is coming in, if nothing is and something is wanted. The first reason
+    /// that holds, of those that would have to be put right first.
+    pub fn holdup(&self, now: Time) -> Option<Holdup> {
+        if self.picker.is_finished() {
+            return None;
+        }
+        if self.peers.is_empty() {
+            return Some(Holdup::NoPeers);
+        }
+        // The peers that would be asked for something, if they let us: not those whose
+        // only pieces we lack are pieces they are kept from.
+        let would_ask = |(key, peer): &(&PeerKey, &Peer)| {
+            let mut kept_from = self.kept_from(**key, peer).peekable();
+            if kept_from.peek().is_none() {
+                return peer.interesting;
+            }
+            let mut has = peer.has.clone();
+            for piece in kept_from {
+                has.set(piece, false);
+            }
+            self.picker.is_interesting(&has)
+        };
+        let useful: Vec<&Peer> = self.peers.iter().filter(would_ask).map(|(_, peer)| peer).collect();
+        if useful.is_empty() {
+            let pieces = self.checking.len() as u32;
+            return Some(if self.picker.unavailable() == 0 && pieces > 0 {
+                Holdup::Checking { pieces }
+            } else {
+                Holdup::NobodyHasIt { pieces: self.picker.unavailable() }
+            });
+        }
+        let open: Vec<&&Peer> =
+            useful.iter().filter(|peer| !peer.choking_us || !peer.may_ask_choked.is_empty()).collect();
+        if open.is_empty() {
+            return Some(Holdup::AllChoking { peers: useful.len() as u32 });
+        }
+        if open.iter().all(|peer| peer.pace.silent(now)) {
+            return Some(Holdup::PeersSilent { peers: open.len() as u32 });
+        }
+        None
+    }
+
+    // ---- What the user wants ----
+
+    /// How pieces of the same priority are chosen among.
+    pub fn set_order(&mut self, order: Order) {
+        self.order = order;
+    }
+
+    /// A piece's priority, [`crate::picker::SKIP`] to [`crate::picker::HIGHEST`].
+    pub fn set_priority(&mut self, piece: u32, priority: u8) {
+        self.picker.set_priority(piece, priority);
+        self.said_finished &= self.picker.is_finished();
+    }
+
+    /// The pieces something is waiting to play, the most pressing first. While there are
+    /// any, a block of theirs that is slow to come is asked of a second peer before
+    /// anything else is asked of anybody.
+    pub fn set_urgent(&mut self, pieces: &[u32]) {
+        self.picker.set_urgent(pieces);
+        self.streaming = !pieces.is_empty();
+    }
+
+    // ---- What happened ----
+
+    /// A peer connected and the handshakes are done. `peer` is whatever the driver calls
+    /// it, and no two connected peers are called the same.
+    pub fn peer_connected(&mut self, key: PeerKey, hello: Hello, now: Time) {
+        if self.peers.contains_key(&key) {
+            return;
+        }
+        let mut peer = Peer {
+            fast: hello.fast,
+            has: Bitfield::new(self.layout.piece_count()),
+            seed: false,
+            announced: false,
+            choking_us: true,
+            interested_in_us: false,
+            choked_by_us: true,
+            interesting: false,
+            upload_only: false,
+            pace: Pace::new(None, self.config.tuning),
+            owed: VecDeque::new(),
+            may_ask_choked: BTreeSet::new(),
+            refused: false,
+            their_requests: VecDeque::new(),
+            uploading: 0,
+            uploaded_since_tick: 0,
+            up_rate: 0.0,
+            heard: now,
+            said: now,
+            connected: now,
+        };
+        if hello.extended {
+            let ours = ExtendedHandshake {
+                client: Some(self.config.client.clone()),
+                request_queue: Some(self.config.request_queue),
+                upload_only: self.picker.is_finished(),
+                ..ExtendedHandshake::default()
+            };
+            say(&mut self.out, key, &mut peer, now, Outgoing::Extended { id: 0, payload: ours.encode() });
+        }
+        let have = self.picker.have();
+        if hello.fast && have.all() {
+            say(&mut self.out, key, &mut peer, now, Outgoing::HaveAll);
+        } else if hello.fast && have.none() {
+            say(&mut self.out, key, &mut peer, now, Outgoing::HaveNone);
+        } else if !have.none() {
+            say(&mut self.out, key, &mut peer, now, Outgoing::Bitfield(have.to_wire()));
+        }
+        self.peers.insert(key, peer);
+    }
+
+    /// A peer is gone: its connection closed, of itself or by the driver.
+    pub fn peer_closed(&mut self, key: PeerKey, now: Time) {
+        if self.forget(key) {
+            self.fill_all(now);
+        }
+    }
+
+    /// A peer said something. For a block, the answer says whether to keep its bytes.
+    pub fn message(&mut self, key: PeerKey, message: &Message<'_>, now: Time) -> Verdict {
+        let pieces = self.layout.piece_count();
+        let Some(peer) = self.peers.get_mut(&key) else { return Verdict::Done };
+        peer.heard = now;
+        match *message {
+            Message::KeepAlive | Message::Port(_) | Message::SuggestPiece(_) | Message::Unknown { .. } => {}
+            Message::Hashes { .. } | Message::HashReject(_) => {}
+            Message::Choke => {
+                peer.choking_us = true;
+                // With the fast extension a peer answers every request, by a block or by
+                // a refusal, and choking is no answer. Without it, choking is the refusal.
+                if !peer.fast {
+                    peer.pace.dropped(peer.owed.len() as u32);
+                    for block in peer.owed.drain(..) {
+                        self.picker.gave_up(block, key);
+                    }
+                    self.fill_all(now);
+                }
+            }
+            Message::Unchoke => {
+                peer.choking_us = false;
+                self.fill(key, now);
+            }
+            Message::Interested => {
+                peer.interested_in_us = true;
+                self.unchoke_if_room(key, now);
+            }
+            Message::NotInterested => peer.interested_in_us = false,
+            Message::Have(piece) => {
+                if piece >= pieces {
+                    return self.broke(key, Rule::NoSuchPiece);
+                }
+                peer.announced = true;
+                if !peer.seed && peer.has.set(piece, true) {
+                    self.picker.peer_has(piece);
+                    if peer.has.all() {
+                        self.picker.peer_left(&peer.has);
+                        self.picker.seed_joined();
+                        peer.seed = true;
+                    }
+                    self.heard_what_it_has(key, now);
+                }
+            }
+            Message::Bitfield(bits) => {
+                if peer.announced {
+                    return self.broke(key, Rule::BitfieldLate);
+                }
+                let Ok(has) = Bitfield::from_wire(bits, pieces) else {
+                    return self.broke(key, Rule::BitfieldLength);
+                };
+                peer.announced = true;
+                if has.all() {
+                    self.picker.seed_joined();
+                    peer.seed = true;
+                } else {
+                    self.picker.peer_joined(&has);
+                }
+                peer.has = has;
+                self.heard_what_it_has(key, now);
+            }
+            Message::HaveAll => {
+                if peer.announced {
+                    return self.broke(key, Rule::BitfieldLate);
+                }
+                peer.announced = true;
+                peer.has = Bitfield::full(pieces);
+                peer.seed = true;
+                self.picker.seed_joined();
+                self.heard_what_it_has(key, now);
+            }
+            Message::HaveNone => {
+                if peer.announced {
+                    return self.broke(key, Rule::BitfieldLate);
+                }
+                peer.announced = true;
+            }
+            Message::Request(request) => self.asked_of_us(key, request, now),
+            Message::Cancel(request) => {
+                if let Some(at) = peer.their_requests.iter().position(|waiting| *waiting == request) {
+                    peer.their_requests.remove(at);
+                    if peer.fast {
+                        say(&mut self.out, key, peer, now, Outgoing::Reject(request));
+                    }
+                }
+            }
+            Message::Piece { piece, begin, data } => return self.block_came(key, piece, begin, data.len(), now),
+            Message::RejectRequest(request) => {
+                let block = Block { piece: request.piece, index: request.begin / BLOCK };
+                if let Some(at) = peer.owed.iter().position(|owed| *owed == block) {
+                    peer.owed.remove(at);
+                    peer.pace.dropped(1);
+                    peer.refused = true;
+                    self.picker.gave_up(block, key);
+                }
+            }
+            Message::AllowedFast(piece) => {
+                if piece < pieces && peer.may_ask_choked.len() < MOST_ALLOWED_FAST {
+                    peer.may_ask_choked.insert(piece);
+                    self.fill(key, now);
+                }
+            }
+            Message::Extended { id: 0, payload } => {
+                if let Ok(theirs) = ExtendedHandshake::decode(payload) {
+                    if let Some(limit) = theirs.request_queue {
+                        peer.pace.set_their_limit(limit);
+                    }
+                    peer.upload_only = theirs.upload_only;
+                }
+            }
+            Message::Extended { .. } => {}
+            // The trees of v2 are not served yet; a request has to be answered all the same.
+            Message::HashRequest(request) => say(&mut self.out, key, peer, now, Outgoing::HashReject(request)),
+        }
+        Verdict::Done
+    }
+
+    /// The driver sent a block it was told to ([`Output::Upload`]).
+    pub fn sent(&mut self, key: PeerKey, request: BlockRequest, now: Time) {
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        peer.uploading = peer.uploading.saturating_sub(1);
+        peer.uploaded_since_tick += u64::from(request.length);
+        peer.said = now;
+        self.uploaded += u64::from(request.length);
+        self.pump(key);
+    }
+
+    /// A piece the driver was told to hash ([`Output::Check`]) has been.
+    pub fn checked(&mut self, piece: u32, result: Checked, now: Time) {
+        if !self.checking.remove(&piece) {
+            return;
+        }
+        // Whether the blocks said to be wrong are blocks that are here at all.
+        let somewhere = matches!(&result, Checked::BadBlocks(blocks) if {
+            let senders = self.picker.senders(piece);
+            blocks.iter().any(|block| senders.get(*block as usize).is_some_and(Option::is_some))
+        });
+        match result {
+            Checked::Good { differed } => {
+                self.picker.piece_passed(piece);
+                self.out.push_back(Output::Save { piece });
+                // What is different now from when the piece was wrong is what was wrong.
+                if let Some(senders) = self.suspects.remove(&piece) {
+                    let liars: BTreeSet<PeerKey> =
+                        differed.iter().filter_map(|block| senders.get(*block as usize).copied().flatten()).collect();
+                    for liar in liars {
+                        self.close(liar, Why::Lied);
+                    }
+                }
+                for (key, peer) in &mut self.peers {
+                    say(&mut self.out, *key, peer, now, Outgoing::Have(piece));
+                }
+                if self.picker.is_finished() && !self.said_finished {
+                    self.said_finished = true;
+                    self.out.push_back(Output::Finished);
+                    self.part_ways();
+                }
+            }
+            Checked::BadBlocks(blocks) if somewhere => {
+                let mut liars = BTreeSet::new();
+                for index in &blocks {
+                    let block = Block { piece, index: *index };
+                    if let Some(liar) = self.picker.block_failed(block) {
+                        self.wasted += u64::from(self.layout.block_len(block));
+                        liars.insert(liar);
+                    }
+                }
+                self.out.push_back(Output::DiscardBlocks { piece, blocks });
+                for liar in liars {
+                    self.close(liar, Why::Lied);
+                }
+            }
+            // Wrong, and nothing said of where that makes sense: wrong is all that is known.
+            Checked::Bad | Checked::BadBlocks(_) => {
+                let senders = self.picker.senders(piece);
+                let from = self.picker.piece_failed(piece);
+                self.wasted += u64::from(self.layout.piece_len(piece));
+                self.out.push_back(Output::Discard { piece, remember: from.len() > 1 });
+                match from[..] {
+                    // It all came from one peer, and it is wrong.
+                    [only] => self.close(only, Why::Lied),
+                    _ => {
+                        self.suspects.insert(piece, senders);
+                    }
+                }
+            }
+        }
+        self.fill_all(now);
+    }
+
+    /// Time has passed. To be called about once a second.
+    pub fn tick(&mut self, now: Time) {
+        let passed =
+            self.last_tick.replace(now).map(|last| now.since(last).as_secs_f64()).filter(|passed| *passed > 0.0);
+        let mut dead = Vec::new();
+        for (key, peer) in &mut self.peers {
+            peer.pace.tick(now);
+            if let Some(passed) = passed {
+                let measured = peer.uploaded_since_tick as f64 / passed;
+                peer.up_rate = if peer.up_rate == 0.0 { measured } else { 0.7 * peer.up_rate + 0.3 * measured };
+            }
+            peer.uploaded_since_tick = 0;
+            peer.refused = false;
+            if now.since(peer.heard) >= self.config.dead_after {
+                dead.push(*key);
+                continue;
+            }
+            // A peer that has stopped answering keeps one block, by which it is seen to
+            // come back, and the rest go to whoever will send them. After as long again
+            // it keeps none.
+            let silence = peer.pace.gives_up_after();
+            if let Some(waited) = peer.pace.waited(now).filter(|waited| *waited > silence) {
+                let keep = usize::from(waited <= silence * 2);
+                let mut dropped = 0;
+                while peer.owed.len() > keep
+                    && let Some(block) = peer.owed.pop_back()
+                {
+                    dropped += 1;
+                    self.picker.gave_up(block, *key);
+                    let length = self.layout.block_len(block);
+                    let request = BlockRequest { piece: block.piece, begin: block.begin(), length };
+                    say(&mut self.out, *key, peer, now, Outgoing::Cancel(request));
+                }
+                peer.pace.dropped(dropped);
+            }
+            if now.since(peer.said) >= self.config.keep_alive {
+                say(&mut self.out, *key, peer, now, Outgoing::KeepAlive);
+            }
+        }
+        for key in dead {
+            self.close(key, Why::Silent);
+        }
+        self.part_ways();
+        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.interest(key, now);
+            self.fill(key, now);
+        }
+        if self.next_choke.is_none_or(|at| now >= at) {
+            self.next_choke = Some(now + self.config.choke_every);
+            self.review(now);
+        }
+    }
+
+    // ---- Peers going ----
+
+    /// Forgets a peer: what it owed can be asked of others, and what only it had is rarer.
+    fn forget(&mut self, key: PeerKey) -> bool {
+        let Some(peer) = self.peers.remove(&key) else { return false };
+        for block in &peer.owed {
+            self.picker.gave_up(*block, key);
+        }
+        if peer.seed {
+            self.picker.seed_left();
+        } else {
+            self.picker.peer_left(&peer.has);
+        }
+        if self.optimistic == Some(key) {
+            self.optimistic = None;
+        }
+        if !peer.choked_by_us {
+            // Its turn is free: somebody gets it at the next tick.
+            self.next_choke = None;
+        }
+        true
+    }
+
+    fn close(&mut self, key: PeerKey, why: Why) {
+        if self.forget(key) {
+            self.out.push_back(Output::Close { peer: key, why });
+        }
+    }
+
+    fn broke(&mut self, key: PeerKey, rule: Rule) -> Verdict {
+        self.close(key, Why::Broke(rule));
+        Verdict::Done
+    }
+
+    /// With everything here, a peer that wants nothing either is a connection for nothing.
+    fn part_ways(&mut self) {
+        if !self.picker.is_finished() {
+            return;
+        }
+        let idle: Vec<PeerKey> =
+            self.peers.iter().filter(|(_, peer)| peer.seed || peer.upload_only).map(|(key, _)| *key).collect();
+        for key in idle {
+            self.close(key, Why::NothingToTrade);
+        }
+    }
+
+    // ---- Asking ----
+
+    /// A peer said what it has, or more of it.
+    fn heard_what_it_has(&mut self, key: PeerKey, now: Time) {
+        if self.picker.is_finished() && self.peers.get(&key).is_some_and(|peer| peer.seed) {
+            return self.close(key, Why::NothingToTrade);
+        }
+        self.interest(key, now);
+        self.fill(key, now);
+    }
+
+    /// Tells a peer whether it has anything we want, if that has changed.
+    fn interest(&mut self, key: PeerKey, now: Time) {
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        let interesting = if peer.seed { !self.picker.is_finished() } else { self.picker.is_interesting(&peer.has) };
+        if interesting != peer.interesting {
+            peer.interesting = interesting;
+            let message = if interesting { Outgoing::Interested } else { Outgoing::NotInterested };
+            say(&mut self.out, key, peer, now, message);
+        }
+    }
+
+    fn fill_all(&mut self, now: Time) {
+        let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
+        for key in keys {
+            self.fill(key, now);
+        }
+    }
+
+    /// Whether a peer may be asked for blocks of a piece. It may not if it had a part in
+    /// that piece when it was found wrong and somebody else has the piece: who had no part
+    /// in it then is who fetches it now. If only those who had a part have it, one of them
+    /// fetches it alone, and then right or wrong there is no doubt whose doing it was.
+    fn may_fetch(&self, key: PeerKey, piece: u32) -> bool {
+        let Some(senders) = self.suspects.get(&piece) else { return true };
+        let suspect = |peer: &PeerKey| senders.contains(&Some(*peer));
+        if !suspect(&key) {
+            return true;
+        }
+        let having = || self.peers.iter().filter(|(_, peer)| peer.has.get(piece));
+        if having().any(|(other, _)| !suspect(other)) {
+            return false;
+        }
+        // The first of them that lets us ask; failing that, the first.
+        let alone = having().find(|(_, peer)| !peer.choking_us).or_else(|| having().next());
+        alone.is_some_and(|(alone, _)| *alone == key)
+    }
+
+    /// The pieces a peer may be asked for now, if that is not simply the pieces it has.
+    fn narrowed(&self, key: PeerKey, peer: &Peer) -> Option<Bitfield> {
+        let mut narrowed = None;
+        if peer.choking_us {
+            let mut only = Bitfield::new(peer.has.len());
+            for piece in peer.may_ask_choked.iter().filter(|piece| peer.has.get(**piece)) {
+                only.set(*piece, true);
+            }
+            narrowed = Some(only);
+        }
+        for piece in self.kept_from(key, peer) {
+            narrowed.get_or_insert_with(|| peer.has.clone()).set(piece, false);
+        }
+        narrowed
+    }
+
+    /// The pieces a peer has and may not be asked for ([`Torrent::may_fetch`]).
+    fn kept_from<'a>(&'a self, key: PeerKey, peer: &'a Peer) -> impl Iterator<Item = u32> + 'a {
+        self.suspects.keys().copied().filter(move |piece| peer.has.get(*piece) && !self.may_fetch(key, *piece))
+    }
+
+    /// Asks a peer for as much as it has room for.
+    fn fill(&mut self, key: PeerKey, now: Time) {
+        let Some(peer) = self.peers.get(&key) else { return };
+        if !peer.interesting || peer.refused || (peer.choking_us && peer.may_ask_choked.is_empty()) {
+            return;
+        }
+        let room = peer.pace.room(now) as usize;
+        if room == 0 {
+            return;
+        }
+        let narrowed = self.narrowed(key, peer);
+        let has = narrowed.as_ref().unwrap_or(&peer.has);
+        let order = if peer.pace.silent(now) { Order::Commonest } else { self.order };
+        let mut picked = std::mem::take(&mut self.scratch);
+        picked.clear();
+        let mut twice = 0;
+        let hedge = Hedge {
+            peers: &self.peers,
+            layout: &self.layout,
+            allowance: &self.allowance,
+            downloaded: self.downloaded,
+            now,
+            asker: key,
+            pressing: true,
+        };
+        // What a player is waiting for and somebody is slow with comes before anything new.
+        if self.streaming {
+            hedge.ask(&mut self.picker, has, room.min(HEDGES_AT_ONCE), &mut picked, &mut twice);
+        }
+        self.picker.pick(key, has, room - picked.len(), order, &mut picked);
+        let hedge = Hedge { pressing: self.picker.all_asked(), ..hedge };
+        // And a peer left with nothing new to give helps with what others are late with;
+        // or, once everything has been asked of somebody, with what it would be quicker
+        // with. Sooner than that, quicker is not reason enough: what it sends twice it
+        // could have sent somebody who has not got it.
+        if picked.len() < room {
+            hedge.ask(&mut self.picker, has, (room - picked.len()).min(HEDGES_AT_ONCE), &mut picked, &mut twice);
+        }
+        if let Some(peer) = self.peers.get_mut(&key).filter(|_| !picked.is_empty()) {
+            for block in &picked {
+                peer.owed.push_back(*block);
+                let length = self.layout.block_len(*block);
+                let request = BlockRequest { piece: block.piece, begin: block.begin(), length };
+                self.out.push_back(Output::Send { peer: key, message: Outgoing::Request(request) });
+            }
+            peer.pace.asked(now, picked.len() as u32);
+            peer.said = now;
+            self.allowance.spend(twice);
+        }
+        self.scratch = picked;
+    }
+
+    /// A block came.
+    fn block_came(&mut self, key: PeerKey, piece: u32, begin: u32, length: usize, now: Time) -> Verdict {
+        let block = Block { piece, index: begin / BLOCK };
+        let whole = u32::try_from(length).is_ok_and(|length| length == self.layout.block_len(block));
+        if !begin.is_multiple_of(BLOCK) || !whole || length == 0 {
+            return self.broke(key, Rule::NotABlock);
+        }
+        let length = length as u32;
+        let allowed = self.may_fetch(key, piece);
+        let Some(peer) = self.peers.get_mut(&key) else { return Verdict::Done };
+        let owed = peer.owed.iter().position(|owed| *owed == block);
+        if let Some(at) = owed {
+            peer.owed.remove(at);
+            peer.pace.arrived(now, length);
+        }
+        // From a peer that is kept away from this piece, asked before it was: not taken,
+        // or the piece could never be told from the one that was wrong.
+        if !allowed && owed.is_some() {
+            self.picker.gave_up(block, key);
+        }
+        let arrival = allowed.then(|| self.picker.received(block, key)).filter(|arrival| arrival.fresh);
+        let Some(arrival) = arrival else {
+            self.wasted += u64::from(length);
+            self.fill(key, now);
+            return Verdict::Done;
+        };
+        self.downloaded += u64::from(length);
+        for other in arrival.cancel.into_iter().flatten() {
+            let Some(peer) = self.peers.get_mut(&other) else { continue };
+            if let Some(at) = peer.owed.iter().position(|owed| *owed == block) {
+                peer.owed.remove(at);
+                peer.pace.dropped(1);
+                let request = BlockRequest { piece, begin, length };
+                say(&mut self.out, other, peer, now, Outgoing::Cancel(request));
+            }
+        }
+        if arrival.piece_complete && self.checking.insert(piece) {
+            self.out.push_back(Output::Check { piece });
+        }
+        self.fill(key, now);
+        for other in arrival.cancel.into_iter().flatten() {
+            self.fill(other, now);
+        }
+        Verdict::Keep(block)
+    }
+
+    // ---- Giving ----
+
+    /// A peer asked us for a block.
+    fn asked_of_us(&mut self, key: PeerKey, request: BlockRequest, now: Time) {
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        let can = !peer.choked_by_us
+            && request.length <= BLOCK
+            && self.layout.holds(request.piece, request.begin, request.length)
+            && self.picker.have().get(request.piece)
+            && peer.their_requests.len() < self.config.request_queue as usize
+            && !peer.their_requests.contains(&request);
+        if can {
+            peer.their_requests.push_back(request);
+            self.pump(key);
+        } else if peer.fast {
+            say(&mut self.out, key, peer, now, Outgoing::Reject(request));
+        }
+    }
+
+    /// Hands the driver a peer's next requests, as many as it is given at a time.
+    fn pump(&mut self, key: PeerKey) {
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        while peer.uploading < self.config.uploads_at_once
+            && let Some(request) = peer.their_requests.pop_front()
+        {
+            peer.uploading += 1;
+            self.out.push_back(Output::Upload { peer: key, request });
+        }
+    }
+
+    fn choke(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time) {
+        peer.choked_by_us = true;
+        say(out, key, peer, now, Outgoing::Choke);
+        // What it asked for and has not been sent, it will not be: with the fast
+        // extension each has to be told so.
+        while let Some(request) = peer.their_requests.pop_front() {
+            if peer.fast {
+                say(out, key, peer, now, Outgoing::Reject(request));
+            }
+        }
+    }
+
+    /// A peer that has just said it is interested is not kept waiting for the next round
+    /// if there is a turn free.
+    fn unchoke_if_room(&mut self, key: PeerKey, now: Time) {
+        let taken = self.peers.values().filter(|peer| !peer.choked_by_us && peer.interested_in_us).count();
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        if taken < self.config.upload_slots && peer.choked_by_us && !peer.seed {
+            peer.choked_by_us = false;
+            say(&mut self.out, key, peer, now, Outgoing::Unchoke);
+        }
+    }
+
+    /// Decides anew who is uploaded to: of the peers that want something, those we get
+    /// the most from (or, with nothing left to get, those that take the most), and one
+    /// more by chance, a new peer three times as likely as an old one.
+    fn review(&mut self, now: Time) {
+        let seeding = self.picker.is_finished();
+        let slots = self.config.upload_slots;
+        struct Wanting {
+            key: PeerKey,
+            rate: f64,
+            unchoked: bool,
+            new: bool,
+        }
+        let mut wanting: Vec<Wanting> = self
+            .peers
+            .iter()
+            .filter(|(_, peer)| peer.interested_in_us && !peer.seed)
+            .map(|(key, peer)| Wanting {
+                key: *key,
+                rate: if seeding { peer.up_rate } else { peer.pace.rate() },
+                unchoked: !peer.choked_by_us,
+                new: now.since(peer.connected) < NEW,
+            })
+            .collect();
+        // Of two as good, the one that has its turn already keeps it.
+        wanting.sort_by(|a, b| b.rate.total_cmp(&a.rate).then(b.unchoked.cmp(&a.unchoked)).then(a.key.cmp(&b.key)));
+        let mut chosen: BTreeSet<PeerKey> = BTreeSet::new();
+        if wanting.len() <= slots {
+            chosen.extend(wanting.iter().map(|peer| peer.key));
+            self.optimistic = None;
+        } else if slots > 0 {
+            let (best, rest) = wanting.split_at(slots - 1);
+            chosen.extend(best.iter().map(|peer| peer.key));
+            let kept = self
+                .optimistic
+                .filter(|lucky| now < self.optimistic_until && rest.iter().any(|peer| peer.key == *lucky));
+            let lucky = kept.or_else(|| {
+                self.optimistic_until = now + self.config.optimistic_every;
+                let weight = |peer: &Wanting| if peer.new { 3 } else { 1 };
+                let mut roll = self.roll() % rest.iter().map(weight).sum::<u64>().max(1);
+                rest.iter()
+                    .find(|peer| roll.checked_sub(weight(peer)).map(|left| roll = left).is_none())
+                    .map(|peer| peer.key)
+            });
+            chosen.extend(lucky);
+            self.optimistic = lucky;
+        }
+        for (key, peer) in &mut self.peers {
+            let chosen = chosen.contains(key);
+            if chosen && peer.choked_by_us {
+                peer.choked_by_us = false;
+                say(&mut self.out, *key, peer, now, Outgoing::Unchoke);
+            } else if !chosen && !peer.choked_by_us {
+                Torrent::choke(&mut self.out, *key, peer, now);
+            }
+        }
+    }
+
+    fn roll(&mut self) -> u64 {
+        self.chance ^= self.chance << 13;
+        self.chance ^= self.chance >> 7;
+        self.chance ^= self.chance << 17;
+        self.chance.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+}
+
+/// What it takes to say whether a block one peer owes is worth asking of another.
+struct Hedge<'a> {
+    peers: &'a BTreeMap<PeerKey, Peer>,
+    layout: &'a Layout,
+    allowance: &'a Allowance,
+    downloaded: u64,
+    now: Time,
+    asker: PeerKey,
+    /// Whether being quicker is reason enough, or only the owner being late.
+    pressing: bool,
+}
+
+impl Hedge<'_> {
+    /// Asks the asker too for up to `want` blocks that others owe, where that is worth it
+    /// and the allowance has room, adding their bytes to `twice`.
+    fn ask(&self, picker: &mut Picker, has: &Bitfield, want: usize, picked: &mut Vec<Block>, twice: &mut u32) {
+        let Some(asker) = self.peers.get(&self.asker) else { return };
+        let ours = asker.pace.expected_wait((asker.owed.len() + picked.len()) as u32);
+        let worth = |block: Block, owner: PeerKey| {
+            let length = self.layout.block_len(block);
+            if !self.allowance.allows(self.downloaded, twice.saturating_add(length)) {
+                return false;
+            }
+            // Whoever owes it is gone, and it was not given up: nobody will send it.
+            let Some(owner) = self.peers.get(&owner) else { return true };
+            let late = owner.pace.late(self.now);
+            let if_ahead = |ahead: usize| {
+                pace::worth_asking_twice(owner.pace.expected_wait(ahead as u32), ours, late, self.pressing)
+            };
+            // The longer the owner would be, the more it is worth it: so the last block
+            // it owes is the likeliest and the first the least, and only between the two
+            // does it matter where this one stands.
+            let worth = if_ahead(owner.owed.len())
+                && (if_ahead(0) || owner.owed.iter().position(|owed| *owed == block).is_none_or(if_ahead));
+            if worth {
+                *twice += length;
+            }
+            worth
+        };
+        picker.pick_again(self.asker, has, want, worth, picked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use super::*;
+    use crate::bencode::Item;
+
+    const PIECES: u32 = 8;
+    const BLOCKS: u32 = 4;
+
+    fn layout() -> Arc<Layout> {
+        // The last piece is a block and a bit.
+        let size = u64::from(PIECES - 1) * u64::from(BLOCKS * BLOCK) + u64::from(BLOCK) + 100;
+        Arc::new(Layout::end_to_end(BLOCKS * BLOCK, [size]).unwrap())
+    }
+
+    fn at(millis: u64) -> Time {
+        Time::from_micros(millis * 1000)
+    }
+
+    const FAST: Hello = Hello { fast: true, extended: true };
+    const OLD: Hello = Hello { fast: false, extended: false };
+
+    fn empty() -> Torrent {
+        Torrent::new(layout(), &Bitfield::new(PIECES), Config::default())
+    }
+
+    fn whole() -> Torrent {
+        Torrent::new(layout(), &Bitfield::full(PIECES), Config::default())
+    }
+
+    fn drain(torrent: &mut Torrent) -> Vec<Output> {
+        std::iter::from_fn(|| torrent.poll()).collect()
+    }
+
+    /// What was said to one peer, of everything the torrent wants done.
+    fn said(outputs: &[Output], to: u32) -> Vec<Outgoing> {
+        let to_it = |output: &Output| match output {
+            Output::Send { peer, message } if *peer == PeerKey(to) => Some(message.clone()),
+            _ => None,
+        };
+        outputs.iter().filter_map(to_it).collect()
+    }
+
+    fn requests(outputs: &[Output], to: u32) -> Vec<BlockRequest> {
+        let request = |message: Outgoing| match message {
+            Outgoing::Request(request) => Some(request),
+            _ => None,
+        };
+        said(outputs, to).into_iter().filter_map(request).collect()
+    }
+
+    /// Hands the torrent a block as if the peer had sent it.
+    fn give(torrent: &mut Torrent, from: u32, request: BlockRequest, now: Time) -> Verdict {
+        let data = vec![0; request.length as usize];
+        torrent.message(PeerKey(from), &Message::Piece { piece: request.piece, begin: request.begin, data: &data }, now)
+    }
+
+    /// A peer that has everything connects and lets us ask.
+    fn seed_joins(torrent: &mut Torrent, key: u32, hello: Hello, now: Time) {
+        torrent.peer_connected(PeerKey(key), hello, now);
+        torrent.message(PeerKey(key), &Message::Bitfield(&Bitfield::full(PIECES).to_wire()), now);
+        torrent.message(PeerKey(key), &Message::Unchoke, now);
+    }
+
+    /// Answers everything the torrent asks of its peers, with `answer` saying what each
+    /// peer does with a request, until nothing more is asked. Pieces are found right
+    /// unless `wrong` says otherwise. Gives everything else the torrent wanted done.
+    fn serve(
+        torrent: &mut Torrent,
+        now: &mut u64,
+        mut answer: impl FnMut(u32, BlockRequest) -> bool,
+        mut wrong: impl FnMut(u32) -> Option<Checked>,
+    ) -> Vec<Output> {
+        let mut rest = Vec::new();
+        for _ in 0..10_000 {
+            let outputs = drain(torrent);
+            if outputs.is_empty() {
+                // Nothing to do but let time pass, and see whether that changes anything.
+                *now += 1000;
+                torrent.tick(at(*now));
+                if torrent.out.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            for output in outputs {
+                match output {
+                    Output::Send { peer, message: Outgoing::Request(request) } => {
+                        if answer(peer.0, request) {
+                            *now += 10;
+                            give(torrent, peer.0, request, at(*now));
+                        }
+                    }
+                    Output::Check { piece } => {
+                        let result = wrong(piece).unwrap_or(Checked::Good { differed: Vec::new() });
+                        torrent.checked(piece, result, at(*now));
+                    }
+                    other => rest.push(other),
+                }
+            }
+        }
+        rest
+    }
+
+    #[test]
+    fn what_is_said_first() {
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        let hello = said(&drain(&mut torrent), 1);
+        let [Outgoing::Extended { id: 0, payload }, Outgoing::HaveNone] = &hello[..] else { panic!("{hello:?}") };
+        let ours = ExtendedHandshake::decode(payload).unwrap();
+        assert_eq!((ours.request_queue, ours.upload_only), (Some(500), false));
+        // To a peer that knows none of the extensions, with nothing to show: nothing.
+        torrent.peer_connected(PeerKey(2), OLD, at(0));
+        assert_eq!(drain(&mut torrent), []);
+
+        let mut torrent = whole();
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        assert!(matches!(&said(&drain(&mut torrent), 1)[..], [Outgoing::Extended { .. }, Outgoing::HaveAll]));
+        torrent.peer_connected(PeerKey(2), OLD, at(0));
+        assert_eq!(said(&drain(&mut torrent), 2), [Outgoing::Bitfield(vec![0xff])]);
+    }
+
+    #[test]
+    fn a_torrent_from_one_peer_from_first_word_to_last() {
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        torrent.message(PeerKey(1), &Message::Bitfield(&[0xff]), at(0));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Interested]);
+        assert_eq!(torrent.holdup(at(0)), Some(Holdup::AllChoking { peers: 1 }));
+        torrent.message(PeerKey(1), &Message::Unchoke, at(0));
+        // A peer nothing is known of is asked for two blocks, and one more with every
+        // block it sends.
+        let asked = requests(&drain(&mut torrent), 1);
+        assert_eq!(asked.len(), 2);
+        assert_eq!(give(&mut torrent, 1, asked[0], at(10)), Verdict::Keep(Block { piece: asked[0].piece, index: 0 }));
+        let more = requests(&drain(&mut torrent), 1);
+        assert_eq!(more.len(), 2);
+        assert_eq!(torrent.holdup(at(10)), None);
+
+        let mut now = 10;
+        for request in [asked[1], more[0], more[1]] {
+            now += 10;
+            give(&mut torrent, 1, request, at(now));
+        }
+        let rest = serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(torrent.is_finished());
+        assert_eq!(torrent.downloaded(), layout().size());
+        assert_eq!((torrent.wasted(), torrent.asked_twice()), (0, 0));
+        // Every piece saved once and told to the peer, and then the end of it: a peer
+        // with everything is no use to one with everything.
+        let saved = rest.iter().filter(|output| matches!(output, Output::Save { .. })).count();
+        assert_eq!(saved, PIECES as usize);
+        assert_eq!(
+            said(&rest, 1).iter().filter(|message| matches!(message, Outgoing::Have(_))).count(),
+            PIECES as usize
+        );
+        assert!(rest.contains(&Output::Finished));
+        assert_eq!(rest.last(), Some(&Output::Close { peer: PeerKey(1), why: Why::NothingToTrade }));
+        assert_eq!(torrent.peer_count(), 0);
+    }
+
+    #[test]
+    fn the_last_block_of_the_last_piece_is_as_long_as_it_is() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let mut now = 0;
+        let mut all = Vec::new();
+        let answer = |_, request| {
+            all.push(request);
+            true
+        };
+        serve(&mut torrent, &mut now, answer, |_| None);
+        let last: Vec<&BlockRequest> = all.iter().filter(|request| request.piece == PIECES - 1).collect();
+        assert_eq!(last.len(), 2);
+        assert!(last.contains(&&BlockRequest { piece: PIECES - 1, begin: BLOCK, length: 100 }));
+    }
+
+    #[test]
+    fn what_a_peer_may_not_say() {
+        let broke = |torrent: &mut Torrent, rule: Rule| {
+            let outputs = drain(torrent);
+            assert_eq!(outputs.last(), Some(&Output::Close { peer: PeerKey(1), why: Why::Broke(rule) }), "{outputs:?}");
+            assert_eq!(torrent.peer_count(), 0);
+        };
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        torrent.message(PeerKey(1), &Message::Have(PIECES), at(0));
+        broke(&mut torrent, Rule::NoSuchPiece);
+
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        torrent.message(PeerKey(1), &Message::Bitfield(&[0xff, 0]), at(0));
+        broke(&mut torrent, Rule::BitfieldLength);
+
+        // What it has, whole, after it began saying it piece by piece.
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        torrent.message(PeerKey(1), &Message::Have(3), at(0));
+        torrent.message(PeerKey(1), &Message::Bitfield(&[0xff]), at(0));
+        broke(&mut torrent, Rule::BitfieldLate);
+        // With it went what it had: nobody has piece 3 now.
+        assert_eq!(torrent.picker().availability(3), 0);
+
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.message(PeerKey(1), &Message::HaveAll, at(0));
+        torrent.message(PeerKey(1), &Message::HaveNone, at(0));
+        broke(&mut torrent, Rule::BitfieldLate);
+
+        // Bytes that are no block: off the grid, too short, of no piece, of no length.
+        for (piece, begin, length) in
+            [(0, 1, BLOCK), (0, 0, BLOCK - 1), (PIECES, 0, BLOCK), (0, 0, 0), (7, BLOCK, BLOCK)]
+        {
+            seed_joins(&mut torrent, 1, OLD, at(0));
+            give(&mut torrent, 1, BlockRequest { piece, begin, length }, at(0));
+            broke(&mut torrent, Rule::NotABlock);
+        }
+        // And what does it no harm: messages nobody knows, and what is not acted on yet.
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        for message in [
+            Message::Unknown { id: 99, payload: b"?" },
+            Message::Port(6881),
+            Message::SuggestPiece(1),
+            Message::KeepAlive,
+        ] {
+            torrent.message(PeerKey(1), &message, at(0));
+        }
+        assert_eq!(torrent.peer_count(), 1);
+    }
+
+    #[test]
+    fn a_peer_becomes_a_seed_piece_by_piece() {
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        for piece in 0..PIECES {
+            torrent.message(PeerKey(1), &Message::Have(piece), at(0));
+            torrent.message(PeerKey(1), &Message::Have(piece), at(0));
+        }
+        assert!((0..PIECES).all(|piece| torrent.picker().availability(piece) == 1));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Interested]);
+        torrent.peer_closed(PeerKey(1), at(0));
+        assert!((0..PIECES).all(|piece| torrent.picker().availability(piece) == 0));
+        assert_eq!(torrent.holdup(at(0)), Some(Holdup::NoPeers));
+    }
+
+    #[test]
+    fn choked_without_the_fast_extension_is_refused_and_with_it_is_not() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        seed_joins(&mut torrent, 2, FAST, at(0));
+        let outputs = drain(&mut torrent);
+        let (old, fast) = (requests(&outputs, 1), requests(&outputs, 2));
+        assert_eq!((old.len(), fast.len()), (2, 2));
+
+        // The old way, a choke takes back everything: it can be asked of the other at once.
+        torrent.message(PeerKey(1), &Message::Choke, at(100));
+        give(&mut torrent, 2, fast[0], at(100));
+        let again = requests(&drain(&mut torrent), 2);
+        assert!(old.iter().all(|request| again.contains(request)), "{again:?}");
+        // And what it sends all the same was not being waited for from it any more.
+        assert_eq!(
+            give(&mut torrent, 1, old[0], at(200)),
+            Verdict::Keep(Block { piece: old[0].piece, index: old[0].begin / BLOCK })
+        );
+
+        // The new way, each request is answered: by the block, or by a refusal.
+        torrent.message(PeerKey(2), &Message::Choke, at(300));
+        assert_eq!(requests(&drain(&mut torrent), 1), [], "the old peer is choking us still");
+        torrent.message(PeerKey(1), &Message::Unchoke, at(300));
+        let before = requests(&drain(&mut torrent), 1);
+        assert!(!before.contains(&fast[1]), "the fast peer owes it still");
+        torrent.message(PeerKey(2), &Message::RejectRequest(fast[1]), at(400));
+        // A refusal is not answered by asking the same peer again; the block is free for
+        // whoever has room next.
+        assert_eq!(requests(&drain(&mut torrent), 2), []);
+        give(&mut torrent, 1, before[0], at(500));
+        give(&mut torrent, 1, before[1], at(510));
+        let mut now = 510;
+        let mut asked_of_old = Vec::new();
+        let answer = |peer, request| {
+            if peer == 1 {
+                asked_of_old.push(request);
+            }
+            peer == 1
+        };
+        serve(&mut torrent, &mut now, answer, |_| None);
+        assert!(asked_of_old.contains(&fast[1]));
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn a_peer_may_say_what_it_will_send_while_it_chokes() {
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.message(PeerKey(1), &Message::HaveAll, at(0));
+        drain(&mut torrent);
+        torrent.message(PeerKey(1), &Message::AllowedFast(5), at(0));
+        torrent.message(PeerKey(1), &Message::AllowedFast(PIECES), at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|request| request.piece == 5));
+        assert_eq!(torrent.holdup(at(0)), None);
+    }
+
+    #[test]
+    fn what_is_asked_of_us() {
+        let mut torrent = whole();
+        let block = |piece: u32, index: u32| BlockRequest { piece, begin: index * BLOCK, length: BLOCK };
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.peer_connected(PeerKey(2), OLD, at(0));
+        drain(&mut torrent);
+        // Not while it is choked: refused to its face if it can be told so, else not answered.
+        torrent.message(PeerKey(1), &Message::Request(block(0, 0)), at(0));
+        torrent.message(PeerKey(2), &Message::Request(block(0, 0)), at(0));
+        assert_eq!(drain(&mut torrent), [Output::Send { peer: PeerKey(1), message: Outgoing::Reject(block(0, 0)) }]);
+
+        // Interested, with a turn free: unchoked at once, not at the next round.
+        torrent.message(PeerKey(1), &Message::Interested, at(0));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Unchoke]);
+        for index in 0..BLOCKS {
+            torrent.message(PeerKey(1), &Message::Request(block(1, index)), at(0));
+            torrent.message(PeerKey(1), &Message::Request(block(2, index)), at(0));
+        }
+        // The driver is given four at a time; the rest can still be taken back.
+        let upload = |piece, index| Output::Upload { peer: PeerKey(1), request: block(piece, index) };
+        assert_eq!(drain(&mut torrent), [upload(1, 0), upload(2, 0), upload(1, 1), upload(2, 1)]);
+        torrent.message(PeerKey(1), &Message::Cancel(block(1, 2)), at(0));
+        torrent.message(PeerKey(1), &Message::Cancel(block(1, 0)), at(0));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Reject(block(1, 2))], "one was with the driver already");
+        torrent.sent(PeerKey(1), block(1, 0), at(10));
+        torrent.sent(PeerKey(1), block(2, 0), at(20));
+        assert_eq!(drain(&mut torrent), [upload(2, 2), upload(1, 3)]);
+        assert_eq!(torrent.uploaded(), 2 * u64::from(BLOCK));
+
+        // What makes no sense is refused: too much at once, past the end, of no piece, and
+        // what is waiting already.
+        let too_long = BlockRequest { piece: 3, begin: 0, length: BLOCK + 1 };
+        let past = BlockRequest { piece: PIECES - 1, begin: BLOCK, length: 101 };
+        for request in [too_long, past, block(PIECES, 0), block(2, 3)] {
+            torrent.message(PeerKey(1), &Message::Request(request), at(30));
+        }
+        let refused = said(&drain(&mut torrent), 1);
+        assert_eq!(refused, [too_long, past, block(PIECES, 0), block(2, 3)].map(Outgoing::Reject));
+        torrent.message(
+            PeerKey(1),
+            &Message::HashRequest(HashRequest {
+                pieces_root: [0; 32],
+                base_layer: 0,
+                index: 0,
+                length: 1,
+                proof_layers: 0,
+            }),
+            at(30),
+        );
+        assert!(matches!(&said(&drain(&mut torrent), 1)[..], [Outgoing::HashReject(_)]));
+    }
+
+    #[test]
+    fn a_piece_we_have_not_is_not_given() {
+        let mut have = Bitfield::new(PIECES);
+        have.set(2, true);
+        let mut torrent = Torrent::new(layout(), &have, Config::default());
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.message(PeerKey(1), &Message::Interested, at(0));
+        drain(&mut torrent);
+        let block = |piece: u32| BlockRequest { piece, begin: 0, length: BLOCK };
+        torrent.message(PeerKey(1), &Message::Request(block(3)), at(0));
+        torrent.message(PeerKey(1), &Message::Request(block(2)), at(0));
+        let reject = Output::Send { peer: PeerKey(1), message: Outgoing::Reject(block(3)) };
+        assert_eq!(drain(&mut torrent), [reject, Output::Upload { peer: PeerKey(1), request: block(2) }]);
+    }
+
+    /// Peers `1..=count`, all interested in a torrent that is whole.
+    fn wanted_by(count: u32, config: Config) -> Torrent {
+        let mut torrent = Torrent::new(layout(), &Bitfield::full(PIECES), config);
+        for key in 1..=count {
+            torrent.peer_connected(PeerKey(key), FAST, at(0));
+            torrent.message(PeerKey(key), &Message::Interested, at(0));
+        }
+        torrent
+    }
+
+    fn unchoked(torrent: &Torrent) -> Vec<u32> {
+        torrent.peers.iter().filter(|(_, peer)| !peer.choked_by_us).map(|(key, _)| key.0).collect()
+    }
+
+    #[test]
+    fn who_is_uploaded_to() {
+        let mut torrent = wanted_by(10, Config::default());
+        // The first four to ask have the four turns, until the first round.
+        assert_eq!(unchoked(&torrent), [1, 2, 3, 4]);
+        // Peers 7, 8 and 9 take the most. They are given turns, and one more goes by chance.
+        let block = BlockRequest { piece: 0, begin: 0, length: BLOCK };
+        let mut lucky = BTreeSet::new();
+        for second in 1..=300u64 {
+            for (peer, blocks) in [(7, 3), (8, 2), (9, 1)] {
+                for _ in 0..blocks {
+                    torrent.sent(PeerKey(peer), block, at(second * 1000));
+                }
+            }
+            for peer in 1..=10 {
+                torrent.message(PeerKey(peer), &Message::KeepAlive, at(second * 1000));
+            }
+            torrent.tick(at(second * 1000));
+            if second > 20 {
+                let turns = unchoked(&torrent);
+                assert_eq!(turns.len(), 4, "{turns:?}");
+                assert!([7, 8, 9].iter().all(|best| turns.contains(best)), "{turns:?}");
+                lucky.extend(turns.into_iter().filter(|peer| ![7, 8, 9].contains(peer)));
+            }
+        }
+        // In five minutes the turn that goes by chance has gone to most of the others.
+        assert!(lucky.len() >= 5, "{lucky:?}");
+        // One that was choked is told so, and what it was waiting for is refused.
+        let outputs = drain(&mut torrent);
+        assert!(said(&outputs, 1).contains(&Outgoing::Choke));
+    }
+
+    #[test]
+    fn a_turn_given_up_is_taken_at_once() {
+        let mut torrent = wanted_by(6, Config::default());
+        torrent.tick(at(1000));
+        let before = unchoked(&torrent);
+        assert_eq!(before.len(), 4);
+        torrent.peer_closed(PeerKey(before[0]), at(1500));
+        torrent.tick(at(2000));
+        let after = unchoked(&torrent);
+        assert_eq!(after.len(), 4, "{after:?}");
+        // And nobody at all is uploaded to with no turns to give.
+        let mut miser = wanted_by(3, Config { upload_slots: 0, ..Config::default() });
+        miser.tick(at(1000));
+        assert_eq!(unchoked(&miser), []);
+    }
+
+    #[test]
+    fn a_wrong_piece_from_one_peer_is_that_peers_doing() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let mut now = 0;
+        let failed = Cell::new(None);
+        let wrong = |piece| failed.replace(failed.get().or(Some(piece))).is_none().then_some(Checked::Bad);
+        let rest = serve(&mut torrent, &mut now, |_, _| true, wrong);
+        let discard = rest.iter().position(|output| matches!(output, Output::Discard { remember: false, .. }));
+        let close = rest.iter().position(|output| *output == Output::Close { peer: PeerKey(1), why: Why::Lied });
+        assert!(discard.is_some() && close.is_some() && discard < close, "{rest:?}");
+        assert_eq!(torrent.peer_count(), 0);
+        assert_eq!(torrent.wasted(), u64::from(layout().piece_len(failed.get().unwrap())));
+        assert!(!torrent.is_finished());
+    }
+
+    #[test]
+    fn a_wrong_piece_from_several_is_fetched_from_others_and_then_it_is_known_whose_it_was() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        seed_joins(&mut torrent, 2, FAST, at(0));
+        let mut now = 0;
+        // Both send their two blocks; whichever piece is whole first is found wrong.
+        let bad_piece = Cell::new(None);
+        let mut order = Vec::new();
+        let rest = serve(
+            &mut torrent,
+            &mut now,
+            |peer, request| {
+                order.push((peer, request));
+                true
+            },
+            |piece| bad_piece.replace(bad_piece.get().or(Some(piece))).is_none().then_some(Checked::Bad),
+        );
+        let bad = bad_piece.get().unwrap();
+        // Told to remember it, since there is no saying yet who it was.
+        assert!(rest.contains(&Output::Discard { piece: bad, remember: true }), "{rest:?}");
+        // Nobody was dropped for it, and the torrent could not be finished: the piece is
+        // only to be had from the two that had a part in it, and of those one alone is
+        // asked, so that there is no doubt the second time.
+        assert!(!rest.iter().any(|output| matches!(output, Output::Close { why: Why::Lied, .. })));
+        let of_bad: Vec<u32> =
+            order.iter().filter(|(_, request)| request.piece == bad).map(|(peer, _)| *peer).collect();
+        let (first, again) = of_bad.split_at(BLOCKS as usize);
+        assert!(first.contains(&1) && first.contains(&2), "{first:?}");
+        assert!(again.len() == BLOCKS as usize && again.iter().all(|peer| *peer == again[0]), "{again:?}");
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn the_blocks_that_differ_name_the_liar() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        seed_joins(&mut torrent, 2, FAST, at(0));
+        // A third has everything too, and does not let us ask yet.
+        torrent.peer_connected(PeerKey(3), FAST, at(0));
+        torrent.message(PeerKey(3), &Message::HaveAll, at(0));
+        let mut now = 0;
+        // Who sent each block of each piece, in the order they came.
+        let first: RefCell<BTreeMap<u32, Vec<(u32, u32)>>> = RefCell::default();
+        let bad_piece = Cell::new(None);
+        let answer = |peer: u32, request: BlockRequest| {
+            first.borrow_mut().entry(request.piece).or_default().push((request.begin / BLOCK, peer));
+            true
+        };
+        let wrong = |piece: u32| match bad_piece.get() {
+            None => {
+                bad_piece.set(Some(piece));
+                Some(Checked::Bad)
+            }
+            // It comes right the second time, and the blocks peer 2 sent the first
+            // time are not what they were.
+            Some(bad) if bad == piece => {
+                let first = first.borrow();
+                let senders = &first[&piece][..BLOCKS as usize];
+                let differed = senders.iter().filter(|(_, peer)| *peer == 2).map(|(block, _)| *block).collect();
+                Some(Checked::Good { differed })
+            }
+            Some(_) => None,
+        };
+        // The first piece that is whole is wrong, and it is of the two. Neither is asked
+        // for it again while there is a third that has it: everything else comes, and
+        // that piece waits for the third.
+        let rest = serve(&mut torrent, &mut now, answer, wrong);
+        let bad = bad_piece.get().unwrap();
+        assert!(rest.contains(&Output::Discard { piece: bad, remember: true }));
+        assert_eq!(torrent.have().count(), PIECES - 1);
+        assert_eq!(first.borrow()[&bad].len(), BLOCKS as usize);
+        // Why nothing comes is the third, and not the two that would send it gladly.
+        assert_eq!(torrent.holdup(at(now)), Some(Holdup::AllChoking { peers: 1 }));
+        torrent.message(PeerKey(3), &Message::Unchoke, at(now));
+        let rest = serve(&mut torrent, &mut now, answer, wrong);
+        let first = first.into_inner();
+        let lied: Vec<&Output> =
+            rest.iter().filter(|output| matches!(output, Output::Close { why: Why::Lied, .. })).collect();
+        assert_eq!(lied, [&Output::Close { peer: PeerKey(2), why: Why::Lied }]);
+        // The second time it was fetched by the peer that had no part in the first.
+        assert!(first[&bad][BLOCKS as usize..].iter().all(|(_, peer)| *peer == 3), "{:?}", first[&bad]);
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn a_v2_torrent_names_the_block_and_so_the_peer() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        seed_joins(&mut torrent, 2, FAST, at(0));
+        let mut now = 0;
+        let sent: RefCell<BTreeMap<(u32, u32), u32>> = RefCell::default();
+        let blamed = Cell::new(None);
+        let rest = serve(
+            &mut torrent,
+            &mut now,
+            |peer, request| {
+                sent.borrow_mut().insert((request.piece, request.begin / BLOCK), peer);
+                true
+            },
+            |piece| {
+                blamed.get().is_none().then(|| {
+                    blamed.set(Some(sent.borrow()[&(piece, 1)]));
+                    Checked::BadBlocks(vec![1])
+                })
+            },
+        );
+        let liar = PeerKey(blamed.get().unwrap());
+        assert!(rest.contains(&Output::Close { peer: liar, why: Why::Lied }));
+        assert!(rest.iter().any(|output| matches!(output, Output::DiscardBlocks { blocks, .. } if *blocks == [1])));
+        assert_eq!(torrent.wasted(), u64::from(BLOCK));
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn a_peer_that_goes_quiet_keeps_one_block_and_then_none() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        assert_eq!(asked.len(), 2);
+        // Nothing is known of how fast it is: it has half a minute.
+        for second in 1..=30 {
+            torrent.tick(at(second * 1000));
+        }
+        assert_eq!(drain(&mut torrent), []);
+        torrent.tick(at(31_000));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Cancel(asked[1])]);
+        assert_eq!(torrent.holdup(at(31_000)), Some(Holdup::PeersSilent { peers: 1 }));
+        // Another peer is asked for what was taken from it, and for more.
+        seed_joins(&mut torrent, 2, FAST, at(31_000));
+        let others = requests(&drain(&mut torrent), 2);
+        assert!(others.contains(&asked[1]) && !others.contains(&asked[0]), "{others:?}");
+        assert_eq!(torrent.holdup(at(31_000)), None);
+        for second in 32..=61 {
+            torrent.tick(at(second * 1000));
+        }
+        let outputs = drain(&mut torrent);
+        assert!(said(&outputs, 1).contains(&Outgoing::Cancel(asked[0])), "{outputs:?}");
+        // It is tried with one block at a time, and when one comes it is back.
+        let probe = requests(&outputs, 1);
+        assert_eq!(probe.len(), 1);
+        give(&mut torrent, 1, probe[0], at(62_000));
+        assert!(!requests(&drain(&mut torrent), 1).is_empty());
+    }
+
+    #[test]
+    fn a_peer_that_says_nothing_at_all_is_gone() {
+        let mut torrent = whole();
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        torrent.peer_connected(PeerKey(2), OLD, at(0));
+        drain(&mut torrent);
+        for second in 1..=239 {
+            torrent.tick(at(second * 1000));
+            torrent.message(PeerKey(2), &Message::KeepAlive, at(second * 1000));
+        }
+        // Each was sent a word to keep the connection open, and one of them answered.
+        let outputs = drain(&mut torrent);
+        assert_eq!(said(&outputs, 1), [Outgoing::KeepAlive, Outgoing::KeepAlive]);
+        torrent.tick(at(240_000));
+        assert_eq!(drain(&mut torrent), [Output::Close { peer: PeerKey(1), why: Why::Silent }]);
+        assert_eq!(torrent.peer_count(), 1);
+    }
+
+    #[test]
+    fn a_block_that_comes_twice_is_kept_once() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        assert!(matches!(give(&mut torrent, 1, asked[0], at(10)), Verdict::Keep(_)));
+        assert_eq!(give(&mut torrent, 1, asked[0], at(20)), Verdict::Done);
+        assert_eq!((torrent.downloaded(), torrent.wasted()), (u64::from(BLOCK), u64::from(BLOCK)));
+    }
+
+    #[test]
+    fn files_not_wanted_are_not_fetched_and_wanting_them_again_starts_it_again() {
+        let mut torrent = empty();
+        for piece in 2..PIECES {
+            torrent.set_priority(piece, crate::picker::SKIP);
+        }
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let mut now = 0;
+        let rest = serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(rest.contains(&Output::Finished));
+        assert_eq!(torrent.have().count(), 2);
+        // Done with what was wanted, and the peer is let go: it has everything, we want nothing.
+        assert_eq!(torrent.peer_count(), 0);
+        torrent.set_priority(5, crate::picker::NORMAL);
+        assert!(!torrent.is_finished());
+        seed_joins(&mut torrent, 2, OLD, at(now));
+        let rest = serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(rest.contains(&Output::Finished) && torrent.have().get(5));
+    }
+
+    struct Chance(u64);
+
+    impl Chance {
+        fn below(&mut self, limit: u32) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as u32 % limit.max(1)
+        }
+    }
+
+    /// Whatever peers say, in whatever order, and whatever the driver answers, the torrent
+    /// neither falls over nor talks to a peer it has dropped; and when they are all gone
+    /// and an honest peer comes, it is finished from that one as if nothing had happened.
+    #[test]
+    fn whatever_is_said_to_it() {
+        let rounds = std::env::var("TORRENT_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(300u64);
+        for seed in 1..=rounds {
+            let mut chance = Chance(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), Config { seed, ..Config::default() });
+            let mut now = 0u64;
+            let mut there: BTreeSet<u32> = BTreeSet::new();
+            let mut to_check: Vec<u32> = Vec::new();
+            let settle = |torrent: &mut Torrent, there: &mut BTreeSet<u32>, to_check: &mut Vec<u32>| {
+                for output in drain(torrent) {
+                    match output {
+                        Output::Send { peer, .. } | Output::Upload { peer, .. } => {
+                            assert!(there.contains(&peer.0), "seed {seed}: something for a peer that is not there")
+                        }
+                        Output::Close { peer, .. } => assert!(there.remove(&peer.0), "seed {seed}: dropped twice"),
+                        Output::Check { piece } => to_check.push(piece),
+                        _ => {}
+                    }
+                }
+            };
+            for _ in 0..600 {
+                now += u64::from(chance.below(400));
+                let peer = chance.below(6);
+                let key = PeerKey(peer);
+                let piece = chance.below(PIECES + 1);
+                let request = BlockRequest {
+                    piece,
+                    begin: chance.below(BLOCKS + 1) * if chance.below(20) == 0 { 7 } else { BLOCK },
+                    length: if chance.below(10) == 0 { chance.below(2 * BLOCK) } else { BLOCK },
+                };
+                let bits = vec![chance.below(256) as u8; if chance.below(8) == 0 { 2 } else { 1 }];
+                let reqq = Item::dict([("reqq", Item::Int(i64::from(chance.below(5))))]).encode();
+                match chance.below(22) {
+                    0 => {
+                        let hello = Hello { fast: chance.below(2) == 0, extended: chance.below(2) == 0 };
+                        torrent.peer_connected(key, hello, at(now));
+                        there.insert(peer);
+                    }
+                    1 => {
+                        torrent.peer_closed(key, at(now));
+                        there.remove(&peer);
+                    }
+                    2 => torrent.tick(at(now)),
+                    3 => {
+                        if let Some(piece) = to_check.pop() {
+                            let result = match chance.below(4) {
+                                0 => Checked::Bad,
+                                1 => Checked::BadBlocks(vec![chance.below(BLOCKS + 1)]),
+                                _ => Checked::Good { differed: vec![chance.below(BLOCKS + 1)] },
+                            };
+                            torrent.checked(piece, result, at(now));
+                        }
+                    }
+                    4 => torrent.sent(key, request, at(now)),
+                    5 => drop(torrent.message(key, &Message::Bitfield(&bits), at(now))),
+                    6 => drop(torrent.message(key, &Message::HaveAll, at(now))),
+                    7 => drop(torrent.message(key, &Message::HaveNone, at(now))),
+                    8 => drop(torrent.message(key, &Message::Have(piece), at(now))),
+                    9 => drop(torrent.message(key, &Message::Choke, at(now))),
+                    10 | 11 => drop(torrent.message(key, &Message::Unchoke, at(now))),
+                    12 => drop(torrent.message(key, &Message::Interested, at(now))),
+                    13 => drop(torrent.message(key, &Message::NotInterested, at(now))),
+                    14 => drop(torrent.message(key, &Message::Request(request), at(now))),
+                    15 => drop(torrent.message(key, &Message::Cancel(request), at(now))),
+                    16 => drop(torrent.message(key, &Message::RejectRequest(request), at(now))),
+                    17 => drop(torrent.message(key, &Message::AllowedFast(piece), at(now))),
+                    18 => drop(torrent.message(key, &Message::Extended { id: 0, payload: &reqq }, at(now))),
+                    // Mostly a block that was asked for, of whoever it was asked of.
+                    _ => {
+                        let owed =
+                            torrent.peers.iter().find_map(|(key, peer)| peer.owed.front().map(|block| (*key, *block)));
+                        match owed.filter(|_| chance.below(4) > 0) {
+                            Some((key, block)) => {
+                                let length = torrent.layout.block_len(block);
+                                give(
+                                    &mut torrent,
+                                    key.0,
+                                    BlockRequest { piece: block.piece, begin: block.begin(), length },
+                                    at(now),
+                                );
+                            }
+                            None => drop(give(&mut torrent, peer, request, at(now))),
+                        }
+                    }
+                }
+                settle(&mut torrent, &mut there, &mut to_check);
+                // What each peer owes is what the picker has down as asked of it.
+                // What each peer owes is counted right, and is nothing that is here already.
+                for (key, peer) in &torrent.peers {
+                    assert_eq!(peer.pace.owed() as usize, peer.owed.len(), "seed {seed}: what {key:?} owes");
+                    for block in &peer.owed {
+                        assert!(!torrent.have().get(block.piece), "seed {seed}: {key:?} owes {block:?}, which is here");
+                    }
+                }
+            }
+            // They all go; what was being hashed is found wrong; and an honest peer comes.
+            for peer in there.clone() {
+                torrent.peer_closed(PeerKey(peer), at(now));
+                there.remove(&peer);
+                settle(&mut torrent, &mut there, &mut to_check);
+            }
+            for piece in std::mem::take(&mut to_check) {
+                torrent.checked(piece, Checked::Bad, at(now));
+            }
+            drain(&mut torrent);
+            assert_eq!(torrent.peer_count(), 0, "seed {seed}");
+            seed_joins(&mut torrent, 100, FAST, at(now));
+            serve(&mut torrent, &mut now, |_, _| true, |_| None);
+            assert!(torrent.is_finished(), "seed {seed}: {} of {PIECES} pieces", torrent.have().count());
+        }
+    }
+}

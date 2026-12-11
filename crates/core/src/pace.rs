@@ -32,7 +32,9 @@ pub struct Tuning {
     pub first_wait: Duration,
     /// However regular a peer has been, its block is not late sooner than this.
     pub shortest_wait: Duration,
-    /// A peer that keeps us waiting for a block this long has stopped answering.
+    /// A peer that keeps us waiting for a block this long has stopped answering, whatever
+    /// its pace was. One whose pace is known has stopped when it is three times as long
+    /// over a block as it may be before the block is late, which is mostly much sooner.
     pub silence: Duration,
     /// A new peer whose speed grew by less than this, bytes a second, over a second, has
     /// reached its speed.
@@ -75,6 +77,8 @@ pub struct Pace {
     last_tick: Option<Time>,
     growing: bool,
     depth: u32,
+    /// It stopped answering, and has sent nothing since that was asked of it.
+    stopped: bool,
 }
 
 impl Pace {
@@ -93,6 +97,7 @@ impl Pace {
             last_tick: None,
             growing: true,
             depth: tuning.least,
+            stopped: false,
         }
     }
 
@@ -124,6 +129,7 @@ impl Pace {
         }
         self.owed = self.owed.saturating_sub(1);
         self.waiting_since = (self.owed > 0).then_some(now);
+        self.stopped = false;
         self.since_tick += u64::from(bytes);
         if self.growing {
             self.depth = self.bounded(self.depth.saturating_add(1));
@@ -140,6 +146,9 @@ impl Pace {
 
     /// To be called about once a second: takes the measure of the second that passed.
     pub fn tick(&mut self, now: Time) {
+        // Remembered past the giving up of what it owed, or it would be asked for as
+        // much again the moment it owed nothing.
+        self.stopped = self.silent(now);
         let Some(last) = self.last_tick.replace(now) else {
             self.since_tick = 0;
             return;
@@ -197,10 +206,21 @@ impl Pace {
         self.waiting_since.is_some_and(|since| now.since(since) > self.patience())
     }
 
-    /// Whether it has stopped answering. Such a peer is asked for one block at a time,
-    /// and for common ones ([`crate::picker::Order::Commonest`]).
+    /// How long the block it should send next has been waited for; nothing if it owes none.
+    pub fn waited(&self, now: Time) -> Option<Duration> {
+        self.waiting_since.map(|since| now.since(since))
+    }
+
+    /// How long it may keep us waiting for a block before it is taken to have stopped
+    /// answering: long enough that a peer which is only late is not mistaken for one.
+    pub fn gives_up_after(&self) -> Duration {
+        (self.patience() * 3).min(self.tuning.silence)
+    }
+
+    /// Whether it has stopped answering, and not begun again. Such a peer is asked for
+    /// one block at a time, and for common ones ([`crate::picker::Order::Commonest`]).
     pub fn silent(&self, now: Time) -> bool {
-        self.waiting_since.is_some_and(|since| now.since(since) > self.tuning.silence)
+        self.stopped || self.waiting_since.is_some_and(|since| now.since(since) > self.gives_up_after())
     }
 
     /// How long until a block arrives that has `ahead` blocks before it in what this peer
@@ -371,9 +391,20 @@ mod tests {
         pace.asked(at(now), pace.room(at(now)));
         let owed = pace.owed();
         assert!(owed > 10);
-        assert!(!pace.silent(at(now + 29_000)));
-        assert!(pace.silent(at(now + 31_000)));
+        // It sent a block every ten milliseconds: a second without one is only late, and
+        // two are an answer.
+        assert!(pace.late(at(now + 1_000)) && !pace.silent(at(now + 1_000)));
+        assert!(pace.silent(at(now + 2_000)));
         assert_eq!(pace.room(at(now + 31_000)), 0);
+        // One that takes five seconds over a block is given more than fifteen; one that
+        // nothing is known of, the half minute.
+        let mut slow = Pace::new(None, Tuning::default());
+        let then = run(&mut slow, 0, 5000, 20);
+        slow.asked(at(then), 1);
+        assert!(!slow.silent(at(then + 15_000)) && slow.silent(at(then + 31_000)));
+        let mut unknown = Pace::new(None, Tuning::default());
+        unknown.asked(at(0), 1);
+        assert!(!unknown.silent(at(29_000)) && unknown.silent(at(31_000)));
         // What it owed is given up; it is tried with one block at a time.
         pace.dropped(owed);
         assert!(!pace.silent(at(now + 31_000)), "it owes nothing now");

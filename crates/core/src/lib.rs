@@ -16,7 +16,9 @@ pub mod merkle;
 pub mod metainfo;
 pub mod pace;
 pub mod picker;
+pub mod sim;
 pub mod time;
+pub mod torrent;
 pub mod wire;
 
 pub use bitfield::Bitfield;

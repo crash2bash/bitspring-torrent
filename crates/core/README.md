@@ -39,6 +39,8 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `picker` | Which block to ask which peer for |
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
+| `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
+| `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
 On a torrent of a million pieces (`cargo test -p torrent-core --release a_million_pieces --
 --ignored --nocapture`, an M4 Max): a peer's `have` takes 18 ns, choosing sixteen blocks for
@@ -51,12 +53,30 @@ broken on purpose, and asks only that nothing panics, hangs or takes memory on a
 word, and that what is taken for good is safe to use. `HOSTILE_ROUNDS=400000 cargo test -p
 torrent-core --release --test hostile` is the thorough run.
 
+`tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
+peers and minutes long, in a tenth of a second together, and the same way every time. What
+it holds the torrent to, with peers of 1 MiB a second:
+
+| Swarm | What comes of it |
+|---|---|
+| One seed, one peer, 64 MiB | 64.35 s, where 64 s is the uplink itself; nothing fetched twice |
+| One seed, twenty peers at once, 32 MiB | All done in 41 to 45 s, the seed having given 42 MiB of the 640; 1% fetched for nothing |
+| A seed of 4 MiB/s and one of 64 KiB/s | 16.2 s of the 15.75 the two could do at best: the slow one does not hold the last blocks |
+| A peer that stops sending near the end | 34.6 s, where knowing at once would have made it 34.3; the fixed half minute of silence others wait is gone |
+| A peer of three that spoils one block in forty | Named and dropped, and only it; twelve pieces at most fetched again |
+| One seed with four turns, twelve peers that cannot help each other | The uplink never idle: the last is done at 96 s of the 96 it takes |
+
+A piece that hashes wrong and came from several peers names nobody. It is fetched again
+from peers that had no part in it, and when it comes right, the blocks that differ from what
+they were say who sent the wrong ones: nobody is dropped on suspicion. `torrent`'s own tests
+are conversations written out, and one that says anything to it in any order
+(`TORRENT_ROUNDS=20000 cargo test -p torrent-core --release --lib whatever_is_said`).
+
 ## What comes next, in order
 
-1. **A torrent that downloads, in simulation.** One peer's state and one torrent's state as
-   machines that take events; a model of each peer (how fast, how late, how often it stalls)
-   that sizes what is asked of it in seconds of its own speed; choking; and the simulated
-   network, disk and clock to run swarms in.
+1. ~~A torrent that downloads, in simulation.~~ Here: `torrent` and `sim`. Left for when
+   there is something to drive them: the hash trees of v2 asked of peers and served to
+   them, and what `suggest` and `port` say acted on.
 2. **The same torrent on a real network.** TCP, the disk (blocks kept in memory until their
    piece is whole and hashed there, written in one go, never read back to be checked), HTTP
    and UDP trackers, and a journal of what was written so that a crash is followed by no
