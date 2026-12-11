@@ -62,7 +62,8 @@ line needs, and once the line is felt out nothing waits in its queue behind them
 than 98 ms (91 ms as a rule: a tenth of a second is what is aimed for); over ways that
 lose one packet in five each way, pass packets by one another and give some twice, what
 arrives is what was sent; one that does not read is sent no more than it has room for
-and knocked at every five seconds; and whatever is said into a connection by one who
+and knocked at with a byte every five seconds; one that is done hears the other out for
+as long as it has more to say; and whatever is said into a connection by one who
 cannot see it changes nothing (`TORRENT_ROUNDS=3000` for three thousand such ways). It
 does not yet ask a way how long a packet it carries (none is over 1232 bytes), wait to
 say several things at once, or allow for a clock that runs fast.
@@ -139,7 +140,9 @@ it for them, as with TCP: what is said over it is checked by the torrent's hashe
 hidden by `mse` where it is to be. The first packet of a connection is answered with
 one no longer than it, so nobody is sent more than they sent by giving another's
 address; and the one who answers says nothing of its own until the one who asked is
-heard to have the answer.
+heard to have the answer, and is not kept if that is not heard in ten seconds. One
+that says there is no such connection is believed only if it answers something this
+connection said.
 
 **A web server is a stranger the torrent named.** `webseed` asks for a file by the name
 the torrent has for it, byte for byte and each part written as an address has it, and
