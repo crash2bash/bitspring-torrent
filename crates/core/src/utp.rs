@@ -81,8 +81,13 @@ const STILL_HERE: Duration = Duration::from_secs(29);
 /// from when it last said anything new.
 const LINGER: Duration = Duration::from_secs(20);
 /// How long a connection both ends are done with is kept, to say once more that the
-/// other's last word came, should it not have heard so and say it again.
+/// other's last word came, should it not have heard so and say it again: this at the
+/// least, and longer where word takes long to come, as it would be longer in saying so.
 const LAST_WORD: Duration = Duration::from_secs(2);
+/// How long after the one who asked said it has the answer it says so again, having
+/// heard nothing to show that was heard: twice as long each time, a few times.
+const HEARD_AGAIN: Duration = Duration::from_secs(1);
+const HEARD_AGAINS: u8 = 3;
 /// How long one who asked for a connection has to show it has the answer.
 const UNMET: Duration = Duration::from_secs(10);
 
@@ -352,8 +357,18 @@ pub struct Connection {
     held_back: Option<Time>,
     /// When it was last halved for a packet lost.
     cut: Option<Time>,
-    /// How many more bytes the other end said it has room for.
+    /// How many more bytes the other end said it has room for, and which packet said
+    /// so, by what it said had arrived and when it was sent: packets pass one another
+    /// on the way, and what an older one says of room is no longer so.
     their_window: usize,
+    room_as_of: (u16, u32),
+    /// How many numbers packets of ours have been given: word of one from before the
+    /// first is not word of ours.
+    used: u32,
+    /// The one who asked: the number its question had, and when it says again that the
+    /// answer came, and for which time, until something shows that was heard.
+    asked: u16,
+    heard_again: Option<(Time, u8)>,
     /// It has no room: when to knock next.
     shut: Option<Time>,
     /// How many times running the other end said only what it had said before.
@@ -417,6 +432,10 @@ impl Connection {
             held_back: None,
             cut: None,
             their_window: 0,
+            room_as_of: (seq.wrapping_sub(1), 0),
+            used: 0,
+            asked: seq,
+            heard_again: None,
             shut: None,
             again: 0,
             silent: 0,
@@ -460,6 +479,7 @@ impl Connection {
         let mut connection = Connection::new(State::Open, syn.conn.wrapping_add(1), syn.conn, seq, now);
         connection.ack = syn.seq;
         connection.their_window = syn.window as usize;
+        connection.room_as_of.1 = syn.sent;
         connection.reply = micros(now).wrapping_sub(syn.sent);
         connection.owe = true;
         Some(connection)
@@ -570,7 +590,12 @@ impl Connection {
     fn queue(&mut self, kind: Kind, data: Vec<u8>) {
         self.sent.push_back(Sent { kind, seq: self.seq, data, at: None, times: 0, got: false, fast: false });
         self.seq = self.seq.wrapping_add(1);
+        self.used = self.used.saturating_add(1);
         self.waiting += 1;
+    }
+
+    fn last_word(&self) -> Duration {
+        (self.wait * 4).clamp(LAST_WORD, LONGEST_WAIT)
     }
 
     /// When it is to be asked again what it has to say, though nothing was heard.
@@ -584,12 +609,15 @@ impl Connection {
             by(self.said + STILL_HERE);
         }
         match (self.over, self.both) {
-            (_, Some(both)) => by(both + LAST_WORD),
+            (_, Some(both)) => by(both + self.last_word()),
             (Some(over), None) => by(over.max(self.fresh) + LINGER),
             (None, None) => {}
         }
         if !self.met && !self.began {
             by(self.born + UNMET);
+        }
+        if let Some((again, _)) = self.heard_again {
+            by(again);
         }
         if let Some(shut) = self.shut
             && self.flying == 0
@@ -736,6 +764,15 @@ impl Connection {
             return;
         }
         self.finish(now);
+        // That the answer came was said, and nothing shows it was heard: the one who
+        // answered says nothing until it is, and is not kept waiting for long.
+        if let Some((again, times)) = self.heard_again
+            && now >= again
+        {
+            self.owe = true;
+            let times = times + 1;
+            self.heard_again = (times < HEARD_AGAINS).then(|| (now + HEARD_AGAIN * (1 << times), times));
+        }
         let Some(late) = self.late else { return };
         if now < late || matches!(self.state, State::Closed(_)) {
             return;
@@ -798,7 +835,7 @@ impl Connection {
         // It is done too. It is told so, and for a while told again if it asks again:
         // what told it may have been lost, and it would go on asking nobody.
         let both = *self.both.get_or_insert(now);
-        if !self.owe && now.since(both) >= LAST_WORD {
+        if !self.owe && now.since(both) >= self.last_word() {
             self.state = State::Closed(Why::Done);
         }
     }
@@ -823,7 +860,8 @@ impl Connection {
             // same number, or is nobody's.
             (_, Kind::Reset) => {
                 let behind = usize::from(self.seq.wrapping_sub(packet.ack));
-                if !after(packet.ack, self.seq) && behind <= self.sent.len() + LONG_AGO + 1 {
+                let long_ago = (self.sent.len() + LONG_AGO).min(self.used as usize) + 1;
+                if !after(packet.ack, self.seq) && behind <= long_ago {
                     self.state = State::Closed(Why::Reset);
                 }
                 return;
@@ -840,6 +878,8 @@ impl Connection {
                 self.ack = packet.seq.wrapping_sub(1);
                 self.state = State::Open;
                 self.owe = true;
+                self.heard_again = Some((now + HEARD_AGAIN, 0));
+                self.room_as_of = (packet.ack, packet.sent);
             }
             (State::Opening, _) => return,
             _ => {}
@@ -847,7 +887,8 @@ impl Connection {
         // Word of a packet that was never sent is not the other end's, and nor is word
         // of one from long ago: what it says has arrived is where we are, or near it.
         let last = self.seq.wrapping_sub(1);
-        if after(packet.ack, last) || usize::from(last.wrapping_sub(packet.ack)) > self.sent.len() + LONG_AGO {
+        let long_ago = (self.sent.len() + LONG_AGO).min(self.used as usize);
+        if after(packet.ack, last) || usize::from(last.wrapping_sub(packet.ack)) > long_ago {
             return;
         }
         // And the first thing the one who asked says is that it has the answer.
@@ -855,8 +896,17 @@ impl Connection {
             return;
         }
         self.met = true;
+        // The one who answered has heard: it says something of its own, or says more
+        // of ours came than the question.
+        if matches!(packet.kind, Kind::Data | Kind::Fin) || packet.ack != self.asked {
+            self.heard_again = None;
+        }
         self.reply = micros(now).wrapping_sub(packet.sent);
-        self.their_window = packet.window as usize;
+        let (as_of, sent) = self.room_as_of;
+        if after(packet.ack, as_of) || (packet.ack == as_of && !less(packet.sent, sent)) {
+            self.their_window = packet.window as usize;
+            self.room_as_of = (packet.ack, packet.sent);
+        }
         // Nothing was heard of how long ours take until one of ours was heard.
         if packet.delay != 0 {
             self.delays.add(packet.delay, now);
@@ -1051,8 +1101,10 @@ impl Connection {
         }
         // The last may carry something too.
         let data = packet.data;
-        // What there is no room for is as good as lost: it will be sent again.
+        // What there is no room for is as good as lost: it will be sent again. That it
+        // is sent shows the other end is there, saying it as far as it is let.
         if data.len() > self.room() {
+            self.fresh = now;
             return;
         }
         if ahead == 0 {
@@ -1444,6 +1496,28 @@ mod tests {
         let mut datagram = Vec::new();
         assert!(!pair.a.say(pair.now + Duration::from_secs(60), &mut datagram));
         assert_eq!((pair.a.give(b"more"), pair.a.takes(), pair.a.next()), (0, 0, None));
+
+        // The one who answers may be the only one with anything to say, and says
+        // nothing until it hears that its answer came. Where that is lost on the way,
+        // it is said again, and soon.
+        let mut pair = Pair::new(Way::clear(20 * MS), Way::clear(20 * MS), 1);
+        pair.open();
+        pair.there.lost = 1000;
+        pair.talk();
+        pair.there.lost = 0;
+        assert!(!pair.b().met());
+        let from_b = chance.bytes(50_000);
+        let (mut to_a, mut said) = (Vec::new(), 0);
+        pair.until("all of it", |pair| {
+            said += pair.b().give(&from_b[said..]);
+            all_read(&mut pair.a, &mut to_a);
+            to_a.len() == from_b.len()
+        });
+        assert!(to_a == from_b);
+        let took = pair.now.since(Time::START);
+        assert!(took > HEARD_AGAIN && took < HEARD_AGAIN * 2, "{took:?}");
+        // Once it shows it has heard, it is told no more.
+        assert_eq!(pair.a.heard_again, None);
     }
 
     #[test]
@@ -1612,6 +1686,28 @@ mod tests {
         assert!(pair.now > Time::START + Duration::from_secs(6));
         assert_eq!((pair.a.state(), pair.b().state()), (State::Closed(Why::Done), State::Closed(Why::Done)));
 
+        // Nor is the other given up for what this end does: one that is done saying
+        // and does not read for a minute has no room, and the other, knocking, is
+        // there all the while. When it reads, the rest comes.
+        let mut pair = Pair::new(Way::clear(10 * MS), Way::clear(10 * MS), 9);
+        pair.a.close();
+        let from_b = Chance(19).bytes(RECEIVE + 200_000);
+        let (mut to_a, mut said) = (Vec::new(), 0);
+        let until = Time::START + Duration::from_secs(60);
+        pair.until("both done", |pair| {
+            if pair.now >= until {
+                all_read(&mut pair.a, &mut to_a);
+            }
+            let Some(b) = &mut pair.b else { return false };
+            said += b.give(&from_b[said..]);
+            if said == from_b.len() {
+                b.close();
+            }
+            matches!((pair.a.state(), b.state()), (State::Closed(_), State::Closed(_)))
+        });
+        assert!(to_a == from_b);
+        assert_eq!((pair.a.state(), pair.b().state()), (State::Closed(Why::Done), State::Closed(Why::Done)));
+
         // One whose other end knows it is done and says nothing more, not even that it
         // is done too, is not waited on for ever.
         let mut pair = Pair::new(Way::clear(10 * MS), Way::clear(10 * MS), 9);
@@ -1659,6 +1755,8 @@ mod tests {
     fn what_the_other_end_says_of_its_room_and_of_what_came_is_gone_by() {
         let mut pair = Pair::new(Way::clear(10 * MS), Way::clear(10 * MS), 9);
         pair.met();
+        // The other end has said something of its own by now, as far as this one knows.
+        pair.a.heard_again = None;
         let mut datagram = Vec::new();
         // It has no room. Nothing is sent it but, once in a while, a byte to knock with.
         let no_room = pair.as_b(Kind::State, 0, &[], &[], 0);
@@ -1681,6 +1779,30 @@ mod tests {
         }
         assert_eq!(sent, 500);
         pair.a.sound();
+
+        // What it says of its room is taken from the last it said, not the last to
+        // come: one sent before, that comes after, says what is no longer so.
+        let mut pair = Pair::new(Way::clear(10 * MS), Way::clear(10 * MS), 9);
+        pair.met();
+        let now = pair.now;
+        let said = |pair: &mut Pair, sent: u32, window: u32| {
+            let packet = Packet { sent, ..pair.as_b(Kind::State, 0, &[], &[], window) };
+            pair.a.heard(&packet, now);
+            pair.a.their_window
+        };
+        let at = micros(now);
+        assert_eq!(said(&mut pair, at.wrapping_add(2000), 0), 0);
+        assert_eq!(said(&mut pair, at.wrapping_add(1000), 1 << 20), 0);
+        assert_eq!(said(&mut pair, at.wrapping_add(3000), 70_000), 70_000);
+        // Nor one that says less of ours came than another did.
+        pair.a.give(&[7; 3000]);
+        while pair.a.say(now, &mut datagram) {}
+        let came = Packet { ack: pair.a.seq.wrapping_sub(1), ..pair.as_b(Kind::State, 0, &[], &[], 50_000) };
+        pair.a.heard(&Packet { sent: at.wrapping_add(4000), ..came }, now);
+        assert_eq!((pair.a.their_window, pair.a.sent.len()), (50_000, 0));
+        let before = Packet { ack: came.ack.wrapping_sub(2), window: 90_000, sent: at.wrapping_add(5000), ..came };
+        pair.a.heard(&before, now);
+        assert_eq!(pair.a.their_window, 50_000);
 
         // It says which packets came, far past the one it waits for: farther than is
         // ever said from here. All it says came is taken to have come.
@@ -1747,7 +1869,14 @@ mod tests {
         let syn = Packet::read(&datagram).unwrap();
         assert_eq!((syn.kind, syn.conn, syn.seq, syn.to()), (Kind::Syn, 100, 1, 101));
         let refused = refusal(&syn, Time::START).unwrap();
-        a.heard(&Packet::read(&refused).unwrap(), Time::START);
+        let refused = Packet::read(&refused).unwrap();
+        // One that answers what was never asked, by a connection of another time
+        // that went by the same number, is not this one's.
+        for before in [2, 5, 300] {
+            a.heard(&Packet { ack: syn.seq.wrapping_sub(before), ..refused }, Time::START);
+            assert_eq!(a.state(), State::Opening, "{before}");
+        }
+        a.heard(&refused, Time::START);
         assert_eq!(a.state(), State::Closed(Why::Reset));
 
         // One end is dropped, and says so on its way.
