@@ -35,6 +35,7 @@ use torrent_core::{
 
 use crate::{
     announce::{AGENT, secured},
+    limit::Through,
     peer::{FromPeer, Line, ToPeer},
 };
 
@@ -72,6 +73,8 @@ pub(crate) struct Seed {
     pub nearby: bool,
     /// Whether it is asked only where nobody between can read what is asked and given.
     pub secret: bool,
+    /// How fast what it gives may come.
+    pub limits: Through,
 }
 
 /// The blocks asked for and not begun on.
@@ -120,12 +123,18 @@ struct Server {
 struct Sink<'a, E, W> {
     blocks: VecDeque<BlockRequest>,
     frame: Vec<u8>,
+    limits: &'a Through,
     events: &'a mpsc::Sender<E>,
     wrap: &'a W,
 }
 
 impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
     async fn take(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+        // Counted against what may come before more is read: what is left unread
+        // is what tells the server to send no faster, as it tells a peer.
+        if let Some(mut turn) = self.limits.coming(bytes.len()) {
+            turn.over().await;
+        }
         while !bytes.is_empty() {
             let Some(block) = self.blocks.front() else { return Err("it sends more than it was asked for".to_owned()) };
             let whole = PIECE_HEADER_LEN + block.length as usize;
@@ -370,7 +379,7 @@ async fn give<E, W: Fn(FromPeer) -> E>(seed: Seed, asked: &Asked, events: &mpsc:
                 }
             }
         };
-        let mut sink = Sink { blocks, frame: Vec::new(), events, wrap };
+        let mut sink = Sink { blocks, frame: Vec::new(), limits: &seed.limits, events, wrap };
         for part in webseed::parts(&seed.info.layout, start, length) {
             if let Err(why) = fetch(&seed, &mut server, part, &mut sink).await {
                 return why;

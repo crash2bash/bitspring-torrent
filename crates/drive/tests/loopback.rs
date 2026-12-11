@@ -31,7 +31,7 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, Start, Stats, TrackerState, Transport,
+    Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, SpeedLimits, Start, Stats, TrackerState, Transport,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1194,6 +1194,75 @@ async fn one_that_cannot_be_reached_is_asked_for_of_the_peer_that_told_of_it_and
     leech.stop().await;
     client.close().await;
     let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_comes_and_what_goes_is_held_to_the_speed_that_is_said_and_to_another_when_that_is_said() {
+    let seed_dir = scratch("limit-seed");
+    let content = bytes(800_000, 41);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let torrent = make(&seed_dir.join("files"), "limit", &files, 32 * 1024, &[]);
+    let with = async |limits: SpeedLimits| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, limits, ..Config::default() }).await
+    };
+    let none = SpeedLimits::default();
+    // One client has the torrent and another fetches it. Who is held to what: the
+    // client that has it, its torrent, the client that fetches, its torrent. And what
+    // is done once it has been coming for a second and a half, if anything.
+    let fetch = async |name: &'static str, held: [SpeedLimits; 4], then: Option<SpeedLimits>| {
+        let [seeding, seeds, leeching_at, leeches] = held;
+        let (seeding, leeching) = (with(seeding).await, with(leeching_at).await);
+        assert_eq!(leeching.limits(), leeching_at);
+        let meta = || Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+        let state = scratch(&format!("{name}-seed-state"));
+        let add = Add { start: Start::Check, limits: seeds, ..Add::new(meta(), seed_dir.join("files"), &state) };
+        let mut seed = seeding.add(add).await.unwrap();
+        whole(&mut seed).await;
+        let leech_dir = scratch(name);
+        let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+        let add = Add { peers, limits: leeches, ..adding(&torrent, &leech_dir, Start::Journal) };
+        let began = std::time::Instant::now();
+        let mut leech = leeching.add(add).await.unwrap();
+        let mut left_then = None;
+        if let Some(limits) = then {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            left_then = Some(leech.stats().left);
+            leech.set_limits(limits);
+            assert_eq!(leech.limits(), limits);
+        }
+        whole(&mut leech).await;
+        let took = began.elapsed();
+        // Nothing came twice: what is kept waiting by us is not asked of another.
+        let stats = leech.stats();
+        assert_eq!((stats.downloaded, stats.wasted), (content.len() as u64, 0), "{name}");
+        leech.stop().await;
+        seed.stop().await;
+        same(&seed_dir.join("files/limit"), &leech_dir.join("files/limit"), &files);
+        leeching.close().await;
+        seeding.close().await;
+        let _ = fs::remove_dir_all(leech_dir);
+        let _ = fs::remove_dir_all(state);
+        (took, left_then)
+    };
+    // Eight hundred thousand bytes at two hundred thousand a second are four seconds,
+    // less what goes before anything is waited for: by whichever end is held to it,
+    // the client or the torrent. And at ten thousand a second it would be more than a
+    // minute: until that is taken off, and then it is no time.
+    let slow = SpeedLimits::of(200_000, 200_000);
+    let (coming, going, changed) = tokio::join!(
+        fetch("limit-coming", [none, none, SpeedLimits::of(200_000, 0), none], None),
+        fetch("limit-going", [none, SpeedLimits::of(0, 200_000), none, none], None),
+        fetch("limit-changed", [slow, none, none, SpeedLimits::of(10_000, 0)], Some(none)),
+    );
+    for (name, (took, _)) in [("coming", coming), ("going", going)] {
+        assert!(took > Duration::from_millis(3300) && took < Duration::from_secs(12), "{name}: {took:?}");
+    }
+    let (took, left_then) = changed;
+    assert!(left_then.is_some_and(|left| left > 700_000), "{left_then:?}");
+    assert!(took > Duration::from_millis(4800) && took < Duration::from_secs(14), "{took:?}");
+    let _ = fs::remove_dir_all(seed_dir);
 }
 
 /// The files of a torrent as a web server has them: each by where it is asked for.

@@ -13,6 +13,7 @@ pub mod exchange;
 pub mod hash;
 pub mod ids;
 pub mod layout;
+pub mod limit;
 pub mod lsd;
 pub mod magnet;
 pub mod merkle;

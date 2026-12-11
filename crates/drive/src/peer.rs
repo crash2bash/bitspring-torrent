@@ -18,6 +18,8 @@
 //! its own socket, and one that says a message is a mebibyte long is not believed.
 
 use std::{
+    collections::VecDeque,
+    future::pending,
     io,
     net::SocketAddr,
     pin::Pin,
@@ -38,10 +40,14 @@ use tokio::{
 use torrent_core::{
     mse::{self, Agreed, Initiator, Rc4, Responder, Step, Ways},
     torrent::Outgoing,
-    wire::{BlockRequest, Decoder, HANDSHAKE_LEN, Handshake, encode_piece_header},
+    wire::{BlockRequest, Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, encode_piece_header},
 };
 
-use crate::{announce::unguessable, utp};
+use crate::{
+    announce::unguessable,
+    limit::{Through, Wait},
+    utp,
+};
 
 /// Whether what goes between a peer and us is hidden from whoever is between them.
 ///
@@ -434,10 +440,16 @@ pub(crate) async fn greeted(
     timeout(HANDSHAKE_WITHIN, greeting).await.map_err(too_late)?
 }
 
-/// Reads messages until the peer is gone or sends what is no message.
+/// The number a block goes under, of the numbers messages have.
+const PIECE: u8 = 7;
+
+/// Reads messages until the peer is gone or sends what is no message. A block is
+/// counted against what may come before it is read: what is left unread is what tells
+/// the peer to send no faster.
 async fn read<E>(
     mut socket: Reading<ReadHalf>,
     decoder: Decoder,
+    limits: Through,
     events: &mpsc::Sender<E>,
     wrap: &impl Fn(FromPeer) -> E,
 ) -> String {
@@ -458,6 +470,11 @@ async fn read<E>(
                 Ok(None) => return "a message with no length".to_owned(),
                 Err(error) => return error.to_string(),
             };
+            if head[4] == PIECE
+                && let Some(mut turn) = limits.coming(needed.saturating_sub(PIECE_HEADER_LEN))
+            {
+                turn.over().await;
+            }
             let mut frame = vec![0; needed];
             frame[..5].copy_from_slice(&head);
             frame
@@ -473,36 +490,71 @@ async fn read<E>(
     }
 }
 
-/// Writes what there is to write, as much at once as has gathered.
+/// Writes what there is to write, as much at once as has gathered. A block waits its
+/// turn under what may go, and nothing else waits behind it: what is said to a peer
+/// besides blocks is little, and some of it is what keeps blocks coming from it.
 async fn write<E>(
     mut socket: WriteHalf,
     mut cipher: Option<Rc4>,
     greeting: Vec<u8>,
     mut to_write: mpsc::Receiver<ToPeer>,
+    limits: Through,
     events: &mpsc::Sender<E>,
     wrap: &impl Fn(FromPeer) -> E,
 ) -> String {
     let mut bytes = greeting;
     let mut blocks = Vec::new();
-    let put = |bytes: &mut Vec<u8>, blocks: &mut Vec<BlockRequest>, what: ToPeer| match what {
-        ToPeer::Message(message) => message.as_message().encode(bytes),
-        ToPeer::Block { request, data } => {
-            encode_piece_header(request.piece, request.begin, data.len() as u32, bytes);
-            bytes.extend_from_slice(&data);
-            blocks.push(request);
-        }
+    // The blocks that wait, in the order they are to go, and the wait of the first.
+    let mut held: VecDeque<(BlockRequest, Vec<u8>)> = VecDeque::new();
+    let mut turn: Option<Wait> = None;
+    let put = |bytes: &mut Vec<u8>, blocks: &mut Vec<BlockRequest>, (request, data): (BlockRequest, Vec<u8>)| {
+        encode_piece_header(request.piece, request.begin, data.len() as u32, bytes);
+        bytes.extend_from_slice(&data);
+        blocks.push(request);
     };
     loop {
-        if bytes.is_empty() {
-            match to_write.recv().await {
-                Some(what) => put(&mut bytes, &mut blocks, what),
-                None => return "closed by us".to_owned(),
+        // What can go now: every block whose turn it is, and everything else.
+        loop {
+            while turn.is_none()
+                && let Some((_, data)) = held.front()
+            {
+                turn = limits.going(data.len());
+                if turn.is_none()
+                    && let Some(block) = held.pop_front()
+                {
+                    put(&mut bytes, &mut blocks, block);
+                }
+            }
+            if bytes.len() >= WRITE_AT_ONCE {
+                break;
+            }
+            match to_write.try_recv() {
+                Ok(ToPeer::Message(message)) => message.as_message().encode(&mut bytes),
+                Ok(ToPeer::Block { request, data }) => held.push_back((request, data)),
+                Err(_) => break,
             }
         }
-        while bytes.len() < WRITE_AT_ONCE
-            && let Ok(what) = to_write.try_recv()
-        {
-            put(&mut bytes, &mut blocks, what);
+        if bytes.is_empty() {
+            let its_turn = async {
+                match &mut turn {
+                    Some(turn) => turn.over().await,
+                    None => pending().await,
+                }
+            };
+            tokio::select! {
+                what = to_write.recv() => match what {
+                    Some(ToPeer::Message(message)) => message.as_message().encode(&mut bytes),
+                    Some(ToPeer::Block { request, data }) => held.push_back((request, data)),
+                    None => return "closed by us".to_owned(),
+                },
+                () = its_turn => {
+                    turn = None;
+                    if let Some(block) = held.pop_front() {
+                        put(&mut bytes, &mut blocks, block);
+                    }
+                }
+            }
+            continue;
         }
         if let Some(cipher) = &mut cipher {
             cipher.apply(&mut bytes);
@@ -545,6 +597,7 @@ pub(crate) fn run<E, W>(
     greeting: Vec<u8>,
     decoder: Decoder,
     queue: usize,
+    limits: Through,
     events: mpsc::Sender<E>,
     wrap: W,
 ) -> Line
@@ -556,13 +609,13 @@ where
     let (reading, writing) = stream.into_split();
     let reading = Reading { socket: reading, cipher: read_cipher, already, at };
     let (to_write, queued) = mpsc::channel(queue);
-    let (reader_events, reader_wrap) = (events.clone(), wrap.clone());
+    let (reader_events, reader_wrap, reader_limits) = (events.clone(), wrap.clone(), limits.clone());
     let reader = tokio::spawn(async move {
-        let why = read(reading, decoder, &reader_events, &reader_wrap).await;
+        let why = read(reading, decoder, reader_limits, &reader_events, &reader_wrap).await;
         let _ = reader_events.send(reader_wrap(FromPeer::Closed(why))).await;
     });
     let writer = tokio::spawn(async move {
-        let why = write(writing, write_cipher, greeting, queued, &events, &wrap).await;
+        let why = write(writing, write_cipher, greeting, queued, limits, &events, &wrap).await;
         let _ = events.send(wrap(FromPeer::Closed(why))).await;
     });
     Line { to_write, tasks: [reader.abort_handle(), writer.abort_handle()] }

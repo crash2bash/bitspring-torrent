@@ -32,6 +32,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `ids` | A torrent's hash (v1, v2 or both), a peer's id |
 | `bitfield` | A bit for every piece, in words of 64 |
 | `layout` | Which bytes of which files a piece is; blocks; v1 (files end to end) and v2 (every file starts a piece) |
+| `limit` | How fast, at the most: what is to go is counted and told how long to wait, in turn and never refused; how much may be owing under a limit, and how long a peer may then be kept waiting by us |
 | `metainfo` | Reading a `.torrent` file: v1, v2 and hybrid, with everything old torrents do |
 | `magnet` | Magnet links: hex and base32 hashes, v2 hashes, trackers, web seeds, chosen files |
 | `hash`, `merkle` | SHA-1 and SHA-256 of pieces as their blocks arrive; the hash trees of v2 |
@@ -131,6 +132,17 @@ is called and not by how it is spelt out; that it did as asked is its answer to
 what was asked, not anything said with a `200`; and a port is ours to give back only
 if the gateway says it is sent on to us (`sent_on_to`).
 
+**A limit slows a torrent, and stops nothing.** What comes and goes is counted against
+a limit before it does, and is told how long to wait (`limit`): never that it may not
+go. A block is sixteen thousand bytes, and under a limit of a thousand a second it
+goes, and the next waits sixteen seconds; a limit that let nothing through larger
+than a second of itself would stop where it was asked to slow. Those that wait go in
+the order they came. A limit that changes changes how long is waited, by those that
+wait already as by those that come after, and not how much is owed: taken off and
+put back, it gives nothing away. And under a limit on what comes, no more is asked of
+all the peers together than comes in a few seconds at that speed, and a peer whose
+block waits to be read is not taken for late: what keeps it is us.
+
 **A hole in a router is made at a third peer's word.** Two peers each behind a router
 reach one another only if each sends to the other at the one moment, and a peer both
 are connected to says when (`punch`). Every part of that is somebody's word for
@@ -221,7 +233,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), and holepunching (`punch`). Still to come: speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), and speed limits (`limit`). Still to come: streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

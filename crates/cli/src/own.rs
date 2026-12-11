@@ -5,7 +5,7 @@
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
-//!     bst own [the same] [--no-port-forwarding] [--no-utp] ...
+//!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -31,6 +31,9 @@
 //!
 //! A peer is gone to over TCP, and over uTP where TCP does not get there, and is taken
 //! whichever way it comes, unless `--no-utp`: then there is TCP and nothing else.
+//!
+//! `--down` and `--up` say how fast it may come and go at the most, in KiB a second:
+//! nothing, or 0, is as fast as it will.
 //!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
@@ -123,6 +126,14 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--no-lsd" => config.lsd = None,
             "--no-port-forwarding" => config.forward = None,
             "--no-utp" => config.transport = Transport::Tcp,
+            "--down" | "--up" => {
+                let kib: u32 = args
+                    .next()
+                    .and_then(|kib| kib.parse().ok())
+                    .with_context(|| format!("{arg} needs a number of KiB a second, or 0 for no limit"))?;
+                let rate = torrent_core::limit::Rate::new(kib.saturating_mul(1024));
+                if arg == "--down" { config.limits.download = rate } else { config.limits.upload = rate }
+            }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,

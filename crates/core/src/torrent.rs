@@ -27,7 +27,7 @@ use crate::{
     bitfield::Bitfield,
     exchange::{self, Told},
     layout::{BLOCK, Block, Layout},
-    metadata,
+    limit, metadata,
     pace::{self, Allowance, Pace, Tuning},
     picker::{Order, PeerKey, Picker},
     punch::{self, Punch, Sometimes},
@@ -388,6 +388,10 @@ pub struct Torrent {
     order: Order,
     /// Something is waiting to play what is being fetched.
     streaming: bool,
+    /// The most blocks owing by all peers together, where what comes is held to a speed;
+    /// and how long a block may then wait to be read by no fault of the peer's.
+    owing_at_most: Option<u32>,
+    kept_waiting: Duration,
     /// Pieces with the driver to be hashed.
     checking: BTreeSet<u32>,
     /// For a piece that was found wrong and has not come right yet: who sent each block
@@ -428,6 +432,8 @@ impl Torrent {
             out: VecDeque::new(),
             order: Order::Rarest,
             streaming: false,
+            owing_at_most: None,
+            kept_waiting: Duration::ZERO,
             checking: BTreeSet::new(),
             suspects: BTreeMap::new(),
             allowance: Allowance::default(),
@@ -561,6 +567,24 @@ impl Torrent {
         self.streaming = !pieces.is_empty();
     }
 
+    /// What comes is held to so many bytes a second by whoever drives this, or is not.
+    /// Then no more is asked of all the peers together than comes in a few seconds at
+    /// that speed ([`limit::owing_at_most`]): what peers send beyond it waits to be
+    /// read, and a peer kept waiting so looks late, which it is not. Nor is one taken
+    /// for late whose block waits its turn among those that were asked for
+    /// ([`limit::kept_waiting`]).
+    pub fn set_download_limit(&mut self, rate: Option<limit::Rate>, now: Time) {
+        let seconds = self.config.tuning.queue_seconds;
+        self.owing_at_most = rate.map(|rate| limit::owing_at_most(rate, seconds, BLOCK));
+        let kept = rate.map_or(Duration::ZERO, |rate| limit::kept_waiting(rate, seconds, BLOCK));
+        if kept != self.kept_waiting {
+            self.kept_waiting = kept;
+            for peer in self.peers.values_mut() {
+                peer.pace.kept_waiting(kept, now);
+            }
+        }
+    }
+
     // ---- What happened ----
 
     /// A peer connected and the handshakes are done. `peer` is whatever the driver calls
@@ -579,7 +603,11 @@ impl Torrent {
             choked_by_us: true,
             interesting: false,
             upload_only: false,
-            pace: Pace::new(None, self.config.tuning),
+            pace: {
+                let mut pace = Pace::new(None, self.config.tuning);
+                pace.kept_waiting(self.kept_waiting, now);
+                pace
+            },
             owed: VecDeque::new(),
             taken_back: VecDeque::new(),
             may_ask_choked: BTreeSet::new(),
@@ -1265,7 +1293,11 @@ impl Torrent {
         if !peer.interesting || peer.refused || (peer.choking_us && peer.may_ask_choked.is_empty()) {
             return;
         }
-        let room = peer.pace.room(now) as usize;
+        let mut room = peer.pace.room(now) as usize;
+        if let Some(most) = self.owing_at_most {
+            let owing: usize = self.peers.values().map(|peer| peer.owed.len()).sum();
+            room = room.min((most as usize).saturating_sub(owing));
+        }
         if room == 0 {
             return;
         }
@@ -1977,6 +2009,50 @@ mod tests {
         assert!(rest.contains(&Output::Finished));
         assert_eq!(rest.last(), Some(&Output::Close { peer: PeerKey(1), why: Why::NothingToTrade }));
         assert_eq!(torrent.peer_count(), 0);
+    }
+
+    #[test]
+    fn no_more_is_asked_of_all_the_peers_together_than_comes_in_a_few_seconds_at_the_speed_it_is_held_to() {
+        let mut torrent = empty();
+        // Three blocks in three seconds, which is what the pace goes by.
+        let speed = limit::Rate::new(BLOCK);
+        torrent.set_download_limit(speed, at(0));
+        for key in 1..=4 {
+            torrent.peer_connected(PeerKey(key), OLD, at(0));
+            torrent.message(PeerKey(key), &Message::Bitfield(&[0xff]), at(0));
+            torrent.message(PeerKey(key), &Message::Unchoke, at(0));
+        }
+        // Each would be asked for two, were there nothing to hold to: the first is,
+        // the second for the one that is left, and the others for nothing.
+        let outputs = drain(&mut torrent);
+        let asked = |outputs: &[Output]| (1..=4).map(|key| requests(outputs, key).len()).collect::<Vec<_>>();
+        assert_eq!(asked(&outputs), [2, 1, 0, 0]);
+        // A block comes, and its place is taken: by the peer it came from, which has
+        // shown it sends, and has room for one more with every block as any peer has.
+        give(&mut torrent, 2, requests(&outputs, 2)[0], at(100));
+        assert_eq!(asked(&drain(&mut torrent)), [0, 1, 0, 0]);
+        // A peer that goes leaves what it owed for whoever is next looked at and has
+        // room for it: the one that has sent, before those that have yet to.
+        torrent.peer_closed(PeerKey(1), at(200));
+        torrent.tick(at(1000));
+        assert_eq!(asked(&drain(&mut torrent)), [0, 2, 0, 0]);
+        // Seconds pass and nothing comes of the peer that had been quick: it is being
+        // kept waiting by us, for all it can tell, and is not taken for one that has
+        // stopped, whose blocks would be asked of the others over again.
+        for second in 2..=7 {
+            torrent.tick(at(second * 1000));
+            assert_eq!(asked(&drain(&mut torrent)), [0, 0, 0, 0], "{second}");
+        }
+        // Held to less than a block in all that time, one block is asked for and not none.
+        assert_eq!(limit::owing_at_most(limit::Rate::MIN, 3.0, BLOCK), 1);
+        // And held to nothing, every peer is asked for what it has room for.
+        // And held to nothing, every peer is asked for what it has room for; the one
+        // that was kept waiting is waited for as from now, and not found late at once.
+        torrent.set_download_limit(None, at(7500));
+        torrent.tick(at(7500));
+        assert_eq!(asked(&drain(&mut torrent)), [0, 0, 2, 2]);
+        torrent.tick(at(9500));
+        assert!(!drain(&mut torrent).is_empty());
     }
 
     #[test]
@@ -2749,7 +2825,13 @@ mod tests {
                         torrent.peer_closed(key, at(now));
                         there.remove(&peer);
                     }
-                    2 => torrent.tick(at(now)),
+                    2 => {
+                        // Now and then it is held to a speed, or to another, or to none.
+                        if chance.below(6) == 0 {
+                            torrent.set_download_limit(limit::Rate::new(chance.below(4) * 20_000), at(now));
+                        }
+                        torrent.tick(at(now))
+                    }
                     3 => {
                         if let Some(piece) = to_check.pop() {
                             let result = match chance.below(4) {

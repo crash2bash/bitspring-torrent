@@ -79,6 +79,9 @@ pub struct Pace {
     depth: u32,
     /// It stopped answering, and has sent nothing since that was asked of it.
     stopped: bool,
+    /// However regular it has been, its block is not late sooner than this: for when
+    /// what keeps a block is us and not the peer ([`Pace::kept_waiting`]).
+    kept: Duration,
 }
 
 impl Pace {
@@ -98,7 +101,20 @@ impl Pace {
             growing: true,
             depth: tuning.least,
             stopped: false,
+            kept: Duration::ZERO,
         }
+    }
+
+    /// What it sends may wait this long to be read, by no doing of its own: whoever
+    /// drives this takes no more than so much a second from all the peers together.
+    /// So long a wait and more is not held against it. When that is over, or is less
+    /// than it was, what it owes is waited for as from now: it is not late at once
+    /// for what was our doing.
+    pub fn kept_waiting(&mut self, kept: Duration, now: Time) {
+        if kept < self.kept && self.waiting_since.is_some() {
+            self.waiting_since = Some(now);
+        }
+        self.kept = kept;
     }
 
     /// The peer said, late, how many requests it keeps.
@@ -195,10 +211,11 @@ impl Pace {
 
     /// How long this peer may take over a block before the block is late.
     pub fn patience(&self) -> Duration {
-        match self.gap {
+        let its_own = match self.gap {
             None => self.tuning.first_wait,
             Some((usual, spread)) => Duration::from_secs_f64(usual + 4.0 * spread).max(self.tuning.shortest_wait),
-        }
+        };
+        its_own.max(self.kept)
     }
 
     /// Whether the block it should send next is late, by its own usual pace.
@@ -214,7 +231,9 @@ impl Pace {
     /// How long it may keep us waiting for a block before it is taken to have stopped
     /// answering: long enough that a peer which is only late is not mistaken for one.
     pub fn gives_up_after(&self) -> Duration {
-        (self.patience() * 3).min(self.tuning.silence)
+        // Never sooner than its block is late: one kept waiting by us for longer than
+        // any peer is waited for has not stopped answering by that.
+        (self.patience() * 3).min(self.tuning.silence).max(self.patience())
     }
 
     /// Whether it has stopped answering, and not begun again. Such a peer is asked for

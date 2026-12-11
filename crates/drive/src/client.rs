@@ -16,7 +16,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -42,6 +45,7 @@ use crate::{
     announce::{Counters, Phase, Tier, Tracker, TrackerState, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Disk, Done, Held, Job, Start},
+    limit::{Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
     portmap::{self, ForwardConfig, Forwarded, Forwarding},
@@ -76,6 +80,9 @@ pub struct Config {
     /// How peers are gone to: over TCP, over uTP, or whichever gets there. uTP goes by
     /// the port peers come to, over UDP, as the node of the DHT does.
     pub transport: Transport,
+    /// How fast, at the most, for all the torrents together: [`Client::set_limits`]
+    /// changes it. Each torrent may have limits of its own besides ([`Add::limits`]).
+    pub limits: SpeedLimits,
 }
 
 impl Default for Config {
@@ -91,6 +98,7 @@ impl Default for Config {
             nearby_web_seeds: false,
             forward: None,
             transport: Transport::default(),
+            limits: SpeedLimits::default(),
         }
     }
 }
@@ -127,6 +135,9 @@ pub struct Add {
     pub peers: Vec<SocketAddr>,
     /// Web servers that have the torrent's files (BEP 19): those spoken to over HTTP.
     pub web_seeds: Vec<String>,
+    /// How fast, at the most, for this torrent, under what the client has for them
+    /// all: [`Handle::set_limits`] changes it.
+    pub limits: SpeedLimits,
 }
 
 impl Add {
@@ -141,6 +152,7 @@ impl Add {
             start: Start::default(),
             peers: Vec::new(),
             web_seeds: torrent.web_seeds,
+            limits: SpeedLimits::default(),
         }
     }
 
@@ -158,6 +170,7 @@ impl Add {
             start: Start::default(),
             peers: magnet.peers.iter().filter_map(|peer| peer.parse().ok()).collect(),
             web_seeds: magnet.web_seeds.clone(),
+            limits: SpeedLimits::default(),
         }
     }
 }
@@ -251,6 +264,11 @@ struct Shared {
     /// Where peers were gone to through holes, by any torrent: they all go by the one
     /// socket, and it is the place that is not to be sent to at every peer's word.
     holes: Mutex<Holes>,
+    /// How fast, at the most, for all the torrents together.
+    limits: Arc<Pair>,
+    /// How many torrents are fetching: what may come is for them all, and each asks
+    /// for no more than its part of it.
+    fetching: AtomicUsize,
 }
 
 impl Shared {
@@ -454,6 +472,7 @@ impl Client {
             .forward
             .and_then(|forward| to_where_peers_come(forward, config.listen.ip()))
             .map(|forward| portmap::start(forward, config.torrent.trust, port, dht_answers || utp));
+        let limits = Pair::new(config.limits);
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -466,6 +485,8 @@ impl Client {
             lsd: to_the_network,
             going,
             holes: Mutex::default(),
+            limits,
+            fetching: AtomicUsize::new(0),
         });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
@@ -543,6 +564,16 @@ impl Client {
         }
     }
 
+    /// How fast, at the most, for all the torrents together: from now, for what is
+    /// waiting its turn as for what comes after.
+    pub fn set_limits(&self, limits: SpeedLimits) {
+        self.shared.limits.set(limits);
+    }
+
+    pub fn limits(&self) -> SpeedLimits {
+        self.shared.limits.limits()
+    }
+
     /// The port peers come to.
     pub fn port(&self) -> u16 {
         self.shared.port
@@ -556,7 +587,9 @@ impl Client {
     /// all its files takes. One known only by its hash is started at once, and is asked
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds } = add;
+        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds, limits } = add;
+        let limits = Through { client: self.shared.limits.clone(), torrent: Pair::new(limits) };
+        let its_own = limits.torrent.clone();
         // Those a web server can be asked at, each once, and no more than so many: a
         // torrent may name as many as it likes.
         let mut seeds: Vec<WebSeed> = Vec::new();
@@ -647,7 +680,9 @@ impl Client {
             _ => Decoder::new(BEFORE_IT_IS_KNOWN),
         };
         let mut running = Running {
+            fetching: Fetching { shared: self.shared.clone(), counted: false },
             shared: self.shared.clone(),
+            limits,
             decoder,
             what,
             name,
@@ -690,7 +725,7 @@ impl Client {
         running.tell();
         let _ = events.try_send(Event::Found(peers));
         let task = tokio::spawn(running.run(coming));
-        Ok(Handle { stats: stats_in, events, task })
+        Ok(Handle { stats: stats_in, events, task, limits: its_own })
     }
 }
 
@@ -711,6 +746,7 @@ pub struct Handle {
     stats: watch::Receiver<Stats>,
     events: mpsc::Sender<Event>,
     task: JoinHandle<()>,
+    limits: Arc<Pair>,
 }
 
 impl Handle {
@@ -751,6 +787,16 @@ impl Handle {
                 return Err("the torrent was stopped".to_owned());
             }
         }
+    }
+
+    /// How fast, at the most, for this torrent: from now, for what is waiting its turn
+    /// as for what comes after. What the client has for all its torrents holds besides.
+    pub fn set_limits(&self, limits: SpeedLimits) {
+        self.limits.set(limits);
+    }
+
+    pub fn limits(&self) -> SpeedLimits {
+        self.limits.limits()
     }
 
     /// Tells it of peers.
@@ -958,8 +1004,34 @@ enum What {
     Still,
 }
 
+/// That a torrent is fetching, counted among those that are for as long as it is.
+struct Fetching {
+    shared: Arc<Shared>,
+    counted: bool,
+}
+
+impl Fetching {
+    fn is(&mut self, fetching: bool) {
+        match (self.counted, fetching) {
+            (false, true) => drop(self.shared.fetching.fetch_add(1, Ordering::Relaxed)),
+            (true, false) => drop(self.shared.fetching.fetch_sub(1, Ordering::Relaxed)),
+            _ => {}
+        }
+        self.counted = fetching;
+    }
+}
+
+impl Drop for Fetching {
+    fn drop(&mut self) {
+        self.is(false);
+    }
+}
+
 struct Running {
     shared: Arc<Shared>,
+    /// How fast, at the most: the client's limits and this torrent's own.
+    limits: Through,
+    fetching: Fetching,
     decoder: Decoder,
     what: What,
     name: Option<String>,
@@ -1162,6 +1234,7 @@ impl Running {
                 }
                 _ = second.tick() => {
                     let now = self.now();
+                    self.held_to();
                     match &mut self.what {
                         What::Asking(fetch) => fetch.tick(now),
                         What::Opening(..) | What::Still => {}
@@ -1473,7 +1546,8 @@ impl Running {
         }
         let wrap = move |what| Event::Peer(key, what);
         let (hidden, utp) = (stream.hidden(), stream.over_utp());
-        let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
+        let limits = self.limits.clone();
+        let line = peer::run(stream, greeting, self.decoder, TO_WRITE, limits, self.events.clone(), wrap);
         let conn = Conn { line, addr, we_went, stranger, hidden, utp, id: theirs.peer_id, seed: None };
         self.lines.insert(key, conn);
         // What we know is in our handshake always; what both know is what the peer's adds.
@@ -1620,8 +1694,9 @@ impl Running {
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
             let nearby = self.shared.config.nearby_web_seeds;
             let wrap = move |what| Event::Peer(key, what);
+            let limits = self.limits.clone();
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,
@@ -1706,6 +1781,21 @@ impl Running {
                     self.tell();
                 }
             }
+        }
+    }
+
+    /// The torrent is told how fast what it asks for may come, which changes when
+    /// whoever sets it says and as other torrents begin and end: it asks for no more
+    /// than comes in a few seconds, of its part of what is for them all.
+    fn held_to(&mut self) {
+        let fetching = self.error.is_none()
+            && !self.lines.is_empty()
+            && matches!(&self.what, What::Here(whole) if !whole.torrent.is_finished());
+        self.fetching.is(fetching);
+        let sharing = self.shared.fetching.load(Ordering::Relaxed);
+        let (rate, now) = (self.limits.download(sharing), self.now());
+        if let What::Here(whole) = &mut self.what {
+            whole.torrent.set_download_limit(rate, now);
         }
     }
 

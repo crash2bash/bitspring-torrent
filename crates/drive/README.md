@@ -13,6 +13,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `peer` | A peer over TCP or uTP, whichever gets there: the handshake, a task that reads whole messages off the connection and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
 | `utp` | uTP over the UDP socket at the port peers come to, which the node of the DHT speaks by too: one task that has the socket and every connection over it (the core's `utp`), and streams that are read and written like any other |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
+| `limit` | How fast, at the most, for the client and for each torrent: the waiting that the core's `limit` says how long is, by every connection that a block comes or goes by |
 | `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
 | `dht` | The client's node of the DHT: the UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
 
@@ -164,6 +165,20 @@ not a peer that would have us, is not asked for at all. The same is done for oth
 told to go to one another when one asks. Where the two then each have a connection to
 the other, one is kept, as below.
 
+**What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
+the torrents together and `Add::limits` for one, in bytes a second each way;
+`Client::set_limits` and `Handle::set_limits` change them, and whoever is waiting
+feels it at once. A block is counted against both, the client's and its torrent's,
+and waits the longer. One that comes is counted before it is read from its
+connection: what a peer sends faster than that stays unread, the peer finds the
+connection full, and slows, which is the only way there is to say "slower" to a
+peer, over TCP or uTP or to a web server. One that goes is counted before it is
+written, and nothing else waits behind it: what is said to a peer besides blocks is
+little, and some of it is what keeps blocks coming. A torrent is told how fast it
+may fetch (its own limit, or its part of the client's among the torrents that are
+fetching), and asks for no more than a few seconds of that. It is blocks that are
+counted; the rest of what goes between peers is not, and is a little on top.
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -241,6 +256,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of its own it tells each to go to the other, and one that asks for somebody who is
   not there why not. (The peers are written for the test: there is no router on one
   machine to make a hole in.)
+- Eight hundred thousand bytes held to two hundred thousand a second take four
+  seconds, by whichever end is held and whether it is the client or the torrent; held
+  to ten thousand and then to nothing, they come at once from then; and nothing comes
+  twice for having been kept waiting.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -252,7 +271,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: limits of speed.
+- Of limits: counting what is not blocks; giving a torrent that fetches little the
+  part of the client's limit that another could use (each has an equal part of what
+  is asked for, though what comes is first come, first read); fewer peers uploaded to
+  where a limit makes each of them slow; and a limit kept between runs, which is for
+  whoever keeps the rest of what the user set.
 - Of holepunching: trying it through real routers, which wants two networks; asking
   again by another peer when the first that was asked says nothing at all; and going
   through a hole before a peer has failed to be reached, where it is told of as one
