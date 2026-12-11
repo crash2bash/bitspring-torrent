@@ -188,9 +188,16 @@ async fn a_port_that_is_not_the_one_peers_come_to_is_given_back_and_a_router_is_
 /// What a gateway of these tests was written: the action, and the body of the letter.
 type Letters = Arc<Mutex<Vec<(String, String)>>>;
 
+/// What is inside the first `<name>` of a letter.
+fn within(body: &str, name: &str) -> String {
+    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+    body.split_once(&open).and_then(|(_, rest)| rest.split_once(&close)).map_or(String::new(), |(is, _)| is.to_owned())
+}
+
 /// A gateway that knows UPnP, on this machine: it answers searches of `group`, says of
 /// itself what a gateway says, and lets ports through for ever and not for a while.
-async fn upnp_gateway(searched: UdpSocket) -> Letters {
+/// With `taken`, every port is somebody else's already, and it lets none through.
+async fn upnp_gateway(searched: UdpSocket, taken: bool) -> Letters {
     let listener = TcpListener::bind((HERE, 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -212,9 +219,11 @@ async fn upnp_gateway(searched: UdpSocket) -> Letters {
     });
     let letters = Letters::default();
     let kept = letters.clone();
+    // Whom each port is sent on to: by the protocol, since there is the one port.
+    let sent_on: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let letters = letters.clone();
+            let (letters, sent_on) = (letters.clone(), sent_on.clone());
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 let mut some = [0; 4096];
@@ -250,25 +259,49 @@ async fn upnp_gateway(searched: UdpSocket) -> Letters {
                     let action = action.trim_matches('"').strip_prefix(&format!("{kind}#")).unwrap().to_owned();
                     letters.lock().unwrap().push((action.clone(), body.clone()));
                     let for_a_while = !body.contains("<NewLeaseDuration>0</NewLeaseDuration>");
-                    match action.as_str() {
-                        "AddPortMapping" if for_a_while => (
-                            "500 Internal Server Error",
-                            "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>725</errorCode>\
+                    let protocol = within(&body, "NewProtocol");
+                    let refused = |code: u16| {
+                        let said = format!(
+                            "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>{code}</errorCode>\
                              </UPnPError></detail></s:Fault></s:Body></s:Envelope>"
-                                .to_owned(),
-                        ),
-                        "GetExternalIPAddress" => (
-                            "200 OK",
-                            "<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.8\
-                             </NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
-                                .to_owned(),
-                        ),
-                        _ => (
-                            "200 OK",
-                            format!(
-                                "<s:Envelope><s:Body><u:{action}Response xmlns:u=\"{kind}\"/></s:Body></s:Envelope>"
-                            ),
-                        ),
+                        );
+                        ("500 Internal Server Error", said)
+                    };
+                    let did = |said: &str| {
+                        let said = format!(
+                            "<s:Envelope><s:Body><u:{action}Response xmlns:u=\"{kind}\">{said}</u:{action}Response></s:Body></s:Envelope>"
+                        );
+                        ("200 OK", said)
+                    };
+                    match action.as_str() {
+                        // Somebody else's already; or not for a while, only for ever.
+                        "AddPortMapping" if taken => refused(718),
+                        "AddPortMapping" if for_a_while => refused(725),
+                        "AddPortMapping" => {
+                            sent_on.lock().unwrap().push((protocol, within(&body, "NewInternalClient")));
+                            did("")
+                        }
+                        "GetSpecificPortMappingEntry" => {
+                            let port = within(&body, "NewExternalPort");
+                            let whose = |to: &str| {
+                                did(&format!(
+                                    "<NewInternalPort>{port}</NewInternalPort><NewInternalClient>{to}</NewInternalClient>"
+                                ))
+                            };
+                            let to = sent_on
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .find(|(of, _)| *of == protocol)
+                                .map(|(_, to)| to.clone());
+                            match to {
+                                _ if taken => whose("127.0.0.9"),
+                                Some(to) => whose(&to),
+                                None => refused(714),
+                            }
+                        }
+                        "GetExternalIPAddress" => did("<NewExternalIPAddress>203.0.113.8</NewExternalIPAddress>"),
+                        _ => did(""),
                     }
                 } else {
                     ("404 Not Found", String::new())
@@ -299,7 +332,7 @@ async fn where_no_router_answers_a_gateway_is_searched_for_and_written_to() {
     // Nobody is where the router would be asked by NAT-PMP: a port taken and let go.
     let nobody = UdpSocket::bind((HERE, 0)).await.unwrap().local_addr().unwrap().port();
     let (group, searched) = a_network_of_this_machine().await;
-    let letters = upnp_gateway(searched).await;
+    let letters = upnp_gateway(searched, false).await;
     let forward = ForwardConfig { natpmp: Some(SocketAddrV4::new(HERE, nobody)), ssdp: group, interface: Some(HERE) };
     let client = asking(forward, true).await;
     let port = client.port();
@@ -309,12 +342,6 @@ async fn where_no_router_answers_a_gateway_is_searched_for_and_written_to() {
     // Asked for a while, it would not; asked for ever, it did, and was asked so for the
     // node of the DHT as well. Then what the world knows it by.
     let written = |letters: &Letters| -> Vec<(String, String, String)> {
-        let within = |body: &str, name: &str| {
-            let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-            body.split_once(&open)
-                .and_then(|(_, rest)| rest.split_once(&close))
-                .map_or(String::new(), |(is, _)| is.to_owned())
-        };
         let letters = letters.lock().unwrap();
         letters
             .iter()
@@ -341,9 +368,35 @@ async fn where_no_router_answers_a_gateway_is_searched_for_and_written_to() {
     ] {
         assert!(first.contains(&part), "{part} in {first}");
     }
-    // And when the client is closed, the gateway is told that both are done with.
+    // And when the client is closed, the gateway is told that both are done with: each
+    // once it has said that the port is sent on to us, and to nobody else.
     client.close().await;
     let mut after = written(&letters)[so_far.len()..].to_vec();
     after.sort();
-    assert_eq!(after, [said("DeletePortMapping", "TCP", ""), said("DeletePortMapping", "UDP", "")]);
+    assert_eq!(
+        after,
+        [
+            said("DeletePortMapping", "TCP", ""),
+            said("DeletePortMapping", "UDP", ""),
+            said("GetSpecificPortMappingEntry", "TCP", ""),
+            said("GetSpecificPortMappingEntry", "UDP", ""),
+        ]
+    );
+
+    // A gateway whose port is somebody else's already says so, and that is the end of
+    // it: the port is theirs, and the gateway is not told to stop sending it on.
+    let (group, searched) = a_network_of_this_machine().await;
+    let letters = upnp_gateway(searched, true).await;
+    let forward = ForwardConfig { natpmp: Some(SocketAddrV4::new(HERE, nobody)), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let refused = async {
+        while letters.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, refused).await.expect("in half a minute");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(client.forwarded(), None);
+    client.close().await;
+    assert_eq!(written(&letters), [said("AddPortMapping", "TCP", "3600")]);
 }

@@ -112,7 +112,11 @@ machine asks for that address, and none where the two are not one network. The r
 is asked again when half the time it gave has gone, a gateway that gives ports only
 for ever being asked so, and whatever in a gateway lets ports through being tried in
 turn; one that would not is asked again in ten minutes. `Client::close` tells it we
-are done: every port that was asked for, given or not and whenever, each at once.
+are done: every port that was asked for and may be ours, whenever it was asked for,
+each at once. A port a gateway said was not to be had is not ours, and a gateway is
+asked whom it sends a port on to before it is told to stop: it is told which port,
+and not whose, and the port may be another machine's. A client that listens over
+IPv6 asks no router, which would send on over IPv4 what nothing of ours might hear.
 `Client::forwarded` is whether peers are let in, how, and the address the router says
 the world knows it by. `bst own` asks unless `--no-port-forwarding`.
 
@@ -162,7 +166,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   gateway on this machine is found by searching, would give no port for a while, gives
   both for ever, and is told when the client closes; what says the gateway is at
   another address than it answers from is not gone to. A client closed while its
-  router is still being asked tells it of what it had asked for all the same.
+  router is still being asked tells it of what it had asked for all the same. And a
+  gateway whose port is another machine's already is asked once, and not told to stop
+  sending that port on.
 - A torrent of three files that nobody has, one of them called what cannot be a file's
   name everywhere, comes whole from a web server on this machine: one that gives
   parts, one that gives them in chunks, one that says the files are at another server

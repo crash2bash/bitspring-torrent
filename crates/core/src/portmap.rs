@@ -307,24 +307,43 @@ pub fn to_delete(protocol: Protocol, port: u16) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// Why a gateway would not, by what it said in not doing so.
+fn would_not(status: u16, text: &str) -> Error {
+    // By number, where it says why.
+    match (status, tag(text, "errorCode").and_then(|code| code.parse().ok())) {
+        (500, Some(code)) => Error::Gateway(code),
+        _ => Error::Status(status),
+    }
+}
+
 /// What a gateway made of a letter asking for `action`: that it did as asked, and the
 /// address the world knows it by if that was what was asked (`GetExternalIPAddress`).
 /// That it did is what it says in answer to that action, and nothing else that is said
 /// with a `200`: a page of the gateway's own, where letters no longer go.
 pub fn answer(action: &str, status: u16, body: &[u8]) -> Result<Option<Ipv4Addr>, Error> {
     let text = String::from_utf8_lossy(body);
-    match status {
-        200 => match element(&text, &format!("{action}Response")) {
-            Some((said, _)) => Ok(tag(said, "NewExternalIPAddress").and_then(|address| address.parse().ok())),
-            None => Err(Error::NotAnAnswer),
-        },
-        // It would not, and says why by number.
-        500 => match tag(&text, "errorCode").and_then(|code| code.parse().ok()) {
-            Some(code) => Err(Error::Gateway(code)),
-            None => Err(Error::Status(500)),
-        },
-        other => Err(Error::Status(other)),
+    if status != 200 {
+        return Err(would_not(status, &text));
     }
+    match element(&text, &format!("{action}Response")) {
+        Some((said, _)) => Ok(tag(said, "NewExternalIPAddress").and_then(|address| address.parse().ok())),
+        None => Err(Error::NotAnAnswer),
+    }
+}
+
+/// Whom a gateway sends a port of its on to, and to which port of theirs: its answer to
+/// `GetSpecificPortMappingEntry`, which is asked with what goes with `DeletePortMapping`.
+/// A port is one of ours to give back only if it is sent on to us: a gateway is told
+/// which port to stop sending on, and not whose.
+pub fn sent_on_to(status: u16, body: &[u8]) -> Result<(Ipv4Addr, u16), Error> {
+    let text = String::from_utf8_lossy(body);
+    if status != 200 {
+        return Err(would_not(status, &text));
+    }
+    let (said, _) = element(&text, "GetSpecificPortMappingEntryResponse").ok_or(Error::NotAnAnswer)?;
+    let to = tag(said, "NewInternalClient").and_then(|to| to.parse().ok());
+    let port = tag(said, "NewInternalPort").and_then(|port| port.parse().ok());
+    to.zip(port).ok_or(Error::NotAnAnswer)
 }
 
 #[cfg(test)]
@@ -530,6 +549,20 @@ mod tests {
         assert_eq!(answer("AddPortMapping", 500, prefixed), Err(Error::Gateway(718)));
         assert_eq!(answer("AddPortMapping", 500, b"\xff nothing of use"), Err(Error::Status(500)));
         assert_eq!(answer("AddPortMapping", 404, done), Err(Error::Status(404)));
+
+        // Whose a port is: ours to give back only if it is sent on to us.
+        let whose =
+            b"<s:Body><u:GetSpecificPortMappingEntryResponse xmlns:u=\"x\"><NewInternalPort>6881</NewInternalPort>\
+            <NewInternalClient>192.168.1.20</NewInternalClient><NewEnabled>1</NewEnabled>\
+            </u:GetSpecificPortMappingEntryResponse></s:Body>";
+        assert_eq!(sent_on_to(200, whose), Ok((to, 6881)));
+        let nobodys = b"<s:Fault><detail><UPnPError><errorCode>714</errorCode></UPnPError></detail></s:Fault>";
+        assert_eq!(sent_on_to(500, nobodys), Err(Error::Gateway(714)));
+        assert_eq!(sent_on_to(200, done), Err(Error::NotAnAnswer));
+        let half = b"<GetSpecificPortMappingEntryResponse><NewInternalPort>6881</NewInternalPort>\
+            </GetSpecificPortMappingEntryResponse>";
+        assert_eq!(sent_on_to(200, half), Err(Error::NotAnAnswer));
+        assert_eq!(sent_on_to(404, whose), Err(Error::Status(404)));
     }
 
     #[test]

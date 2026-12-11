@@ -751,13 +751,14 @@ fn by_the_way_peers_come(lsd: LsdConfig, listen: IpAddr) -> Option<LsdConfig> {
 /// Asking the router as it can be asked for a client whose peers come to it at `listen`:
 /// for the address they come to, where that is one address; as asked, where they come
 /// by any; and not at all where the router would send what comes to it to an address
-/// of this machine that nothing of ours listens at.
+/// of this machine that nothing of ours listens at. A router is asked over IPv4 and
+/// sends on over IPv4: a client that listens over IPv6, at any address or at one, may
+/// hear nothing that comes so, and something else of this machine's might.
 fn to_where_peers_come(forward: ForwardConfig, listen: IpAddr) -> Option<ForwardConfig> {
     match (listen, forward.interface) {
         (IpAddr::V4(at), _) if at.is_unspecified() => Some(forward),
         (IpAddr::V4(at), None) => Some(ForwardConfig { interface: Some(at), ..forward }),
         (IpAddr::V4(at), Some(asked)) if at == asked => Some(forward),
-        (IpAddr::V6(at), _) if at.is_unspecified() => Some(forward),
         _ => None,
     }
 }
@@ -1698,7 +1699,6 @@ mod tests {
         // Peers come by any address: as asked, whatever was asked.
         assert_eq!(to_where_peers_come(asked(None), at([0, 0, 0, 0])), Some(asked(None)));
         assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([0, 0, 0, 0])), Some(asked(Some([10, 0, 0, 5]))));
-        assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::UNSPECIFIED)), Some(asked(None)));
         // They come at one address: the router is asked for that one, and no other.
         assert_eq!(to_where_peers_come(asked(None), at([10, 0, 0, 5])), Some(asked(Some([10, 0, 0, 5]))));
         assert_eq!(
@@ -1708,7 +1708,9 @@ mod tests {
         assert_eq!(to_where_peers_come(asked(None), at([127, 0, 0, 1])), Some(asked(Some([127, 0, 0, 1]))));
         assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([127, 0, 0, 1])), None);
         assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([10, 0, 0, 6])), None);
+        // And over IPv6 nothing a router sends on is sure to be heard.
         assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+        assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::UNSPECIFIED)), None);
     }
 
     #[test]

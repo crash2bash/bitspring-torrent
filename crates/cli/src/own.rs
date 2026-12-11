@@ -180,7 +180,17 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     if asked && !client.local_discovery() {
         println!("the network here cannot be told or listened to: peers on it are not found that way");
     }
-    let handle = match client.add(add).await {
+    // Adding may be as long as reading all the files takes, and the router may have been
+    // asked to let peers in by now: whoever stops it then has the router told.
+    let added = tokio::select! {
+        added = client.add(add) => Some(added),
+        _ = tokio::signal::ctrl_c() => None,
+    };
+    let Some(added) = added else {
+        client.close().await;
+        return Ok(());
+    };
+    let handle = match added {
         Ok(handle) => handle,
         // The router may have been asked to let peers in by now: it is told not to.
         Err(error) => {
