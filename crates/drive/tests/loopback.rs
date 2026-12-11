@@ -1115,8 +1115,15 @@ async fn one_that_cannot_be_reached_is_asked_for_of_the_peer_that_told_of_it_and
         }
     };
 
-    let client = client().await;
-    assert!(client.utp());
+    // The port is free for TCP, and may be somebody else's for UDP: then there is no
+    // uTP there, nothing to make a hole with, and another port is tried.
+    let client = loop {
+        let client = client().await;
+        if client.utp() {
+            break client;
+        }
+        client.close().await;
+    };
     let mut leech = client.add(adding(&torrent, &dir, Start::Journal)).await.unwrap();
     let mut between = Stranger::shake_as(client.port(), swarm, b'm').await;
     let theirs = ExtendedHandshake::decode(&between.hear_extended(0).await).unwrap();
@@ -1131,14 +1138,17 @@ async fn one_that_cannot_be_reached_is_asked_for_of_the_peer_that_told_of_it_and
     let both = PexFlags(PexFlags::SUPPORTS_HOLEPUNCH | PexFlags::SUPPORTS_UTP);
     let list = PexMessage { added: vec![(there, both)], dropped: vec![] };
     between.say(Message::Extended { id: exchange::OUR_ID, payload: &list.encode() }).await;
-    let first = asked_for(&unreached).await;
+    asked_for(&unreached).await;
     let asked = HolepunchMessage::decode(&between.hear_extended(7).await).unwrap();
     assert_eq!(asked, HolepunchMessage::Rendezvous(there));
+    // That is asked once the client has given up going there: what it sent while it
+    // was trying is all here by now, and is let go of.
+    let mut packet = [0; 2048];
+    while unreached.try_recv_from(&mut packet).is_ok() {}
     // It says to go now, and the client goes: over uTP, anew.
     let go = word(HolepunchMessage::Connect(there));
     between.say(Message::Extended { id: punch::OUR_ID, payload: &go }).await;
-    let again = async { while asked_for(&unreached).await == first {} };
-    timeout(LONG, again).await.expect("a connection asked for anew");
+    asked_for(&unreached).await;
 
     // The client did not ask for this one: it is the one that could not be reached,
     // and goes where the peer between says, so that whoever is there gets through.
@@ -1157,12 +1167,23 @@ async fn one_that_cannot_be_reached_is_asked_for_of_the_peer_that_told_of_it_and
     other.say(Message::Extended { id: 0, payload: &knows(Some(other_at.port())) }).await;
     other.say(Message::HaveNone).await;
     until(&mut leech, |stats| stats.peers == 3).await;
+    // What the other said of itself went by another connection than this asking, and
+    // may not have been read yet: then the client says the other cannot, or is not
+    // there where it listens, and is asked again.
     let ask = word(HolepunchMessage::Rendezvous(other_at));
-    one.say(Message::Extended { id: punch::OUR_ID, payload: &ask }).await;
+    let brought = async {
+        loop {
+            one.say(Message::Extended { id: punch::OUR_ID, payload: &ask }).await;
+            match HolepunchMessage::decode(&one.hear_extended(7).await).unwrap() {
+                HolepunchMessage::Error { .. } => tokio::time::sleep(Duration::from_millis(200)).await,
+                told => break told,
+            }
+        }
+    };
+    let told = timeout(LONG, brought).await.expect("brought together");
+    assert_eq!(told, HolepunchMessage::Connect(other_at));
     let told = HolepunchMessage::decode(&other.hear_extended(7).await).unwrap();
     assert_eq!(told, HolepunchMessage::Connect(one_at));
-    let told = HolepunchMessage::decode(&one.hear_extended(7).await).unwrap();
-    assert_eq!(told, HolepunchMessage::Connect(other_at));
     // One that is not here cannot be brought to anybody, and that is said.
     let nobody = SocketAddr::from(([127, 0, 0, 1], 40_013));
     let ask = word(HolepunchMessage::Rendezvous(nobody));

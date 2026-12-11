@@ -136,13 +136,19 @@ reach one another only if each sends to the other at the one moment, and a peer 
 are connected to says when (`punch`). Every part of that is somebody's word for
 something. One that could not be reached is asked for only of a peer that told of it
 and said it knows how, once in ten minutes, and what that peer answers is what was
-asked for half a minute and once. One that says to go somewhere nobody asked for is
+asked for half a minute and once, whether it says to go or that it cannot; a peer
+that says it is with that one no more is not the one to ask. One that says to go
+somewhere nobody asked for is
 the peer in the middle of somebody else's asking, or says it is: it is heard ten times
 a minute, sends us nowhere we would not go on a peer's word anyway, and what is sent
 there is a few packets that ask for a connection. In the middle, two are told to go to
 one another only if both are connected here and both know how, neither is told of
-what is on a network the other is not on, and one peer is heard ten times a minute. A
-torrent that is its tracker's affair alone takes no part: this tells peers of peers.
+what is on a network the other is not on, and one peer is heard ten times a minute;
+one that may not be told of is, to whoever asks, not there, whatever else is so of
+it. A peer that came over uTP is where it was seen to come from, in this and in what
+peers are told of one another: it has one socket for that, and where it says it
+listens may be the far side of a router that sends nothing on. A torrent that is its
+tracker's affair alone takes no part: this tells peers of peers.
 
 **A connection over UDP is anybody's to speak into.** There is no handshake under uTP
 that only the two ends could have made: whoever knows the two addresses and the

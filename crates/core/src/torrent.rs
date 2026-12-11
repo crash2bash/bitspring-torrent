@@ -587,7 +587,9 @@ impl Torrent {
             heard: now,
             said: now,
             connected: now,
-            addr: hello.addr.filter(|_| hello.dialed),
+            // One that came over uTP came from where it listens: there is one socket
+            // for both, and where it was seen is more than its word for where it is.
+            addr: hello.addr.filter(|_| hello.dialed || hello.utp),
             from: hello.addr,
             dialed: hello.dialed,
             utp: hello.utp,
@@ -778,6 +780,7 @@ impl Torrent {
                         peer.metadata_id = change;
                     }
                     if !peer.dialed
+                        && !peer.utp
                         && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
                     {
                         peer.addr = Some(SocketAddr::new(from.ip(), port));
@@ -811,10 +814,15 @@ impl Torrent {
                 }
             }
             Message::Extended { id: exchange::OUR_ID, payload } if self.config.exchange => {
-                let told = peer.told.heard_with(payload, peer.from.map(|from| from.ip()), self.config.trust, now);
+                let (told, parted) =
+                    peer.told.heard_with(payload, peer.from.map(|from| from.ip()), self.config.trust, now);
                 // One that knows how peers are brought together, and says another
-                // does, is who to ask if that other cannot be reached.
+                // does, is who to ask if that other cannot be reached: until it says
+                // it is with that one no more.
                 if self.config.holepunch && peer.holepunch_id.is_some() {
+                    for addr in parted {
+                        self.punch.parted(addr, key);
+                    }
                     for (addr, _) in told.iter().filter(|(_, flags)| flags.supports_holepunch()) {
                         self.punch.heard_of(*addr, key);
                     }
@@ -845,7 +853,7 @@ impl Torrent {
                         }
                     }
                     Ok(HolepunchMessage::Error { addr, .. }) => {
-                        if self.punch.refused(addr, key) {
+                        if self.punch.refused(addr, key, now) {
                             self.ask_for(addr, now);
                         }
                     }
@@ -1042,12 +1050,9 @@ impl Torrent {
     /// here and both know how, each is told to go to the other now; if not, the one
     /// that asked is told why not.
     fn bring_together(&mut self, asking: PeerKey, target: SocketAddr, now: Time) {
-        // Where a peer can be gone to over uTP: where it came from, if it came so,
-        // and else where it is known to listen.
-        let reached = |peer: &Peer| if !peer.dialed && peer.utp { peer.from } else { peer.addr };
         let Some(asker) = self.peers.get(&asking) else { return };
         let Some(asker_id) = asker.holepunch_id else { return };
-        let (asker_at, asker_from) = (reached(asker), asker.from.map(|from| from.ip()));
+        let (asker_at, asker_from) = (asker.addr, asker.from.map(|from| from.ip()));
         let trust = self.config.trust;
         let found = self
             .peers
@@ -1055,22 +1060,27 @@ impl Torrent {
             .find(|(key, peer)| **key != asking && (peer.addr == Some(target) || peer.from == Some(target)));
         let outcome = if target.port() == 0 || target.ip().is_unspecified() {
             Err(HolepunchMessage::NO_SUCH_PEER)
-        } else if asker_at == Some(target) || asker.addr == Some(target) || asker.from == Some(target) {
+        } else if asker.addr == Some(target) || asker.from == Some(target) {
             Err(HolepunchMessage::NO_SELF)
         } else {
             match found {
                 None => Err(HolepunchMessage::NOT_CONNECTED),
-                Some((key, other)) => match (other.holepunch_id, reached(other), asker_at) {
-                    // Neither is told of what is on a network the other is not on.
-                    (Some(id), Some(other_at), Some(asker_at))
-                        if trust.worth_telling(asker_at, other.from.map(|from| from.ip()))
-                            && trust.worth_telling(other_at, asker_from) =>
-                    {
-                        Ok((*key, id, other_at, asker_at))
+                Some((key, other)) => {
+                    // Neither is told of what is on a network the other is not on: and
+                    // one that may not be told of is not here, whatever else is so of
+                    // it, for whoever asks.
+                    let shown = other.addr.filter(|other_at| trust.worth_telling(*other_at, asker_from));
+                    match (shown, other.holepunch_id, asker_at) {
+                        (None, ..) => Err(HolepunchMessage::NOT_CONNECTED),
+                        (Some(_), None, _) => Err(HolepunchMessage::NO_SUPPORT),
+                        (Some(other_at), Some(id), Some(asker_at))
+                            if trust.worth_telling(asker_at, other.from.map(|from| from.ip())) =>
+                        {
+                            Ok((*key, id, other_at, asker_at))
+                        }
+                        (Some(_), Some(_), _) => Err(HolepunchMessage::NOT_CONNECTED),
                     }
-                    (Some(_), ..) => Err(HolepunchMessage::NOT_CONNECTED),
-                    (None, ..) => Err(HolepunchMessage::NO_SUPPORT),
-                },
+                }
             }
         };
         let to_asker = match outcome {
@@ -1739,6 +1749,12 @@ mod tests {
         let go = word(HolepunchMessage::Connect(other_at));
         ours.message(PeerKey(1), &Message::Extended { id: punch::OUR_ID, payload: &go }, at(11_000));
         assert_eq!(drain(&mut ours), [Output::Punch { addr: other_at }]);
+        // Long after, the peer says it is with that one no more: it is not the one to
+        // ask for it, and nobody else told of it.
+        let list = PexMessage { added: vec![], dropped: vec![other_at] }.encode();
+        ours.message(PeerKey(1), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(700_000));
+        ours.unreachable(other_at, at(701_000));
+        assert_eq!(drain(&mut ours), []);
 
         // In the middle: one that came over TCP and says where it listens, one that
         // came over uTP, and one we went to that knows nothing of this.
@@ -1746,7 +1762,10 @@ mod tests {
         middle.peer_connected(PeerKey(1), Hello { addr: Some(world(1, 50_000)), ..FAST }, at(0));
         middle.peer_connected(PeerKey(2), Hello { addr: Some(other_at), utp: true, ..FAST }, at(0));
         middle.peer_connected(PeerKey(3), Hello { addr: Some(deaf_at), dialed: true, ..FAST }, at(0));
-        for (key, under, port) in [(1, Some(5), Some(6881)), (2, Some(6), None), (3, None, None)] {
+        // And one on a network of the user's own, which is nobody's outside it to know of.
+        let at_home = SocketAddr::from(([192, 168, 1, 7], 6881));
+        middle.peer_connected(PeerKey(4), Hello { addr: Some(at_home), dialed: true, ..FAST }, at(0));
+        for (key, under, port) in [(1, Some(5), Some(6881)), (2, Some(6), None), (3, None, None), (4, None, None)] {
             middle.message(PeerKey(key), &Message::Extended { id: 0, payload: &knows(under, port) }, at(1));
         }
         drain(&mut middle);
@@ -1767,13 +1786,15 @@ mod tests {
             (us_at, HolepunchMessage::NO_SELF),
             (deaf_at, HolepunchMessage::NO_SUPPORT),
             (world(3, 0), HolepunchMessage::NO_SUCH_PEER),
+            // Whether it knows how or not: it is not here, for one that asks from outside.
+            (at_home, HolepunchMessage::NOT_CONNECTED),
         ] {
             let told = asks(&mut middle, target, 6);
             assert_eq!(told, (vec![under(5, HolepunchMessage::Error { addr: target, code })], vec![], vec![]));
         }
         // One peer is heard a few times a minute, and no more.
         let heard = (0..50).filter(|_| !asks(&mut middle, other_at, 7).0.is_empty()).count();
-        assert_eq!(heard, 5);
+        assert_eq!(heard, 4);
         assert_eq!(asks(&mut middle, other_at, 60_005).0.len(), 1);
 
         // The one that could not be reached asked for nothing, and goes where the peer
@@ -1815,11 +1836,13 @@ mod tests {
         let config = Config { exchange: true, ..Config::default() };
         let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
         let addr = |last: u8, port: u16| SocketAddr::from(([10, 0, 0, last], port));
-        // One we went to, one that came, over uTP, and says where it listens, one that
-        // came and does not.
+        // One we went to, one that came and says where it listens, one that came and
+        // does not, and one that came over uTP and says it listens somewhere else than
+        // where it came from.
         torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1, 6881)), dialed: true, ..FAST }, at(0));
-        torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), utp: true, ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), ..FAST }, at(0));
         torrent.peer_connected(PeerKey(3), Hello { addr: Some(addr(3, 50_001)), ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(5), Hello { addr: Some(addr(5, 50_005)), utp: true, ..FAST }, at(0));
         // And one from abroad, who is not on the network the others are on.
         let abroad = SocketAddr::from(([8, 8, 8, 8], 50_002));
         torrent.peer_connected(PeerKey(4), Hello { addr: Some(abroad), ..FAST }, at(0));
@@ -1832,7 +1855,7 @@ mod tests {
             upload_only: port == Some(7000),
             ..ExtendedHandshake::default()
         };
-        for (key, port) in [(1, None), (2, Some(7000)), (3, None), (4, None)] {
+        for (key, port) in [(1, None), (2, Some(7000)), (3, None), (4, None), (5, Some(7005))] {
             torrent.message(PeerKey(key), &Message::Extended { id: 0, payload: &takes(port).encode() }, at(1));
         }
         // A later handshake that names only what has changed leaves the rest as it was.
@@ -1848,12 +1871,17 @@ mod tests {
             lists.collect::<Vec<_>>()
         };
         // Each of the others where it can be reached, and how, and never itself; the
-        // one nobody knows how to reach is told to nobody.
+        // one nobody knows how to reach is told to nobody. One that came over uTP is
+        // where it was seen to come from, which is the one socket it has for that:
+        // what it says of where it listens is its word, and may be the far side of a
+        // router that sends nothing on.
         let first = (addr(1, 6881), PexFlags(PexFlags::REACHABLE));
-        let second = (addr(2, 7000), PexFlags(PexFlags::SEED | PexFlags::SUPPORTS_UTP));
-        assert_eq!(told(1), [vec![second]]);
-        assert_eq!(told(2), [vec![first]]);
-        assert_eq!(told(3), [vec![first, second]]);
+        let second = (addr(2, 7000), PexFlags(PexFlags::SEED));
+        let fifth = (addr(5, 50_005), PexFlags(PexFlags::SUPPORTS_UTP));
+        assert_eq!(told(1), [vec![second, fifth]]);
+        assert_eq!(told(2), [vec![first, fifth]]);
+        assert_eq!(told(3), [vec![first, second, fifth]]);
+        assert_eq!(told(5), [vec![first, second]]);
         // What is on a network of the user's own is not told to one outside it.
         assert_eq!(told(4), Vec::<Vec<(SocketAddr, PexFlags)>>::new());
         // Nothing has changed a minute on; then one goes.

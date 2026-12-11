@@ -92,23 +92,25 @@ impl Told {
     /// kept only if anybody could go there, or it is on the peer's own small network
     /// ([`Trust::worth_going`]).
     pub fn heard(&mut self, payload: &[u8], from: Option<IpAddr>, trust: Trust, now: Time) -> Vec<SocketAddr> {
-        self.heard_with(payload, from, trust, now).into_iter().map(|(addr, _)| addr).collect()
+        self.heard_with(payload, from, trust, now).0.into_iter().map(|(addr, _)| addr).collect()
     }
 
-    /// The same, with what the peer says of each of those it tells of.
+    /// The same, with what the peer says of each of those it tells of; and those it
+    /// says it is with no more.
     pub fn heard_with(
         &mut self,
         payload: &[u8],
         from: Option<IpAddr>,
         trust: Trust,
         now: Time,
-    ) -> Vec<(SocketAddr, PexFlags)> {
+    ) -> (Vec<(SocketAddr, PexFlags)>, Vec<SocketAddr>) {
         if self.heard.is_some_and(|heard| now.since(heard) < NOT_SOONER) {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         }
-        let Ok(message) = PexMessage::decode(payload) else { return Vec::new() };
+        let Ok(message) = PexMessage::decode(payload) else { return (Vec::new(), Vec::new()) };
         self.heard = Some(now);
-        message.added.into_iter().filter(|(addr, _)| trust.worth_going(*addr, from)).collect()
+        let added = message.added.into_iter().filter(|(addr, _)| trust.worth_going(*addr, from)).collect();
+        (added, message.dropped)
     }
 }
 

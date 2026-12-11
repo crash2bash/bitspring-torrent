@@ -99,6 +99,14 @@ impl Punch {
         }
     }
 
+    /// A peer that told of the peer at `addr` says it is with it no more: it is not
+    /// the one to ask, and its place is for another that tells of that one.
+    pub fn parted(&mut self, addr: SocketAddr, from: PeerKey) {
+        if let Some(tellers) = self.heard_of.get_mut(&addr) {
+            tellers.retain(|teller| *teller != from);
+        }
+    }
+
     /// A peer has gone: it is nobody to ask, and nothing is waited for from it.
     pub fn gone(&mut self, key: PeerKey) {
         self.heard_of.values_mut().for_each(|tellers| tellers.retain(|teller| *teller != key));
@@ -128,9 +136,11 @@ impl Punch {
 
     /// The peer in the middle says it cannot bring us and `addr` together. Another
     /// that told of it may: it is not asked of this one again, and may be asked for
-    /// anew, of somebody else, at once.
-    pub fn refused(&mut self, addr: SocketAddr, from: PeerKey) -> bool {
-        if !self.asked.get(&addr).is_some_and(|asked| asked.of == from && !asked.answered) {
+    /// anew, of somebody else, at once. That is so of what was asked of it a while ago
+    /// at the most, as it is of its saying to go.
+    pub fn refused(&mut self, addr: SocketAddr, from: PeerKey, now: Time) -> bool {
+        let ours = |asked: &Asked| asked.of == from && !asked.answered && now.since(asked.at) < ANSWERED_WITHIN;
+        if !self.asked.get(&addr).is_some_and(ours) {
             return false;
         }
         self.asked.remove(&addr);
@@ -188,12 +198,24 @@ mod tests {
         punch.heard_of(addr(2), PeerKey(7));
         punch.heard_of(addr(2), PeerKey(8));
         assert_eq!(punch.unreachable(addr(2), at(700), all), Some(PeerKey(7)));
-        assert!(!punch.refused(addr(2), PeerKey(8)));
-        assert!(punch.refused(addr(2), PeerKey(7)));
-        assert!(!punch.refused(addr(2), PeerKey(7)));
+        assert!(!punch.refused(addr(2), PeerKey(8), at(700)));
+        assert!(punch.refused(addr(2), PeerKey(7), at(700)));
+        assert!(!punch.refused(addr(2), PeerKey(7), at(700)));
         assert_eq!(punch.unreachable(addr(2), at(701), all), Some(PeerKey(8)));
-        assert!(punch.refused(addr(2), PeerKey(8)));
+        assert!(punch.refused(addr(2), PeerKey(8), at(701)));
         assert_eq!(punch.unreachable(addr(2), at(702), all), None);
+        // Said too late, it is said of nothing: the one asked for is not asked for anew.
+        punch.heard_of(addr(5), PeerKey(7));
+        punch.heard_of(addr(5), PeerKey(8));
+        assert_eq!(punch.unreachable(addr(5), at(710), all), Some(PeerKey(7)));
+        assert!(!punch.refused(addr(5), PeerKey(7), at(740)));
+        assert_eq!(punch.unreachable(addr(5), at(741), all), None);
+        // One that says it is with a peer no more is not the one to ask for it.
+        punch.heard_of(addr(6), PeerKey(7));
+        punch.heard_of(addr(6), PeerKey(8));
+        punch.parted(addr(6), PeerKey(7));
+        punch.parted(addr(9), PeerKey(7));
+        assert_eq!(punch.unreachable(addr(6), at(750), all), Some(PeerKey(8)));
 
         // One that has gone is nobody to ask, and what it says later is nothing.
         punch.heard_of(addr(3), PeerKey(9));

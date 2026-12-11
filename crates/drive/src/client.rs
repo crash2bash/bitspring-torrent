@@ -218,6 +218,8 @@ pub(crate) enum Event {
     /// A peer we went to was reached, or was not.
     Dialed {
         addr: SocketAddr,
+        /// Through a hole in its router ([`Running::punch`]).
+        punched: bool,
         result: io::Result<(Sock, Handshake)>,
     },
     /// Peers heard of.
@@ -833,8 +835,6 @@ struct Dial {
     task: tokio::task::AbortHandle,
     /// On a stranger's word alone.
     stranger: bool,
-    /// Through a hole in its router, at the moment it goes to us through ours.
-    punched: bool,
 }
 
 /// How many peers are gone to through holes at once, besides those gone to otherwise:
@@ -876,6 +876,8 @@ impl Holes {
 struct Tried {
     at: Instant,
     times: u32,
+    /// It was gone to and not reached, the last time: and not parted from.
+    unreached: bool,
 }
 
 /// Bytes a second, from what the counters were a second ago, smoothed.
@@ -980,7 +982,9 @@ struct Running {
     gone: VecDeque<(PeerKey, Whence)>,
     /// Addresses that turned out to be our own.
     ourselves: HashSet<SocketAddr>,
-    dialing: HashMap<SocketAddr, Dial>,
+    /// Peers being gone to, each in the one way or through a hole in its router or
+    /// both: a hole is made when a peer says, whatever else is being tried.
+    dialing: HashMap<(SocketAddr, bool), Dial>,
     error: Option<String>,
     last_parting: Option<String>,
     rates: Rates,
@@ -1071,7 +1075,11 @@ impl Running {
         });
         let connected = self.lines.values().any(|conn| conn.addr == addr);
         let not_one = self.banned.contains(&addr.ip()) || self.ourselves.contains(&addr);
-        resting || connected || self.dialing.contains_key(&addr) || not_one
+        resting || connected || self.going_to(addr) || not_one
+    }
+
+    fn going_to(&self, addr: SocketAddr) -> bool {
+        self.dialing.contains_key(&(addr, false)) || self.dialing.contains_key(&(addr, true))
     }
 
     /// One on the network this machine is on said it has this torrent, and where it is.
@@ -1241,15 +1249,21 @@ impl Running {
             Event::Disk(Done::Failed(why)) => self.stand_still(why),
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
             // One that was called off meanwhile is not taken up, though it got through.
-            Event::Dialed { addr, result } => match (self.dialing.remove(&addr), result) {
+            Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
                 (None, _) => {}
-                (Some(dial), Ok((stream, theirs))) => self.meet(stream, theirs, addr, true, dial.stranger),
-                (Some(dial), Err(_)) => {
-                    self.leave_alone(addr);
+                (Some(dial), Ok((stream, theirs))) => {
+                    // Reached the one way, it is not wanted the other.
+                    if let Some(other) = self.dialing.remove(&(addr, !punched)) {
+                        other.task.abort();
+                    }
+                    self.meet(stream, theirs, addr, true, dial.stranger);
+                }
+                (Some(_), Err(_)) => {
+                    self.leave_alone(addr, true);
                     // It may be behind a router that lets nothing in: one that told
                     // of it may bring us together. Not twice over for the one peer.
                     let now = self.now();
-                    if let Some(whole) = self.whole().filter(|_| !dial.punched) {
+                    if let Some(whole) = self.whole().filter(|_| !punched) {
                         whole.torrent.unreachable(addr, now);
                     }
                 }
@@ -1302,8 +1316,10 @@ impl Running {
                 if matches!(self.what, What::Asking(_)) && self.vouched.len() < MOST_KNOWN {
                     self.vouched.insert(addr);
                 }
-                if let Some(dial) = self.dialing.get_mut(&addr) {
-                    dial.stranger = false;
+                for punched in [false, true] {
+                    if let Some(dial) = self.dialing.get_mut(&(addr, punched)) {
+                        dial.stranger = false;
+                    }
                 }
                 for conn in self.lines.values_mut().filter(|conn| conn.we_went && conn.addr == addr) {
                     conn.stranger = false;
@@ -1316,6 +1332,14 @@ impl Running {
                 }
             }
             let taken = self.no_use_going(addr);
+            // A peer tells of one that was gone to a while ago and not reached: it may
+            // be who brings us together, where nobody that could was known of then.
+            if hearsay && self.tried.get(&addr).is_some_and(|tried| tried.unreached) {
+                let now = self.now();
+                if let Some(whole) = self.whole() {
+                    whole.torrent.unreachable(addr, now);
+                }
+            }
             let (list, most) = if hearsay { (&mut self.hearsay, MOST_HEARSAY) } else { (&mut self.known, MOST_KNOWN) };
             if !taken && list.len() < most && self.queued.insert(addr) {
                 list.push_back(addr);
@@ -1466,14 +1490,14 @@ impl Running {
     }
 
     /// A peer is not to be tried again for a while, longer each time.
-    fn leave_alone(&mut self, addr: SocketAddr) {
+    fn leave_alone(&mut self, addr: SocketAddr, unreached: bool) {
         let times = self.tried.get(&addr).map_or(0, |tried| tried.times) + 1;
         // Those left alone longest ago have had their rest, whatever it was.
         if self.tried.len() >= MOST_TRIED {
             self.tried.retain(|_, tried| tried.at.elapsed() < LONGEST_REDIAL);
         }
         if self.tried.len() < MOST_TRIED {
-            self.tried.insert(addr, Tried { at: Instant::now(), times });
+            self.tried.insert(addr, Tried { at: Instant::now(), times, unreached });
         }
     }
 
@@ -1483,7 +1507,7 @@ impl Running {
             self.went(key, &conn);
             match conn.seed {
                 Some(seed) => self.seed_over(seed, false),
-                None => self.leave_alone(conn.addr),
+                None => self.leave_alone(conn.addr, false),
             }
             let now = self.now();
             match &mut self.what {
@@ -1519,7 +1543,7 @@ impl Running {
         if lied {
             self.banned.insert(conn.addr.ip());
         }
-        self.leave_alone(conn.addr);
+        self.leave_alone(conn.addr, false);
     }
 
     /// Where a peer that is gone was is remembered for a while.
@@ -1693,7 +1717,7 @@ impl Running {
         let config = &self.shared.config;
         while there
             && self.error.is_none()
-            && self.dialing.len() < config.dials_at_once
+            && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
             let forward = self.came_forward.pop_front();
@@ -1709,17 +1733,19 @@ impl Running {
             let going = self.shared.going.clone();
             let task = tokio::spawn(async move {
                 let result = peer::dial(addr, ours, encryption, going).await;
-                let _ = events.send(Event::Dialed { addr, result }).await;
+                let _ = events.send(Event::Dialed { addr, punched: false, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
-            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger, punched: false });
+            self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger });
         }
     }
 
     /// Goes to a peer now, over uTP and nothing else: it is going to us at this
     /// moment, and each gets through the other's router as the answer to what the
     /// other sent. It waits no turn, a hole being there for a moment; but there are no
-    /// more of these at once than a few, each being at a peer's word.
+    /// more of these at once than a few, each being at a peer's word. It is gone to so
+    /// whether or not it is being gone to in the common way as well, which may be
+    /// waiting on TCP with nothing going over UDP; whichever gets there is kept.
     fn punch(&mut self, addr: SocketAddr) {
         let addr = normalised(addr);
         let config = &self.shared.config;
@@ -1729,10 +1755,10 @@ impl Running {
         if self.error.is_some()
             || self.banned.contains(&addr.ip())
             || self.ourselves.contains(&addr)
-            || self.dialing.contains_key(&addr)
+            || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
             || self.lines.len() + self.dialing.len() >= config.most_peers
-            || self.dialing.values().filter(|dial| dial.punched).count() >= HOLES_AT_ONCE
+            || self.dialing.keys().filter(|(_, punched)| *punched).count() >= HOLES_AT_ONCE
             || !self.holes.may(addr, Instant::now())
         {
             return;
@@ -1741,10 +1767,10 @@ impl Running {
         let going = Going { tcp: false, utp: Some(utp) };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, going).await;
-            let _ = events.send(Event::Dialed { addr, result }).await;
+            let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
         });
         let stranger = !self.vouched.contains(&addr);
-        self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger, punched: true });
+        self.dialing.insert((addr, true), Dial { task: task.abort_handle(), stranger });
     }
 
     /// Says how the torrent stands, to whoever watches and to the trackers.
