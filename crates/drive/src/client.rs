@@ -35,6 +35,7 @@ use torrent_core::{
     picker::PeerKey,
     time::Time,
     torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
+    tracker::HttpUrl,
     wire::{Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, Reserved, normalised},
 };
 
@@ -44,6 +45,7 @@ use crate::{
     disk::{Disk, Done, Held, Job, Start},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Line, Sock, ToPeer},
+    webseed,
 };
 
 /// How a client is set up.
@@ -110,6 +112,8 @@ pub struct Add {
     pub start: Start,
     /// Peers known already.
     pub peers: Vec<SocketAddr>,
+    /// Web servers that have the torrent's files (BEP 19): those spoken to over HTTP.
+    pub web_seeds: Vec<String>,
 }
 
 impl Add {
@@ -123,6 +127,7 @@ impl Add {
             state: state.into(),
             start: Start::default(),
             peers: Vec::new(),
+            web_seeds: torrent.web_seeds,
         }
     }
 
@@ -139,6 +144,7 @@ impl Add {
             state: state.into(),
             start: Start::default(),
             peers: magnet.peers.iter().filter_map(|peer| peer.parse().ok()).collect(),
+            web_seeds: magnet.web_seeds.clone(),
         }
     }
 }
@@ -168,6 +174,8 @@ pub struct Stats {
     pub peers: usize,
     /// Those of them with whom what is said is hidden from whoever is between.
     pub hidden: usize,
+    /// Web servers the torrent's files are being asked of.
+    pub web_seeds: usize,
     /// Peers heard of and not connected to.
     pub known: usize,
     pub finished: bool,
@@ -267,6 +275,14 @@ const MOST_TRIED: usize = 20_000;
 /// The most peers heard of from other peers that are kept to be tried. They are tried
 /// after those a tracker or the user gave: a peer's word is the cheapest there is.
 const MOST_HEARSAY: usize = 1000;
+/// The most web seeds of a torrent that are kept, and that are asked at once.
+const MOST_SEEDS: usize = 16;
+const SEEDS_AT_ONCE: usize = 4;
+/// How long a web seed that was no use is left alone the first time; twice as long each
+/// time after, up to the longest. One that gave for this long was of use.
+const SEED_RETRIED: Duration = Duration::from_secs(30);
+const SEED_LONGEST: Duration = Duration::from_secs(30 * 60);
+const SEED_OF_USE: Duration = Duration::from_secs(60);
 /// The most peers that came forward on the network this machine is on and wait to be
 /// gone to.
 const MOST_FORWARD: usize = 64;
@@ -444,7 +460,16 @@ impl Client {
     /// all its files takes. One known only by its hash is started at once, and is asked
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, name, trackers, dir, state, start, peers } = add;
+        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds } = add;
+        // Those a web server can be asked at, each once, and no more than so many: a
+        // torrent may name as many as it likes.
+        let mut seeds: Vec<WebSeed> = Vec::new();
+        for url in web_seeds {
+            let known = seeds.iter().any(|seed| seed.url == url);
+            if !known && seeds.len() < MOST_SEEDS && HttpUrl::parse(&url).is_some() {
+                seeds.push(WebSeed { url, asked: None, failed: 0, again: None, lied: false });
+            }
+        }
         let Some(swarm) = info_hash.v1().map(|v1| v1.0) else { return Err(Error::OnlyV2) };
         if info.as_ref().is_some_and(|info| info.v1_pieces.is_none()) {
             return Err(Error::OnlyV2);
@@ -551,6 +576,7 @@ impl Client {
             states,
             tiers,
             came_forward: VecDeque::new(),
+            seeds,
             forget_owed: false,
             network_owed: false,
             vouched: HashSet::new(),
@@ -650,6 +676,21 @@ struct Conn {
     /// What is said over it is hidden from whoever is between.
     hidden: bool,
     id: PeerId,
+    /// Not a peer but a web server asked as one: which of the torrent's.
+    seed: Option<usize>,
+}
+
+/// A web server that has the torrent's files, and how it has gone with it.
+struct WebSeed {
+    url: String,
+    /// It is being asked now.
+    asked: Option<Instant>,
+    /// How many times in a row it was no use.
+    failed: u32,
+    /// Not before then.
+    again: Option<Instant>,
+    /// It gave what was not the torrent's: it is not asked again.
+    lied: bool,
 }
 
 /// Local discovery as it can be for a client whose peers come to it at `listen`: to the
@@ -788,6 +829,8 @@ struct Running {
     /// this torrent: gone to first, and gone to though everything is here already, since
     /// what they want of us they cannot say until somebody has gone to somebody.
     came_forward: VecDeque<SocketAddr>,
+    /// The web servers that have the torrent's files.
+    seeds: Vec<WebSeed>,
     /// The DHT is still to be told to have no more to do with this torrent: it could
     /// not be told when it was time.
     forget_owed: bool,
@@ -956,6 +999,7 @@ impl Running {
                     if self.network_owed {
                         self.tell_the_network();
                     }
+                    self.ask_seeds();
                     self.search();
                     self.act();
                     self.tell();
@@ -1182,6 +1226,7 @@ impl Running {
         // Now it may be said that we have it: at once, not when it is next time to look.
         (self.searched_at, self.search_again) = (None, None);
         self.tell_the_network();
+        self.ask_seeds();
         self.tell();
     }
 
@@ -1225,7 +1270,7 @@ impl Running {
         let wrap = move |what| Event::Peer(key, what);
         let hidden = stream.hidden();
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
-        self.lines.insert(key, Conn { line, addr, we_went, stranger, hidden, id: theirs.peer_id });
+        self.lines.insert(key, Conn { line, addr, we_went, stranger, hidden, id: theirs.peer_id, seed: None });
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
             fast: theirs.reserved.fast(),
@@ -1257,7 +1302,10 @@ impl Running {
     /// A connection is over, by the peer's doing or the socket's.
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
-            self.leave_alone(conn.addr);
+            match conn.seed {
+                Some(seed) => self.seed_over(seed, false),
+                None => self.leave_alone(conn.addr),
+            }
             let now = self.now();
             match &mut self.what {
                 What::Asking(fetch) => fetch.peer_closed(key),
@@ -1279,10 +1327,68 @@ impl Running {
     /// One that lied is let go, and nothing from where it is is taken again.
     fn shut_out(&mut self, peer: PeerKey, lied: bool) {
         if let Some(conn) = self.lines.remove(&peer) {
+            if let Some(seed) = conn.seed {
+                return self.seed_over(seed, lied);
+            }
             if lied {
                 self.banned.insert(conn.addr.ip());
             }
             self.leave_alone(conn.addr);
+        }
+    }
+
+    /// A web seed is asked no more for now: not again, if it gave what was not the
+    /// torrent's; later, and each time later still, if it was no use; soon, if it was.
+    fn seed_over(&mut self, seed: usize, lied: bool) {
+        let Some(seed) = self.seeds.get_mut(seed) else { return };
+        let of_use = seed.asked.take().is_some_and(|asked| asked.elapsed() >= SEED_OF_USE);
+        seed.failed = if of_use { 0 } else { seed.failed + 1 };
+        let rest = SEED_RETRIED * 2u32.saturating_pow(seed.failed.saturating_sub(1)).min(64);
+        seed.again = Some(Instant::now() + rest.min(SEED_LONGEST));
+        seed.lied |= lied;
+    }
+
+    /// Asks the torrent's web seeds, those that are not being asked and may be: each is
+    /// to the torrent a peer that has everything, and is asked as the torrent asks one.
+    fn ask_seeds(&mut self) {
+        let What::Here(whole) = &self.what else { return };
+        if self.error.is_some() || whole.torrent.is_finished() {
+            return;
+        }
+        let mut asking = self.seeds.iter().filter(|seed| seed.asked.is_some()).count();
+        for at in 0..self.seeds.len() {
+            let seed = &self.seeds[at];
+            let rested = seed.again.is_none_or(|again| again <= Instant::now());
+            if asking >= SEEDS_AT_ONCE || self.lines.len() >= self.shared.config.most_peers {
+                break;
+            }
+            if seed.asked.is_some() || seed.lied || !rested {
+                continue;
+            }
+            let What::Here(whole) = &mut self.what else { return };
+            let key = PeerKey(self.next_key);
+            self.next_key += 1;
+            let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
+            let hidden = url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+            let wrap = move |what| Event::Peer(key, what);
+            let line = webseed::run(
+                webseed::Seed { url, info: whole.info.clone(), trust },
+                TO_WRITE,
+                self.events.clone(),
+                wrap,
+            );
+            // A name no peer has: it is nobody's twice, and nobody is told of it.
+            let mut id = *b"-WS0000-------------";
+            id[12..].copy_from_slice(&(key.0 as u64).to_be_bytes());
+            let addr = SocketAddr::from(([0, 0, 0, 0], 0));
+            let conn = Conn { line, addr, we_went: true, stranger: false, hidden, id: PeerId(id), seed: Some(at) };
+            self.lines.insert(key, conn);
+            // It has everything, asks for nothing, and is not somewhere peers are told of.
+            let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false };
+            let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
+            whole.torrent.peer_connected(key, hello, now);
+            self.seeds[at].asked = Some(Instant::now());
+            asking += 1;
         }
     }
 
@@ -1391,8 +1497,9 @@ impl Running {
         let mut stats = Stats {
             name: self.name.clone(),
             left: LEFT_UNKNOWN,
-            peers: self.lines.len(),
-            hidden: self.lines.values().filter(|conn| conn.hidden).count(),
+            peers: self.lines.values().filter(|conn| conn.seed.is_none()).count(),
+            hidden: self.lines.values().filter(|conn| conn.hidden && conn.seed.is_none()).count(),
+            web_seeds: self.lines.values().filter(|conn| conn.seed.is_some()).count(),
             known: self.known.len() + self.hearsay.len() + self.came_forward.len(),
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),

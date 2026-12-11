@@ -343,7 +343,7 @@ async fn write<E>(
 /// ends it.
 pub(crate) struct Line {
     pub to_write: mpsc::Sender<ToPeer>,
-    tasks: [tokio::task::AbortHandle; 2],
+    pub tasks: [tokio::task::AbortHandle; 2],
 }
 
 impl Drop for Line {

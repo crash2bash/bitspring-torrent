@@ -12,6 +12,7 @@ mod dht;
 mod disk;
 mod lsd;
 mod peer;
+mod webseed;
 
 pub use announce::{Tracker, TrackerState};
 pub use client::{Add, Client, Config, Error, Handle, Stats};

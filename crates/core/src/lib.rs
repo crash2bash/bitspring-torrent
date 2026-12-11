@@ -26,6 +26,7 @@ pub mod sim;
 pub mod time;
 pub mod torrent;
 pub mod tracker;
+pub mod webseed;
 pub mod wire;
 
 pub use bitfield::Bitfield;

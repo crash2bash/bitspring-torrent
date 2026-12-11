@@ -20,6 +20,9 @@
 //! peer will have it so (`preferred`, as it is unless said otherwise), always
 //! (`required`: a peer that will not is no peer), or never (`off`).
 //!
+//! A torrent's web seeds, the web servers its file or link says have its files, are asked
+//! for them as peers are, and believed no more than peers are.
+//!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
@@ -71,6 +74,9 @@ fn line(stats: &Stats) -> String {
         stats.hidden,
         stats.known,
     );
+    if stats.web_seeds > 0 {
+        line.push_str(&format!(", {} web seeds", stats.web_seeds));
+    }
     if stats.wasted > 0 {
         line.push_str(&format!("  {:.1} MiB for nothing", mib(stats.wasted as f64)));
     }

@@ -46,6 +46,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
 | `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
+| `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
@@ -98,8 +99,21 @@ are. What is heard there is anybody's to say, so it is taken for this much: that
 sent it, where it came from and at the port it names, has those of the torrents named
 that are here too. An address written in the packet is not read; a port of the system's
 is not gone to; a packet from an address anybody could reach is not one from this
-network, and one who sends it is asking which torrents are here, so it is not heard; a packet of our own is known by what we put in it; and no more than ten
-packets a second are read at all.
+network, and one who sends it is asking which torrents are here, so it is not heard; a
+packet of our own is known by what we put in it; and no more than ten packets a second
+are read at all.
+
+**A web server is a stranger the torrent named.** `webseed` asks for a file by the name
+the torrent has for it, each part written as an address has it, and not by the name it
+was made safe to write under here: the server has the files as whoever made the torrent
+had them, so `metainfo` keeps the one beside the other where they differ. What the
+server says before the body is read up to sixteen kibibytes and no further; the body is
+the part asked for only if the server says so, or the whole file where its start was
+what was asked for; a body in chunks is put together with a limit on every line of it.
+And since a torrent is anybody's to write and its seed is asked with whatever path the
+torrent likes, `somewhere_to_ask` says where that may be: a server anybody can reach;
+one on somebody's own network for a file but not with a `?`; this machine only where
+it is believed about itself; the wire, never.
 
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What
@@ -137,8 +151,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
-   discovery (`lsd`). Still to come: web seeds, port forwarding, uTP and holepunching, speed limits,
-   streams, moving files, checking, making torrents. `vendor/README.md` is the list.
+   discovery (`lsd`), web seeds (`webseed`). Still to come: port forwarding, uTP and
+   holepunching, speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

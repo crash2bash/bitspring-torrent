@@ -200,6 +200,9 @@ pub struct Info {
     pub raw: Vec<u8>,
     /// The name, made safe: of the file if there is one, of the folder if there are many.
     pub name: String,
+    /// The name as the torrent has it, where that is not `name`. See
+    /// [`Info::name_as_written`].
+    pub written_name: Option<String>,
     pub piece_length: u32,
     /// Whether peers may be looked for only where the torrent says, at its trackers.
     pub private: bool,
@@ -227,6 +230,9 @@ pub struct File {
     /// Where it goes inside the torrent's folder, every part made safe and no two files in
     /// one place. For a torrent of a single file, the name alone.
     pub path: Vec<String>,
+    /// The path as the torrent has it, where that is not `path`. See
+    /// [`File::as_written`].
+    pub written: Option<Vec<String>>,
     pub length: u64,
     /// Not a file at all but filler, there to make the next file start a piece. It has its
     /// place among the pieces and is never written to disk. Its path is as the torrent has
@@ -242,6 +248,22 @@ pub struct File {
     /// The top of the file's hash tree, in a v2 or hybrid torrent. Files of nothing have
     /// none, and neither has the padding of a hybrid, which only its v1 half knows of.
     pub pieces_root: Option<Sha256Digest>,
+}
+
+impl File {
+    /// The path as the torrent has it: what somebody else who has the torrent's files
+    /// knows this one by, a web server for one. It is a stranger's word and is nowhere
+    /// to write: nothing in it has been made safe, and two files may have the one.
+    pub fn as_written(&self) -> &[String] {
+        self.written.as_deref().unwrap_or(&self.path)
+    }
+}
+
+impl Info {
+    /// The torrent's name as the torrent has it: see [`File::as_written`].
+    pub fn name_as_written(&self) -> &str {
+        self.written_name.as_deref().unwrap_or(&self.name)
+    }
 }
 
 impl Metainfo {
@@ -370,9 +392,11 @@ impl Info {
         };
         let mut names = Names::default();
         let files = entries.into_iter().map(|entry| entry.into_file(&mut names)).collect();
+        let safe = sanitise(&name);
         let info = Info {
             raw: raw.to_vec(),
-            name: sanitise(&name),
+            written_name: (safe != name).then(|| name.clone()),
+            name: safe,
             piece_length,
             private: node.int("private") == Some(1),
             source: node.bytes("source").map(shown),
@@ -459,6 +483,7 @@ impl Entry {
             names.place(&mut path);
         }
         File {
+            written: (path != self.path).then_some(self.path),
             path,
             length: self.length,
             padding: self.padding,
@@ -1871,6 +1896,20 @@ mod tests {
             placed(&["../../../etc/passwd", "/etc/shadow", "a/../b", "./c", "C:/Windows/x", "//server/share"]),
             ["_/_/_/etc/passwd", "_/etc/shadow", "a/_/b", "_/c", "C_/Windows/x", "_/_/server/share",]
         );
+        // What was written is kept beside what is safe, where the two are not the same:
+        // it is what somebody else who has the files knows them by.
+        let info = bare(&folder("a: b", vec![file("x/y?.txt", 1), file("x/z.txt", 1), file("x/Z.TXT", 1)])).unwrap();
+        assert_eq!((info.name.as_str(), info.name_as_written()), ("a_ b", "a: b"));
+        assert_eq!(
+            (info.files[0].path.join("/"), info.files[0].as_written().join("/")),
+            ("x/y_.txt".into(), "x/y?.txt".into())
+        );
+        assert_eq!((info.files[1].written.as_ref(), info.files[1].as_written().join("/")), (None, "x/z.txt".into()));
+        assert_ne!(info.files[2].path, info.files[2].as_written());
+        assert_eq!(info.files[2].as_written().join("/"), "x/Z.TXT");
+        let info = bare(&single("plain.bin", 100)).unwrap();
+        assert_eq!((info.written_name.as_ref(), info.files[0].written.as_ref()), (None, None));
+
         let named = |name: &str| bare(&single(name, 100)).unwrap().name;
         assert_eq!(named(".."), "_");
         assert_eq!(named("../../x"), ".._.._x");

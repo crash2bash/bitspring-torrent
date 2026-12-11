@@ -26,7 +26,7 @@ use torrent_core::{
     tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, udp},
 };
 
-const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
+pub(crate) const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
 /// How long a tracker has to answer over HTTP, from reaching it to its last byte.
 const HTTP_WITHIN: Duration = Duration::from_secs(30);
 /// How long a packet's answer is waited for the first time; twice as long the second.
@@ -91,17 +91,19 @@ async fn talk(mut stream: impl AsyncRead + AsyncWrite + Unpin, request: &[u8]) -
     Ok(bytes)
 }
 
-async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) -> Result<Vec<u8>, String> {
+/// A connection that is there made one nobody between can read, with the server shown
+/// to be the one of that name: by whoever the system believes, or by `tls` if given.
+pub(crate) async fn secured(
+    stream: TcpStream,
+    host: &str,
+    tls: Option<&TlsConnector>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let said = |error: io::Error| error.to_string();
-    let stream = TcpStream::connect((url.host, url.port)).await.map_err(said)?;
-    if !url.secure {
-        return talk(stream, request).await.map_err(said);
-    }
     let tls = match tls {
         Some(tls) => tls.clone(),
         None => as_the_system_has_it()?,
     };
-    let name = ServerName::try_from(url.host.to_owned()).map_err(|_| "not a name a certificate could be for")?;
+    let name = ServerName::try_from(host.to_owned()).map_err(|_| "not a name a certificate could be for")?;
     // In a task of its own: where the system's way of checking a certificate has not been
     // set up (on Android it is the app that hands it over), asking it is a panic, and
     // that is to be one tracker not answering and not the end of asking the others.
@@ -114,11 +116,19 @@ async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) ->
         }
     }
     let mut greeting = Ended(tokio::spawn(async move { tls.connect(name, stream).await }));
-    let stream = match (&mut greeting.0).await {
-        Ok(stream) => stream.map_err(said)?,
-        Err(_) => return Err("certificates cannot be checked here".to_owned()),
-    };
-    talk(stream, request).await.map_err(said)
+    match (&mut greeting.0).await {
+        Ok(stream) => stream.map_err(said),
+        Err(_) => Err("certificates cannot be checked here".to_owned()),
+    }
+}
+
+async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) -> Result<Vec<u8>, String> {
+    let said = |error: io::Error| error.to_string();
+    let stream = TcpStream::connect((url.host, url.port)).await.map_err(said)?;
+    if !url.secure {
+        return talk(stream, request).await.map_err(said);
+    }
+    talk(secured(stream, url.host, tls).await?, request).await.map_err(said)
 }
 
 async fn over_http(

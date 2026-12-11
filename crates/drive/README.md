@@ -80,6 +80,19 @@ come to it at one address speaks to that address's network and no other. Where t
 cannot be had there is no local discovery (`Client::local_discovery`) and everything else
 goes on; `bst own` has it unless `--no-lsd`.
 
+**A web server that has the files is one more peer.** The web seeds a torrent's file or
+link names (`Add::web_seeds`, BEP 19) are each made to look to the torrent like a peer
+that has everything, gives to whoever asks and wants nothing: which blocks to ask it
+for, how many at once, what to do when it is slow and what to make of a piece of its
+that has not the hash it should are then the torrent's already, as for any peer. Blocks
+asked for one after another are asked of the server as one run of bytes, over a
+connection kept from one asking to the next; a file that has moved is followed, three
+times and not from `https` to `http`; padding between files is not asked for. A server
+is gone to only where a torrent may send us (`torrent_core::webseed::somewhere_to_ask`),
+by the address that was looked at. One that gave what was not the torrent's is not
+asked again; one that was no use is left alone for half a minute, and twice as long
+each time after. Four are asked at once, of sixteen at most; `Stats::web_seeds`.
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -119,6 +132,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   own bytes are among what was seen; in the open where one of them will not hide, by a
   second connection, and then both are. One that will have nothing in the open takes
   nobody who comes so, and one that will have nothing hidden nobody who comes hidden.
+- A torrent of three files that nobody has, one of them called what cannot be a file's
+  name here, comes whole from a web server on this machine: one that gives parts, one
+  that gives them in chunks, one that says the files are at another server. One that
+  gives the whole file whatever is asked gives a small torrent. One that gives what
+  is not the torrent's gives nothing, and is not asked again while a peer gives all of
+  it; and a client that does not believe this machine about itself asks no server on it.
 - Three clients on a network that is this machine alone, with no tracker and nobody
   told of anybody: one with only a link says nothing and, hearing one that has the
   torrent, has it too; one that comes later is gone to by the one that has everything.
@@ -132,8 +151,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: web seeds, port forwarding, uTP, limits of
-  speed.
+- The rest of step 3 of the core's list: port forwarding, uTP, limits of speed.
+- Of web seeds: those over FTP, and those of the other, older kind (`httpseeds`,
+  BEP 17); asking a server for more than a piece or so at once, since pieces are asked
+  of it in the order the torrent picks them, which is not one after another; a
+  torrent of the second version only. And a real server: it was tried against one on
+  this machine and over plain HTTP, the way to a server over TLS being the trackers'.
 - Of local discovery: a network whose machines have addresses anybody can reach (a
   campus, a host with no router before it), since which networks this machine is on is
   not asked of the system and such a packet could be from anywhere; the address
