@@ -25,7 +25,7 @@ use std::{
 
 use tokio::{
     net::{TcpListener, UdpSocket},
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
 };
@@ -49,6 +49,7 @@ use crate::{
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
     portmap::{self, ForwardConfig, Forwarded, Forwarding},
+    stream::{Ask, FileStream, Readers},
     utp, webseed,
 };
 
@@ -241,6 +242,8 @@ pub(crate) enum Event {
     Dht(Found),
     /// One on the network this machine is on says it has this torrent, there.
     Local(SocketAddr),
+    /// Something reads a file of the torrent while it comes.
+    Stream(Ask),
     Stop,
 }
 
@@ -711,6 +714,7 @@ impl Client {
             states,
             tiers,
             came_forward: VecDeque::new(),
+            readers: Readers::default(),
             seeds,
             forget_owed: false,
             network_owed: false,
@@ -797,6 +801,18 @@ impl Handle {
 
     pub fn limits(&self) -> SpeedLimits {
         self.limits.limits()
+    }
+
+    /// A file of the torrent, by its place among the torrent's files, to be read from
+    /// anywhere in it while the torrent comes: for whatever plays it. What it waits
+    /// for is fetched before anything else. Not before it is known what the torrent
+    /// is ([`Handle::described`]), nor once it has stopped.
+    pub async fn stream(&self, file: usize) -> Result<FileStream, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, opened) = oneshot::channel();
+        self.events.send(Event::Stream(Ask::Open { file, answer })).await.map_err(|_| stopped())?;
+        let (reader, length) = opened.await.map_err(|_| stopped())??;
+        Ok(FileStream::new(self.events.clone(), reader, length))
     }
 
     /// Tells it of peers.
@@ -993,6 +1009,14 @@ impl Whole {
     }
 }
 
+/// A reader is told there is nothing for it to read, and why: one that asked for
+/// bytes, by there being nobody to answer it.
+fn refuse(ask: Ask, why: Option<String>) {
+    if let Ask::Open { answer, .. } = ask {
+        let _ = answer.send(Err(why.unwrap_or_else(|| "the torrent was stopped".to_owned())));
+    }
+}
+
 /// How far a torrent has come to being one.
 enum What {
     /// Only its hash is known: what it is, is being asked of peers.
@@ -1071,6 +1095,8 @@ struct Running {
     /// this torrent: gone to first, and gone to though everything is here already, since
     /// what they want of us they cannot say until somebody has gone to somebody.
     came_forward: VecDeque<SocketAddr>,
+    /// Those that read files of the torrent while it comes, and what they wait for.
+    readers: Readers,
     /// The web servers that have the torrent's files.
     seeds: Vec<WebSeed>,
     /// The DHT is still to be told to have no more to do with this torrent: it could
@@ -1235,6 +1261,7 @@ impl Running {
                 _ = second.tick() => {
                     let now = self.now();
                     self.held_to();
+                    self.pressing();
                     match &mut self.what {
                         What::Asking(fetch) => fetch.tick(now),
                         What::Opening(..) | What::Still => {}
@@ -1365,6 +1392,7 @@ impl Running {
                     self.search_soon = SEARCHED_OF_NOBODY;
                 }
             }
+            Event::Stream(ask) => self.reading(ask),
             Event::Stop => return false,
         }
         true
@@ -1379,8 +1407,45 @@ impl Running {
         if let Some(whole) = self.whole() {
             whole.disk = None;
         }
+        self.readers.let_go();
         self.tell_the_network();
         self.tell();
+    }
+
+    /// Something that reads a file of the torrent asks for it, or for bytes of it.
+    fn reading(&mut self, ask: Ask) {
+        let cannot = match (&self.what, &self.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (What::Here(_), None) => None,
+            (What::Still, None) => Some("the torrent was stopped".to_owned()),
+            (What::Asking(_) | What::Opening(..), None) => Some("what the torrent is, is not known yet".to_owned()),
+        };
+        let What::Here(whole) = &mut self.what else { return refuse(ask, cannot) };
+        if cannot.is_some() {
+            return refuse(ask, cannot);
+        }
+        match ask {
+            Ask::Open { file, answer } => {
+                let _ = answer.send(self.readers.open(&whole.info.layout, file));
+            }
+            Ask::Read { reader, at, answer } => {
+                let job = self.readers.read(&whole.info.layout, whole.torrent.have(), &reader, at, answer);
+                if let Some(job) = job {
+                    whole.ask(job);
+                }
+            }
+        }
+        self.pressing();
+    }
+
+    /// The torrent is told which pieces are waited for by those that read its files,
+    /// when those are not the ones it was last told.
+    fn pressing(&mut self) {
+        if let What::Here(whole) = &mut self.what
+            && let Some(urgent) = self.readers.pressing(&whole.info.layout, whole.torrent.have())
+        {
+            whole.torrent.set_urgent(urgent);
+        }
     }
 
     /// Peers were heard of: from a tracker or the user, or, as `hearsay`, from a peer.
@@ -1747,6 +1812,11 @@ impl Running {
                 Output::Save { piece } => {
                     whole.here += u64::from(whole.info.layout.piece_len(piece));
                     whole.ask(Job::Save { piece });
+                    // Whoever waited to read it reads it once it is written.
+                    let waited = self.readers.saved(piece);
+                    if let Some(whole) = self.whole() {
+                        waited.into_iter().for_each(|job| whole.ask(job));
+                    }
                 }
                 Output::Discard { piece, remember } => {
                     whole.air.remove(&piece);

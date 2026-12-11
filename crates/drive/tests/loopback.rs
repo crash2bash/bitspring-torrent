@@ -1265,6 +1265,77 @@ async fn what_comes_and_what_goes_is_held_to_the_speed_that_is_said_and_to_anoth
     let _ = fs::remove_dir_all(seed_dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_read_from_anywhere_in_it_while_the_torrent_comes_and_what_is_read_comes_first() {
+    use tokio::io::AsyncSeekExt;
+
+    let seed_dir = scratch("stream-seed");
+    let (first, film) = (bytes(300_000, 51), bytes(3_000_000, 52));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], first.clone()), (&["film.bin"], film.clone())];
+    let torrent = make(&seed_dir.join("files"), "stream", &files, 32 * 1024, &[]);
+    let with = async |limits: SpeedLimits| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, limits, ..Config::default() }).await
+    };
+    let seeding = with(SpeedLimits::default()).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    // It comes at a hundred and fifty thousand bytes a second: twenty seconds and more
+    // for all of it. Whatever plays the film wants the end of it first, as such things
+    // do, and then somewhere in the middle; and has each in a few seconds.
+    let leech_dir = scratch("stream-leech");
+    let leeching = with(SpeedLimits::of(150_000, 0)).await;
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    assert!(leech.stream(2).await.is_err());
+    let mut stream = leech.stream(1).await.unwrap();
+    assert_eq!((stream.len(), stream.position()), (film.len() as u64, 0));
+    let began = std::time::Instant::now();
+    for (from, length) in [(2_900_000usize, 100_000usize), (1_400_000, 150_000)] {
+        assert_eq!(stream.seek(std::io::SeekFrom::Start(from as u64)).await.unwrap(), from as u64);
+        let mut read = vec![0; length];
+        timeout(LONG, stream.read_exact(&mut read)).await.expect("in a minute").unwrap();
+        assert!(read == film[from..from + length], "from {from}");
+        assert_eq!(stream.position(), (from + length) as u64);
+    }
+    let (took, left) = (began.elapsed(), leech.stats().left);
+    assert!(took < Duration::from_secs(8) && left > 2_000_000, "{took:?}, {left} left");
+    // Past the end there is nothing; before the beginning is nowhere.
+    stream.seek(std::io::SeekFrom::End(0)).await.unwrap();
+    assert_eq!(stream.read(&mut [0; 16]).await.unwrap(), 0);
+    assert!(stream.seek(std::io::SeekFrom::Current(-(film.len() as i64) - 1)).await.is_err());
+
+    // Two read at once, one of them the other file; and held to no speed, the rest
+    // comes. What is all here is read from the beginning to the end as any file is.
+    let mut other = leech.stream(0).await.unwrap();
+    let mut read = Vec::new();
+    timeout(LONG, other.read_to_end(&mut read)).await.expect("in a minute").unwrap();
+    assert!(read == first);
+    leech.set_limits(SpeedLimits::default());
+    leeching.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    stream.rewind().await.unwrap();
+    let mut read = Vec::new();
+    stream.read_to_end(&mut read).await.unwrap();
+    assert!(read == film);
+    assert_eq!(leech.stats().wasted, 0);
+
+    // The torrent stopped, there is nothing more to read, and it is said.
+    stream.rewind().await.unwrap();
+    let mut late = leech.stream(1).await.unwrap();
+    leech.stop().await;
+    assert!(stream.read_exact(&mut [0; 600_000]).await.is_err());
+    assert!(late.read(&mut [0; 16]).await.is_err());
+    seed.stop().await;
+    leeching.close().await;
+    seeding.close().await;
+    for dir in [seed_dir, leech_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// The files of a torrent as a web server has them: each by where it is asked for.
 fn served(name: &str, files: &[(&[&str], Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     files.iter().map(|(path, content)| (format!("/{name}/{}", path.join("/")), content.clone())).collect()

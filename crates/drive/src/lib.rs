@@ -14,6 +14,7 @@ mod limit;
 mod lsd;
 mod peer;
 mod portmap;
+mod stream;
 mod utp;
 mod webseed;
 
@@ -25,3 +26,4 @@ pub use limit::SpeedLimits;
 pub use lsd::LsdConfig;
 pub use peer::{Encryption, Transport};
 pub use portmap::{By, ForwardConfig, Forwarded};
+pub use stream::FileStream;

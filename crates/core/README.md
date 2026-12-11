@@ -53,6 +53,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `utp` | A connection over UDP that gives way to everything else on the line (uTP, BEP 29): the packets, and one end of a connection, which is told what was heard and what time it is and says what datagram to send next. What is lost is sent again; how much is sent at once goes by how long packets stand in a queue on the way (LEDBAT) |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
+| `stream` | Which pieces those that read a file while it comes are waiting for: what each reads now, then what each reads next, turn about, a little way on and never past the end of its file |
 
 On a torrent of a million pieces (`cargo test -p torrent-core --release a_million_pieces --
 --ignored --nocapture`, an M4 Max): a peer's `have` takes 18 ns, choosing sixteen blocks for
@@ -131,6 +132,15 @@ itself included; what a gateway says is read up to a limit, by what each thing i
 is called and not by how it is spelt out; that it did as asked is its answer to
 what was asked, not anything said with a `200`; and a port is ours to give back only
 if the gateway says it is sent on to us (`sent_on_to`).
+
+**What is being watched comes first.** Whatever plays a file reads it from where it
+is, and goes elsewhere in it when whoever watches does. The pieces under each reader
+and for a little way on (eight megabytes, two pieces at the least) are asked for
+before anything else, however common they are (`stream`, and the picker's urgent
+pieces); with several readers the first piece of each comes before the second of
+any. A block of theirs that is slow to come is asked of a second peer sooner than
+anything new is asked of anybody. Nothing past the end of the file is pressed for,
+and a reader that has gone presses for nothing.
 
 **A limit slows a torrent, and stops nothing.** What comes and goes is counted against
 a limit before it does, and is told how long to wait (`limit`): never that it may not
@@ -238,7 +248,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), holepunching (`punch`), and speed limits (`limit`). Still to come: streams, moving files, checking, making torrents. `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), speed limits (`limit`), and streams (`stream`). Still to come: moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

@@ -14,6 +14,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `utp` | uTP over the UDP socket at the port peers come to, which the node of the DHT speaks by too: one task that has the socket and every connection over it (the core's `utp`), and streams that are read and written like any other |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
 | `limit` | How fast, at the most, for the client and for each torrent: the waiting that the core's `limit` says how long is, by every connection that a block comes or goes by |
+| `stream` | A file of a torrent read while the torrent comes (`FileStream`: `AsyncRead` and `AsyncSeek`): what is here is read by the torrent's disk thread, what is not is waited for and fetched first |
 | `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
 | `dht` | The client's node of the DHT: the UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
 
@@ -165,6 +166,16 @@ not a peer that would have us, is not asked for at all. The same is done for oth
 told to go to one another when one asks. Where the two then each have a connection to
 the other, one is kept, as below.
 
+**A file is read while it comes.** `Handle::stream` gives a file of the torrent as
+something to read and to go about in (`FileStream`), for whatever plays it: the
+engine's own address for players, or anything else. What it asks for and is here is
+read from the disk, by the thread that writes it, a quarter of a megabyte at a time
+at the most; what is not here is waited for, and the torrent is told where every
+reader is, so that those pieces come before any others (the core's `stream`). It is
+told again when a reader has read on or gone elsewhere, and every second: a reader
+that is dropped says nothing, and is seen to be gone. The torrent stopped, or its
+disk failed, reading fails and does not wait.
+
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
 `Client::set_limits` and `Handle::set_limits` change them, and whoever is waiting
@@ -259,6 +270,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of its own it tells each to go to the other, and one that asks for somebody who is
   not there why not. (The peers are written for the test: there is no router on one
   machine to make a hole in.)
+- Of three megabytes coming at a hundred and fifty thousand bytes a second, the last
+  hundred thousand and then a hundred and fifty thousand from the middle are read in
+  three seconds, with nine tenths of the file still to come.
 - Eight hundred thousand bytes held to two hundred thousand a second take four
   seconds, by whichever end is held and whether it is the client or the torrent; held
   to ten thousand and then to nothing, they come at once from then; and nothing comes
@@ -325,6 +339,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   since they were greeted by one who could not read what they said they have.
 - Peers a magnet link names by name and not by number (`x.pe=host:port`).
 - Torrents of the second version only: their hash trees are not asked of peers yet.
+- Of streams: fetching first the parts of a film that say where everything in it is,
+  which is for something that knows what a film is; looking further ahead for one
+  that plays faster than it comes, and less far for one that could not use it; a file
+  that was not chosen, since none can be left out yet; and saying what the torrent's
+  files are, by `Handle`: whoever opens a stream has the torrent's description.
 - Choosing files, and the order of pieces, from outside: the core does both, and `Handle`
   does not pass it on.
 - A port for peers over IPv6. Peers over IPv6 are gone to; they cannot come.

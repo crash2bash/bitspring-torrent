@@ -1,0 +1,152 @@
+//! Which pieces a file that is being read is waiting for.
+//!
+//! A film is watched while it comes: whatever plays it reads the file from where it
+//! is, forward, and goes somewhere else in it when the one watching does. The pieces
+//! under where it reads, and for a little way on, are wanted before any others
+//! ([`crate::picker::Picker::set_urgent`]); which those are is all that is said here.
+//! Whoever drives this knows where each reader is, and asks again when one has moved.
+
+use crate::{bitfield::Bitfield, layout::Layout};
+
+/// Something reading a file: which of the torrent's, and how far into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reader {
+    pub file: usize,
+    pub at: u64,
+}
+
+/// How far on from where a reader is its pieces are pressing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ahead {
+    /// So many bytes of the file from where it reads.
+    pub bytes: u64,
+    /// Never fewer pieces than this, however long a piece is: the one being read is
+    /// soon read, and the next has to be on its way by then.
+    pub least: u32,
+    /// Nor more than this for one reader, however short a piece is.
+    pub most: u32,
+    /// Nor more than this for all of them together: every peer that is asked for
+    /// anything is asked for these first, and they are looked through each time.
+    pub in_all: usize,
+}
+
+impl Default for Ahead {
+    fn default() -> Ahead {
+        Ahead { bytes: 8 << 20, least: 2, most: 64, in_all: 128 }
+    }
+}
+
+/// The pieces the readers wait for and that are not here, the most pressing first:
+/// what each is reading now, then what each reads after that, turn and turn about, so
+/// that no reader waits for another's second piece before its own first. Nothing past
+/// the end of a reader's file, and nothing for one that has read its file to the end.
+pub fn urgent(layout: &Layout, have: &Bitfield, readers: &[Reader], ahead: Ahead) -> Vec<u32> {
+    let step = u64::from(layout.piece_length()).max(1);
+    let windows: Vec<(u32, u32)> = readers
+        .iter()
+        .filter_map(|reader| {
+            let (first, _) = layout.place_of(reader.file, reader.at)?;
+            let file = layout.files().get(reader.file)?;
+            let from = file.offset + reader.at;
+            let file_ends = (file.offset + file.length).div_ceil(step);
+            let by_bytes = from.saturating_add(ahead.bytes).div_ceil(step);
+            let by_count = |pieces: u32| u64::from(first) + u64::from(pieces);
+            let end = by_bytes.max(by_count(ahead.least)).min(by_count(ahead.most)).min(file_ends);
+            Some((first, end.min(u64::from(layout.piece_count())) as u32))
+        })
+        .collect();
+    let mut out = Vec::new();
+    let longest = windows.iter().map(|(first, end)| end.saturating_sub(*first)).max().unwrap_or(0);
+    for turn in 0..longest {
+        for (first, end) in &windows {
+            let piece = first + turn;
+            if piece < *end && !have.get(piece) && !out.contains(&piece) {
+                out.push(piece);
+                if out.len() >= ahead.in_all {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIECE: u32 = 1000;
+
+    /// Three files: of 4500 bytes, of nothing, and of 10 000; so the fifth piece is the
+    /// end of the first and the beginning of the last.
+    fn layout() -> Layout {
+        Layout::end_to_end(PIECE, [4500, 0, 10_000]).unwrap()
+    }
+
+    fn none() -> Bitfield {
+        Bitfield::new(layout().piece_count())
+    }
+
+    fn ahead(bytes: u64) -> Ahead {
+        Ahead { bytes, least: 2, most: 6, in_all: 8 }
+    }
+
+    fn at(file: usize, at: u64) -> Reader {
+        Reader { file, at }
+    }
+
+    #[test]
+    fn what_a_reader_is_at_comes_first_and_then_what_follows_as_far_as_is_looked_ahead() {
+        let (layout, none) = (layout(), none());
+        // Three thousand bytes on from the middle of the second piece are in four pieces.
+        assert_eq!(urgent(&layout, &none, &[at(0, 1500)], ahead(3000)), [1, 2, 3, 4]);
+        // From the beginning of a piece they are in three.
+        assert_eq!(urgent(&layout, &none, &[at(0, 1000)], ahead(3000)), [1, 2, 3]);
+        // What is here is not waited for, and nothing is looked further ahead for it.
+        let mut have = none.clone();
+        have.set(2, true);
+        assert_eq!(urgent(&layout, &have, &[at(0, 1500)], ahead(3000)), [1, 3, 4]);
+        // However little is looked ahead, the piece after the one being read is on its
+        // way; and however much, no more than so many pieces are.
+        assert_eq!(urgent(&layout, &none, &[at(2, 0)], ahead(1)), [4, 5]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 600)], ahead(1 << 40)), [5, 6, 7, 8, 9, 10]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 600)], Ahead { bytes: u64::MAX, ..ahead(0) }), [5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn nothing_past_the_end_of_the_file_is_waited_for_and_nothing_by_one_that_has_read_it_all() {
+        let (layout, none) = (layout(), none());
+        // The first file ends in the fifth piece, which the last file begins in: that
+        // piece is waited for, and the one after it is the other file's alone.
+        assert_eq!(urgent(&layout, &none, &[at(0, 3200)], ahead(1 << 20)), [3, 4]);
+        assert_eq!(urgent(&layout, &none, &[at(0, 4499)], ahead(1 << 20)), [4]);
+        // The last piece of the torrent is as short as it is.
+        assert_eq!(urgent(&layout, &none, &[at(2, 9999)], ahead(1 << 20)), [14]);
+        // At the end, past it, in a file of nothing, in no file at all: nothing.
+        for reader in [at(0, 4500), at(0, u64::MAX), at(1, 0), at(2, 10_000), at(3, 0), at(usize::MAX, 0)] {
+            assert_eq!(urgent(&layout, &none, &[reader], ahead(1 << 20)), [], "{reader:?}");
+        }
+        // And with everything here there is nothing to wait for.
+        let mut all = none.clone();
+        for piece in 0..layout.piece_count() {
+            all.set(piece, true);
+        }
+        assert_eq!(urgent(&layout, &all, &[at(0, 0), at(2, 0)], ahead(1 << 20)), []);
+    }
+
+    #[test]
+    fn readers_take_turns_and_all_of_them_together_wait_for_no_more_than_so_many() {
+        let (layout, none) = (layout(), none());
+        // One at the beginning of the last file and one near its end: the first piece
+        // of each before the second of either.
+        let two = [at(2, 0), at(2, 7600)];
+        assert_eq!(urgent(&layout, &none, &two, ahead(2500)), [4, 12, 5, 13, 6, 14]);
+        // Two that read the same thing wait for it once.
+        assert_eq!(urgent(&layout, &none, &[at(0, 0), at(0, 10), at(0, 1100)], ahead(1500)), [0, 1, 2]);
+        // And however many there are, so many pieces are waited for and no more.
+        let many: Vec<Reader> = (0..10).map(|i| at(2, i * 1000 + 500)).collect();
+        let pressing = urgent(&layout, &none, &many, ahead(1 << 20));
+        assert_eq!(pressing, [5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(urgent(&layout, &none, &many, Ahead { in_all: 3, ..ahead(1 << 20) }), [5, 6, 7]);
+    }
+}

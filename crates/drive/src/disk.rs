@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use tokio::sync::oneshot;
 use torrent_core::{
     Bitfield, Layout, hash,
     metainfo::{self, Info},
@@ -53,6 +54,9 @@ pub(crate) enum Job {
     Discard { piece: u32, remember: bool },
     /// Read a block a peer asked for.
     Read { peer: PeerKey, request: BlockRequest },
+    /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
+    /// give them to it: asked after the piece was asked to be written, never before.
+    Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
 }
 
 /// Something the disk did.
@@ -524,6 +528,21 @@ impl Worker {
                 let mut data = vec![0; request.length as usize];
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
+            }
+            Job::Give { piece, begin, length, answer } => {
+                let mut data = vec![0; length as usize];
+                match self.files.read(piece, begin, &mut data) {
+                    Ok(()) => {
+                        // Whoever asked may have gone elsewhere meanwhile.
+                        let _ = answer.send(Ok(data));
+                        Ok(None)
+                    }
+                    // What a peer could not be given either: the torrent stops for it.
+                    Err(error) => {
+                        let _ = answer.send(Err(io::Error::new(error.kind(), error.to_string())));
+                        Err(error)
+                    }
+                }
             }
         }
     }
