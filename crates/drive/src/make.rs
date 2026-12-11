@@ -6,10 +6,11 @@
 //! what is only a way to somewhere else (a link is not followed, and what it leads to
 //! is somebody else's to give out), and not what is hidden, unless that is asked for.
 //!
-//! A folder may be written to by others while it is read. What is opened is held to be
-//! what was listed only if the disk says it is the same thing: a file put in the place
-//! of another between the listing and the reading, or a link put there to lead out of
-//! the folder, stops the making, and nothing of where it led is in any torrent.
+//! A folder may be written to by others while it is read. Every file is opened from
+//! the folder that was named and down, each name on the way under the folder that is
+//! open before it, and none of them gone through if it is a link: a link put in the
+//! place of a file, or of a folder on the way to one, between the listing and the
+//! reading, stops the making, and nothing of where it led is in any torrent.
 
 use std::{
     fs::{self, File},
@@ -67,7 +68,7 @@ pub fn make(
     let single_file = fs::metadata(path)?.is_file();
     let limits = Limits::default();
     let found = match single_file {
-        true => vec![Found { parts: vec![name.clone()], length: fs::metadata(path)?.len(), known: None }],
+        true => vec![Found { parts: vec![name.clone()], length: fs::metadata(path)?.len() }],
         false => listed(path, making.hidden, limits.max_files)?,
     };
     let plan = Plan {
@@ -83,15 +84,19 @@ pub fn make(
         created_by: making.created_by,
         creation_date: making.creation_date,
     };
-    let mut maker = Maker::new(plan.clone(), &limits).map_err(|error| bad(error.to_string()))?;
+    let mut maker = Maker::new(plan, &limits).map_err(|error| bad(error.to_string()))?;
     let mut buffer = vec![0; AT_ONCE];
-    for Found { parts, length, known } in &found {
+    let mut way = if single_file { None } else { Some(Way::from(path)?) };
+    for Found { parts, length } in &found {
         let at = match single_file {
             true => path.to_owned(),
             false => parts.iter().fold(path.to_owned(), |at, part| at.join(part)),
         };
-        let changed = || bad(format!("{} changed while it was read", at.display()));
-        let mut file = opened(&at, *known)?;
+        let changed = || changed(&at);
+        let mut file = match &mut way {
+            Some(way) => way.file(parts, &at)?,
+            None => File::open(&at)?,
+        };
         let mut left = *length;
         while left > 0 {
             let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
@@ -114,71 +119,120 @@ pub fn make(
     maker.finish().map_err(|error| bad(error.to_string()))
 }
 
-/// A file that was found under a folder: where it is in it, how long it is, and what
-/// the disk knows it by.
+/// A file that was found under a folder: where it is in it, and how long it is.
 struct Found {
     parts: Vec<String>,
     length: u64,
-    known: Option<Known>,
-}
-
-/// What the disk knows a file or a folder by, whatever name leads to it: so that what
-/// is opened by a name can be told from something else put under that name since.
-type Known = (u64, u64);
-
-#[cfg(unix)]
-fn known(meta: &fs::Metadata) -> Known {
-    use std::os::unix::fs::MetadataExt;
-    (meta.dev(), meta.ino())
-}
-
-/// Where the disk has no number for it that can be asked for: when it was made, which
-/// something put in its place was not.
-#[cfg(windows)]
-fn known(meta: &fs::Metadata) -> Known {
-    use std::os::windows::fs::MetadataExt;
-    (meta.creation_time(), u64::from(meta.is_dir()))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn known(meta: &fs::Metadata) -> Known {
-    (u64::from(meta.is_file()), u64::from(meta.is_dir()))
 }
 
 fn changed(at: &Path) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, format!("{} changed while it was read", at.display()))
 }
 
-/// Opens a file to read it. One that was listed under a folder is the file that was
-/// listed, or is not read: not a link put in its place, and not another file.
-fn opened(at: &Path, listed: Option<Known>) -> io::Result<File> {
-    let file = File::open(at)?;
-    if let Some(listed) = listed {
-        // Of what is open, which is what will be read whatever becomes of the name;
-        // and of the name, which is to lead nowhere else even now.
-        let open = file.metadata()?;
-        if !open.is_file() || known(&open) != listed || !fs::symlink_metadata(at)?.is_file() {
+/// The way from the folder that was named to the file being read: the folders on it,
+/// open, each of them opened under the one before it by the name it has there, and
+/// as itself. A name is gone through by nobody: whoever can write to the folder says
+/// where a name leads, and may say otherwise between the listing and the reading.
+#[cfg(unix)]
+struct Way {
+    root: File,
+    folders: Vec<(String, File)>,
+}
+
+#[cfg(unix)]
+impl Way {
+    /// What was named is what is meant, link or not; what is under it is another matter.
+    fn from(folder: &Path) -> io::Result<Way> {
+        Ok(Way { root: File::open(folder)?, folders: Vec::new() })
+    }
+
+    /// Opens a file under the folder, by the names that lead to it from there. The
+    /// folders that the file before it was in are open still, as far as they are
+    /// this one's as well.
+    fn file(&mut self, parts: &[String], at: &Path) -> io::Result<File> {
+        let Some((name, folders)) = parts.split_last() else { return Err(changed(at)) };
+        let same = self.folders.iter().zip(folders).take_while(|((open, _), folder)| open == *folder).count();
+        self.folders.truncate(same);
+        for folder in &folders[same..] {
+            let under = self.folders.last().map_or(&self.root, |(_, open)| open);
+            let next = beneath(under, folder, true, at)?;
+            self.folders.push((folder.clone(), next));
+        }
+        let under = self.folders.last().map_or(&self.root, |(_, open)| open);
+        let file = beneath(under, name, false, at)?;
+        // Not a folder, nor a pipe or the like, put where the file was.
+        if !file.metadata()?.is_file() {
             return Err(changed(at));
         }
+        Ok(file)
     }
-    Ok(file)
+}
+
+/// Opens what a folder that is open has under a name: that itself, and never what a
+/// link there leads to.
+#[cfg(unix)]
+fn beneath(under: &File, name: &str, folder: bool, at: &Path) -> io::Result<File> {
+    use rustix::{
+        fs::{Mode, OFlags, openat},
+        io::Errno,
+    };
+    // Not waited for, should it be a pipe by now, which nobody may ever write to.
+    let kind = if folder { OFlags::DIRECTORY } else { OFlags::NONBLOCK };
+    match openat(under, name, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | kind, Mode::empty()) {
+        Ok(open) => Ok(File::from(open)),
+        // A link, or no folder where there was one, or nothing at all.
+        Err(Errno::LOOP | Errno::MLINK | Errno::NOTDIR | Errno::NOENT) => Err(changed(at)),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Where a file cannot be opened under a folder that is open: every folder on the way
+/// to it is looked at for being a folder and no link, and the file is opened as
+/// itself and looked at for being a file. Between the looking and the opening a
+/// folder may yet be made a link of, which is not caught here.
+#[cfg(windows)]
+struct Way {
+    root: std::path::PathBuf,
+}
+
+#[cfg(windows)]
+impl Way {
+    fn from(folder: &Path) -> io::Result<Way> {
+        Ok(Way { root: folder.to_owned() })
+    }
+
+    fn file(&mut self, parts: &[String], at: &Path) -> io::Result<File> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some((name, folders)) = parts.split_last() else { return Err(changed(at)) };
+        let mut under = self.root.clone();
+        for folder in folders {
+            under.push(folder);
+            let is_one = |is: fs::Metadata| is.is_dir() && !is.file_type().is_symlink();
+            if !fs::symlink_metadata(&under).is_ok_and(is_one) {
+                return Err(changed(at));
+            }
+        }
+        under.push(name);
+        // What is there is opened, and not what it leads to (FILE_FLAG_OPEN_REPARSE_POINT).
+        let file = fs::OpenOptions::new().read(true).custom_flags(0x0020_0000).open(&under)?;
+        if !file.metadata()?.is_file() {
+            return Err(changed(at));
+        }
+        Ok(file)
+    }
 }
 
 /// The files under a folder, each by where it is in it and how long it is, in the order
 /// of their names. No more than `most`: a torrent of more is not read by anybody.
+///
+/// It is gone through by its names, which may lead elsewhere by the time they are
+/// gone by: what is found so is names and lengths and no more, and no file is read
+/// but by [`Way`], which is led nowhere.
 fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<Found>> {
     let mut files = Vec::new();
     let mut to_go = vec![(folder.to_owned(), Vec::<String>::new())];
     while let Some((at, parts)) = to_go.pop() {
-        // The folder that was named is what is meant, link or not; one found under it
-        // is a folder, as it was when it was found, and what is gone through is that
-        // folder and not where a link put in its place since would lead.
-        let before = if parts.is_empty() { fs::metadata(&at)? } else { fs::symlink_metadata(&at)? };
-        let entries = fs::read_dir(&at)?;
-        if !before.is_dir() || known(&fs::metadata(&at)?) != known(&before) {
-            return Err(changed(&at));
-        }
-        for entry in entries {
+        for entry in fs::read_dir(&at)? {
             let entry = entry?;
             let name = entry.file_name();
             // Of the entry itself, and not of what it may lead to.
@@ -202,8 +256,7 @@ fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<Found>> {
                     let what = format!("more than {most} files, which is more than a torrent is read with");
                     return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
                 }
-                let meta = entry.metadata()?;
-                files.push(Found { parts, length: meta.len(), known: Some(known(&meta)) });
+                files.push(Found { parts, length: entry.metadata()?.len() });
             }
         }
     }
@@ -275,24 +328,42 @@ mod tests {
         assert_eq!(names, [".git/config", ".hidden", "b.bin", "empty", "sub/a.bin", "sub/deeper/c"]);
         assert_eq!(make(&folder, making.clone(), |_, _| true).unwrap().0, file);
 
-        // A file put in the place of one that was listed is not the one that was listed,
-        // though it be as long; nor is a link put there, whatever it leads to.
-        let found = listed(&folder, false, 100).unwrap();
-        let b_bin = found.iter().find(|found| found.parts == ["b.bin"]).unwrap();
-        assert!(opened(&folder.join("b.bin"), b_bin.known).is_ok());
+        // A link put where a file was, after the folder was gone through, is not gone
+        // through; nor is one put where a folder on the way to a file was, though by
+        // its name the file is there still; nor is a pipe waited on.
         #[cfg(unix)]
         {
-            fs::write(dir.join("another"), &b).unwrap();
-            fs::rename(folder.join("b.bin"), dir.join("kept")).unwrap();
-            fs::rename(dir.join("another"), folder.join("b.bin")).unwrap();
-            assert_eq!(opened(&folder.join("b.bin"), b_bin.known).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-            fs::remove_file(folder.join("b.bin")).unwrap();
-            std::os::unix::fs::symlink(dir.join("kept"), folder.join("b.bin")).unwrap();
-            assert_eq!(opened(&folder.join("b.bin"), b_bin.known).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-            assert!(opened(&folder.join("b.bin"), None).is_ok(), "what was named is what is meant, link or not");
-            fs::remove_file(folder.join("b.bin")).unwrap();
-            fs::rename(dir.join("kept"), folder.join("b.bin")).unwrap();
-            assert!(opened(&folder.join("b.bin"), b_bin.known).is_ok());
+            use std::os::unix::fs::symlink;
+            let parts = |path: &str| path.split('/').map(str::to_owned).collect::<Vec<_>>();
+            let open = |path: &str| Way::from(&folder).unwrap().file(&parts(path), &folder.join(path));
+            let refused =
+                |path: &str| open(path).map(|_| ()).map_err(|error| error.kind()) == Err(io::ErrorKind::InvalidInput);
+            assert!(open("b.bin").is_ok() && open("sub/deeper/c").is_ok());
+            for put_aside in ["b.bin", "sub", "sub/deeper"] {
+                fs::rename(folder.join(put_aside), dir.join("kept")).unwrap();
+                symlink(dir.join("kept"), folder.join(put_aside)).unwrap();
+                assert!(fs::read(folder.join("b.bin")).is_ok() && fs::read(folder.join("sub/deeper/c")).is_ok());
+                assert_eq!(
+                    (refused("b.bin"), refused("sub/a.bin"), refused("sub/deeper/c")),
+                    (put_aside == "b.bin", put_aside == "sub", put_aside != "b.bin"),
+                    "{put_aside}"
+                );
+                fs::remove_file(folder.join(put_aside)).unwrap();
+                fs::rename(dir.join("kept"), folder.join(put_aside)).unwrap();
+            }
+            // One way holds the folders it has gone by open, and a file after another
+            // in the same folder is opened under the same.
+            let mut way = Way::from(&folder).unwrap();
+            assert!(
+                way.file(&parts("sub/a.bin"), &folder).is_ok() && way.file(&parts("sub/deeper/c"), &folder).is_ok()
+            );
+            assert!(way.file(&parts("b.bin"), &folder).is_ok() && way.folders.is_empty());
+            assert!(refused("sub") && refused("none such") && refused("b.bin/under a file"));
+            let piped = std::process::Command::new("mkfifo").arg(folder.join("pipe")).status();
+            if piped.is_ok_and(|made| made.success()) {
+                assert!(refused("pipe"));
+                fs::remove_file(folder.join("pipe")).unwrap();
+            }
         }
 
         // One file is a torrent of that file, by its name.

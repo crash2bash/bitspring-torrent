@@ -18,6 +18,7 @@ use crate::{
     bencode::Item,
     hash::PieceHasher,
     metainfo::{self, Limits, Metainfo},
+    tracker,
 };
 
 /// The longest pieces chosen when nobody says how long: sixteen megabytes.
@@ -115,10 +116,10 @@ impl Maker {
         }
         // A tracker is asked over HTTP or UDP, and anything else is nobody to ask.
         let trackers = || plan.trackers.iter().flatten();
-        let asked = |tracker: &&String| {
-            let scheme = tracker.split_once("://").filter(|(_, rest)| !rest.is_empty()).map(|(scheme, _)| scheme);
-            scheme.is_some_and(|scheme| ["http", "https", "udp"].iter().any(|known| scheme.eq_ignore_ascii_case(known)))
-        };
+        // By the reading of whoever asks them: one that has no port to ask over UDP
+        // at, say, is written like a tracker and is none.
+        let asked =
+            |tracker: &&String| tracker::udp_host(tracker).is_some() || tracker::HttpUrl::parse(tracker).is_some();
         if let Some(tracker) = trackers().find(|tracker| !asked(tracker)) {
             return Err(Error::Address(tracker.clone()));
         }
@@ -253,10 +254,11 @@ impl Maker {
         }
         // Every tracker and every web server that was named is one when it is read:
         // none is left out for not being an address, with nobody the wiser.
-        let read = |address: &&String| {
-            torrent.announce.iter().flatten().chain(&torrent.web_seeds).any(|read| read == *address)
-        };
-        if let Some(address) = plan.trackers.iter().flatten().chain(&plan.web_seeds).find(|address| !read(address)) {
+        // Each as what it was named as: a tracker that is read is no web server for that.
+        let announced = |tracker: &&String| torrent.announce.iter().flatten().any(|read| read == *tracker);
+        let unread = plan.trackers.iter().flatten().find(|tracker| !announced(tracker));
+        let unread = unread.or_else(|| plan.web_seeds.iter().find(|seed| !torrent.web_seeds.contains(seed)));
+        if let Some(address) = unread {
             return Err(Error::Address(address.clone()));
         }
         if !plan.single_file {
@@ -389,7 +391,14 @@ mod tests {
         assert_eq!(made(plan(&[(&["a"], 5), (&[filler], 6)])), Err(Error::Name(filler.to_owned())));
         // Addresses that are none: of a tracker, which is asked over HTTP or UDP, and
         // of a web server, which the reader would leave out and say nothing.
-        for tracker in ["tracker.example", "ftp://tracker.example/announce", "udp://", " http://tracker.example"] {
+        let none = [
+            "tracker.example",
+            "ftp://tracker.example/announce",
+            "udp://",
+            "udp://tracker.example",
+            " http://tracker.example",
+        ];
+        for tracker in none {
             let bad = Plan {
                 trackers: vec![vec!["udp://good.example:1".to_owned()], vec![tracker.to_owned()]],
                 ..plan(&[(&["a"], 5)])
@@ -401,6 +410,10 @@ mod tests {
             ..plan(&[(&["a"], 5)])
         };
         assert_eq!(made(bad), Err(Error::Address("seed.example".to_owned())));
+        // A tracker is not a web server for being a tracker as well.
+        let both = "udp://tracker.example:6969".to_owned();
+        let bad = Plan { trackers: vec![vec![both.clone()]], web_seeds: vec![both.clone()], ..plan(&[(&["a"], 5)]) };
+        assert_eq!(made(bad), Err(Error::Address(both)));
         // One whose peers are looked for at its trackers alone, with no tracker.
         let alone = Plan { private: true, trackers: vec![vec![]], ..plan(&[(&["a"], 5)]) };
         assert_eq!(made(alone), Err(Error::PrivateWithoutTracker));

@@ -5850,6 +5850,7 @@ name = "torrent-drive"
 version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
+ "rustix",
  "rustls-platform-verifier",
  "socket2",
  "thiserror 2.0.21",

@@ -173,18 +173,28 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     });
     let (bytes, torrent) = reading.await?.context("making the torrent")?;
     let info = &torrent.info;
-    // Made, and never written over what is there: not ours to take the place of.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&out)
-        .with_context(|| format!("writing {}", out.display()))?;
-    let written = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all());
-    if written.is_err() {
-        // Half a torrent under its name is no torrent, and is in the way of another try.
-        drop(file);
-        let _ = std::fs::remove_file(&out);
-    }
+    // Written whole and made safe beside where it is to be, and then given its name:
+    // never over what is there, which is not ours to take the place of, and never
+    // half of it under that name.
+    let named = out.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let beside = out.with_file_name(format!(".{named}.{}.part", std::process::id()));
+    let write = |to: &std::path::Path| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+        std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all())
+    };
+    let written = write(&beside).and_then(|()| match std::fs::hard_link(&beside, &out) {
+        Err(error) if error.kind() != std::io::ErrorKind::AlreadyExists => {
+            // A disk that gives a file no second name: written where it is to be,
+            // and taken away again if not all of it could be.
+            write(&out).inspect_err(|error| {
+                if error.kind() != std::io::ErrorKind::AlreadyExists {
+                    let _ = std::fs::remove_file(&out);
+                }
+            })
+        }
+        named => named,
+    });
+    let _ = std::fs::remove_file(&beside);
     written.with_context(|| format!("writing {}", out.display()))?;
     let mib = info.layout.size() as f64 / (1024.0 * 1024.0);
     let files = info.files.iter().filter(|file| !file.padding).count();
