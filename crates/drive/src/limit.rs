@@ -104,9 +104,10 @@ impl Owed {
         }
     }
 
-    /// It is not to go after all: its turn is for whoever counts next.
+    /// It is not to go after all: its turn is for whoever counts next. If its turn has
+    /// come, there is nothing to give: what is owing now is somebody else's.
     fn give_back(&self) {
-        if self.under.is_some() {
+        if self.under.is_some() && self.until > Instant::now() {
             let mut bucket = self.limit.bucket();
             bucket.give_back(self.bytes, self.limit.at(Instant::now()));
         }
@@ -201,10 +202,13 @@ impl Wait {
         while !self.over {
             let until = self.owed[0].until.max(self.owed[1].until);
             let [first, second] = &mut self.owed;
+            // A limit that changed is heard of before the wait is taken to be over: or
+            // one set while this waited under the other might never be counted against.
             tokio::select! {
-                () = sleep_until(until.into()) => self.over = true,
+                biased;
                 () = changed(first) => {}
                 () = changed(second) => {}
+                () = sleep_until(until.into()) => self.over = true,
             }
         }
     }
@@ -345,5 +349,20 @@ mod tests {
         // One that was waited out is not given back, whenever it is let go of.
         drop(wait);
         assert!(near(taking(&stays, 1, 1, false).await, 1000));
+
+        // Nor is one whose turn under the client's limit came long ago, and which
+        // waits on under its torrent's: what is owing there by then is another's.
+        let client = Pair::new(SpeedLimits::of(0, 32_000));
+        let slow = Through { client: client.clone(), torrent: Pair::new(SpeedLimits::of(0, 1000)) };
+        let other = Through { client, torrent: Pair::new(SpeedLimits::default()) };
+        assert!(slow.going(16_000).is_none());
+        let waits_on = slow.going(16_000).expect("half a second, and then sixteen");
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let mut wait = other.going(16_000).expect("the rest of a second");
+        drop(waits_on);
+        let began = Instant::now();
+        wait.over().await;
+        taking(&other, 1, 1, false).await;
+        assert!(near(began.elapsed(), 950), "{:?}", began.elapsed());
     }
 }
