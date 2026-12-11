@@ -112,7 +112,9 @@ machine it came from, and only if what the description says to write to is at th
 machine still. What a stranger on the network can then have us do is what it could
 have had anyway: be asked something by the machine beside it. What goes in a letter to
 a gateway is written only if it will be read as it is, a gateway's own name for
-itself included; and what a gateway says is read up to a limit.
+itself included; what a gateway says is read up to a limit, by what each thing in it
+is called and not by how it is spelt out; and that it did as asked is its answer to
+what was asked, not anything said with a `200`.
 
 **A web server is a stranger the torrent named.** `webseed` asks for a file by the name
 the torrent has for it, byte for byte and each part written as an address has it, and

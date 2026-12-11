@@ -107,9 +107,12 @@ network this machine is on, which is where a router usually is; and where nothin
 answers there, by UPnP, searching the network for a gateway, fetching what it says of
 itself and writing to it (`torrent_core::portmap` says which answers are believed). No
 other port than the one asked for will do, since that one is what trackers and peers
-are told of: another is given back. The router is asked again when half the time it
-gave has gone, a gateway that gives ports only for ever being asked so; one that
-would not is asked again in ten minutes; and `Client::close` tells it we are done.
+are told of: another is given back. A client whose peers come to one address of this
+machine asks for that address, and none where the two are not one network. The router
+is asked again when half the time it gave has gone, a gateway that gives ports only
+for ever being asked so, and whatever in a gateway lets ports through being tried in
+turn; one that would not is asked again in ten minutes. `Client::close` tells it we
+are done: every port that was asked for, given or not and whenever, each at once.
 `Client::forwarded` is whether peers are let in, how, and the address the router says
 the world knows it by. `bst own` asks unless `--no-port-forwarding`.
 
@@ -158,7 +161,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   machine about itself asks neither it nor anybody. Where nothing answers NAT-PMP, a
   gateway on this machine is found by searching, would give no port for a while, gives
   both for ever, and is told when the client closes; what says the gateway is at
-  another address than it answers from is not gone to.
+  another address than it answers from is not gone to. A client closed while its
+  router is still being asked tells it of what it had asked for all the same.
 - A torrent of three files that nobody has, one of them called what cannot be a file's
   name everywhere, comes whole from a web server on this machine: one that gives
   parts, one that gives them in chunks, one that says the files are at another server

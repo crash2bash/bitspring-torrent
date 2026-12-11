@@ -400,9 +400,11 @@ impl Client {
         });
         let (to_the_network, local) = local.unzip();
         // The router is asked to let in what comes to the port: peers, and over UDP
-        // whoever asks the node of the DHT.
-        let forward =
-            config.forward.map(|forward| portmap::start(forward, config.torrent.trust, port, config.dht.is_some()));
+        // whoever asks the node of the DHT, if it is one that answers.
+        let forward = config
+            .forward
+            .and_then(|forward| to_where_peers_come(forward, config.listen.ip()))
+            .map(|forward| portmap::start(forward, config.torrent.trust, port, dht_answers));
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -742,6 +744,20 @@ fn by_the_way_peers_come(lsd: LsdConfig, listen: IpAddr) -> Option<LsdConfig> {
         IpAddr::V4(at) if at.is_unspecified() || at == lsd.interface => Some(lsd),
         IpAddr::V4(at) if lsd.interface.is_unspecified() => Some(LsdConfig { interface: at, ..lsd }),
         IpAddr::V6(at) if at.is_unspecified() => Some(lsd),
+        _ => None,
+    }
+}
+
+/// Asking the router as it can be asked for a client whose peers come to it at `listen`:
+/// for the address they come to, where that is one address; as asked, where they come
+/// by any; and not at all where the router would send what comes to it to an address
+/// of this machine that nothing of ours listens at.
+fn to_where_peers_come(forward: ForwardConfig, listen: IpAddr) -> Option<ForwardConfig> {
+    match (listen, forward.interface) {
+        (IpAddr::V4(at), _) if at.is_unspecified() => Some(forward),
+        (IpAddr::V4(at), None) => Some(ForwardConfig { interface: Some(at), ..forward }),
+        (IpAddr::V4(at), Some(asked)) if at == asked => Some(forward),
+        (IpAddr::V6(at), _) if at.is_unspecified() => Some(forward),
         _ => None,
     }
 }
@@ -1671,6 +1687,29 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    #[test]
+    fn the_router_sends_what_comes_to_where_peers_come() {
+        let asked = |interface: Option<[u8; 4]>| ForwardConfig {
+            interface: interface.map(Ipv4Addr::from),
+            ..ForwardConfig::default()
+        };
+        let at = |listen: [u8; 4]| IpAddr::from(listen);
+        // Peers come by any address: as asked, whatever was asked.
+        assert_eq!(to_where_peers_come(asked(None), at([0, 0, 0, 0])), Some(asked(None)));
+        assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([0, 0, 0, 0])), Some(asked(Some([10, 0, 0, 5]))));
+        assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::UNSPECIFIED)), Some(asked(None)));
+        // They come at one address: the router is asked for that one, and no other.
+        assert_eq!(to_where_peers_come(asked(None), at([10, 0, 0, 5])), Some(asked(Some([10, 0, 0, 5]))));
+        assert_eq!(
+            to_where_peers_come(asked(Some([10, 0, 0, 5])), at([10, 0, 0, 5])),
+            Some(asked(Some([10, 0, 0, 5])))
+        );
+        assert_eq!(to_where_peers_come(asked(None), at([127, 0, 0, 1])), Some(asked(Some([127, 0, 0, 1]))));
+        assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([127, 0, 0, 1])), None);
+        assert_eq!(to_where_peers_come(asked(Some([10, 0, 0, 5])), at([10, 0, 0, 6])), None);
+        assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+    }
 
     #[test]
     fn the_network_spoken_to_is_the_one_peers_come_by() {

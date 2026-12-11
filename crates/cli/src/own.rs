@@ -180,7 +180,14 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     if asked && !client.local_discovery() {
         println!("the network here cannot be told or listened to: peers on it are not found that way");
     }
-    let handle = client.add(add).await?;
+    let handle = match client.add(add).await {
+        Ok(handle) => handle,
+        // The router may have been asked to let peers in by now: it is told not to.
+        Err(error) => {
+            client.close().await;
+            return Err(error.into());
+        }
+    };
 
     let mut trackers = Vec::new();
     let mut searched = None;

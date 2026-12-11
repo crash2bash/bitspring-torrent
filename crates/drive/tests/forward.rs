@@ -70,9 +70,19 @@ async fn a_network_of_this_machine() -> (SocketAddrV4, UdpSocket) {
     panic!("nowhere is free to listen at")
 }
 
-/// A router that knows NAT-PMP, on this machine. What it was asked is kept. It gives the
-/// port asked for, or with `another` the one after it.
-async fn nat_pmp_router(another: bool) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>) {
+/// What a router of these tests does when asked for a port.
+#[derive(Clone, Copy, PartialEq)]
+enum Router {
+    /// Gives the one asked for.
+    Gives,
+    /// Gives the one after it.
+    Another,
+    /// Gives the one asked for over TCP, and says nothing of the one over UDP.
+    HalfSilent,
+}
+
+/// A router that knows NAT-PMP, on this machine. What it was asked is kept.
+async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>) {
     let socket = UdpSocket::bind((HERE, 0)).await.unwrap();
     let at = SocketAddrV4::new(HERE, socket.local_addr().unwrap().port());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -84,10 +94,11 @@ async fn nat_pmp_router(another: bool) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>
             asked.lock().unwrap().push(request.clone());
             let answer = match request[..] {
                 [0, 0] => vec![0, 128, 0, 0, 0, 0, 0, 9, 203, 0, 113, 7],
+                [0, 1, ..] if does == Router::HalfSilent => continue,
                 [0, op @ (1 | 2), 0, 0, i0, i1, e0, e1, l0, l1, l2, l3] => {
                     let external = u16::from_be_bytes([e0, e1]);
-                    let given =
-                        if another && external != 0 { external.wrapping_add(1) } else { external }.to_be_bytes();
+                    let another = does == Router::Another && external != 0;
+                    let given = if another { external.wrapping_add(1) } else { external }.to_be_bytes();
                     vec![0, op + 128, 0, 0, 0, 0, 0, 9, i0, i1, given[0], given[1], l0, l1, l2, l3]
                 }
                 _ => continue,
@@ -100,7 +111,7 @@ async fn nat_pmp_router(another: bool) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_router_asked_by_nat_pmp_lets_peers_in_and_is_told_when_we_are_done() {
-    let (router, asked) = nat_pmp_router(false).await;
+    let (router, asked) = nat_pmp_router(Router::Gives).await;
     let (group, _nobody) = a_network_of_this_machine().await;
     let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
     let client = asking(forward, true).await;
@@ -112,9 +123,30 @@ async fn a_router_asked_by_nat_pmp_lets_peers_in_and_is_told_when_we_are_done() 
     let so_far = asked.lock().unwrap().clone();
     assert_eq!(so_far, [map(Protocol::Tcp, port, 7200), map(Protocol::Udp, port, 7200), vec![0, 0]]);
     // And when the client is closed, the router is told that both are done with.
+    // Each at once, so in whichever order.
     client.close().await;
-    let after = asked.lock().unwrap()[so_far.len()..].to_vec();
-    assert_eq!(after, [map(Protocol::Tcp, 0, 0), map(Protocol::Udp, 0, 0)]);
+    let mut after = asked.lock().unwrap()[so_far.len()..].to_vec();
+    after.sort();
+    assert_eq!(after, [map(Protocol::Udp, 0, 0), map(Protocol::Tcp, 0, 0)]);
+
+    // A client that is closed while its router is still being asked tells it all the
+    // same: of the port it was given, and of the one it had only asked for, which the
+    // router may have given though nothing was heard of it.
+    let (router, asked) = nat_pmp_router(Router::HalfSilent).await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let port = client.port();
+    let map = |protocol, external, lifetime| portmap::natpmp_map(protocol, port, external, lifetime).to_vec();
+    let both_asked = async {
+        while !asked.lock().unwrap().contains(&map(Protocol::Udp, port, 7200)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(LONG, both_asked).await.expect("in half a minute");
+    assert_eq!(client.forwarded(), None);
+    client.close().await;
+    let asked = asked.lock().unwrap().clone();
+    assert!(asked.contains(&map(Protocol::Tcp, 0, 0)) && asked.contains(&map(Protocol::Udp, 0, 0)), "{asked:?}");
     assert!(matches!(
         portmap::natpmp_answer(&[0, 130, 0, 0, 0, 0, 0, 9, 0, 1, 0, 1, 0, 0, 0, 1]),
         Ok(NatPmp::Mapped { .. })
@@ -126,7 +158,7 @@ async fn a_port_that_is_not_the_one_peers_come_to_is_given_back_and_a_router_is_
     // The router gives the port after the one asked for: peers are told of the one
     // asked for, so the other is no use, and the router is told so. Then gateways are
     // searched for, and there are none.
-    let (router, asked) = nat_pmp_router(true).await;
+    let (router, asked) = nat_pmp_router(Router::Another).await;
     let (group, searched) = a_network_of_this_machine().await;
     let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
     let client = asking(forward, true).await;
@@ -138,12 +170,13 @@ async fn a_port_that_is_not_the_one_peers_come_to_is_given_back_and_a_router_is_
     assert_eq!(client.forwarded(), None);
     let map = |external, lifetime| portmap::natpmp_map(Protocol::Tcp, port, external, lifetime).to_vec();
     assert_eq!(asked.lock().unwrap().clone(), [map(port, 7200), map(0, 0)]);
+    // It is told once more when the client closes: it may not have heard the first time.
     client.close().await;
-    assert_eq!(asked.lock().unwrap().len(), 2);
+    assert_eq!(asked.lock().unwrap().clone(), [map(port, 7200), map(0, 0), map(0, 0)]);
 
     // A client that does not believe this machine about itself has no router on it to
     // ask: nothing is said to the one there, and nobody is searched for.
-    let (router, asked) = nat_pmp_router(false).await;
+    let (router, asked) = nat_pmp_router(Router::Gives).await;
     let (group, searched) = a_network_of_this_machine().await;
     let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
     let wary = asking(forward, false).await;
@@ -230,7 +263,12 @@ async fn upnp_gateway(searched: UdpSocket) -> Letters {
                              </NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
                                 .to_owned(),
                         ),
-                        _ => ("200 OK", "<s:Envelope><s:Body></s:Body></s:Envelope>".to_owned()),
+                        _ => (
+                            "200 OK",
+                            format!(
+                                "<s:Envelope><s:Body><u:{action}Response xmlns:u=\"{kind}\"/></s:Body></s:Envelope>"
+                            ),
+                        ),
                     }
                 } else {
                     ("404 Not Found", String::new())
@@ -305,6 +343,7 @@ async fn where_no_router_answers_a_gateway_is_searched_for_and_written_to() {
     }
     // And when the client is closed, the gateway is told that both are done with.
     client.close().await;
-    let after = written(&letters)[so_far.len()..].to_vec();
+    let mut after = written(&letters)[so_far.len()..].to_vec();
+    after.sort();
     assert_eq!(after, [said("DeletePortMapping", "TCP", ""), said("DeletePortMapping", "UDP", "")]);
 }

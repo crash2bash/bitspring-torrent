@@ -83,19 +83,36 @@ const TALKED_WITHIN: Duration = Duration::from_secs(5);
 /// How long is waited before a router that did not let us in is asked again: it may be
 /// another router by then.
 const AGAIN: Duration = Duration::from_secs(10 * 60);
-/// A router is asked again when half the time it gave has gone, and no sooner or later
-/// than this: one that lets a port through for ever forgets all the same when it restarts.
-const SOONEST: Duration = Duration::from_secs(60);
+/// A router is asked again when half the time it gave has gone, and no later than this:
+/// one that lets a port through for ever forgets all the same when it restarts. And no
+/// sooner than this, whatever it gave: one that gives a moment is not asked without end.
+const SOONEST: Duration = Duration::from_secs(5);
 const LATEST: Duration = Duration::from_secs(30 * 60);
 /// How long is taken to tell a router we are done.
 const LEFT_WITHIN: Duration = Duration::from_secs(2);
 /// What the router is told the port is for.
 const WHAT: &str = "BitSpring Torrent";
 
-/// What is held of a router, so as to give it back.
+/// A port a router was asked for, and how: so as to give it back. It is kept from
+/// before the router is asked, since a router may have done as asked though nothing
+/// more was heard of it; and it is kept whatever comes after, since a router that does
+/// not answer today has not forgotten what it gave yesterday.
+#[derive(Clone, PartialEq, Eq)]
 enum Held {
-    NatPmp { local: Ipv4Addr, gateway: SocketAddrV4, udp: bool },
-    Upnp { service: Service, udp: bool },
+    NatPmp { local: Ipv4Addr, gateway: SocketAddrV4, protocol: Protocol },
+    Upnp { service: Service, protocol: Protocol },
+}
+
+/// The most ports that are kept to be given back.
+const MOST_HELD: usize = 16;
+
+fn hold(held: &mut Vec<Held>, one: Held) {
+    if !held.contains(&one) {
+        if held.len() >= MOST_HELD {
+            held.remove(0);
+        }
+        held.push(one);
+    }
 }
 
 pub(crate) struct Forwarding {
@@ -165,7 +182,15 @@ async fn asked(
 
 /// Has the router let a port through by NAT-PMP, the same one as ours, and says for
 /// how long.
-async fn natpmp_port(socket: &UdpSocket, gateway: SocketAddrV4, protocol: Protocol, port: u16) -> Result<u32, String> {
+async fn natpmp_port(
+    socket: &UdpSocket,
+    local: Ipv4Addr,
+    gateway: SocketAddrV4,
+    protocol: Protocol,
+    port: u16,
+    held: &mut Vec<Held>,
+) -> Result<u32, String> {
+    hold(held, Held::NatPmp { local, gateway, protocol });
     let ours = |answer: &NatPmp| matches!(answer, NatPmp::Mapped { protocol: of, internal, .. } if *of == protocol && *internal == port);
     let request = portmap::natpmp_map(protocol, port, port, NATPMP_FOR);
     match asked(socket, gateway, &request, ours).await? {
@@ -183,11 +208,12 @@ async fn natpmp(
     gateway: SocketAddrV4,
     port: u16,
     udp: bool,
+    held: &mut Vec<Held>,
 ) -> Result<(Option<Ipv4Addr>, Duration), String> {
     let socket = UdpSocket::bind((local, 0)).await.map_err(|error| error.to_string())?;
-    let mut lifetime = natpmp_port(&socket, gateway, Protocol::Tcp, port).await?;
+    let mut lifetime = natpmp_port(&socket, local, gateway, Protocol::Tcp, port, held).await?;
     if udp {
-        match natpmp_port(&socket, gateway, Protocol::Udp, port).await {
+        match natpmp_port(&socket, local, gateway, Protocol::Udp, port, held).await {
             Ok(given) => lifetime = lifetime.min(given),
             Err(why) => {
                 let _ = socket.send_to(&portmap::natpmp_map(Protocol::Tcp, port, 0, 0), gateway).await;
@@ -308,20 +334,46 @@ async fn write(
     let url = HttpUrl::parse(&service.control).ok_or_else(|| other("nowhere to write to".to_owned()))?;
     let answer = timeout(TALKED_WITHIN, talk(&url, &letter)).await;
     let (status, body) = answer.map_err(|_| other("it does not answer".to_owned()))?.map_err(other)?;
-    portmap::answer(status, &body).map_err(|error| match error {
+    portmap::answer(action, status, &body).map_err(|error| match error {
         portmap::Error::Gateway(code) => (Some(code), error.to_string()),
         error => (None, error.to_string()),
     })
 }
 
-/// Has one gateway let our port through: what in it does so, the address it says the
-/// world knows it by, and for how long.
+/// Has what lets ports through in a gateway let ours through: the address the gateway
+/// says the world knows it by, and for how long.
 async fn through(
-    location: &str,
+    service: &Service,
     local: Ipv4Addr,
     port: u16,
     udp: bool,
-) -> Result<(Service, Option<Ipv4Addr>, Duration), String> {
+    held: &mut Vec<Held>,
+) -> Result<(Option<Ipv4Addr>, Duration), String> {
+    let mut lease = UPNP_FOR;
+    let mut added = Vec::new();
+    for protocol in [Protocol::Tcp, Protocol::Udp].into_iter().take(if udp { 2 } else { 1 }) {
+        hold(held, Held::Upnp { service: service.clone(), protocol });
+        let mut add = write(service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
+        // One that lets ports through only for ever is asked for that.
+        if matches!(add, Err((Some(portmap::ONLY_FOR_EVER), _))) && lease != 0 {
+            lease = 0;
+            add = write(service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
+        }
+        if let Err((_, why)) = add {
+            for protocol in added {
+                let _ = write(service, "DeletePortMapping", &portmap::to_delete(protocol, port)).await;
+            }
+            return Err(why);
+        }
+        added.push(protocol);
+    }
+    let address = write(service, "GetExternalIPAddress", &[]).await.ok().flatten();
+    let lasts = if lease == 0 { LATEST * 2 } else { Duration::from_secs(u64::from(lease)) };
+    Ok((address, lasts))
+}
+
+/// What in a gateway lets ports through, by what the gateway says of itself at `location`.
+async fn described(location: &str) -> Result<Vec<Service>, String> {
     let url = HttpUrl::parse(location).ok_or("nowhere a gateway is")?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
@@ -333,37 +385,18 @@ async fn through(
     if status != 200 {
         return Err(format!("it answers {status}"));
     }
-    let service = portmap::service(&description, location).ok_or("it lets no ports through")?;
-    let mut lease = UPNP_FOR;
-    let mut added = Vec::new();
-    for protocol in [Protocol::Tcp, Protocol::Udp].into_iter().take(if udp { 2 } else { 1 }) {
-        let mut add = write(&service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
-        // One that lets ports through only for ever is asked for that.
-        if matches!(add, Err((Some(portmap::ONLY_FOR_EVER), _))) && lease != 0 {
-            lease = 0;
-            add = write(&service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
-        }
-        if let Err((_, why)) = add {
-            for protocol in added {
-                let _ = write(&service, "DeletePortMapping", &portmap::to_delete(protocol, port)).await;
-            }
-            return Err(why);
-        }
-        added.push(protocol);
-    }
-    let address = write(&service, "GetExternalIPAddress", &[]).await.ok().flatten();
-    let lasts = if lease == 0 { LATEST * 2 } else { Duration::from_secs(u64::from(lease)) };
-    Ok((service, address, lasts))
+    Ok(portmap::services(&description, location))
 }
 
-/// Asks to be let in, one way and then the other. Who let us, what is held of it, and
-/// for how long it lasts.
+/// Asks to be let in, one way and then the other. Who let us, and for how long it
+/// lasts. Whatever was asked for on the way is in `held`, let in or not.
 async fn attempt(
     config: &ForwardConfig,
     trust: Trust,
     port: u16,
     udp: bool,
-) -> Result<(Forwarded, Held, Duration), String> {
+    held: &mut Vec<Held>,
+) -> Result<(Forwarded, Duration), String> {
     let local = config.interface.or_else(out_by).ok_or("this machine is on no network")?;
     // On a network of somebody's own, there is a router to ask. With an address anybody
     // can come to, there is nothing to ask for.
@@ -375,40 +408,44 @@ async fn attempt(
     let gateway = config.natpmp.unwrap_or(usual);
     let mut why = String::new();
     if *gateway.ip() != local || config.natpmp.is_some() {
-        match natpmp(local, gateway, port, udp).await {
-            Ok((address, lasts)) => {
-                let forwarded = Forwarded { by: By::NatPmp, address, port };
-                return Ok((forwarded, Held::NatPmp { local, gateway, udp }, lasts));
-            }
+        match natpmp(local, gateway, port, udp, held).await {
+            Ok((address, lasts)) => return Ok((Forwarded { by: By::NatPmp, address, port }, lasts)),
             Err(error) => why = error,
         }
     }
     for location in gateways(local, config.ssdp, trust).await? {
-        match through(&location, local, port, udp).await {
-            Ok((service, address, lasts)) => {
-                return Ok((Forwarded { by: By::Upnp, address, port }, Held::Upnp { service, udp }, lasts));
+        let services = match described(&location).await {
+            Ok(services) if services.is_empty() => {
+                why = "it lets no ports through".to_owned();
+                continue;
             }
-            Err(error) => why = error,
+            Ok(services) => services,
+            Err(error) => {
+                why = error;
+                continue;
+            }
+        };
+        // What a gateway has first is not always what it uses: the rest are tried too.
+        for service in services {
+            match through(&service, local, port, udp, held).await {
+                Ok((address, lasts)) => return Ok((Forwarded { by: By::Upnp, address, port }, lasts)),
+                Err(error) => why = error,
+            }
         }
     }
     Err(if why.is_empty() { "no gateway answers".to_owned() } else { why })
 }
 
-/// Tells the router we are done with its port.
+/// Tells a router we are done with a port of its.
 async fn release(held: Held, port: u16) {
-    let both = |udp: bool| [Protocol::Tcp, Protocol::Udp].into_iter().take(if udp { 2 } else { 1 });
     match held {
-        Held::NatPmp { local, gateway, udp } => {
+        Held::NatPmp { local, gateway, protocol } => {
             let Ok(socket) = UdpSocket::bind((local, 0)).await else { return };
-            for protocol in both(udp) {
-                let gone = |answer: &NatPmp| matches!(answer, NatPmp::Mapped { protocol: of, .. } if *of == protocol);
-                let _ = asked(&socket, gateway, &portmap::natpmp_map(protocol, port, 0, 0), gone).await;
-            }
+            let gone = |answer: &NatPmp| matches!(answer, NatPmp::Mapped { protocol: of, .. } if *of == protocol);
+            let _ = asked(&socket, gateway, &portmap::natpmp_map(protocol, port, 0, 0), gone).await;
         }
-        Held::Upnp { service, udp } => {
-            for protocol in both(udp) {
-                let _ = write(&service, "DeletePortMapping", &portmap::to_delete(protocol, port)).await;
-            }
+        Held::Upnp { service, protocol } => {
+            let _ = write(&service, "DeletePortMapping", &portmap::to_delete(protocol, port)).await;
         }
     }
 }
@@ -419,19 +456,16 @@ pub(crate) fn start(config: ForwardConfig, trust: Trust, port: u16, udp: bool) -
     let (state, watched) = watch::channel(None);
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
-        let mut held = None;
+        let mut held = Vec::new();
         loop {
-            let asking = attempt(&config, trust, port, udp);
             let wait = tokio::select! {
                 _ = &mut stopped => break,
-                answer = asking => match answer {
-                    Ok((forwarded, holding, lasts)) => {
-                        held = Some(holding);
+                answer = attempt(&config, trust, port, udp, &mut held) => match answer {
+                    Ok((forwarded, lasts)) => {
                         state.send_replace(Some(forwarded));
                         (lasts / 2).clamp(SOONEST, LATEST)
                     }
                     Err(_) => {
-                        held = None;
                         state.send_replace(None);
                         AGAIN
                     }
@@ -442,8 +476,16 @@ pub(crate) fn start(config: ForwardConfig, trust: Trust, port: u16, udp: bool) -
                 _ = sleep(wait) => {}
             }
         }
-        if let Some(held) = held {
-            let _ = timeout(LEFT_WITHIN, release(held, port)).await;
+        // Each is told at once, so that one that is slow to answer does not keep the
+        // others from hearing; and none is waited for long.
+        let mut telling: Vec<JoinHandle<()>> = held.into_iter().map(|held| tokio::spawn(release(held, port))).collect();
+        let told = async {
+            for one in &mut telling {
+                let _ = one.await;
+            }
+        };
+        if timeout(LEFT_WITHIN, told).await.is_err() {
+            telling.iter().for_each(JoinHandle::abort);
         }
     });
     Forwarding { state: watched, stop: Some(stop), task }

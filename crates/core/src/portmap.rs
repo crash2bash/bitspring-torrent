@@ -57,7 +57,7 @@ impl Protocol {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("not an answer of a router")]
+    #[error("not an answer to what was asked")]
     NotAnAnswer,
     #[error("the router will not: it says {0}")]
     Refused(u16),
@@ -162,12 +162,51 @@ fn there(url: &str, at: IpAddr, trust: Trust) -> bool {
     !parsed.secure && parsed.host.parse::<IpAddr>().is_ok_and(|host| host == at) && a_router(at, trust)
 }
 
-/// What is between `<name>` and `</name>`, the first time there is such a thing.
+/// What a name in XML is called, whatever it is said to be of (`u:errorCode`).
+fn called(name: &str) -> &str {
+    let name = name.trim();
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+/// The first thing in XML that is called `name`, whatever it is said to be of and
+/// whatever else its opening says: what is inside it, and what comes after it. This
+/// reads no more of XML than a gateway writes: nothing called `name` inside another
+/// called the same, which nothing asked for here is.
+fn element<'a>(text: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find('<') {
+        let opening = &text[from + at + 1..];
+        let end = opening.find('>')?;
+        let (opening, inside) = (&opening[..end], from + at + 1 + end + 1);
+        from = inside;
+        // The end of something else, a note, or what says this is XML.
+        if opening.starts_with(['/', '?', '!']) {
+            continue;
+        }
+        let of = opening.trim_end_matches('/').split_ascii_whitespace().next().unwrap_or("");
+        if called(of) != name {
+            continue;
+        }
+        if opening.ends_with('/') {
+            return Some(("", &text[inside..]));
+        }
+        let mut look = inside;
+        while let Some(at) = text[look..].find("</") {
+            let closing = &text[look + at + 2..];
+            let end = closing.find('>')?;
+            if called(&closing[..end]) == name {
+                return Some((&text[inside..look + at], &closing[end + 1..]));
+            }
+            look += at + 2 + end + 1;
+        }
+        return None;
+    }
+    None
+}
+
+/// What is inside the first thing called `name`.
 fn tag<'a>(text: &'a str, name: &str) -> Option<&'a str> {
-    let (open, close) = (format!("<{name}>"), format!("</{name}>"));
-    let from = text.find(&open)? + open.len();
-    let to = from + text[from..].find(&close)?;
-    Some(text[from..to].trim())
+    element(text, name).map(|(inside, _)| inside.trim())
 }
 
 /// What in a gateway lets ports through, and where it is written to.
@@ -179,33 +218,40 @@ pub struct Service {
     pub control: String,
 }
 
-/// Finds in the description of a device, fetched from `location`, what lets ports
-/// through. Where its letters go must be at the machine the description came from.
-pub fn service(description: &[u8], location: &str) -> Option<Service> {
+/// The most of what a gateway says lets ports through that is looked at, and tried.
+const MOST_SERVICES: usize = 64;
+pub const MOST_TRIED: usize = 4;
+
+/// Finds in the description of a device, fetched from `location`, whatever lets ports
+/// through: the likeliest to work first, and no more than a few. Where its letters go
+/// must be at the machine the description came from.
+pub fn services(description: &[u8], location: &str) -> Vec<Service> {
     let text = String::from_utf8_lossy(description);
-    let at: IpAddr = HttpUrl::parse(location)?.host.parse().ok()?;
+    let Some(Ok(at)) = HttpUrl::parse(location).map(|location| location.host.parse::<IpAddr>()) else {
+        return Vec::new();
+    };
     let same = |url: &str| HttpUrl::parse(url).is_some_and(|url| !url.secure && url.host.parse() == Ok(at));
     // Where the addresses in it are counted from, if it says, and says somewhere on the
     // same machine: descriptions of old say so, and those since are not to.
     let base = tag(&text, "URLBase").filter(|base| same(base)).unwrap_or(location);
-    let mut best: Option<(usize, Service)> = None;
+    let mut found: Vec<(usize, Service)> = Vec::new();
     let mut rest = &text[..];
-    while let Some(from) = rest.find("<service>") {
-        rest = &rest[from + "<service>".len()..];
-        let Some(to) = rest.find("</service>") else { break };
-        let (one, after) = rest.split_at(to);
+    for _ in 0..MOST_SERVICES {
+        let Some((one, after)) = element(rest, "service") else { break };
         rest = after;
         let (Some(kind), Some(control)) = (tag(one, "serviceType"), tag(one, "controlURL")) else { continue };
         // The connection as IP has it before the one as PPP has it, and the later
-        // version before the earlier: whichever is there is the one that works.
+        // version before the earlier: a gateway may have one that is not the one in use.
         let Some(order) = TARGETS[1..].iter().position(|target| *target == kind) else { continue };
         let control = control.replace("&amp;", "&");
         let Some(control) = webseed::moved(base, &control).filter(|control| same(control)) else { continue };
-        if best.as_ref().is_none_or(|(before, _)| order < *before) {
-            best = Some((order, Service { kind: kind.to_owned(), control }));
+        let service = Service { kind: kind.to_owned(), control };
+        if !found.iter().any(|(_, before)| *before == service) {
+            found.push((order, service));
         }
     }
-    best.map(|(_, service)| service)
+    found.sort_by_key(|(order, _)| *order);
+    found.into_iter().map(|(_, service)| service).take(MOST_TRIED).collect()
 }
 
 /// What is written between `<` and `>` as it is: nothing of ours has any of these, and
@@ -261,12 +307,17 @@ pub fn to_delete(protocol: Protocol, port: u16) -> Vec<(&'static str, String)> {
     ]
 }
 
-/// What a gateway made of a letter: that it did as asked, and the address the world
-/// knows it by if that was what was asked (`GetExternalIPAddress`).
-pub fn answer(status: u16, body: &[u8]) -> Result<Option<Ipv4Addr>, Error> {
+/// What a gateway made of a letter asking for `action`: that it did as asked, and the
+/// address the world knows it by if that was what was asked (`GetExternalIPAddress`).
+/// That it did is what it says in answer to that action, and nothing else that is said
+/// with a `200`: a page of the gateway's own, where letters no longer go.
+pub fn answer(action: &str, status: u16, body: &[u8]) -> Result<Option<Ipv4Addr>, Error> {
     let text = String::from_utf8_lossy(body);
     match status {
-        200 => Ok(tag(&text, "NewExternalIPAddress").and_then(|address| address.parse().ok())),
+        200 => match element(&text, &format!("{action}Response")) {
+            Some((said, _)) => Ok(tag(said, "NewExternalIPAddress").and_then(|address| address.parse().ok())),
+            None => Err(Error::NotAnAnswer),
+        },
         // It would not, and says why by number.
         500 => match tag(&text, "errorCode").and_then(|code| code.parse().ok()) {
             Some(code) => Err(Error::Gateway(code)),
@@ -380,7 +431,8 @@ mod tests {
     fn what_lets_ports_through_is_found_in_what_a_gateway_says_of_itself() {
         let location = "http://192.168.1.1:5000/desc/rootDesc.xml";
         let (ip1, ip2, ppp) = (TARGETS[2], TARGETS[1], TARGETS[3]);
-        let found = |services: &[(&str, &str)], base| service(&description(services, base), location);
+        let all = |listed: &[(&str, &str)], base| services(&description(listed, base), location);
+        let found = |listed: &[(&str, &str)], base| all(listed, base).into_iter().next();
         let at = |kind: &str, control: &str| Some(Service { kind: kind.to_owned(), control: control.to_owned() });
 
         // From the top of the machine, from where the description is, or whole.
@@ -391,9 +443,26 @@ mod tests {
         let base = Some("http://192.168.1.1:49000");
         assert_eq!(found(&[(ip1, "/ctl")], base), at(ip1, "http://192.168.1.1:49000/ctl"));
         assert_eq!(found(&[(ip1, "/ctl")], Some("http://192.168.1.9:49000")), at(ip1, "http://192.168.1.1:5000/ctl"));
-        // Of several, the one that is likeliest to work: whichever order they come in.
-        assert_eq!(found(&[(ppp, "/ppp"), (ip1, "/ip1"), (ip2, "/ip2")], None).unwrap().kind, ip2);
-        assert_eq!(found(&[(ip1, "/ip1"), (ppp, "/ppp")], None).unwrap().kind, ip1);
+        // Of several, the likeliest to work first, whichever order they come in: and
+        // the rest after it, for where the first is not the one in use.
+        let kinds =
+            |listed: &[(&str, &str)]| -> Vec<String> { all(listed, None).into_iter().map(|s| s.kind).collect() };
+        assert_eq!(kinds(&[(ppp, "/ppp"), (ip1, "/ip1"), (ip2, "/ip2")]), [ip2, ip1, ppp]);
+        assert_eq!(kinds(&[(ip1, "/ip1"), (ppp, "/ppp"), (ip1, "/ip1"), (ip1, "/other")]), [ip1, ip1, ppp]);
+        let many: Vec<(&str, &str)> = (0..100)
+            .map(|_| (ip1, "/a"))
+            .chain((0..9).map(|at| (ip1, ["/b", "/c", "/d", "/e", "/f", "/g", "/h", "/i", "/j"][at])))
+            .collect();
+        assert_eq!(all(&many, None).len(), 1);
+        // Said the long way round: each thing said to be of something, and its
+        // opening saying so.
+        let prefixed = b"<r:root xmlns:r=\"urn:schemas-upnp-org:device-1-0\"><r:service xmlns:x=\"y\">\
+            <r:serviceType>urn:schemas-upnp-org:service:WANIPConnection:1</r:serviceType>\
+            <r:controlURL >/ctl</r:controlURL ><r:empty/></r:service></r:root>";
+        assert_eq!(
+            services(prefixed, location),
+            [Service { kind: ip1.to_owned(), control: "http://192.168.1.1:5000/ctl".to_owned() }]
+        );
 
         // Nothing that lets ports through; or it is written to at some other machine,
         // which a gateway would say to have us write there.
@@ -406,8 +475,9 @@ mod tests {
         }
         // One it cannot be written to does not hide one it can.
         assert_eq!(found(&[(ip2, "http://10.0.0.1/ctl"), (ppp, "/ppp")], None).unwrap().kind, ppp);
-        assert_eq!(service(b"<service><serviceType>", location), None);
-        assert_eq!(service(&description(&[(ip1, "/ctl")], None), "http://router.example/desc.xml"), None);
+        assert_eq!(services(b"<service><serviceType>", location), []);
+        assert_eq!(services(b"<service", location), []);
+        assert_eq!(services(&description(&[(ip1, "/ctl")], None), "http://router.example/desc.xml"), []);
     }
 
     #[test]
@@ -441,14 +511,25 @@ mod tests {
         assert_eq!(letter(&nowhere, "AddPortMapping", &[], "bst/1"), None);
 
         let done = b"<s:Envelope><s:Body><u:AddPortMappingResponse xmlns:u=\"x\"/></s:Body></s:Envelope>";
-        assert_eq!(answer(200, done), Ok(None));
-        let address = b"<s:Body><u:R><NewExternalIPAddress> 203.0.113.7 </NewExternalIPAddress></u:R></s:Body>";
-        assert_eq!(answer(200, address), Ok(Some(Ipv4Addr::new(203, 0, 113, 7))));
-        assert_eq!(answer(200, b"<NewExternalIPAddress>a router</NewExternalIPAddress>"), Ok(None));
+        assert_eq!(answer("AddPortMapping", 200, done), Ok(None));
+        let address = b"<s:Body><u:GetExternalIPAddressResponse xmlns:u=\"x\">\
+            <NewExternalIPAddress> 203.0.113.7 </NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body>";
+        assert_eq!(answer("GetExternalIPAddress", 200, address), Ok(Some(Ipv4Addr::new(203, 0, 113, 7))));
+        let no_address = b"<GetExternalIPAddressResponse><NewExternalIPAddress>a router</NewExternalIPAddress>\
+            </GetExternalIPAddressResponse>";
+        assert_eq!(answer("GetExternalIPAddress", 200, no_address), Ok(None));
+        // A `200` that is not the answer to what was asked is no answer: a page of the
+        // gateway's own, nothing at all, or the answer to something else.
+        for not in [&b"<html><body>Welcome to your router</body></html>"[..], b"", address] {
+            assert_eq!(answer("AddPortMapping", 200, not), Err(Error::NotAnAnswer));
+        }
         let refused = b"<s:Fault><detail><UPnPError><errorCode>725</errorCode><errorDescription>OnlyPermanent";
-        assert_eq!(answer(500, refused), Err(Error::Gateway(ONLY_FOR_EVER)));
-        assert_eq!(answer(500, b"\xff nothing of use"), Err(Error::Status(500)));
-        assert_eq!(answer(404, done), Err(Error::Status(404)));
+        assert_eq!(answer("AddPortMapping", 500, refused), Err(Error::Gateway(ONLY_FOR_EVER)));
+        let prefixed = b"<s:Fault><detail><e:UPnPError xmlns:e=\"urn:schemas-upnp-org:control-1-0\">\
+            <e:errorCode xmlns:x=\"y\">718</e:errorCode></e:UPnPError></detail></s:Fault>";
+        assert_eq!(answer("AddPortMapping", 500, prefixed), Err(Error::Gateway(718)));
+        assert_eq!(answer("AddPortMapping", 500, b"\xff nothing of use"), Err(Error::Status(500)));
+        assert_eq!(answer("AddPortMapping", 404, done), Err(Error::Status(404)));
     }
 
     #[test]
