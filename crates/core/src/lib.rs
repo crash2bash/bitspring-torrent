@@ -19,6 +19,7 @@ pub mod picker;
 pub mod sim;
 pub mod time;
 pub mod torrent;
+pub mod tracker;
 pub mod wire;
 
 pub use bitfield::Bitfield;

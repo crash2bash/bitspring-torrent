@@ -1,0 +1,597 @@
+//! The disk: where pieces are hashed, written and read back for peers, on a thread of
+//! its own, and the journal of what has been written.
+//!
+//! A piece is in memory, block by block, until all of it has come. It is hashed there,
+//! and written in one go if it is right: nothing is ever read back from the disk to be
+//! checked. What is written is then written down, in a journal beside the torrent, once
+//! the files themselves are safely on the disk: after a crash the journal is believed,
+//! and nothing is checked again.
+//!
+//! Everything goes through the one thread in the order it was asked, so a block read for
+//! a peer is never read before the piece it is of has been written.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+use torrent_core::{
+    Bitfield, Layout, hash,
+    metainfo::{self, Info},
+    picker::PeerKey,
+    torrent::Checked,
+    wire::BlockRequest,
+};
+
+/// A block as it came from a peer: the message it came in, and where in it the block is.
+/// Kept as it came, so that a block is not copied until its piece is put together to be
+/// written.
+pub(crate) struct Held {
+    pub frame: Vec<u8>,
+    pub at: usize,
+}
+
+impl Held {
+    pub fn bytes(&self) -> &[u8] {
+        &self.frame[self.at..]
+    }
+}
+
+/// Something for the disk to do.
+pub(crate) enum Job {
+    /// Hash a piece all of whose blocks are here, in order, and keep them.
+    Check { piece: u32, blocks: Vec<Held> },
+    /// The piece that was checked is right: write it.
+    Save { piece: u32 },
+    /// The piece that was checked is wrong: let go of it, remembering if asked what each
+    /// block was, to tell later which of them were wrong.
+    Discard { piece: u32, remember: bool },
+    /// Read a block a peer asked for.
+    Read { peer: PeerKey, request: BlockRequest },
+}
+
+/// Something the disk did.
+pub(crate) enum Done {
+    Checked {
+        piece: u32,
+        result: Checked,
+    },
+    Read {
+        peer: PeerKey,
+        request: BlockRequest,
+        data: Vec<u8>,
+    },
+    /// The disk would not: nothing more is to be asked of it.
+    Failed(String),
+}
+
+/// How a torrent's files are taken when it is added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Start {
+    /// What the journal says is here is here; with no journal, nothing is.
+    #[default]
+    Journal,
+    /// Whatever is in the files is read and hashed, and the journal written anew: for
+    /// files that came from somewhere else.
+    Check,
+}
+
+/// How often what was written is made safe and written down.
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
+/// Or after this many pieces, whichever comes first.
+const FLUSH_AFTER: usize = 256;
+/// The most files kept open at once.
+const MOST_OPEN: usize = 64;
+
+#[cfg(unix)]
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, bytes, offset)
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+    std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)
+}
+
+#[cfg(windows)]
+fn write_at(file: &File, mut bytes: &[u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let written = std::os::windows::fs::FileExt::seek_write(file, bytes, offset)?;
+        if written == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[written..];
+        offset += written as u64;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let read = std::os::windows::fs::FileExt::seek_read(file, bytes, offset)?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        bytes = &mut bytes[read..];
+        offset += read as u64;
+    }
+    Ok(())
+}
+
+/// The files of a torrent under the folder it is kept in.
+struct Files {
+    layout: Arc<Layout>,
+    /// Where each file is; nowhere for the filler between files, which is never written.
+    paths: Vec<Option<PathBuf>>,
+    open: HashMap<usize, File>,
+    /// Files written to since they were last made safe.
+    dirty: BTreeSet<usize>,
+}
+
+impl Files {
+    fn new(dir: &Path, info: &Info) -> io::Result<Files> {
+        let root = if info.single_file { dir.to_owned() } else { dir.join(metainfo::sanitise(&info.name)) };
+        let mut paths = Vec::with_capacity(info.files.len());
+        for file in &info.files {
+            if file.padding || file.symlink.is_some() {
+                paths.push(None);
+                continue;
+            }
+            // The names were made safe where the torrent was read. A second look costs
+            // nothing, and what it guards is every other file on the disk.
+            let safe =
+                |part: &String| !part.is_empty() && part != "." && part != ".." && !part.contains(['/', '\\', '\0']);
+            if file.path.is_empty() || !file.path.iter().all(safe) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "a file's name is not one to write to"));
+            }
+            paths.push(Some(file.path.iter().fold(root.clone(), |path, part| path.join(part))));
+        }
+        if paths.len() != info.layout.files().len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "the torrent's files and its pieces disagree"));
+        }
+        Ok(Files { layout: Arc::new(info.layout.clone()), paths, open: HashMap::new(), dirty: BTreeSet::new() })
+    }
+
+    /// The file, opened. `None` for filler. A file that is not there is made if `create`.
+    fn file(&mut self, index: usize, create: bool) -> io::Result<Option<&File>> {
+        let Some(Some(path)) = self.paths.get(index) else { return Ok(None) };
+        if !self.open.contains_key(&index) {
+            if self.open.len() >= MOST_OPEN {
+                // Whatever was written through them stays to be made safe: by the file's
+                // name, when the time comes.
+                self.open.clear();
+            }
+            if create && let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let both = OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path);
+            // A file that may only be read can still be given to peers.
+            let file = match both {
+                Err(error) if !create && error.kind() == io::ErrorKind::PermissionDenied => File::open(path)?,
+                other => other?,
+            };
+            self.open.insert(index, file);
+        }
+        Ok(self.open.get(&index))
+    }
+
+    fn write(&mut self, piece: u32, bytes: &[u8]) -> io::Result<()> {
+        let layout = self.layout.clone();
+        let mut from = 0;
+        for slice in layout.slices(piece, 0, bytes.len() as u32) {
+            let part = &bytes[from..from + slice.length as usize];
+            from += slice.length as usize;
+            if let Some(file) = self.file(slice.file, true)? {
+                write_at(file, part, slice.offset)?;
+                self.dirty.insert(slice.file);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `out.len()` bytes of a piece from `begin`. Filler is zeros.
+    fn read(&mut self, piece: u32, begin: u32, out: &mut [u8]) -> io::Result<()> {
+        let layout = self.layout.clone();
+        let mut from = 0;
+        for slice in layout.slices(piece, begin, out.len() as u32) {
+            let part = &mut out[from..from + slice.length as usize];
+            from += slice.length as usize;
+            match self.file(slice.file, false)? {
+                Some(file) => read_at(file, part, slice.offset)?,
+                None => part.fill(0),
+            }
+        }
+        if from == out.len() { Ok(()) } else { Err(io::ErrorKind::UnexpectedEof.into()) }
+    }
+
+    /// Makes what was written safe: on the disk, and not only on its way there.
+    fn sync(&mut self) -> io::Result<()> {
+        for index in std::mem::take(&mut self.dirty) {
+            if let Some(file) = self.file(index, false)? {
+                file.sync_data()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Files of nothing are files all the same, and no piece will ever make them.
+    fn make_empty(&mut self) -> io::Result<()> {
+        for index in 0..self.paths.len() {
+            if self.layout.files()[index].length == 0 {
+                self.file(index, true)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes out of `have` every piece that reaches past the end of a file as it is: a
+    /// file that is gone or was cut short does not hold what the journal says it does.
+    fn believe(&self, have: &mut Bitfield) {
+        for (index, path) in self.paths.iter().enumerate() {
+            let Some(path) = path else { continue };
+            let extent = self.layout.files()[index];
+            let length = fs::metadata(path).map_or(0, |meta| meta.len());
+            if length >= extent.length {
+                continue;
+            }
+            for piece in self.layout.pieces_of(index) {
+                if !have.get(piece) {
+                    continue;
+                }
+                let mut slices = self.layout.slices(piece, 0, self.layout.piece_len(piece));
+                if slices.any(|slice| slice.file == index && slice.offset + u64::from(slice.length) > length) {
+                    have.set(piece, false);
+                }
+            }
+        }
+    }
+}
+
+// ---- The journal ----
+
+const MAGIC: &[u8; 8] = b"BSTJRNL1";
+const HEADER: usize = 32;
+
+/// The pieces that have been written, one after another as they were, in a file that is
+/// only ever added to.
+///
+/// A piece is written down after its bytes are safe in the files, never before: what the
+/// journal says is here is here. Each entry carries a check of itself, because a crash
+/// can leave a file longer than what was written to it, and what fills the rest is
+/// zeros or rubbish and must not read as "piece 0 is here".
+struct Journal {
+    file: File,
+    salt: u32,
+    pending: Vec<u32>,
+}
+
+fn entry(piece: u32, salt: u32) -> [u8; 8] {
+    let check = (piece ^ salt).wrapping_mul(0x9E37_79B9).rotate_left(13) ^ 0xA5A5_5A5A;
+    let mut entry = [0; 8];
+    entry[..4].copy_from_slice(&piece.to_le_bytes());
+    entry[4..].copy_from_slice(&check.to_le_bytes());
+    entry
+}
+
+fn header(id: &[u8; 20], pieces: u32) -> [u8; HEADER] {
+    let mut header = [0; HEADER];
+    header[..8].copy_from_slice(MAGIC);
+    header[8..28].copy_from_slice(id);
+    header[28..].copy_from_slice(&pieces.to_le_bytes());
+    header
+}
+
+impl Journal {
+    fn salt(id: &[u8; 20]) -> u32 {
+        u32::from_le_bytes([id[0], id[1], id[2], id[3]])
+    }
+
+    /// What the journal at `path` says is here: nothing if there is none, or it is of
+    /// another torrent. It is read up to the first entry that is not one.
+    fn read(path: &Path, id: &[u8; 20], pieces: u32) -> Bitfield {
+        let mut have = Bitfield::new(pieces);
+        let mut bytes = Vec::new();
+        if File::open(path).and_then(|mut file| file.read_to_end(&mut bytes)).is_err() {
+            return have;
+        }
+        let Some((head, entries)) = bytes.split_first_chunk::<HEADER>() else { return have };
+        if *head != header(id, pieces) {
+            return have;
+        }
+        let salt = Journal::salt(id);
+        for found in entries.as_chunks::<8>().0 {
+            let piece = u32::from_le_bytes([found[0], found[1], found[2], found[3]]);
+            if piece >= pieces || *found != entry(piece, salt) {
+                break;
+            }
+            have.set(piece, true);
+        }
+        have
+    }
+
+    /// Writes the journal anew with what is here and nothing else, in place of the old one
+    /// all at once, and leaves it open to be added to.
+    fn begin(path: &Path, id: &[u8; 20], have: &Bitfield) -> io::Result<Journal> {
+        let salt = Journal::salt(id);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut bytes = header(id, have.len()).to_vec();
+        for piece in have.ones() {
+            bytes.extend(entry(piece, salt));
+        }
+        let fresh = path.with_extension("new");
+        let mut file = File::create(&fresh)?;
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        drop(file);
+        fs::rename(&fresh, path)?;
+        let file = OpenOptions::new().append(true).open(path)?;
+        Ok(Journal { file, salt, pending: Vec::new() })
+    }
+
+    /// Writes down the pieces waiting to be. Their bytes must be safe already.
+    fn write_down(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let bytes: Vec<u8> = self.pending.drain(..).flat_map(|piece| entry(piece, self.salt)).collect();
+        self.file.write_all(&bytes)?;
+        self.file.sync_data()
+    }
+}
+
+// ---- The thread ----
+
+/// The disk of one torrent. Dropping it stops the thread once it has done everything it
+/// was asked and made it safe; [`Disk::close`] waits for that.
+pub(crate) struct Disk {
+    jobs: Option<mpsc::Sender<Job>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+struct Worker {
+    info: Arc<Info>,
+    files: Files,
+    journal: Journal,
+    /// Pieces that were hashed and wait to be written or let go of.
+    held: HashMap<u32, Vec<Held>>,
+    /// For a piece that was wrong and nobody yet to blame: what each block of it was.
+    remembered: HashMap<u32, Vec<[u8; 20]>>,
+    whole: Vec<u8>,
+    flushed: Instant,
+}
+
+impl Disk {
+    /// Opens a torrent's files under `dir` and its journal at `journal`, and says what is
+    /// here. `report` is called on the disk's thread with everything it does.
+    ///
+    /// This reads the disk, and with [`Start::Check`] all of it: not for a thread that
+    /// has anything else to do.
+    pub fn open(
+        dir: &Path,
+        journal: &Path,
+        info: Arc<Info>,
+        id: [u8; 20],
+        start: Start,
+        report: impl Fn(Done) + Send + 'static,
+    ) -> io::Result<(Disk, Bitfield)> {
+        let mut files = Files::new(dir, &info)?;
+        let pieces = info.piece_count();
+        let have = match start {
+            Start::Journal => {
+                let mut have = Journal::read(journal, &id, pieces);
+                files.believe(&mut have);
+                have
+            }
+            Start::Check => {
+                let mut have = Bitfield::new(pieces);
+                let mut piece_bytes = Vec::new();
+                for piece in 0..pieces {
+                    piece_bytes.resize(info.layout.piece_len(piece) as usize, 0);
+                    let read = files.read(piece, 0, &mut piece_bytes).is_ok();
+                    if read && info.piece_hash_v1(piece) == Some(hash::sha1(&piece_bytes)) {
+                        have.set(piece, true);
+                    }
+                }
+                have
+            }
+        };
+        files.make_empty()?;
+        let journal = Journal::begin(journal, &id, &have)?;
+        let mut worker = Worker {
+            info,
+            files,
+            journal,
+            held: HashMap::new(),
+            remembered: HashMap::new(),
+            whole: Vec::new(),
+            flushed: Instant::now(),
+        };
+        let (jobs, asked) = mpsc::channel();
+        let thread = thread::Builder::new().name("torrent-disk".to_owned()).spawn(move || {
+            loop {
+                let job = match asked.recv_timeout(FLUSH_EVERY) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let done = job.map(|job| worker.work(job)).unwrap_or(Ok(None));
+                let due = worker.journal.pending.len() >= FLUSH_AFTER || worker.flushed.elapsed() >= FLUSH_EVERY;
+                let done = done.and_then(|done| if due { worker.flush().map(|()| done) } else { Ok(done) });
+                match done {
+                    Ok(Some(done)) => report(done),
+                    Ok(None) => {}
+                    Err(error) => {
+                        report(Done::Failed(error.to_string()));
+                        return;
+                    }
+                }
+            }
+            if let Err(error) = worker.flush() {
+                report(Done::Failed(error.to_string()));
+            }
+        })?;
+        Ok((Disk { jobs: Some(jobs), thread: Some(thread) }, have))
+    }
+
+    pub fn ask(&self, job: Job) {
+        // A thread that is gone said why when it went.
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(job);
+        }
+    }
+
+    /// Waits until everything asked has been done and is safe on the disk.
+    pub fn close(mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Worker {
+    fn work(&mut self, job: Job) -> io::Result<Option<Done>> {
+        match job {
+            Job::Check { piece, blocks } => {
+                let length = self.info.layout.piece_len(piece);
+                let mut begin = 0;
+                let placed = blocks.iter().map(|block| {
+                    let at = begin;
+                    begin += block.bytes().len() as u32;
+                    (at, block.bytes())
+                });
+                let right =
+                    hash::sha1_of_blocks(length, placed).is_some_and(|sum| Some(sum) == self.info.piece_hash_v1(piece));
+                let result = if right {
+                    // What is not as it was when the piece was wrong is what was wrong.
+                    let was = self.remembered.remove(&piece).unwrap_or_default();
+                    let differs = |(index, block): (usize, &Held)| {
+                        was.get(index).filter(|was| **was != hash::sha1(block.bytes()).0).map(|_| index as u32)
+                    };
+                    Checked::Good { differed: blocks.iter().enumerate().filter_map(differs).collect() }
+                } else {
+                    Checked::Bad
+                };
+                self.held.insert(piece, blocks);
+                Ok(Some(Done::Checked { piece, result }))
+            }
+            Job::Save { piece } => {
+                let Some(blocks) = self.held.remove(&piece) else { return Ok(None) };
+                self.whole.clear();
+                for block in &blocks {
+                    self.whole.extend_from_slice(block.bytes());
+                }
+                let whole = std::mem::take(&mut self.whole);
+                let written = self.files.write(piece, &whole);
+                self.whole = whole;
+                written?;
+                self.journal.pending.push(piece);
+                Ok(None)
+            }
+            Job::Discard { piece, remember } => {
+                let blocks = self.held.remove(&piece);
+                if let Some(blocks) = blocks.filter(|_| remember) {
+                    self.remembered.insert(piece, blocks.iter().map(|block| hash::sha1(block.bytes()).0).collect());
+                }
+                Ok(None)
+            }
+            Job::Read { peer, request } => {
+                let mut data = vec![0; request.length as usize];
+                self.files.read(request.piece, request.begin, &mut data)?;
+                Ok(Some(Done::Read { peer, request, data }))
+            }
+        }
+    }
+
+    /// The files first, and only then the journal that says what is in them.
+    fn flush(&mut self) -> io::Result<()> {
+        self.flushed = Instant::now();
+        if self.journal.pending.is_empty() {
+            return Ok(());
+        }
+        self.files.sync()?;
+        self.journal.write_down()
+    }
+}
+
+impl Drop for Disk {
+    fn drop(&mut self) {
+        self.jobs = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ID: [u8; 20] = [7; 20];
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("torrent-drive-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn having(pieces: u32, which: &[u32]) -> Bitfield {
+        let mut have = Bitfield::new(pieces);
+        for piece in which {
+            have.set(*piece, true);
+        }
+        have
+    }
+
+    #[test]
+    fn what_was_written_down_is_read_again() {
+        let dir = scratch("journal");
+        let path = dir.join("a.journal");
+        assert_eq!(Journal::read(&path, &ID, 100), Bitfield::new(100), "no journal, nothing here");
+        let mut journal = Journal::begin(&path, &ID, &having(100, &[3, 4])).unwrap();
+        journal.pending.extend([9, 0, 99, 9]);
+        journal.write_down().unwrap();
+        drop(journal);
+        assert_eq!(Journal::read(&path, &ID, 100), having(100, &[0, 3, 4, 9, 99]));
+        // Of another torrent, or of this one with other pieces: not believed.
+        assert_eq!(Journal::read(&path, &[8; 20], 100), Bitfield::new(100));
+        assert_eq!(Journal::read(&path, &ID, 101), Bitfield::new(101));
+        // Begun anew it holds what is here and nothing twice.
+        drop(Journal::begin(&path, &ID, &having(100, &[0, 3])).unwrap());
+        assert_eq!(fs::metadata(&path).unwrap().len(), HEADER as u64 + 16);
+        assert_eq!(Journal::read(&path, &ID, 100), having(100, &[0, 3]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_crash_left_at_the_end_of_a_journal_is_not_believed() {
+        let dir = scratch("torn");
+        let path = dir.join("a.journal");
+        let mut journal = Journal::begin(&path, &ID, &having(100, &[5])).unwrap();
+        journal.pending.push(6);
+        journal.write_down().unwrap();
+        drop(journal);
+        let good = fs::read(&path).unwrap();
+        let with = |tail: &[u8]| {
+            fs::write(&path, [&good[..], tail].concat()).unwrap();
+            Journal::read(&path, &ID, 100)
+        };
+        // A file made longer and never filled: zeros, which would be "piece 0" eight times.
+        assert_eq!(with(&[0; 64]), having(100, &[5, 6]));
+        // Half an entry; an entry of a piece there is none of; rubbish, and after it an
+        // entry that is right and is not reached.
+        assert_eq!(with(&entry(7, Journal::salt(&ID))[..5]), having(100, &[5, 6]));
+        assert_eq!(with(&entry(100, Journal::salt(&ID))), having(100, &[5, 6]));
+        assert_eq!(with(&[&[0xFF; 8][..], &entry(7, Journal::salt(&ID))].concat()), having(100, &[5, 6]));
+        assert_eq!(with(&entry(7, Journal::salt(&ID))), having(100, &[5, 6, 7]));
+        // An entry made for another torrent is not one of this.
+        assert_eq!(with(&entry(7, 1)), having(100, &[5, 6]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

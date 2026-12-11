@@ -40,6 +40,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
+| `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
 On a torrent of a million pieces (`cargo test -p torrent-core --release a_million_pieces --
@@ -82,10 +83,11 @@ wants nothing gives the turn back at once, so there are never more turns than we
 1. ~~A torrent that downloads, in simulation.~~ Here: `torrent` and `sim`. Left for when
    there is something to drive them: the hash trees of v2 asked of peers and served to
    them, and what `suggest` and `port` say acted on.
-2. **The same torrent on a real network.** TCP, the disk (blocks kept in memory until their
-   piece is whole and hashed there, written in one go, never read back to be checked), HTTP
-   and UDP trackers, and a journal of what was written so that a crash is followed by no
-   check of anything. `bst` downloads a real torrent with it.
+2. ~~The same torrent on a real network.~~ Here: `torrent-drive` (`crates/drive`), which
+   has the sockets, the disk and the clock: TCP, HTTP and UDP trackers, pieces hashed in
+   memory and written in one go, and a journal of what was written so that a torrent taken
+   up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
+   README says what it does not do yet; trackers over HTTPS are the first of that.
 3. **Everything librqbit does for us now.** Encryption, the DHT, peer exchange, local
    discovery, magnet links, web seeds, port forwarding, uTP and holepunching, speed limits,
    streams, moving files, checking, making torrents. `vendor/README.md` is the list.

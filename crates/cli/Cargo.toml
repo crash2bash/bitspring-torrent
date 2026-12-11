@@ -11,6 +11,9 @@ path = "src/main.rs"
 
 [dependencies]
 torrent-engine = { path = "../engine" }
+# The engine of our own, for `bst own`.
+torrent-core = { path = "../core" }
+torrent-drive = { path = "../drive" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

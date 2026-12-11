@@ -1,0 +1,17 @@
+[package]
+name = "torrent-drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What drives BitSpring Torrent's own BitTorrent: the sockets, the files and the clock that torrent-core has none of"
+publish = false
+
+[dependencies]
+torrent-core = { path = "../core" }
+# The sockets and the clock. Files are read and written on a thread of their own, with no
+# runtime between them and the disk.
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

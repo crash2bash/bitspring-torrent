@@ -1,0 +1,135 @@
+//! `bst own`: a torrent on the engine of our own (`torrent-core` driven by
+//! `torrent-drive`), while the rest of `bst` and the apps still run on librqbit.
+//!
+//!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
+//!
+//! Downloads the torrent into `--downloads`, printing how it stands every second, and goes
+//! on seeding it until Ctrl-C, when its trackers are told it is leaving. `--check` reads
+//! what is in the folder already and takes what is right, where otherwise only the journal
+//! in `--state` is believed. `--peer` names a peer to go to besides those trackers give.
+//! When nothing is coming, the one reason why is printed.
+
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
+
+use anyhow::Context;
+use torrent_core::{
+    metainfo::{Limits, Metainfo},
+    torrent::Holdup,
+};
+use torrent_drive::{Add, Client, Config, Start, Stats, TrackerState};
+
+fn why(holdup: Holdup) -> String {
+    match holdup {
+        Holdup::NoPeers => "nobody to ask".to_owned(),
+        Holdup::NobodyHasIt { pieces } => format!("{pieces} pieces that nobody connected has"),
+        Holdup::AllChoking { peers } => format!("{peers} peers have it and none lets us ask"),
+        Holdup::PeersSilent { peers } => format!("{peers} peers were asked and have stopped answering"),
+        Holdup::Checking { pieces } => format!("{pieces} pieces are being checked"),
+    }
+}
+
+fn line(stats: &Stats) -> String {
+    let percent = if stats.size == 0 { 100.0 } else { 100.0 * (stats.size - stats.left) as f64 / stats.size as f64 };
+    let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
+    let mut line = format!(
+        "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers, {} more known",
+        percent,
+        stats.have,
+        stats.pieces,
+        mib(stats.down_rate),
+        mib(stats.up_rate),
+        stats.peers,
+        stats.known,
+    );
+    if stats.wasted > 0 {
+        line.push_str(&format!("  {:.1} MiB for nothing", mib(stats.wasted as f64)));
+    }
+    if let Some(holdup) = stats.holdup.filter(|_| !stats.finished) {
+        line.push_str(&format!("  nothing comes: {}", why(holdup)));
+    }
+    line
+}
+
+pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let mut downloads = std::env::temp_dir().join("bst-downloads");
+    let mut state = std::env::temp_dir().join("bst-own-state");
+    let mut config = Config::default();
+    let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
+            "--state" => state = PathBuf::from(args.next().context("--state needs a folder")?),
+            "--port" => {
+                let port: u16 =
+                    args.next().context("--port needs a number")?.parse().context("--port needs a number")?;
+                config.listen.set_port(port);
+            }
+            "--check" => start = Start::Check,
+            "--peer" => peers.push(
+                args.next()
+                    .context("--peer needs an address")?
+                    .parse()
+                    .context("--peer needs an address, as 10.0.0.1:6881")?,
+            ),
+            other if other.starts_with("--") => anyhow::bail!("bst own does not know {other}"),
+            other => file = Some(PathBuf::from(other)),
+        }
+    }
+    let file = file.context("bst own needs a .torrent file")?;
+    let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
+    let torrent = Metainfo::from_bytes(&bytes, &Limits::default())
+        .with_context(|| format!("{} is not a torrent", file.display()))?;
+    println!("{}: {} pieces, {} files", torrent.info.name, torrent.info.piece_count(), torrent.info.files.len());
+
+    let client = Client::start(config).await.context("opening the port peers come to")?;
+    println!("peers come to port {}; files go to {}", client.port(), downloads.display());
+    let add = Add { start, peers, ..Add::new(torrent, std::path::absolute(downloads)?, std::path::absolute(state)?) };
+    let handle = client.add(add).await?;
+
+    let mut trackers = Vec::new();
+    let mut was_whole = handle.stats().finished;
+    if was_whole {
+        println!("all of it is here");
+    }
+    let mut second = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            _ = second.tick() => {}
+        }
+        let stats = handle.stats();
+        if let Some(error) = &stats.error {
+            println!("stopped: {error}");
+            break;
+        }
+        if stats.trackers != trackers {
+            for tracker in &stats.trackers {
+                match &tracker.state {
+                    TrackerState::NotAsked | TrackerState::Asking => {}
+                    TrackerState::Answered { peers, seeders, leechers, warning } => {
+                        let count = |count: &Option<u32>| count.map_or("?".to_owned(), |count| count.to_string());
+                        println!(
+                            "  {} gave {peers} peers ({} seeding, {} downloading)",
+                            tracker.url,
+                            count(seeders),
+                            count(leechers)
+                        );
+                        if let Some(warning) = warning {
+                            println!("    and says: {warning}");
+                        }
+                    }
+                    TrackerState::Failed(why) => println!("  {} did not answer: {why}", tracker.url),
+                }
+            }
+            trackers = stats.trackers.clone();
+        }
+        println!("{}", line(&stats));
+        if stats.finished && !was_whole {
+            was_whole = true;
+            println!("all of it is here; seeding until Ctrl-C");
+        }
+    }
+    println!("telling the trackers, and making what was written safe");
+    handle.stop().await;
+    Ok(())
+}

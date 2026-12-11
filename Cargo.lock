@@ -5794,6 +5794,8 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "tokio",
+ "torrent-core",
+ "torrent-drive",
  "torrent-engine",
  "tracing-subscriber",
 ]
@@ -5839,6 +5841,15 @@ dependencies = [
  "torrent-engine",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "torrent-drive"
+version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+ "torrent-core",
 ]
 
 [[package]]

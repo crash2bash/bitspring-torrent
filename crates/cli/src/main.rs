@@ -58,6 +58,11 @@
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
+//!
+//! `bst own ...` runs one torrent on the engine of our own, which is being written to take
+//! the place of librqbit: see `own.rs`.
+
+mod own;
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -86,6 +91,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+
+    if std::env::args().nth(1).as_deref() == Some("own") {
+        return own::run(std::env::args().skip(2)).await;
+    }
 
     let mut state = std::env::temp_dir().join("bst-state");
     let mut downloads = std::env::temp_dir().join("bst-downloads");

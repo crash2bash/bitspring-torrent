@@ -1,0 +1,16 @@
+//! What drives BitSpring Torrent's own BitTorrent.
+//!
+//! `torrent-core` decides and does nothing: it is told what happened and says what to do.
+//! Here are the sockets, the files and the clock it has none of. Peers are reached over
+//! TCP and come to a port of ours, trackers are asked over HTTP and UDP, pieces are hashed
+//! and written on a thread of their own, and what was written is written down, so that a
+//! torrent taken up again is not checked.
+
+mod announce;
+mod client;
+mod disk;
+mod peer;
+
+pub use announce::{Tracker, TrackerState};
+pub use client::{Add, Client, Config, Error, Handle, Stats};
+pub use disk::Start;

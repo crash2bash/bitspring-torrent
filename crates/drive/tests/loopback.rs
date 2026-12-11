@@ -1,0 +1,521 @@
+//! Two clients of ours and a tracker, all on this machine, over real sockets and a real
+//! disk: a torrent goes from one to the other, and nothing outside is spoken to.
+
+use std::{
+    collections::HashMap,
+    fs,
+    net::{SocketAddr, SocketAddrV4},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    time::timeout,
+};
+use torrent_core::{
+    PeerId,
+    bencode::Item,
+    hash,
+    metainfo::{Limits, Metainfo},
+    wire::{BlockRequest, Decoder, Handshake, Message, Reserved},
+};
+use torrent_drive::{Add, Client, Config, Handle, Start, Stats, TrackerState};
+
+const LONG: Duration = Duration::from_secs(60);
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("torrent-drive-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Bytes that are not all alike, the same every time.
+fn bytes(length: usize, mut state: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(length + 8);
+    while out.len() < length {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        out.extend(state.to_le_bytes());
+    }
+    out.truncate(length);
+    out
+}
+
+/// Writes files under `dir/name` and makes the torrent of them.
+fn make(dir: &Path, name: &str, files: &[(&[&str], Vec<u8>)], piece_length: usize, trackers: &[&[String]]) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut listed = Vec::new();
+    for (path, content) in files {
+        let at = path.iter().fold(dir.join(name), |at, part| at.join(part));
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, content).unwrap();
+        all.extend_from_slice(content);
+        listed.push(Item::dict([
+            ("length", Item::from(content.len() as i64)),
+            ("path", Item::list(path.iter().map(|part| Item::from(*part)))),
+        ]));
+    }
+    let pieces: Vec<u8> = all.chunks(piece_length).flat_map(|piece| hash::sha1(piece).0).collect();
+    let info = Item::dict([
+        ("files", Item::list(listed)),
+        ("name", Item::from(name)),
+        ("piece length", Item::from(piece_length as i64)),
+        ("pieces", Item::from(pieces)),
+    ]);
+    let tiers = trackers.iter().map(|tier| Item::list(tier.iter().map(|url| Item::from(url.as_str()))));
+    Item::dict([("announce-list", Item::list(tiers)), ("info", info)]).encode()
+}
+
+/// What a tracker was told, each time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Told {
+    port: u16,
+    event: String,
+    left: u64,
+}
+
+#[derive(Default)]
+struct Swarms {
+    peers: HashMap<Vec<u8>, Vec<SocketAddrV4>>,
+    told: Vec<Told>,
+}
+
+impl Swarms {
+    /// Takes a peer in and gives the others of its swarm, as trackers write them.
+    fn announce(&mut self, swarm: &[u8], from: SocketAddrV4, told: Told) -> Vec<u8> {
+        let peers = self.peers.entry(swarm.to_vec()).or_default();
+        let others: Vec<u8> = peers
+            .iter()
+            .filter(|peer| **peer != from)
+            .flat_map(|peer| [&peer.ip().octets()[..], &peer.port().to_be_bytes()].concat())
+            .collect();
+        if told.event == "stopped" {
+            peers.retain(|peer| *peer != from);
+        } else if !peers.contains(&from) {
+            peers.push(from);
+        }
+        self.told.push(told);
+        others
+    }
+}
+
+fn unpercent(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut bytes = text.bytes();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let hex = [bytes.next().unwrap(), bytes.next().unwrap()];
+            out.push(u8::from_str_radix(std::str::from_utf8(&hex).unwrap(), 16).unwrap());
+        } else {
+            out.push(byte);
+        }
+    }
+    out
+}
+
+/// A tracker over HTTP, as small as one can be.
+async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/announce?passkey=1", listener.local_addr().unwrap());
+    let swarms = Arc::new(Mutex::new(Swarms::default()));
+    let kept = swarms.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, from) = listener.accept().await.unwrap();
+            let swarms = kept.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut some = [0; 1024];
+                while !request.windows(4).any(|four| four == b"\r\n\r\n") {
+                    let read = stream.read(&mut some).await.unwrap();
+                    request.extend_from_slice(&some[..read]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let line = request.lines().next().unwrap();
+                assert!(request.contains("\r\nUser-Agent: BitSpring/"), "{request}");
+                let query = line.strip_prefix("GET /announce?passkey=1&").unwrap().strip_suffix(" HTTP/1.1").unwrap();
+                let asked: HashMap<&str, &str> = query.split('&').map(|pair| pair.split_once('=').unwrap()).collect();
+                let SocketAddr::V4(from) = from else { panic!("not over IPv4") };
+                let port = asked["port"].parse().unwrap();
+                let told = Told {
+                    port,
+                    event: asked.get("event").unwrap_or(&"").to_string(),
+                    left: asked["left"].parse().unwrap(),
+                };
+                assert_eq!(asked["compact"], "1");
+                let others = swarms.lock().unwrap().announce(
+                    &unpercent(asked["info_hash"]),
+                    SocketAddrV4::new(*from.ip(), port),
+                    told,
+                );
+                let body = Item::dict([("interval", Item::from(1800u32)), ("peers", Item::from(others))]).encode();
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                stream.write_all(&[head.as_bytes(), &body].concat()).await.unwrap();
+            });
+        }
+    });
+    (url, swarms)
+}
+
+/// A tracker over UDP.
+async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("udp://{}/announce", socket.local_addr().unwrap());
+    let swarms = Arc::new(Mutex::new(Swarms::default()));
+    let kept = swarms.clone();
+    tokio::spawn(async move {
+        const CONNECTION: u64 = 0x1122_3344_5566_7788;
+        let mut packet = [0; 2048];
+        loop {
+            let (length, from) = socket.recv_from(&mut packet).await.unwrap();
+            let packet = &packet[..length];
+            let mut reply = Vec::new();
+            if length == 16 {
+                assert_eq!(packet[..12], [0, 0, 4, 0x17, 0x27, 0x10, 0x19, 0x80, 0, 0, 0, 0]);
+                reply.extend([0, 0, 0, 0]);
+                reply.extend(&packet[12..16]);
+                reply.extend(CONNECTION.to_be_bytes());
+            } else {
+                assert_eq!(length, 98);
+                assert_eq!(packet[..8], CONNECTION.to_be_bytes());
+                assert_eq!(packet[8..12], [0, 0, 0, 1]);
+                let SocketAddr::V4(from4) = from else { panic!("not over IPv4") };
+                let port = u16::from_be_bytes([packet[96], packet[97]]);
+                let event = ["", "completed", "started", "stopped"][packet[83] as usize].to_owned();
+                let left = u64::from_be_bytes(packet[64..72].try_into().unwrap());
+                let others = kept.lock().unwrap().announce(
+                    &packet[16..36],
+                    SocketAddrV4::new(*from4.ip(), port),
+                    Told { port, event, left },
+                );
+                reply.extend([0, 0, 0, 1]);
+                reply.extend(&packet[12..16]);
+                reply.extend([0, 0, 7, 8, 0, 0, 0, 0, 0, 0, 0, 1]);
+                reply.extend(others);
+            }
+            socket.send_to(&reply, from).await.unwrap();
+        }
+    });
+    (url, swarms)
+}
+
+async fn client() -> Client {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    Client::start(Config { listen, ..Config::default() }).await.unwrap()
+}
+
+fn adding(torrent: &[u8], dir: &Path, start: Start) -> Add {
+    let torrent = Metainfo::from_bytes(torrent, &Limits::default()).unwrap();
+    Add { start, ..Add::new(torrent, dir.join("files"), dir.join("state")) }
+}
+
+async fn whole(handle: &mut Handle) {
+    timeout(LONG, handle.finished()).await.expect("in a minute").expect("no stop");
+}
+
+/// Waits until the torrent stands as `so` says: it says how it stands once a second.
+async fn until(handle: &mut Handle, so: impl Fn(&Stats) -> bool) -> Stats {
+    let wait = async {
+        let mut stats = handle.stats();
+        while !so(&stats) {
+            stats = handle.changed().await;
+        }
+        stats
+    };
+    timeout(LONG, wait).await.expect("in a minute")
+}
+
+fn same(a: &Path, b: &Path, files: &[(&[&str], Vec<u8>)]) {
+    for (path, content) in files {
+        let at = |dir: &Path| path.iter().fold(dir.to_owned(), |at, part| at.join(part));
+        assert!(fs::read(at(a)).unwrap() == *content, "{path:?} as it was made");
+        assert!(fs::read(at(b)).unwrap() == *content, "{path:?} as it arrived");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_goes_from_one_client_to_another_and_is_not_checked_when_taken_up_again() {
+    let (seed_dir, leech_dir) = (scratch("seed"), scratch("leech"));
+    let (tracker, swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["a", "one.bin"], bytes(1_300_001, 1)),
+        (&["nothing.txt"], Vec::new()),
+        (&["two.bin"], bytes(3 * 1024 * 1024 + 77, 2)),
+        (&["three.txt"], b"three".to_vec()),
+    ];
+    let size: u64 = files.iter().map(|(_, content)| content.len() as u64).sum();
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[&[tracker]]);
+
+    // The one that has the files finds them all there by reading them.
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!((seed.stats().have, seed.stats().left), (seed.stats().pieces, 0));
+
+    // The other has nothing, hears of the first from the tracker, and takes it all.
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    assert_eq!((leech.stats().have, leech.stats().left), (0, size));
+    whole(&mut leech).await;
+    let stats = leech.stats();
+    assert_eq!((stats.downloaded, stats.wasted, stats.left, stats.have), (size, 0, 0, stats.pieces));
+    assert!(matches!(stats.trackers[0].state, TrackerState::Answered { peers: 1, .. }), "{:?}", stats.trackers);
+    leech.stop().await;
+    same(&seed_dir.join("files/stuff"), &leech_dir.join("files/stuff"), &files);
+    until(&mut seed, |stats| stats.uploaded == size).await;
+
+    // The tracker was told the truth: started with everything left, completed, stopped.
+    let told: Vec<Told> =
+        swarms.lock().unwrap().told.iter().filter(|told| told.port == leeching.port()).cloned().collect();
+    let port = leeching.port();
+    let expected = [("started", size), ("completed", 0), ("stopped", 0)].map(|(event, left)| Told {
+        port,
+        event: event.to_owned(),
+        left,
+    });
+    assert_eq!(told, expected);
+    drop(leeching);
+
+    // Taken up again, it is all there by the journal's word: nothing is read to find out,
+    // and nobody is asked for anything.
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    leech.stop().await;
+    // One that started whole completes nothing.
+    assert_eq!(
+        swarms.lock().unwrap().told.last(),
+        Some(&Told { port: leeching.port(), event: "stopped".to_owned(), left: 0 })
+    );
+    assert!(!swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port() && told.event == "completed"));
+    drop(leeching);
+
+    // A file cut short does not hold what the journal says: the pieces past its new end
+    // are fetched again, and only those.
+    let cut = leech_dir.join("files/stuff/two.bin");
+    fs::OpenOptions::new().write(true).open(&cut).unwrap().set_len(1024 * 1024).unwrap();
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    let missing = u64::from(leech.stats().pieces - leech.stats().have);
+    assert!((32..=34).contains(&missing), "{missing} pieces of two mebibytes cut off");
+    whole(&mut leech).await;
+    assert!(leech.stats().downloaded <= missing * 64 * 1024);
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/stuff"), &leech_dir.join("files/stuff"), &files);
+
+    fs::remove_dir_all(seed_dir).unwrap();
+    fs::remove_dir_all(leech_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracker_that_is_not_there_does_not_keep_one_that_is_from_being_asked() {
+    let (seed_dir, leech_dir) = (scratch("udp-seed"), scratch("udp-leech"));
+    let (tracker, swarms) = udp_tracker().await;
+    // A port nobody listens on, in a tier of its own before the one that answers.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let gone = format!("http://{nobody}/announce");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], bytes(900_000, 3))];
+    let torrent = make(&seed_dir.join("files"), "one", &files, 32 * 1024, &[&[gone], &[tracker]]);
+
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    let stats = leech.stats();
+    assert!(matches!(stats.trackers[0].state, TrackerState::Failed(_)), "{:?}", stats.trackers);
+    assert!(
+        matches!(stats.trackers[1].state, TrackerState::Answered { peers: 1, seeders: Some(1), .. }),
+        "{:?}",
+        stats.trackers
+    );
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/one"), &leech_dir.join("files/one"), &files);
+    let events: Vec<String> = swarms
+        .lock()
+        .unwrap()
+        .told
+        .iter()
+        .filter(|told| told.port == leeching.port())
+        .map(|told| told.event.clone())
+        .collect();
+    assert_eq!(events, ["started", "completed", "stopped"]);
+
+    fs::remove_dir_all(seed_dir).unwrap();
+    fs::remove_dir_all(leech_dir).unwrap();
+}
+
+/// A peer written by hand, to say to a client what a client of ours never would.
+struct Stranger {
+    stream: TcpStream,
+}
+
+impl Stranger {
+    async fn come(port: u16) -> Stranger {
+        Stranger { stream: TcpStream::connect(("127.0.0.1", port)).await.unwrap() }
+    }
+
+    async fn shake(port: u16, swarm: [u8; 20]) -> Stranger {
+        let mut stranger = Stranger::come(port).await;
+        let mut ours = Vec::new();
+        Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([b'x'; 20]) }
+            .encode(&mut ours);
+        stranger.stream.write_all(&ours).await.unwrap();
+        let mut theirs = [0; 68];
+        timeout(LONG, stranger.stream.read_exact(&mut theirs)).await.expect("a handshake back").unwrap();
+        let theirs = Handshake::decode(&theirs).unwrap().unwrap();
+        assert_eq!(theirs.info_hash, swarm);
+        assert!(theirs.reserved.fast() && theirs.reserved.extension_protocol());
+        stranger
+    }
+
+    async fn say(&mut self, message: Message<'_>) {
+        let mut bytes = Vec::new();
+        message.encode(&mut bytes);
+        self.stream.write_all(&bytes).await.unwrap();
+    }
+
+    /// The next message, as its bytes; nothing if the connection is over.
+    async fn hear(&mut self) -> Option<Vec<u8>> {
+        let mut frame = vec![0; 4];
+        timeout(LONG, self.stream.read_exact(&mut frame)).await.expect("something, or the end").ok()?;
+        let length = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
+        frame.resize(4 + length, 0);
+        timeout(LONG, self.stream.read_exact(&mut frame[4..])).await.expect("the rest of it").ok()?;
+        Some(frame)
+    }
+
+    /// Waits to be let go of: whatever is still said to it first, and then the end.
+    async fn let_go(mut self) {
+        while self.hear().await.is_some() {}
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn strangers_that_talk_nonsense_are_let_go_and_one_that_asks_properly_is_given() {
+    let (seed_dir, leech_dir) = (scratch("strange-seed"), scratch("strange-leech"));
+    let content = bytes(500_000, 4);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let torrent = make(&seed_dir.join("files"), "one", &files, 32 * 1024, &[]);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let port = seeding.port();
+
+    // Not a handshake at all; and a handshake for a torrent that is not here.
+    let mut rubbish = Stranger::come(port).await;
+    rubbish.stream.write_all(&[0xFF; 200]).await.unwrap();
+    rubbish.let_go().await;
+    let mut elsewhere = Stranger::come(port).await;
+    let mut other = Vec::new();
+    Handshake { reserved: Reserved::default(), info_hash: [9; 20], peer_id: PeerId([b'y'; 20]) }.encode(&mut other);
+    elsewhere.stream.write_all(&other).await.unwrap();
+    elsewhere.let_go().await;
+
+    // A message two gibibytes long, of which nothing is waited for.
+    let mut huge = Stranger::shake(port, swarm).await;
+    huge.stream.write_all(&[0x7F, 0xFF, 0xFF, 0xFF, 7]).await.unwrap();
+    huge.let_go().await;
+    // A message that cannot be as long as it says: a choke with something in it.
+    let mut odd = Stranger::shake(port, swarm).await;
+    odd.stream.write_all(&[0, 0, 0, 3, 0, 1, 2]).await.unwrap();
+    odd.let_go().await;
+    // What the torrent itself will not have: pieces it has none of.
+    let mut liar = Stranger::shake(port, swarm).await;
+    liar.say(Message::Bitfield(&[0xFF; 40])).await;
+    liar.let_go().await;
+    until(&mut seed, |stats| stats.peers == 0).await;
+
+    // One that asks as the protocol has it is given what it asks for, to the byte.
+    let mut polite = Stranger::shake(port, swarm).await;
+    polite.say(Message::HaveNone).await;
+    polite.say(Message::Interested).await;
+    let wanted = BlockRequest { piece: 15, begin: 0, length: 500_000 - 15 * 32 * 1024 };
+    let decoder = Decoder::default();
+    let mut asked = false;
+    let given = loop {
+        let frame = polite.hear().await.expect("an answer");
+        match decoder.decode(&frame).unwrap().unwrap().0 {
+            Message::Unchoke if !asked => {
+                asked = true;
+                polite.say(Message::Request(wanted)).await;
+            }
+            Message::Piece { piece: 15, begin: 0, data } => break data.to_vec(),
+            Message::Piece { .. } | Message::RejectRequest(_) => panic!("not what was asked for"),
+            _ => {}
+        }
+    };
+    assert!(given == content[15 * 32 * 1024..], "the last piece, which is a short one");
+    // And one that asks for more than a block, or past the end, is told no.
+    polite.say(Message::Request(BlockRequest { piece: 0, begin: 0, length: 32 * 1024 })).await;
+    polite.say(Message::Request(BlockRequest { piece: 15, begin: 16 * 1024, length: 16 * 1024 })).await;
+    for _ in 0..2 {
+        let frame = polite.hear().await.expect("a refusal");
+        assert!(matches!(decoder.decode(&frame).unwrap().unwrap().0, Message::RejectRequest(_)));
+    }
+
+    // None of which was anything to a client that came for the torrent.
+    let leeching = client().await;
+    let mut leech = leeching
+        .add(Add { peers: vec![([127, 0, 0, 1], port).into()], ..adding(&torrent, &leech_dir, Start::Journal) })
+        .await
+        .unwrap();
+    whole(&mut leech).await;
+    assert_eq!(leech.stats().wasted, 0);
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/one"), &leech_dir.join("files/one"), &files);
+    fs::remove_dir_all(seed_dir).unwrap();
+    fs::remove_dir_all(leech_dir).unwrap();
+}
+
+/// How fast a torrent goes between two clients on one machine, where the network is no
+/// limit: what is measured is the clients themselves and the disk.
+/// `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "half a gibibyte written twice"]
+async fn half_a_gibibyte_between_two_clients() {
+    let (seed_dir, leech_dir) = (scratch("fast-seed"), scratch("fast-leech"));
+    let size = 512 * 1024 * 1024;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["big.bin"], bytes(size, 5))];
+    let torrent = make(&seed_dir.join("files"), "big", &files, 1024 * 1024, &[]);
+    let seeding = client().await;
+    let checking = std::time::Instant::now();
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let checked = checking.elapsed().as_secs_f64();
+    let leeching = client().await;
+    let began = std::time::Instant::now();
+    let mut leech = leeching
+        .add(Add {
+            peers: vec![([127, 0, 0, 1], seeding.port()).into()],
+            ..adding(&torrent, &leech_dir, Start::Journal)
+        })
+        .await
+        .unwrap();
+    whole(&mut leech).await;
+    let arrived = began.elapsed().as_secs_f64();
+    leech.stop().await;
+    let safe = began.elapsed().as_secs_f64();
+    seed.stop().await;
+    let mib = (size / (1024 * 1024)) as f64;
+    println!(
+        "checked at {:.0} MiB/s; arrived at {:.0} MiB/s; safe on the disk at {:.0} MiB/s",
+        mib / checked,
+        mib / arrived,
+        mib / safe
+    );
+    same(&seed_dir.join("files/big"), &leech_dir.join("files/big"), &files);
+    fs::remove_dir_all(seed_dir).unwrap();
+    fs::remove_dir_all(leech_dir).unwrap();
+}
