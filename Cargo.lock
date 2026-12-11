@@ -5851,6 +5851,7 @@ version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "rustls-platform-verifier",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",

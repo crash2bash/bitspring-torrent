@@ -67,6 +67,21 @@ open, `Off` nothing hidden. One that comes hidden names its torrent by a hash of
 hash, and must greet for the torrent the key was agreed for. `Stats::hidden` is how many
 of a torrent's peers it is so with; `bst own --encryption off|preferred|required`.
 
+**Those on the same network find one another.** With `Config::lsd`, a client tells the
+network this machine is on which torrents it has (`torrent_core::lsd`), over a socket at
+the port every client there listens at, shared with whoever else on this machine has it.
+One that says it has a torrent of ours is gone to before anybody else, and gone to though
+all of the torrent is here: having everything, we could not otherwise know that somebody
+a wire away wants it. A torrent known only by its hash is listened for and not spoken
+of until it is known not to be private; a private one is neither. Where the socket
+cannot be had there is no local discovery (`Client::local_discovery`) and everything else
+goes on; `bst own` has it unless `--no-lsd`.
+
+**Of two connections that cross, both sides keep the same one.** When each of two peers
+goes to the other at the one moment, each sees two connections to one peer. The one kept
+is the one gone on by whichever has the greater name, so neither keeps what the other
+lets go; and only where both are from the one address, a name being anybody's to take.
+
 ## What it does, measured
 
 `tests/loopback.rs` is two clients of ours and a tracker written for the test, on this
@@ -101,6 +116,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   own bytes are among what was seen; in the open where one of them will not hide, by a
   second connection, and then both are. One that will have nothing in the open takes
   nobody who comes so, and one that will have nothing hidden nobody who comes hidden.
+- Three clients on a network that is this machine alone, with no tracker and nobody
+  told of anybody: one with only a link says nothing and, hearing one that has the
+  torrent, has it too; one that comes later is gone to by the one that has everything.
+  Of a private torrent nothing is said, and nothing said of it is acted on.
+- A peer the client went to comes to the client meanwhile: one connection is left, the
+  same whichever side is asked, and it goes on being one.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
   gibibyte between two clients arrives at 1306 MiB/s and is safe on the disk at 1050 MiB/s
   in the open, and at 757 and 674 MiB/s hidden: the cipher is a byte at a time, on each
@@ -108,13 +129,19 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: local discovery, web seeds, port forwarding, uTP,
-  limits of speed.
+- The rest of step 3 of the core's list: web seeds, port forwarding, uTP, limits of
+  speed.
+- Of local discovery: the address everybody listens at over IPv6; more than the one
+  network the system would choose (a machine on a wire and on Wi-Fi tells one of them);
+  on Android, the lock an app must hold for what is sent to everybody to reach it at
+  all, which is the app's to take. And a real network: it was tried on this machine
+  alone, and not yet beside another client.
 - Remembering which peers will not hide: each is asked to, every time it is gone to.
 - Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
   (BEP 42), and the real network. Everything above was measured on this machine; no
   router outside has been asked anything yet.
-- A seed going to the peers it hears of: one that has everything waits to be come to.
+- A seed going to the peers it hears of, other than those on its own network that said
+  they have the torrent: one that has everything waits to be come to.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
 - Peers a magnet link names by name and not by number (`x.pe=host:port`).

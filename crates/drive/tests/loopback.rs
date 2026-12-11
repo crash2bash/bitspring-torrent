@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -19,7 +19,7 @@ use torrent_core::{
     PeerId,
     bencode::Item,
     dht::krpc::{self, Body, Query},
-    exchange, hash,
+    exchange, hash, lsd,
     magnet::Magnet,
     metainfo::{Limits, Metainfo},
     reach::Trust,
@@ -28,7 +28,7 @@ use torrent_core::{
         UT_PEX,
     },
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, Handle, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, Start, Stats, TrackerState};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -240,6 +240,32 @@ async fn client_hiding(encryption: Encryption) -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
     let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
     Client::start(Config { listen, torrent, encryption, ..Config::default() }).await.unwrap()
+}
+
+/// A client that tells the network of its torrents and listens to it: the network being
+/// this machine and no more of it, at a port nobody else listens at.
+async fn client_on(network: LsdConfig) -> Client {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    let client = Client::start(Config { listen, torrent, lsd: Some(network), ..Config::default() }).await.unwrap();
+    assert!(client.local_discovery());
+    client
+}
+
+/// Listens where the clients of a network do, as one more of them.
+fn on_the_network(network: &LsdConfig) -> UdpSocket {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.set_reuse_address(true).unwrap();
+    #[cfg(unix)]
+    socket.set_reuse_port(true).unwrap();
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, network.group.port()).into()).unwrap();
+    socket.join_multicast_v4(network.group.ip(), &network.interface).unwrap();
+    socket.set_multicast_if_v4(&network.interface).unwrap();
+    socket.set_multicast_loop_v4(true).unwrap();
+    socket.set_multicast_ttl_v4(1).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    UdpSocket::from_std(socket.into()).unwrap()
 }
 
 /// Stands between whoever comes and a port on this machine: what each says is passed on
@@ -902,6 +928,148 @@ async fn what_goes_between_two_clients_is_hidden_where_both_will_and_in_the_open
     hidden.let_go().await;
     assert_eq!(seed.stats().peers, 0);
     seed.stop().await;
+    for dir in dirs {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_connections_that_cross_the_one_kept_is_the_one_the_other_side_keeps_too() {
+    let (made_dir, dir) = (scratch("cross-made"), scratch("cross"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(100_000, 21))];
+    let torrent = make(&made_dir.join("files"), "crossed", &files, 32 * 1024, &[]);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let shaking = |who: u8| {
+        let mut ours = Vec::new();
+        Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([who; 20]) }
+            .encode(&mut ours);
+        ours
+    };
+    // A name that comes after any of ours, and one that comes before: ours begin with a dash.
+    for who in *b"z!" {
+        let listening = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = client_hiding(Encryption::Off).await;
+        let to = Add { peers: vec![listening.local_addr().unwrap()], ..adding(&torrent, &dir, Start::Check) };
+        let mut handle = client.add(to).await.unwrap();
+        // The client goes to the peer, and they shake hands...
+        let (stream, _) = timeout(LONG, listening.accept()).await.expect("in a minute").unwrap();
+        let mut gone_to = Stranger { stream };
+        let mut theirs = [0; 68];
+        gone_to.stream.read_exact(&mut theirs).await.unwrap();
+        gone_to.stream.write_all(&shaking(who)).await.unwrap();
+        until(&mut handle, |stats| stats.peers == 1).await;
+        // ...while the peer, it turns out, was coming to the client. One of the two is
+        // let go by the client: the one that a peer doing as the client does lets go
+        // as well, which is the one gone on by whichever has the lesser name.
+        let mut came = Stranger::come(client.port()).await;
+        came.stream.write_all(&shaking(who)).await.unwrap();
+        let (kept, let_go) = if who == b'z' { (came, gone_to) } else { (gone_to, came) };
+        timeout(LONG, let_go.let_go()).await.expect("in a minute");
+        let mut kept = kept;
+        if who == b'z' {
+            timeout(LONG, kept.stream.read_exact(&mut theirs)).await.expect("a handshake back").unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(handle.stats().peers, 1, "{}", who as char);
+        // And it is a connection still: what is said over it is heard.
+        kept.say(Message::HaveNone).await;
+        kept.say(Message::Choke).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(handle.stats().peers, 1, "{}", who as char);
+        handle.stop().await;
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::remove_dir_all(made_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn those_on_one_network_find_one_another_by_saying_what_they_have_and_say_nothing_of_a_private_torrent() {
+    let dirs = ["lsd-seed", "lsd-leech", "lsd-link", "lsd-private"].map(scratch);
+    let [seed_dir, leech_dir, link_dir, private_dir] = &dirs;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_001, 11))];
+    let torrent = make(&seed_dir.join("files"), "near", &files, 32 * 1024, &[]);
+    let open = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let kept: Vec<(&[&str], Vec<u8>)> = vec![(&["b.bin"], bytes(100_000, 12))];
+    let private = make_as(&seed_dir.join("files"), "close", &kept, 32 * 1024, &[], true);
+    let close = Metainfo::from_bytes(&private, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+
+    // The network is this machine alone: what is said goes out by the address a machine
+    // has for itself, and to a port taken for this and let go, where nobody else listens.
+    let port = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+    let network = LsdConfig { group: SocketAddrV4::new(*lsd::GROUP.ip(), port), interface: Ipv4Addr::LOCALHOST };
+    // All that is said on it is kept: which port said it has which torrent.
+    let listening = on_the_network(&network);
+    let said = Arc::new(Mutex::new(Vec::<(u16, [u8; 20])>::new()));
+    tokio::spawn({
+        let said = said.clone();
+        async move {
+            let mut packet = [0u8; 2048];
+            while let Ok((length, _)) = listening.recv_from(&mut packet).await {
+                if let Some(heard) = lsd::hear(&packet[..length]) {
+                    said.lock().unwrap().extend(heard.hashes.iter().map(|hash| (heard.port, *hash)));
+                }
+            }
+        }
+    });
+    let said_by = |port: u16| -> Vec<[u8; 20]> {
+        said.lock().unwrap().iter().filter(|(by, _)| *by == port).map(|(_, hash)| *hash).collect()
+    };
+
+    // One that has only the link listens, and says nothing: it has nothing, and does
+    // not know yet whether the torrent is anybody's to hear of.
+    let linked = client_on(network).await;
+    let bare = Magnet::parse(&format!("magnet:?xt=urn:btih:{}", torrent_core::ids::to_hex(&open))).unwrap();
+    let mut link = linked.add(Add::magnet(&bare, link_dir.join("files"), link_dir.join("state"))).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(said_by(linked.port()), Vec::<[u8; 20]>::new());
+    assert!(!link.stats().described);
+
+    // One that has all of it says so; and the one with the link, hearing, goes to it,
+    // asks what the torrent is, and fetches it. With no tracker and nobody told of anybody.
+    let seeding = client_on(network).await;
+    let mut seed = seeding.add(adding(&torrent, seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    whole(&mut link).await;
+    assert_eq!(said_by(seeding.port()), [open]);
+
+    // One that comes later says what it has come for, and the one that has all of it
+    // goes to it: having everything, it could not otherwise know anybody wanted any.
+    let leeching = client_on(network).await;
+    let mut leech = leeching.add(adding(&torrent, leech_dir, Start::Check)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!(said_by(leeching.port()), [open]);
+    same(&seed_dir.join("files/near"), &leech_dir.join("files/near"), &files);
+    same(&seed_dir.join("files/near"), &link_dir.join("files/near"), &files);
+
+    // Whoever says it has a torrent is gone to by each that has it, all of it though
+    // each has...
+    let stranger = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = stranger.local_addr().unwrap().port();
+    let telling = on_the_network(&network);
+    let tell = |hash: [u8; 20], at: u16| lsd::say(network.group, at, &[hash], "a stranger");
+    telling.send_to(&tell(open, at), network.group).await.unwrap();
+    for _ in [&seeding, &linked, &leeching] {
+        timeout(LONG, stranger.accept()).await.expect("in a minute").unwrap();
+    }
+
+    // ...and not for a torrent that is its tracker's affair alone: of that one nothing
+    // is said by those that have it, and nothing that is said of it is heard.
+    let mut own = seeding.add(adding(&private, seed_dir, Start::Check)).await.unwrap();
+    whole(&mut own).await;
+    let wanting = client_on(network).await;
+    let wanted = wanting.add(adding(&private, private_dir, Start::Check)).await.unwrap();
+    // (Said from another port: those that came to the first come again, in the open,
+    // having been let go when they came hidden.)
+    let another = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = another.local_addr().unwrap().port();
+    telling.send_to(&tell(close, at), network.group).await.unwrap();
+    assert!(timeout(Duration::from_secs(3), another.accept()).await.is_err());
+    assert_eq!((own.stats().peers, wanted.stats().peers, wanted.stats().have), (0, 0, 0));
+    assert!(!said.lock().unwrap().iter().any(|(by, hash)| *hash == close && *by != at));
+
+    for handle in [seed, leech, link, own, wanted] {
+        handle.stop().await;
+    }
     for dir in dirs {
         fs::remove_dir_all(dir).unwrap();
     }

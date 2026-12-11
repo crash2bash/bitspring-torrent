@@ -12,6 +12,9 @@ torrent-core = { path = "../core" }
 # runtime between them and the disk.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 thiserror = "2"
+# A port that every client on a machine binds at once, for local discovery: what the
+# standard library's sockets have no way to ask for. (tokio is built on it already.)
+socket2 = { version = "0.6", features = ["all"] }
 # Trackers over HTTPS. Who a server is believed to be is the system's own affair: its
 # store of authorities and its rules, not a list carried along and grown stale.
 tokio-rustls = "0.26"

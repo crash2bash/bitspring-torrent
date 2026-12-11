@@ -41,6 +41,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
 | `mse` | What goes between two peers hidden from whoever is between them (Message Stream Encryption): a key agreed on, the torrent shown to be the same one, and RC4 from there, as either side of the exchange |
+| `lsd` | Who on this network has a torrent, asked of the network itself (Local Service Discovery, BEP 14): what is said to everybody there, how often, and what is made of what they say |
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
@@ -90,6 +91,15 @@ exchange has it is given up after as many bytes as the exchange allows, and no m
 kept; and the exchange in whatever pieces, with bytes changed on the way, ends one way or
 the other.
 
+**The network is told little, and believed about itself alone.** `lsd` says which torrents
+are here to an address every client on the network listens at: each torrent once in five
+minutes, and no packet sooner than a minute after the last, however many torrents there
+are. What is heard there is anybody's to say, so it is taken for this much: that whoever
+sent it, where it came from and at the port it names, has those of the torrents named
+that are here too. An address written in the packet is not read; a port of the system's
+is not gone to; a packet of our own is known by what we put in it; and no more than ten
+packets a second are read at all.
+
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What
 it holds the torrent to, with peers of 1 MiB a second:
@@ -125,8 +135,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
    up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
-   (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`). Still to
-   come: local discovery, web seeds, port forwarding, uTP and holepunching, speed limits,
+   (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
+   discovery (`lsd`). Still to come: web seeds, port forwarding, uTP and holepunching, speed limits,
    streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.

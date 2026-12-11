@@ -4,7 +4,7 @@
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
-//!     bst own [the same] [--encryption off|preferred|required] ...
+//!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -19,6 +19,9 @@
 //! What goes between a peer and us is hidden from whoever is between them where the
 //! peer will have it so (`preferred`, as it is unless said otherwise), always
 //! (`required`: a peer that will not is no peer), or never (`off`).
+//!
+//! The network this machine is on is told that the torrent is here, and listened to for
+//! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
@@ -35,7 +38,7 @@ use torrent_core::{
     metainfo::{Limits, Metainfo},
     torrent::Holdup,
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, ROUTERS, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, LsdConfig, ROUTERS, Start, Stats, TrackerState};
 
 fn why(holdup: Holdup) -> String {
     match holdup {
@@ -85,6 +88,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut config = Config::default();
     let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
     let (mut dht, mut routers) = (true, Vec::new());
+    config.lsd = Some(LsdConfig::default());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
@@ -96,6 +100,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             }
             "--check" => start = Start::Check,
             "--no-dht" => dht = false,
+            "--no-lsd" => config.lsd = None,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
             "--encryption" => {
@@ -152,8 +157,12 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         let one_per_address = !config.torrent.trust.this_machine;
         config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, read_only: false });
     }
+    let asked = config.lsd.is_some();
     let client = Client::start(config).await.context("opening the port peers come to")?;
     println!("peers come to port {}; files go to {}", client.port(), downloads.display());
+    if asked && !client.local_discovery() {
+        println!("the network here cannot be told or listened to: peers on it are not found that way");
+    }
     let handle = client.add(add).await?;
 
     let mut trackers = Vec::new();
