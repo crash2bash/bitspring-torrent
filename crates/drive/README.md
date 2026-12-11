@@ -14,6 +14,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `utp` | uTP over the UDP socket at the port peers come to, which the node of the DHT speaks by too: one task that has the socket and every connection over it (the core's `utp`), and streams that are read and written like any other |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
 | `limit` | How fast, at the most, for the client and for each torrent: the waiting that the core's `limit` says how long is, by every connection that a block comes or goes by |
+| `make` | A torrent made of a file or a folder on the disk (`make`, `Making`): the folder gone through and the files read, for the core's `make` to hash |
 | `stream` | A file of a torrent read while the torrent comes (`FileStream`: `AsyncRead` and `AsyncSeek`): what is here is read by the torrent's disk thread, what is not is waited for and fetched first |
 | `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
 | `dht` | The client's node of the DHT: the UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
@@ -197,6 +198,16 @@ is; a tracker is told what is left of all of it, and that it is complete only wh
 all of it is here: one that has some of the files is no seed. `Handle::set_order`
 says whether pieces come rarest first or from the first to the last.
 
+**A torrent is made of what is on the disk.** `make` takes a file, or a folder and
+every file under it by the name it has, in the order of the names, so that the same
+folder makes the same torrent on any disk. A link is not followed: what it leads to
+is somebody else's to give out. What begins with a dot is left out unless asked
+for, being what programs leave about for themselves. A file that is not as long
+when it has been read as when it was listed stops the making: the lengths are in
+the torrent, and one that is wrong puts every file after it in the wrong place. It
+says how far it has got, and can be called off. `bst own make` does it from the
+command line, and writes over nothing that is there.
+
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
 `Client::set_limits` and `Handle::set_limits` change them, and whoever is waiting
@@ -364,6 +375,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   which is for something that knows what a film is; looking further ahead for one
   that plays faster than it comes, and less far for one that could not use it. A file
   that is not wanted is not opened: it is to be chosen first.
+- Of making torrents: those of the second version, and of both; filler between the
+  files, so that each begins a piece; and hashing on more threads than one.
 - Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
   wants say; remembering what was chosen from one run to the next, which is for
   whoever adds the torrent to say again; and taking away what is here of a file that

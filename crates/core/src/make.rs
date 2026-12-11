@@ -1,0 +1,372 @@
+//! Making a torrent of files of one's own.
+//!
+//! A torrent is made of what its files are called, how long each is, and the hash of
+//! every piece of them laid end to end. Whoever makes one says the first two, and then
+//! feeds the bytes of the files, in their order, as it reads them: nothing here reads a
+//! disk, and no more of the files is held than the hashes of their pieces.
+//!
+//! What is made is read again as any torrent is ([`Metainfo::from_bytes`]) before it is
+//! given out, and before a byte is hashed: a name the reader would have to make safe,
+//! and so would not take as it stands, is refused here, by the reader's own rules and
+//! not by a copy of them. So a torrent made here is one that is read here as it was
+//! meant, and what is read here is what others read.
+//!
+//! It is a torrent of the first version. Trackers are in tiers, as they are tried.
+
+use crate::{
+    BLOCK,
+    bencode::Item,
+    hash::PieceHasher,
+    metainfo::{self, Limits, Metainfo},
+};
+
+/// The longest pieces chosen when nobody says how long: sixteen megabytes.
+pub const LONGEST_CHOSEN: u32 = 16 << 20;
+/// As many pieces as are aimed at, at the most, when nobody says how long they are.
+const PIECES_AIMED_AT: u64 = 2048;
+
+/// What the torrent is to be.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Plan {
+    /// What it is called: the file, if it is one file, and the folder if not.
+    pub name: String,
+    /// Its files in the order their bytes are fed: where each goes in the folder, part
+    /// by part, and how long it is. For a torrent of one file, not in a folder
+    /// (`single_file`), the one file, whose place is not looked at.
+    pub files: Vec<(Vec<String>, u64)>,
+    pub single_file: bool,
+    /// Bytes in a piece: a power of two and no less than a block. Nought is for it to
+    /// be chosen by how much there is ([`piece_length_for`]).
+    pub piece_length: u32,
+    /// Peers are to be looked for at its trackers and nowhere else.
+    pub private: bool,
+    /// A word some trackers have put in, to make their copy a torrent of its own.
+    pub source: Option<String>,
+    /// Trackers in tiers, in the order to try them.
+    pub trackers: Vec<Vec<String>>,
+    /// Web servers that have the files.
+    pub web_seeds: Vec<String>,
+    pub comment: Option<String>,
+    pub created_by: Option<String>,
+    /// Seconds since 1970.
+    pub creation_date: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Error {
+    #[error("pieces of {0} bytes, where they are a power of two and no less than 16 KiB")]
+    PieceLength(u32),
+    #[error("a torrent of one file is of one file, and {0} were named")]
+    NotOneFile(usize),
+    #[error("files too long to be counted together")]
+    TooLarge,
+    #[error("{0:?} is no name for a torrent or a file of one: it would not be read as it is written")]
+    Name(String),
+    #[error("what was made would not be read: {0}")]
+    Unreadable(#[from] metainfo::Error),
+    #[error("more bytes than the files were said to have: {of}")]
+    TooMuch { of: u64 },
+    #[error("{fed} bytes of the {of} the files were said to have")]
+    NotAll { fed: u64, of: u64 },
+}
+
+/// How long pieces are, for so many bytes, when nobody says: the shortest that makes no
+/// more than some two thousand of them, from 16 KiB to [`LONGEST_CHOSEN`]. Few pieces
+/// are little to check with and a great deal to fetch again for one wrong byte; many
+/// are a long description, and a bit for each in everything every peer says it has.
+pub fn piece_length_for(size: u64) -> u32 {
+    let mut length = BLOCK;
+    while length < LONGEST_CHOSEN && size.div_ceil(u64::from(length)) > PIECES_AIMED_AT {
+        length *= 2;
+    }
+    length
+}
+
+/// A torrent being made: fed the bytes of its files, it hashes their pieces.
+#[derive(Debug, Clone)]
+pub struct Maker {
+    plan: Plan,
+    limits: Limits,
+    size: u64,
+    fed: u64,
+    piece: PieceHasher,
+    /// The hashes of the pieces that are whole, twenty bytes each.
+    pieces: Vec<u8>,
+}
+
+impl Maker {
+    /// Begins. The plan is looked at as the torrent it would be will be: what would
+    /// not be read as it is written is refused now, before anything is hashed.
+    pub fn new(mut plan: Plan, limits: &Limits) -> Result<Maker, Error> {
+        if plan.single_file && plan.files.len() != 1 {
+            return Err(Error::NotOneFile(plan.files.len()));
+        }
+        let size = plan.files.iter().try_fold(0u64, |size, (_, length)| size.checked_add(*length));
+        let size = size.ok_or(Error::TooLarge)?;
+        if plan.piece_length == 0 {
+            plan.piece_length = piece_length_for(size);
+        }
+        if !plan.piece_length.is_power_of_two() || plan.piece_length < BLOCK {
+            return Err(Error::PieceLength(plan.piece_length));
+        }
+        let maker = Maker { plan, limits: *limits, size, fed: 0, piece: PieceHasher::new(), pieces: Vec::new() };
+        // As it will be, but for the hashes: of the right number, and all noughts.
+        let pieces = size.div_ceil(u64::from(maker.plan.piece_length));
+        let hashes = usize::try_from(pieces).ok().and_then(|pieces| pieces.checked_mul(20)).ok_or(Error::TooLarge)?;
+        maker.read_back(&maker.written(&vec![0; hashes]))?;
+        Ok(maker)
+    }
+
+    /// Bytes of all the files together, and of those how many have been fed.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn fed(&self) -> u64 {
+        self.fed
+    }
+
+    /// How long its pieces are: as was said, or as was chosen.
+    pub fn piece_length(&self) -> u32 {
+        self.plan.piece_length
+    }
+
+    /// The bytes that come next: of the files in their order, each from its beginning
+    /// to its end, in whatever lengths they are read.
+    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+        if bytes.len() as u64 > self.size - self.fed {
+            return Err(Error::TooMuch { of: self.size });
+        }
+        while !bytes.is_empty() {
+            let room = (self.plan.piece_length - self.piece.fed()) as usize;
+            let (now, later) = bytes.split_at(room.min(bytes.len()));
+            self.piece.feed(self.piece.fed(), now);
+            self.fed += now.len() as u64;
+            bytes = later;
+            if self.piece.fed() == self.plan.piece_length {
+                self.pieces.extend(std::mem::take(&mut self.piece).finish().0);
+            }
+        }
+        Ok(())
+    }
+
+    /// The torrent, as the bytes of its file and as it is read from them. Only when all
+    /// that the files were said to have has been fed.
+    pub fn finish(mut self) -> Result<(Vec<u8>, Metainfo), Error> {
+        if self.fed != self.size {
+            return Err(Error::NotAll { fed: self.fed, of: self.size });
+        }
+        // The last piece is as long as what is left over, if anything is.
+        if self.piece.fed() > 0 {
+            self.pieces.extend(std::mem::take(&mut self.piece).finish().0);
+        }
+        let bytes = self.written(&self.pieces);
+        let torrent = self.read_back(&bytes)?;
+        Ok((bytes, torrent))
+    }
+
+    /// The file of the torrent, with these for the hashes of its pieces.
+    fn written(&self, pieces: &[u8]) -> Vec<u8> {
+        let plan = &self.plan;
+        let mut info = Item::dict([
+            ("name", Item::from(plan.name.as_str())),
+            ("piece length", Item::from(plan.piece_length)),
+            ("pieces", Item::from(pieces)),
+        ]);
+        if plan.single_file {
+            info.insert("length", count(plan.files.first().map_or(0, |(_, length)| *length)));
+        } else {
+            let file = |(path, length): &(Vec<String>, u64)| {
+                let path = Item::list(path.iter().map(|part| Item::from(part.as_str())));
+                Item::dict([("length", count(*length)), ("path", path)])
+            };
+            info.insert("files", Item::list(plan.files.iter().map(file)));
+        }
+        if plan.private {
+            info.insert("private", 1u32);
+        }
+        if let Some(source) = &plan.source {
+            info.insert("source", source.as_str());
+        }
+        let mut torrent = Item::dict([("info", info)]);
+        let tiers: Vec<&Vec<String>> = plan.trackers.iter().filter(|tier| !tier.is_empty()).collect();
+        if let Some(first) = tiers.first().and_then(|tier| tier.first()) {
+            torrent.insert("announce", first.as_str());
+        }
+        // One tracker is said the one way everything reads; more are said in tiers too.
+        if tiers.iter().map(|tier| tier.len()).sum::<usize>() > 1 {
+            let tier = |tier: &&Vec<String>| Item::list(tier.iter().map(|url| Item::from(url.as_str())));
+            torrent.insert("announce-list", Item::list(tiers.iter().map(tier)));
+        }
+        match plan.web_seeds.as_slice() {
+            [] => {}
+            [one] => torrent.insert("url-list", one.as_str()),
+            many => torrent.insert("url-list", Item::list(many.iter().map(|url| Item::from(url.as_str())))),
+        }
+        if let Some(comment) = &plan.comment {
+            torrent.insert("comment", comment.as_str());
+        }
+        if let Some(by) = &plan.created_by {
+            torrent.insert("created by", by.as_str());
+        }
+        if let Some(date) = plan.creation_date {
+            torrent.insert("creation date", date);
+        }
+        torrent.encode()
+    }
+
+    /// Reads what was written as anybody would, and says whether it says what was meant.
+    fn read_back(&self, bytes: &[u8]) -> Result<Metainfo, Error> {
+        let torrent = Metainfo::from_bytes(bytes, &self.limits)?;
+        let (info, plan) = (&torrent.info, &self.plan);
+        if info.name != plan.name || info.written_name.is_some() {
+            return Err(Error::Name(plan.name.clone()));
+        }
+        if !plan.single_file {
+            // Each where it was said to go, by the name it was said to have: one that
+            // was made safe, or moved out of another's way, is not what was meant.
+            let said = plan.files.iter().map(|(path, _)| path);
+            let unlike = info.files.iter().zip(said).find(|(read, said)| read.path != **said || read.written.is_some());
+            if let Some((_, said)) = unlike {
+                return Err(Error::Name(said.join("/")));
+            }
+        }
+        Ok(torrent)
+    }
+}
+
+/// A length as a number of the encoding: none is longer than can be said in it, being
+/// part of a sum that could be counted.
+fn count(length: u64) -> Item {
+    Item::Int(i64::try_from(length).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hash;
+
+    fn plan(files: &[(&[&str], u64)]) -> Plan {
+        let files = files.iter().map(|(path, length)| (path.iter().map(|part| (*part).to_owned()).collect(), *length));
+        Plan { name: "things".to_owned(), files: files.collect(), piece_length: BLOCK, ..Plan::default() }
+    }
+
+    fn bytes(length: usize) -> Vec<u8> {
+        (0..length).map(|at| (at * 31 % 251) as u8).collect()
+    }
+
+    #[test]
+    fn a_torrent_is_made_of_the_names_and_lengths_of_files_and_the_hashes_of_their_pieces() {
+        let all = bytes(40_000);
+        let what = Plan {
+            trackers: vec![
+                vec!["http://one.example/announce".to_owned()],
+                vec![],
+                vec!["udp://two.example:6969".to_owned()],
+            ],
+            web_seeds: vec!["https://seed.example/".to_owned()],
+            comment: Some("of things".to_owned()),
+            created_by: Some("us".to_owned()),
+            creation_date: Some(1_800_000_000),
+            private: true,
+            source: Some("here".to_owned()),
+            ..plan(&[(&["a.bin"], 10_000), (&["sub", "b.bin"], 0), (&["sub", "c.bin"], 30_000)])
+        };
+        let mut maker = Maker::new(what, &Limits::default()).unwrap();
+        assert_eq!((maker.size(), maker.fed(), maker.piece_length()), (40_000, 0, BLOCK));
+        // In whatever lengths it is read: a byte, most of it, the rest.
+        for part in [&all[..1], &all[1..39_000], &all[39_000..39_000], &all[39_000..]] {
+            maker.feed(part).unwrap();
+        }
+        assert_eq!(maker.feed(&[0]), Err(Error::TooMuch { of: 40_000 }));
+        let (file, torrent) = maker.finish().unwrap();
+        assert_eq!(Metainfo::from_bytes(&file, &Limits::default()).unwrap(), torrent);
+        let info = &torrent.info;
+        assert_eq!(
+            (info.name.as_str(), info.piece_length, info.private, info.single_file),
+            ("things", BLOCK, true, false)
+        );
+        assert_eq!(info.source.as_deref(), Some("here"));
+        let files: Vec<(String, u64)> = info.files.iter().map(|file| (file.path.join("/"), file.length)).collect();
+        assert_eq!(
+            files,
+            [("a.bin".to_owned(), 10_000), ("sub/b.bin".to_owned(), 0), ("sub/c.bin".to_owned(), 30_000)]
+        );
+        let hashes: Vec<u8> = all.chunks(BLOCK as usize).flat_map(|piece| hash::sha1(piece).0).collect();
+        assert_eq!((info.v1_pieces.as_deref(), hashes.len()), (Some(&hashes[..]), 60));
+        assert_eq!(torrent.announce, [["http://one.example/announce"], ["udp://two.example:6969"]]);
+        assert_eq!(torrent.web_seeds, ["https://seed.example/"]);
+        assert_eq!((torrent.comment.as_deref(), torrent.created_by.as_deref()), (Some("of things"), Some("us")));
+        assert_eq!(torrent.creation_date, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn a_torrent_of_one_file_is_the_file_and_one_tracker_is_said_the_one_way() {
+        let all = bytes(BLOCK as usize * 2);
+        let what = Plan {
+            name: "film.mkv".to_owned(),
+            single_file: true,
+            trackers: vec![vec!["http://one.example/announce".to_owned()]],
+            ..plan(&[(&["whatever"], u64::from(BLOCK) * 2)])
+        };
+        let mut maker = Maker::new(what.clone(), &Limits::default()).unwrap();
+        assert_eq!(maker.clone().finish().map(|_| ()), Err(Error::NotAll { fed: 0, of: u64::from(BLOCK) * 2 }));
+        maker.feed(&all).unwrap();
+        let (file, torrent) = maker.finish().unwrap();
+        // Nothing left over, and no piece of nothing for it.
+        assert_eq!(torrent.info.v1_pieces.as_ref().map(Vec::len), Some(40));
+        assert!(torrent.info.single_file && torrent.info.name == "film.mkv" && torrent.info.files[0].length == 32_768);
+        assert_eq!(torrent.announce, [["http://one.example/announce"]]);
+        // Byte for byte what anybody would write for it: the keys in their order.
+        let hashes: Vec<u8> = all.chunks(BLOCK as usize).flat_map(|piece| hash::sha1(piece).0).collect();
+        let mut by_hand = b"d8:announce27:http://one.example/announce4:infod6:lengthi32768e4:name8:film.mkv".to_vec();
+        by_hand.extend_from_slice(b"12:piece lengthi16384e6:pieces40:");
+        by_hand.extend_from_slice(&hashes);
+        by_hand.extend_from_slice(b"ee");
+        assert_eq!(file, by_hand);
+        // Two files are not one.
+        let two = Plan { files: vec![(vec![], 1), (vec![], 1)], ..what };
+        assert_eq!(Maker::new(two, &Limits::default()).map(|_| ()), Err(Error::NotOneFile(2)));
+    }
+
+    #[test]
+    fn what_would_not_be_read_as_it_is_written_is_not_made() {
+        let made = |plan: Plan| Maker::new(plan, &Limits::default()).map(|_| ());
+        assert_eq!(made(plan(&[(&["a"], 5)])), Ok(()));
+        // Names that would be made safe, and so are not what was said.
+        for name in ["..", "", "a/b", "con.txt\0"] {
+            let bad = Plan { name: name.to_owned(), ..plan(&[(&["a"], 5)]) };
+            assert_eq!(made(bad), Err(Error::Name(name.to_owned())), "{name:?}");
+        }
+        assert_eq!(made(plan(&[(&["..", "a"], 5)])), Err(Error::Name("../a".to_owned())));
+        assert_eq!(made(plan(&[(&["a", "b/c"], 5)])), Err(Error::Name("a/b/c".to_owned())));
+        // Two files in one place: one of them would be moved out of the other's way.
+        assert_eq!(made(plan(&[(&["a"], 5), (&["a"], 6)])), Err(Error::Name("a".to_owned())));
+        // Pieces of no length that pieces have.
+        for length in [1, 1000, BLOCK / 2, BLOCK * 3] {
+            let bad = Plan { piece_length: length, ..plan(&[(&["a"], 5)]) };
+            assert_eq!(made(bad), Err(Error::PieceLength(length)));
+        }
+        // More than can be counted, and more pieces than are taken.
+        assert_eq!(made(plan(&[(&["a"], u64::MAX), (&["b"], 1)])), Err(Error::TooLarge));
+        let few = Limits { max_pieces: 2, ..Limits::default() };
+        let long = plan(&[(&["a"], 3 * u64::from(BLOCK))]);
+        assert!(matches!(Maker::new(long, &few), Err(Error::Unreadable(metainfo::Error::TooManyPieces { limit: 2 }))));
+        // And nothing at all is no torrent.
+        assert!(matches!(made(plan(&[])), Err(Error::Unreadable(_))));
+    }
+
+    #[test]
+    fn pieces_are_as_long_as_makes_some_two_thousand_of_them() {
+        assert_eq!(piece_length_for(0), BLOCK);
+        assert_eq!(piece_length_for(2048 * u64::from(BLOCK)), BLOCK);
+        assert_eq!(piece_length_for(2048 * u64::from(BLOCK) + 1), 2 * BLOCK);
+        assert_eq!(piece_length_for(1 << 30), 512 << 10);
+        assert_eq!(piece_length_for(4 << 30), 2 << 20);
+        assert_eq!(piece_length_for(1 << 40), LONGEST_CHOSEN);
+        assert_eq!(piece_length_for(u64::MAX), LONGEST_CHOSEN);
+        // Chosen when nobody says.
+        let chosen = Plan { piece_length: 0, ..plan(&[(&["a"], 1 << 30)]) };
+        assert_eq!(Maker::new(chosen, &Limits::default()).unwrap().piece_length(), 512 << 10);
+    }
+}

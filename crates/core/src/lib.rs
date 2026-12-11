@@ -17,6 +17,7 @@ pub mod layout;
 pub mod limit;
 pub mod lsd;
 pub mod magnet;
+pub mod make;
 pub mod merkle;
 pub mod metadata;
 pub mod metainfo;

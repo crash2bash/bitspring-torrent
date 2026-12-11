@@ -31,8 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, NORMAL, Order, SKIP, SpeedLimits, Start,
-    Stats, TrackerState, Transport, Wanted,
+    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, SKIP, SpeedLimits,
+    Start, Stats, TrackerState, Transport, Wanted,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1491,6 +1491,56 @@ async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_
     leeching.close().await;
     seeding.close().await;
     for dir in [seed_dir, leech_dir, third_dir, late_dir, none_dir, lonely_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() {
+    let seed_dir = scratch("made-seed");
+    let folder = seed_dir.join("files/made of this");
+    let contents = [("b.bin", bytes(70_000, 71)), ("sub/a.bin", bytes(130_000, 72)), ("sub/none", Vec::new())];
+    for (name, content) in &contents {
+        fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        fs::write(folder.join(name), content).unwrap();
+    }
+    fs::write(folder.join(".left about"), b"not of it").unwrap();
+    let making = Making { piece_length: 32_768, comment: Some("made here".to_owned()), ..Making::default() };
+    let made = {
+        let folder = folder.clone();
+        tokio::task::spawn_blocking(move || torrent_drive::make(&folder, making, |_, _| true)).await.unwrap()
+    };
+    let (file, torrent) = made.unwrap();
+    assert_eq!(
+        (torrent.info.name.as_str(), torrent.info.files.len(), torrent.info.piece_count()),
+        ("made of this", 3, 7)
+    );
+
+    // Whoever made it has all of it, by reading it; another has it of them, with
+    // nothing but the file of the torrent to go by.
+    let with = async || {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, ..Config::default() }).await
+    };
+    let seeding = with().await;
+    let mut seed = seeding.add(adding(&file, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!((seed.stats().have, seed.stats().downloaded), (7, 0));
+    let leech_dir = scratch("made-leech");
+    let leeching = with().await;
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers, ..adding(&file, &leech_dir, Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+    leech.stop().await;
+    for (name, content) in &contents {
+        assert_eq!(&fs::read(leech_dir.join("files/made of this").join(name)).unwrap(), content, "{name}");
+    }
+    assert!(!leech_dir.join("files/made of this/.left about").exists());
+    seed.stop().await;
+    leeching.close().await;
+    seeding.close().await;
+    for dir in [seed_dir, leech_dir] {
         let _ = fs::remove_dir_all(dir);
     }
 }

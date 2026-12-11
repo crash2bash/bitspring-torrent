@@ -7,6 +7,8 @@
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
 //!     bst own [the same] [--files 0,2] ...
+//!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--web-seed URL]...
+//!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -43,6 +45,12 @@
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
+//! `bst own make` makes a torrent of a file, or of all the files in a folder by their
+//! names (those that begin with a dot only with `--hidden`; nothing a link leads to), and
+//! writes it beside where we are as `NAME.torrent`, or to `--out`: never over a file
+//! that is there. Pieces are as long as `--piece` says, in KiB and a power of two, or as
+//! suits how much there is. Each `--tracker` is tried when the one before it fails.
+//!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
 //! on seeding it until Ctrl-C, when its trackers are told it is leaving. `--check` reads
@@ -59,8 +67,8 @@ use torrent_core::{
     torrent::Holdup,
 };
 use torrent_drive::{
-    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, ROUTERS, Start, Stats, TrackerState,
-    Transport, Wanted,
+    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, Making, ROUTERS, Start, Stats,
+    TrackerState, Transport, Wanted,
 };
 
 fn why(holdup: Holdup) -> String {
@@ -109,7 +117,76 @@ fn line(stats: &Stats) -> String {
     line
 }
 
+/// `bst own make`: a torrent of what is on the disk.
+async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let mut making = Making { created_by: Some("BitSpring".to_owned()), ..Making::default() };
+    let (mut out, mut path) = (None, None);
+    while let Some(arg) = args.next() {
+        let mut said = |what: &str| args.next().with_context(|| format!("{arg} needs {what}"));
+        match arg.as_str() {
+            "--out" => out = Some(PathBuf::from(said("a file to write")?)),
+            "--piece" => {
+                let kib: u32 = said("a number of KiB")?.parse().context("--piece needs a number of KiB")?;
+                making.piece_length = kib.checked_mul(1024).context("--piece is more than a piece can be")?;
+            }
+            "--tracker" => making.trackers.push(vec![said("a tracker's address")?]),
+            "--web-seed" => making.web_seeds.push(said("a web server's address")?),
+            "--source" => making.source = Some(said("a word")?),
+            "--comment" => making.comment = Some(said("something to say")?),
+            "--private" => making.private = true,
+            "--hidden" => making.hidden = true,
+            other if other.starts_with("--") => anyhow::bail!("bst own make does not know {other}"),
+            other => path = Some(PathBuf::from(other)),
+        }
+    }
+    let path = std::path::absolute(path.context("bst own make needs a file or a folder")?)?;
+    // Where it will be written is looked at before everything is read for nothing.
+    let named = path.file_name().map(|name| PathBuf::from(format!("{}.torrent", name.to_string_lossy())));
+    let out = out.or(named).context("bst own make needs a file or a folder that has a name")?;
+    anyhow::ensure!(!out.exists(), "{} is there already, and is not written over", out.display());
+    let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    making.creation_date = since_1970.ok().and_then(|since| i64::try_from(since.as_secs()).ok());
+    // Reading it all may take long: on a thread that may, and said as it goes.
+    let reading = tokio::task::spawn_blocking(move || {
+        let mut tenth = 0;
+        torrent_drive::make(&path, making, |done, of| {
+            let now = (done * 10).checked_div(of).unwrap_or(10);
+            if now > tenth {
+                tenth = now;
+                println!("{}% read", now * 10);
+            }
+            true
+        })
+    });
+    let (bytes, torrent) = reading.await?.context("making the torrent")?;
+    let info = &torrent.info;
+    // Made, and never written over what is there: not ours to take the place of.
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&out);
+    if let Ok(file) = &mut file {
+        std::io::Write::write_all(file, &bytes)?;
+        file.sync_all()?;
+    }
+    file.with_context(|| format!("writing {}", out.display()))?;
+    let mib = info.layout.size() as f64 / (1024.0 * 1024.0);
+    let files = info.files.iter().filter(|file| !file.padding).count();
+    println!(
+        "{}: {files} files, {mib:.1} MiB in {} pieces of {} KiB",
+        info.name,
+        info.piece_count(),
+        info.piece_length / 1024
+    );
+    if let Some(hash) = torrent.info_hash.v1() {
+        println!("its hash is {}", torrent_core::ids::to_hex(&hash.0));
+    }
+    println!("written to {}", out.display());
+    Ok(())
+}
+
 pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    let mut args = args.by_ref().peekable();
+    if args.peek().map(String::as_str) == Some("make") {
+        return make(args.skip(1)).await;
+    }
     // Where we are, and not a folder of a known name where everybody may write: somebody
     // else's link waiting there would be written through.
     let mut downloads = PathBuf::from(".");
