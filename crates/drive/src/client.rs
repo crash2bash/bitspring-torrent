@@ -92,9 +92,9 @@ pub struct Config {
     /// keep. What comes to us comes as ever, and the DHT, local discovery and the
     /// router are asked as ever: whoever sets a proxy to be hidden turns those off.
     /// With [`Transport::Utp`] there would be nobody to go to, and the client is not
-    /// started. A web seed is asked by its name through a proxy that looks names up
-    /// (`socks5h`) only with [`Config::nearby_web_seeds`]: where the name leads, on
-    /// the proxy's side, is not ours to see.
+    /// started. A web seed is not asked by its name through a proxy that looks names
+    /// up (`socks5h`), only by an address: where the name leads, on the proxy's side,
+    /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
 }
 

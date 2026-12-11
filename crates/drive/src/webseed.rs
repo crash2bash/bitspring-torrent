@@ -39,7 +39,7 @@ use crate::{
     announce::{AGENT, secured},
     limit::Through,
     peer::{FromPeer, Line, ToPeer},
-    proxy::through,
+    proxy::went,
 };
 
 /// How long a server has to be reached in, a secret agreed with it if there is to be one.
@@ -175,23 +175,15 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
         let _ = stream.set_nodelay(true);
         Ok(if url.secure { Box::new(secured(stream, url.host, None).await?) as Box<dyn Io> } else { Box::new(stream) })
     };
-    // A proxy that looks names up is given the name, and nobody here is asked whose
-    // it is. Where it leads cannot be looked at then, and a name is anybody's to have
-    // lead anywhere: to a network of the proxy's own as soon as not. So a server is
-    // asked by its name only where one on such a network may be asked (`nearby`),
-    // which is whoever drives this saying it of the proxy's side as of ours. One the
-    // proxy might read as an address, where we do not, is not given it even then: it
-    // was not looked at as the address it is.
-    if let Some(proxy) = seed.proxy.as_deref().filter(|proxy| proxy.names) {
-        let may = match url.host.parse::<IpAddr>() {
-            Ok(ip) => webseed::somewhere_to_ask(ip, seed.nearby, seed.trust),
-            Err(_) => seed.nearby && !webseed::ends_in_a_number(url.host),
-        };
-        if !may {
-            return Err(not_for_us());
-        }
-        let stream = through(proxy, To::Name(url.host, url.port)).await.map_err(|error| error.to_string())?;
-        return dressed(stream).await;
+    // A proxy that looks names up would be given the name, and where that leads there
+    // is nobody's to see from here: a name is anybody's to have lead anywhere, and to
+    // the proxy's own machine or network as soon as not, which is where a torrent
+    // may send nobody and is often enough this very machine. Nor is the name looked
+    // up here to see, that being what such a proxy is set not to have done. So a
+    // server is asked through one by an address, which is looked at as ever, and by a
+    // name not at all.
+    if seed.proxy.as_deref().is_some_and(|proxy| proxy.names) && url.host.parse::<IpAddr>().is_err() {
+        return Err("by a name, it is not asked through a proxy that looks names up".to_owned());
     }
     let found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?;
     let mut why = "its name is nobody's".to_owned();
@@ -203,12 +195,15 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
             continue;
         }
         let reached = match &seed.proxy {
-            Some(proxy) => through(proxy, To::Addr(addr)).await,
-            None => TcpStream::connect(addr).await,
+            Some(proxy) => went(proxy, To::Addr(addr)).await,
+            None => TcpStream::connect(addr).await.map_err(|error| (true, error)),
         };
         match reached {
             Ok(stream) => return dressed(stream).await,
-            Err(error) => why = error.to_string(),
+            Err((true, error)) => why = error.to_string(),
+            // The proxy is not there, or will not let us in: it is not asked the
+            // same of the next address, to be told the same.
+            Err((false, error)) => return Err(error.to_string()),
         }
     }
     Err(why)

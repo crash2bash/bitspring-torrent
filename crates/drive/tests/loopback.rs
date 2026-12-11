@@ -1696,7 +1696,7 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_web_seed_is_asked_through_the_proxy_and_by_its_name_only_where_it_is_said_it_may_be() {
-    let (dir, near_dir, here_dir) = (scratch("proxy-web"), scratch("proxy-web-near"), scratch("proxy-web-here"));
+    let (dir, here_dir) = (scratch("proxy-web"), scratch("proxy-web-here"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_000, 62))];
     let torrent = described("proxied", &files, 32 * 1024, &[], false);
     let (web, asked_of_it) = web_server(served("proxied", &files), Gives::Parts).await;
@@ -1705,7 +1705,9 @@ async fn a_web_seed_is_asked_through_the_proxy_and_by_its_name_only_where_it_is_
     // A proxy that looks names up is given them, and where a name leads is its to
     // know: so no server is asked by its name, of this machine or anybody's; nor by
     // one that the proxy might read as an address, written as we do not read one.
-    let leeching = client_through(&format!("socks5h://127.0.0.1:{port}"), false).await;
+    // Not though servers on a network of somebody's own may be asked, and this
+    // machine: by an address they may, which is looked at.
+    let leeching = client_through(&format!("socks5h://127.0.0.1:{port}"), true).await;
     let names = ["localhost", "seeds.example", "127.1", "0x7f.0.0.1"].map(|name| format!("http://{name}:{web}/"));
     let by_name = Add { web_seeds: names.to_vec(), ..adding(&torrent, &dir, Start::Check) };
     let mut leech = leeching.add(by_name).await.unwrap();
@@ -1719,18 +1721,6 @@ async fn a_web_seed_is_asked_through_the_proxy_and_by_its_name_only_where_it_is_
     assert!(!asked_of_it.lock().unwrap().is_empty());
     leech.stop().await;
     assert!(fs::read(dir.join("files/proxied/a.bin")).unwrap() == files[0].1);
-
-    // Where servers on a network of somebody's own may be asked, one is asked by its
-    // name, which the proxy is given as it is; and still not by what may be read as
-    // an address.
-    asked.lock().unwrap().clear();
-    let near = client_through(&format!("socks5h://127.0.0.1:{port}"), true).await;
-    let seeds = vec![format!("http://127.1:{web}/"), format!("http://localhost:{web}/")];
-    let mut leech = near.add(Add { web_seeds: seeds, ..adding(&torrent, &near_dir, Start::Check) }).await.unwrap();
-    whole(&mut leech).await;
-    assert!(matches!(leech.stats().seeds[0].1, WebSeedState::NoUse { .. }));
-    assert!(asked.lock().unwrap().iter().all(|to| *to == format!("localhost:{web}")), "{:?}", asked.lock().unwrap());
-    leech.stop().await;
 
     // A proxy that looks no names up is given addresses, each looked at here as ever;
     // and the next of them where it could not get to the first: a tracker and a web
@@ -1751,7 +1741,7 @@ async fn a_web_seed_is_asked_through_the_proxy_and_by_its_name_only_where_it_is_
     let went: Vec<String> = asked.lock().unwrap().clone();
     assert!(went.iter().all(|to| to.starts_with("127.0.0.1:") || to.starts_with("[::1]:")), "{went:?}");
     leech.stop().await;
-    for dir in [dir, near_dir, here_dir] {
+    for dir in [dir, here_dir] {
         fs::remove_dir_all(dir).unwrap();
     }
 }

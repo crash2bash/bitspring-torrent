@@ -19,7 +19,7 @@ pub(crate) async fn through(proxy: &Proxy, to: To<'_>) -> io::Result<TcpStream> 
 /// As [`through`]; and of what went wrong, whether it was only that the proxy, which
 /// was there and let us in, could not get where it was asked to: then another place
 /// may be asked of it.
-async fn went(proxy: &Proxy, to: To<'_>) -> Result<TcpStream, (bool, io::Error)> {
+pub(crate) async fn went(proxy: &Proxy, to: To<'_>) -> Result<TcpStream, (bool, io::Error)> {
     let mut there = false;
     talked(proxy, to, &mut there).await.map_err(|error| (there, error))
 }

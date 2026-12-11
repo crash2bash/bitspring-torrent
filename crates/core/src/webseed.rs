@@ -166,19 +166,6 @@ pub fn somewhere_to_ask(ip: IpAddr, nearby: bool, trust: Trust) -> bool {
     }
 }
 
-/// Whether a name ends as a number does: its last part all digits, or `0x` and what
-/// may follow that. No name anybody has ends so; but whoever looks names up may read
-/// such a one as an address written short or in another base (`127.1`, `0x7f.0.0.1`,
-/// `017700000001` are all this machine to some), which is not what it was looked at
-/// as here. So one that is no address as we read addresses, and ends so, is nowhere
-/// to send anybody, where the name is another's to look up (a proxy's).
-pub fn ends_in_a_number(name: &str) -> bool {
-    let last = name.trim_end_matches('.').rsplit('.').next().unwrap_or_default();
-    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
-    let digits = !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit());
-    digits || hex.is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
 /// Some bytes of one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part {
@@ -508,18 +495,6 @@ impl Chunked {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_name_that_may_be_read_as_an_address_is_told_by_how_it_ends() {
-        for number in
-            ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.01", "10.0.0.1.", "example.0x", "a.b.0XfF", "1.2.3.4.5"]
-        {
-            assert!(ends_in_a_number(number), "{number}");
-        }
-        for name in ["example.com", "1.example", "0x7f.example", "a1", "x0x1", "1e3.", "127.0.0.1a", ""] {
-            assert!(!ends_in_a_number(name), "{name}");
-        }
-    }
 
     #[test]
     fn a_file_is_where_the_seed_and_its_name_say() {

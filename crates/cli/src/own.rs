@@ -6,7 +6,7 @@
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
-//!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT] ...
+//!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
 //!
@@ -40,8 +40,9 @@
 //!
 //! `--proxy` names a proxy (SOCKS5) that everything gone to is gone to through: peers,
 //! trackers over HTTP, web seeds. `socks5h://` has the proxy look names up, so that
-//! nobody here is asked whose they are; a web seed is then asked by its name only
-//! with `--nearby-web-seeds`, where the name leads being the proxy's to know. What cannot go through it is not gone to: no
+//! nobody here is asked whose they are; a web seed is then asked by an address only,
+//! where a name leads being the proxy's to know. `--proxy-file` reads the same from
+//! the first line of a file, for a password that is not to be read off the command. What cannot go through it is not gone to: no
 //! peer over uTP, no tracker over UDP. The DHT, the network here and the router are
 //! asked as ever, and are for `--no-dht`, `--no-lsd` and `--no-port-forwarding`.
 //!
@@ -261,9 +262,13 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 only = Some(numbers.context("--files needs the numbers of the files to have, as 0,2")?);
             }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
-            "--proxy" => {
-                let said = args.next().context("--proxy needs a proxy, as socks5://host:port")?;
-                let proxy = Proxy::parse(&said).map_err(|error| anyhow::anyhow!("--proxy: {error}"))?;
+            "--proxy" | "--proxy-file" => {
+                let mut said = args.next().with_context(|| format!("{arg} needs a proxy, as socks5://host:port"))?;
+                if arg == "--proxy-file" {
+                    let read = std::fs::read_to_string(&said).with_context(|| format!("reading {said}"))?;
+                    said = read.lines().next().unwrap_or_default().to_owned();
+                }
+                let proxy = Proxy::parse(&said).map_err(|error| anyhow::anyhow!("{arg}: {error}"))?;
                 config.proxy = Some(proxy);
             }
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
