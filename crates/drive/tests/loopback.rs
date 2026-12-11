@@ -18,9 +18,13 @@ use tokio::{
 use torrent_core::{
     PeerId,
     bencode::Item,
-    hash,
+    exchange, hash,
+    magnet::Magnet,
     metainfo::{Limits, Metainfo},
-    wire::{BlockRequest, Decoder, Handshake, Message, Reserved},
+    wire::{
+        BlockRequest, Decoder, ExtendedHandshake, Handshake, Message, PexFlags, PexMessage, Reserved, UT_METADATA,
+        UT_PEX,
+    },
 };
 use torrent_drive::{Add, Client, Config, Handle, Start, Stats, TrackerState};
 
@@ -48,6 +52,17 @@ fn bytes(length: usize, mut state: u64) -> Vec<u8> {
 
 /// Writes files under `dir/name` and makes the torrent of them.
 fn make(dir: &Path, name: &str, files: &[(&[&str], Vec<u8>)], piece_length: usize, trackers: &[&[String]]) -> Vec<u8> {
+    make_as(dir, name, files, piece_length, trackers, false)
+}
+
+fn make_as(
+    dir: &Path,
+    name: &str,
+    files: &[(&[&str], Vec<u8>)],
+    piece_length: usize,
+    trackers: &[&[String]],
+    private: bool,
+) -> Vec<u8> {
     let mut all = Vec::new();
     let mut listed = Vec::new();
     for (path, content) in files {
@@ -61,12 +76,15 @@ fn make(dir: &Path, name: &str, files: &[(&[&str], Vec<u8>)], piece_length: usiz
         ]));
     }
     let pieces: Vec<u8> = all.chunks(piece_length).flat_map(|piece| hash::sha1(piece).0).collect();
-    let info = Item::dict([
+    let mut info = Item::dict([
         ("files", Item::list(listed)),
         ("name", Item::from(name)),
         ("piece length", Item::from(piece_length as i64)),
         ("pieces", Item::from(pieces)),
     ]);
+    if private {
+        info.insert("private", 1i64);
+    }
     let tiers = trackers.iter().map(|tier| Item::list(tier.iter().map(|url| Item::from(url.as_str()))));
     Item::dict([("announce-list", Item::list(tiers)), ("info", info)]).encode()
 }
@@ -365,9 +383,14 @@ impl Stranger {
     }
 
     async fn shake(port: u16, swarm: [u8; 20]) -> Stranger {
+        Stranger::shake_as(port, swarm, b'x').await
+    }
+
+    /// One of several at once: a client takes no two that say they are the same.
+    async fn shake_as(port: u16, swarm: [u8; 20], who: u8) -> Stranger {
         let mut stranger = Stranger::come(port).await;
         let mut ours = Vec::new();
-        Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([b'x'; 20]) }
+        Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([who; 20]) }
             .encode(&mut ours);
         stranger.stream.write_all(&ours).await.unwrap();
         let mut theirs = [0; 68];
@@ -392,6 +415,18 @@ impl Stranger {
         frame.resize(4 + length, 0);
         timeout(LONG, self.stream.read_exact(&mut frame[4..])).await.expect("the rest of it").ok()?;
         Some(frame)
+    }
+
+    /// The next message of an extension, under the number it was said under.
+    async fn hear_extended(&mut self, id: u8) -> Vec<u8> {
+        loop {
+            let frame = self.hear().await.expect("a message of an extension");
+            if let Message::Extended { id: under, payload } = Decoder::default().decode(&frame).unwrap().unwrap().0
+                && under == id
+            {
+                return payload.to_vec();
+            }
+        }
     }
 
     /// Waits to be let go of: whatever is still said to it first, and then the end.
@@ -477,6 +512,141 @@ async fn strangers_that_talk_nonsense_are_let_go_and_one_that_asks_properly_is_g
     same(&seed_dir.join("files/one"), &leech_dir.join("files/one"), &files);
     fs::remove_dir_all(seed_dir).unwrap();
     fs::remove_dir_all(leech_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_known_only_by_its_hash_is_asked_of_peers_and_then_fetched() {
+    let (seed_dir, leech_dir) = (scratch("magnet-seed"), scratch("magnet-leech"));
+    let (tracker, _) = http_tracker().await;
+    // Pieces enough that what the torrent is does not fit in one piece of saying so.
+    let files: Vec<(&[&str], Vec<u8>)> =
+        vec![(&["big.bin"], bytes(16 * 1024 * 1024 + 5, 7)), (&["small.txt"], b"small".to_vec())];
+    let torrent = make(&seed_dir.join("files"), "linked", &files, 16 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    assert!(parsed.info.raw.len() > 16 * 1024);
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    let seeding = client().await;
+    let with_tracker = Add { trackers: vec![vec![tracker.clone()]], ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(with_tracker).await.unwrap();
+    whole(&mut seed).await;
+    until(&mut seed, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. })).await;
+
+    // All the other has is the link: the hash, a name to go by meanwhile, and a tracker.
+    let link = format!("magnet:?xt=urn:btih:{hex}&dn=what+the+link+calls+it&tr={tracker}");
+    let magnet = Magnet::parse(&link).unwrap();
+    let leeching = client().await;
+    let mut leech = leeching.add(Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"))).await.unwrap();
+    let first = leech.stats();
+    assert_eq!((first.described, first.pieces, first.finished), (false, 0, false));
+    assert_eq!(first.name.as_deref(), Some("what the link calls it"));
+    timeout(LONG, leech.described()).await.expect("in a minute").expect("no stop");
+    assert_eq!((leech.stats().name.as_deref(), leech.stats().pieces), (Some("linked"), parsed.info.piece_count()));
+    whole(&mut leech).await;
+    assert_eq!(leech.stats().wasted, 0);
+    // What it is was kept, as the peers gave it and as the torrent's file has it.
+    let kept = leech_dir.join("state").join(format!("{hex}.info"));
+    assert!(fs::read(&kept).unwrap() == parsed.info.raw);
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/linked"), &leech_dir.join("files/linked"), &files);
+    drop((leeching, seeding));
+
+    // Taken up again by the hash alone, with nobody to ask: it is known what it is, and
+    // that all of it is here.
+    let again = client().await;
+    let bare = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let back = again.add(Add::magnet(&bare, leech_dir.join("files"), leech_dir.join("state"))).await.unwrap();
+    let stats = back.stats();
+    assert_eq!((stats.described, stats.finished, stats.name.as_deref()), (true, true, Some("linked")));
+    // And it is one to give what it is to another that has only the link.
+    let third_dir = scratch("magnet-third");
+    let third = client().await;
+    let from = Add {
+        peers: vec![([127, 0, 0, 1], again.port()).into()],
+        ..Add::magnet(&bare, third_dir.join("files"), third_dir.join("state"))
+    };
+    let mut last = third.add(from).await.unwrap();
+    whole(&mut last).await;
+    last.stop().await;
+    same(&leech_dir.join("files/linked"), &third_dir.join("files/linked"), &files);
+    // What is kept and is not the torrent's is not believed: it is asked for again.
+    fs::write(third_dir.join("state").join(format!("{hex}.info")), b"d4:name5:wronge").unwrap();
+    let asked_again = third.add(Add::magnet(&bare, third_dir.join("files"), third_dir.join("state"))).await.unwrap();
+    assert!(!asked_again.stats().described);
+    asked_again.stop().await;
+    back.stop().await;
+    for dir in [seed_dir, leech_dir, third_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_are_told_of_one_another_and_not_of_a_private_torrent() {
+    let (seed_dir, leech_dir, private_dir) = (scratch("pex-seed"), scratch("pex-leech"), scratch("pex-private"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], bytes(200_000, 5))];
+    let torrent = make(&seed_dir.join("files"), "open", &files, 32 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let swarm = parsed.info_hash.v1().unwrap().0;
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    // What a client says of itself first: that it gives the description and takes lists
+    // of peers, and where it is reached.
+    let takes = |listens: Option<u16>| {
+        let hello = ExtendedHandshake { m: vec![(UT_PEX.to_owned(), 3)], listen_port: listens, ..Default::default() };
+        hello.encode()
+    };
+    let mut first = Stranger::shake_as(seeding.port(), swarm, b'a').await;
+    let theirs = ExtendedHandshake::decode(&first.hear_extended(0).await).unwrap();
+    assert_eq!(theirs.id_of(UT_PEX), Some(exchange::OUR_ID));
+    assert!(theirs.id_of(UT_METADATA).is_some());
+    assert_eq!((theirs.metadata_size, theirs.listen_port), (Some(parsed.info.raw.len() as u32), Some(seeding.port())));
+    first.say(Message::Extended { id: 0, payload: &takes(Some(40_001)) }).await;
+    first.say(Message::HaveNone).await;
+    until(&mut seed, |stats| stats.peers == 1).await;
+    // A second one is told of the first, where the first says it listens; the first is
+    // told of nobody, the second not having said where it is.
+    let mut second = Stranger::shake_as(seeding.port(), swarm, b'b').await;
+    second.say(Message::Extended { id: 0, payload: &takes(None) }).await;
+    second.say(Message::HaveNone).await;
+    let told = PexMessage::decode(&second.hear_extended(3).await).unwrap();
+    assert_eq!(told.added, [(([127, 0, 0, 1], 40_001).into(), PexFlags(0))]);
+
+    // A client that is told of a peer goes to it.
+    let somebody = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    let mut teller = Stranger::shake_as(leeching.port(), swarm, b'c').await;
+    teller.say(Message::Extended { id: 0, payload: &takes(None) }).await;
+    teller.say(Message::HaveNone).await;
+    let list = PexMessage { added: vec![(somebody.local_addr().unwrap(), PexFlags(0))], dropped: vec![] };
+    teller.say(Message::Extended { id: exchange::OUR_ID, payload: &list.encode() }).await;
+    let (mut gone_to, _) = timeout(LONG, somebody.accept()).await.expect("somebody comes").unwrap();
+    let mut greeting = [0; 68];
+    timeout(LONG, gone_to.read_exact(&mut greeting)).await.expect("a handshake").unwrap();
+    assert_eq!(Handshake::decode(&greeting).unwrap().unwrap().info_hash, swarm);
+    // And is told of the seed by nobody but a peer: it goes there, and has the torrent.
+    let seed_at = PexMessage { added: vec![(([127, 0, 0, 1], seeding.port()).into(), PexFlags(0))], dropped: vec![] };
+    let mut other = Stranger::shake_as(leeching.port(), swarm, b'd').await;
+    other.say(Message::Extended { id: exchange::OUR_ID, payload: &seed_at.encode() }).await;
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/open"), &leech_dir.join("files/open"), &files);
+
+    // A private torrent is its tracker's affair: no lists, and no description for the asking.
+    let torrent = make_as(&private_dir.join("files"), "closed", &files, 32 * 1024, &[], true);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let mut closed = seeding.add(adding(&torrent, &private_dir, Start::Check)).await.unwrap();
+    whole(&mut closed).await;
+    let mut asker = Stranger::shake_as(seeding.port(), swarm, b'e').await;
+    let theirs = ExtendedHandshake::decode(&asker.hear_extended(0).await).unwrap();
+    assert_eq!((theirs.id_of(UT_PEX), theirs.id_of(UT_METADATA), theirs.metadata_size), (None, None, None));
+    closed.stop().await;
+    for dir in [seed_dir, leech_dir, private_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// How fast a torrent goes between two clients on one machine, where the network is no

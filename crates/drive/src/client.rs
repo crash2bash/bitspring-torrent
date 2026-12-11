@@ -6,12 +6,16 @@
 //! torrent, and then does whatever the torrent says is to be done. The task never waits
 //! on a socket or on the disk: a peer too slow to be written to is dropped, and the disk
 //! answers when it has.
+//!
+//! A torrent added by a magnet link begins with only its hash. Its description is asked
+//! of peers first (`torrent_core::metadata`), kept beside the journal so that it is asked
+//! for once, and then the torrent is as any other.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -23,8 +27,10 @@ use tokio::{
     time::MissedTickBehavior,
 };
 use torrent_core::{
-    Bitfield, InfoHash, PeerId,
-    metainfo::{Info, Metainfo},
+    Bitfield, InfoHash, PeerId, hash,
+    magnet::Magnet,
+    metadata::{self, Fetch},
+    metainfo::{Info, Limits, Metainfo, Version},
     picker::PeerKey,
     time::Time,
     torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
@@ -76,8 +82,12 @@ pub enum Error {
 /// A torrent to add.
 #[derive(Debug, Clone)]
 pub struct Add {
-    pub info: Arc<Info>,
+    /// What the torrent is, if that is known. Of one known only by its hash, it is asked
+    /// of peers.
+    pub info: Option<Arc<Info>>,
     pub info_hash: InfoHash,
+    /// What it is called until it is known what it is.
+    pub name: Option<String>,
     /// The trackers, in their tiers.
     pub trackers: Vec<Vec<String>>,
     /// The folder its files go in.
@@ -92,7 +102,8 @@ pub struct Add {
 impl Add {
     pub fn new(torrent: Metainfo, dir: impl Into<PathBuf>, state: impl Into<PathBuf>) -> Add {
         Add {
-            info: Arc::new(torrent.info),
+            name: Some(torrent.info.name.clone()),
+            info: Some(Arc::new(torrent.info)),
             info_hash: torrent.info_hash,
             trackers: torrent.announce,
             dir: dir.into(),
@@ -101,11 +112,34 @@ impl Add {
             peers: Vec::new(),
         }
     }
+
+    /// A torrent known by a magnet link: its hash, and where to begin looking for peers.
+    /// Each tracker of the link is a way of its own to the swarm. Of the peers the link
+    /// names, those named by number are kept.
+    pub fn magnet(magnet: &Magnet, dir: impl Into<PathBuf>, state: impl Into<PathBuf>) -> Add {
+        Add {
+            info: None,
+            info_hash: magnet.info_hash,
+            name: magnet.name.clone(),
+            trackers: magnet.trackers.iter().map(|tracker| vec![tracker.clone()]).collect(),
+            dir: dir.into(),
+            state: state.into(),
+            start: Start::default(),
+            peers: magnet.peers.iter().filter_map(|peer| peer.parse().ok()).collect(),
+        }
+    }
 }
 
 /// How a torrent stands.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stats {
+    /// What it is called: by its description once that is here, by the link until then.
+    pub name: Option<String>,
+    /// What it is, is known. Until it is, there are no pieces to count.
+    pub described: bool,
+    /// While its description is being asked of peers: the pieces of it that have come,
+    /// and how many there are.
+    pub describing: Option<(u32, u32)>,
     pub pieces: u32,
     pub have: u32,
     /// Bytes of all its pieces, and of those still to come.
@@ -147,6 +181,8 @@ pub(crate) enum Event {
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
+    /// The disk of a torrent whose description has just come is open, or is not.
+    Opened(io::Result<(Disk, Bitfield)>),
     Stop,
 }
 
@@ -187,6 +223,63 @@ const FIRST_REDIAL: Duration = Duration::from_secs(60);
 const LONGEST_REDIAL: Duration = Duration::from_secs(60 * 60);
 /// The most peers remembered as tried.
 const MOST_TRIED: usize = 20_000;
+/// The most peers heard of from other peers that are kept to be tried. They are tried
+/// after those a tracker or the user gave: a peer's word is the cheapest there is.
+const MOST_HEARSAY: usize = 1000;
+/// The longest message taken from a peer of a torrent that is not known yet: a bitfield
+/// of any torrent there is fits, and a piece of a description many times over.
+const BEFORE_IT_IS_KNOWN: u32 = Decoder::DEFAULT_MAX_MESSAGE;
+/// What is said to be left of a torrent that is not known yet. Not nothing: nothing left
+/// is how a tracker knows a seed.
+const LEFT_UNKNOWN: u64 = 16 * 1024;
+
+/// Where a torrent's description is kept once peers have given it.
+fn description_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
+    state.join(format!("{}.info", torrent_core::ids::to_hex(swarm)))
+}
+
+/// The description kept from another time, if it is there and is this torrent's.
+fn kept_description(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<Info> {
+    let path = description_path(state, swarm);
+    let length = std::fs::metadata(&path).ok()?.len();
+    if length == 0 || length > u64::from(metadata::LONGEST) {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    let v1 = hash.v1().is_none_or(|v1| hash::sha1(&bytes) == v1);
+    let v2 = hash.v2().is_none_or(|v2| hash::sha256(&bytes) == v2);
+    if !(v1 && v2) {
+        return None;
+    }
+    Info::from_bytes(&bytes, &Limits::default()).ok().map(|(info, _)| info)
+}
+
+/// Keeps a description, whole or not at all: written beside where it goes and moved there.
+fn keep_description(state: &Path, swarm: &[u8; 20], bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(state)?;
+    let path = description_path(state, swarm);
+    let fresh = path.with_extension("info-new");
+    let _ = std::fs::remove_file(&fresh);
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&fresh, &path)
+}
+
+/// Opens the disk of a torrent, on a thread that may wait.
+fn open(
+    info: Arc<Info>,
+    swarm: [u8; 20],
+    dir: PathBuf,
+    state: PathBuf,
+    start: Start,
+    events: mpsc::Sender<Event>,
+) -> io::Result<(Disk, Bitfield)> {
+    let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
+    let report = move |done| drop(events.blocking_send(Event::Disk(done)));
+    Disk::open(&dir, &journal, info, swarm, start, report)
+}
 
 impl Client {
     pub async fn start(config: Config) -> io::Result<Client> {
@@ -239,13 +332,14 @@ impl Client {
     }
 
     /// Adds a torrent and starts it. With [`Start::Check`] this is as long as reading
-    /// all its files takes.
+    /// all its files takes. One known only by its hash is started at once, and is asked
+    /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, trackers, dir, state, start, peers } = add;
-        let swarm = match info_hash.v1() {
-            Some(v1) if info.v1_pieces.is_some() => v1.0,
-            _ => return Err(Error::OnlyV2),
-        };
+        let Add { info, info_hash, name, trackers, dir, state, start, peers } = add;
+        let Some(swarm) = info_hash.v1().map(|v1| v1.0) else { return Err(Error::OnlyV2) };
+        if info.as_ref().is_some_and(|info| info.v1_pieces.is_none()) {
+            return Err(Error::OnlyV2);
+        }
         let (events, coming) = mpsc::channel(EVENTS);
         {
             let mut torrents = self.shared.torrents();
@@ -254,46 +348,40 @@ impl Client {
             }
             torrents.insert(swarm, events.clone());
         }
-        let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
-        let report = {
-            let events = events.clone();
-            move |done| drop(events.blocking_send(Event::Disk(done)))
-        };
+        // What it is, from the file it was added by or from what peers gave another time;
+        // and with that, its disk.
         let opening = {
-            let info = info.clone();
-            tokio::task::spawn_blocking(move || Disk::open(&dir, &journal, info, swarm, start, report))
+            let (dir, state, events) = (dir.clone(), state.clone(), events.clone());
+            tokio::task::spawn_blocking(move || {
+                let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
+                let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
+                open(info.clone(), swarm, dir, state, start, events).map(|(disk, have)| Some((info, disk, have)))
+            })
         };
         let opened = match opening.await {
             Ok(opened) => opened,
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
-        let (disk, have) = match opened {
-            Ok(opened) => opened,
+        let what = match opened {
+            Ok(Some((info, disk, have))) => What::Here(Box::new(Whole::new(&self.shared, info, disk, &have))),
+            Ok(None) => What::Asking(Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port))),
             Err(error) => {
                 self.shared.torrents().remove(&swarm);
                 return Err(error.into());
             }
         };
-
-        let layout = Arc::new(info.layout.clone());
-        let here: u64 = have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum();
-        let whole = have.all();
-        let config = torrent_core::torrent::Config { seed: chance(), ..self.shared.config.torrent.clone() };
-        let torrent = Torrent::new(layout, &have, config);
-        let counters = Counters { uploaded: 0, downloaded: 0, left: info.layout.size() - here };
-        let (counters_out, counters_in) = watch::channel(counters);
-        let (phase_out, phase_in) = watch::channel(if whole { Phase::Whole } else { Phase::Fetching });
-        // How it stands is known from the start, not from the first second on.
-        let size = info.layout.size();
-        let stats = Stats {
-            pieces: have.len(),
-            have: have.count(),
-            size,
-            left: size - here,
-            finished: torrent.is_finished(),
-            ..Stats::default()
+        // What it is called is what its description calls it, whatever the link said.
+        let name = match &what {
+            What::Here(whole) => Some(whole.info.name.clone()),
+            _ => name,
         };
-        let (stats_out, stats_in) = watch::channel(stats);
+        let (left, whole) = match &what {
+            What::Here(whole) => (whole.info.layout.size() - whole.here, whole.torrent.have().all()),
+            _ => (LEFT_UNKNOWN, false),
+        };
+        let (counters_out, counters_in) = watch::channel(Counters { uploaded: 0, downloaded: 0, left });
+        let (phase_out, phase_in) = watch::channel(if whole { Phase::Whole } else { Phase::Fetching });
+        let (stats_out, stats_in) = watch::channel(Stats::default());
 
         // Each tier is kept by itself: the trackers of one are each other's stand-ins, and
         // those of another are another way to the swarm.
@@ -320,25 +408,30 @@ impl Client {
             tiers.push(tokio::spawn(tier.keep(move |peers| drop(events.try_send(Event::Found(peers))))));
         }
 
-        let running = Running {
+        let decoder = match &what {
+            What::Here(whole) => Decoder::for_pieces(whole.info.piece_count()),
+            _ => Decoder::new(BEFORE_IT_IS_KNOWN),
+        };
+        let mut running = Running {
             shared: self.shared.clone(),
-            decoder: Decoder::for_pieces(info.piece_count()),
-            info,
+            decoder,
+            what,
+            name,
+            dir,
+            state,
+            start,
             swarm,
-            torrent,
-            disk: Some(disk),
             events: events.clone(),
             lines: HashMap::new(),
-            air: HashMap::new(),
             next_key: 0,
             began: Instant::now(),
             known: VecDeque::new(),
+            hearsay: VecDeque::new(),
             queued: HashSet::new(),
             tried: HashMap::new(),
             banned: HashSet::new(),
             ourselves: HashSet::new(),
             dialing: HashSet::new(),
-            here,
             error: None,
             last_parting: None,
             rates: Rates::default(),
@@ -348,6 +441,8 @@ impl Client {
             states,
             tiers,
         };
+        // How it stands is known from the start, not from the first second on.
+        running.tell();
         let _ = events.try_send(Event::Found(peers));
         let task = tokio::spawn(running.run(coming));
         Ok(Handle { stats: stats_in, events, task })
@@ -379,16 +474,25 @@ impl Handle {
         self.stats.borrow_and_update().clone()
     }
 
+    /// Waits until it is known what the torrent is: at once, for one added by its file.
+    pub async fn described(&mut self) -> Result<(), String> {
+        self.until(|stats| stats.described).await
+    }
+
     /// Waits until everything wanted is here; or until the torrent has stopped for good,
     /// with why.
     pub async fn finished(&mut self) -> Result<(), String> {
+        self.until(|stats| stats.finished).await
+    }
+
+    async fn until(&mut self, it_is: impl Fn(&Stats) -> bool) -> Result<(), String> {
         loop {
             {
                 let stats = self.stats.borrow_and_update();
                 if let Some(error) = &stats.error {
                     return Err(error.clone());
                 }
-                if stats.finished {
+                if it_is(&stats) {
                     return Ok(());
                 }
             }
@@ -445,21 +549,68 @@ impl Rates {
     }
 }
 
+/// A torrent that is known, and its disk.
+struct Whole {
+    info: Arc<Info>,
+    torrent: Torrent,
+    disk: Option<Disk>,
+    /// Blocks of pieces that are not whole yet.
+    air: HashMap<u32, Vec<Option<Held>>>,
+    /// Bytes of the pieces that are here.
+    here: u64,
+}
+
+impl Whole {
+    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield) -> Whole {
+        let layout = Arc::new(info.layout.clone());
+        let here = have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum();
+        // A torrent marked private is its tracker's affair: its peers are not told of
+        // one another, nor is anybody with only its hash told what it is.
+        let open = !info.private;
+        let config = torrent_core::torrent::Config {
+            seed: chance(),
+            listen_port: Some(shared.port),
+            description: open.then(|| Arc::from(info.raw.as_slice())),
+            exchange: open,
+            ..shared.config.torrent.clone()
+        };
+        let torrent = Torrent::new(layout, have, config);
+        Whole { info, torrent, disk: Some(disk), air: HashMap::new(), here }
+    }
+
+    fn ask(&self, job: Job) {
+        if let Some(disk) = &self.disk {
+            disk.ask(job);
+        }
+    }
+}
+
+/// How far a torrent has come to being one.
+enum What {
+    /// Only its hash is known: what it is, is being asked of peers.
+    Asking(Fetch),
+    /// What it is has come, and its disk is being opened. Nobody is connected.
+    Opening(Arc<Info>),
+    Here(Box<Whole>),
+}
+
 struct Running {
     shared: Arc<Shared>,
     decoder: Decoder,
-    info: Arc<Info>,
+    what: What,
+    name: Option<String>,
+    dir: PathBuf,
+    state: PathBuf,
+    start: Start,
     swarm: [u8; 20],
-    torrent: Torrent,
-    disk: Option<Disk>,
     events: mpsc::Sender<Event>,
     lines: HashMap<PeerKey, Conn>,
-    /// Blocks of pieces that are not whole yet.
-    air: HashMap<u32, Vec<Option<Held>>>,
     next_key: u32,
     began: Instant,
-    /// Peers heard of, to be tried in the order they were heard of.
+    /// Peers heard of from a tracker or the user, to be tried in the order heard of.
     known: VecDeque<SocketAddr>,
+    /// Peers heard of from peers, tried when there are none of the others.
+    hearsay: VecDeque<SocketAddr>,
     queued: HashSet<SocketAddr>,
     /// Peers that were tried, and when: they are left alone for a while.
     tried: HashMap<SocketAddr, Tried>,
@@ -468,8 +619,6 @@ struct Running {
     /// Addresses that turned out to be our own.
     ourselves: HashSet<SocketAddr>,
     dialing: HashSet<SocketAddr>,
-    /// Bytes of the pieces that are here.
-    here: u64,
     error: Option<String>,
     last_parting: Option<String>,
     rates: Rates,
@@ -485,8 +634,15 @@ impl Running {
         Time::from_micros(self.began.elapsed().as_micros() as u64)
     }
 
+    fn whole(&mut self) -> Option<&mut Whole> {
+        match &mut self.what {
+            What::Here(whole) => Some(whole),
+            _ => None,
+        }
+    }
+
     fn ours(&self) -> Handshake {
-        let v2 = matches!(self.info.version, torrent_core::metainfo::Version::Hybrid);
+        let v2 = matches!(&self.what, What::Here(whole) if whole.info.version == Version::Hybrid);
         Handshake { reserved: Reserved::ours(false, v2), info_hash: self.swarm, peer_id: self.shared.peer_id }
     }
 
@@ -512,7 +668,11 @@ impl Running {
                 }
                 _ = second.tick() => {
                     let now = self.now();
-                    self.torrent.tick(now);
+                    match &mut self.what {
+                        What::Asking(fetch) => fetch.tick(now),
+                        What::Opening(_) => {}
+                        What::Here(whole) => whole.torrent.tick(now),
+                    }
                     self.act();
                     self.tell();
                 }
@@ -528,24 +688,33 @@ impl Running {
         let now = self.now();
         match event {
             Event::Peer(key, _) if !self.lines.contains_key(&key) => {}
-            Event::Peer(key, FromPeer::Frame(frame)) => match self.decoder.decode(&frame) {
-                Ok(Some((message, _))) => {
-                    if let Verdict::Keep(block) = self.torrent.message(key, &message, now) {
-                        let blocks = self.info.layout.blocks_in(block.piece) as usize;
-                        let piece = self.air.entry(block.piece).or_insert_with(|| (0..blocks).map(|_| None).collect());
+            Event::Peer(key, FromPeer::Frame(frame)) => match (self.decoder.decode(&frame), &mut self.what) {
+                (Ok(Some((message, _))), What::Here(whole)) => {
+                    if let Verdict::Keep(block) = whole.torrent.message(key, &message, now) {
+                        let blocks = whole.info.layout.blocks_in(block.piece) as usize;
+                        let piece = whole.air.entry(block.piece).or_insert_with(|| (0..blocks).map(|_| None).collect());
                         if let Some(place) = piece.get_mut(block.index as usize) {
                             *place = Some(Held { frame, at: PIECE_HEADER_LEN });
                         }
                     }
                 }
-                Ok(None) | Err(_) => self.part(key),
+                (Ok(Some((message, _))), What::Asking(fetch)) => fetch.message(key, &message, now),
+                _ => self.part(key),
             },
-            Event::Peer(key, FromPeer::Sent(request)) => self.torrent.sent(key, request, now),
+            Event::Peer(key, FromPeer::Sent(request)) => {
+                if let Some(whole) = self.whole() {
+                    whole.torrent.sent(key, request, now);
+                }
+            }
             Event::Peer(key, FromPeer::Closed(why)) => {
                 self.last_parting = Some(why);
                 self.part(key);
             }
-            Event::Disk(Done::Checked { piece, result }) => self.torrent.checked(piece, result, now),
+            Event::Disk(Done::Checked { piece, result }) => {
+                if let Some(whole) = self.whole() {
+                    whole.torrent.checked(piece, result, now);
+                }
+            }
             Event::Disk(Done::Read { peer, request, data }) => {
                 let full = self
                     .lines
@@ -555,15 +724,14 @@ impl Running {
                     self.part(peer);
                 }
             }
-            Event::Disk(Done::Failed(why)) => {
-                // Nothing can be kept and nothing given: the torrent stands still, and says why.
-                self.error = Some(why);
-                for key in self.lines.keys().copied().collect::<Vec<_>>() {
-                    self.part(key);
+            // Nothing can be kept and nothing given: the torrent stands still, and says why.
+            Event::Disk(Done::Failed(why)) => self.stand_still(why),
+            Event::Opened(Ok((disk, have))) => {
+                if let What::Opening(info) = &self.what {
+                    self.begin(info.clone(), disk, &have);
                 }
-                self.disk = None;
-                self.tell();
             }
+            Event::Opened(Err(error)) => self.stand_still(error.to_string()),
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false),
             Event::Dialed { addr, result } => {
                 self.dialing.remove(&addr);
@@ -572,24 +740,79 @@ impl Running {
                     Err(_) => self.leave_alone(addr),
                 }
             }
-            Event::Found(peers) => {
-                for addr in peers {
-                    let addr = normalised(addr);
-                    let resting = self.tried.get(&addr).is_some_and(|tried| {
-                        let rest = FIRST_REDIAL * 2u32.saturating_pow(tried.times.saturating_sub(1)).min(64);
-                        tried.at.elapsed() < rest.min(LONGEST_REDIAL)
-                    });
-                    let connected = self.lines.values().any(|conn| conn.addr == addr);
-                    let not_one = self.banned.contains(&addr.ip()) || self.ourselves.contains(&addr);
-                    let taken = resting || connected || self.dialing.contains(&addr) || not_one;
-                    if !taken && self.known.len() < MOST_KNOWN && self.queued.insert(addr) {
-                        self.known.push_back(addr);
-                    }
-                }
-            }
+            Event::Found(peers) => self.found(peers, false),
             Event::Stop => return false,
         }
         true
+    }
+
+    /// The torrent can go no further, and says why.
+    fn stand_still(&mut self, why: String) {
+        self.error = Some(why);
+        for key in self.lines.keys().copied().collect::<Vec<_>>() {
+            self.part(key);
+        }
+        if let Some(whole) = self.whole() {
+            whole.disk = None;
+        }
+        self.tell();
+    }
+
+    /// Peers were heard of: from a tracker or the user, or, as `hearsay`, from a peer.
+    fn found(&mut self, peers: Vec<SocketAddr>, hearsay: bool) {
+        for addr in peers {
+            let addr = normalised(addr);
+            let resting = self.tried.get(&addr).is_some_and(|tried| {
+                let rest = FIRST_REDIAL * 2u32.saturating_pow(tried.times.saturating_sub(1)).min(64);
+                tried.at.elapsed() < rest.min(LONGEST_REDIAL)
+            });
+            let connected = self.lines.values().any(|conn| conn.addr == addr);
+            let not_one = self.banned.contains(&addr.ip()) || self.ourselves.contains(&addr);
+            let taken = resting || connected || self.dialing.contains(&addr) || not_one;
+            let (list, most) = if hearsay { (&mut self.hearsay, MOST_HEARSAY) } else { (&mut self.known, MOST_KNOWN) };
+            if !taken && list.len() < most && self.queued.insert(addr) {
+                list.push_back(addr);
+            }
+        }
+    }
+
+    /// The description has come, from peers and with the hash it should have.
+    fn described(&mut self, bytes: Vec<u8>) {
+        let info = match Info::from_bytes(&bytes, &Limits::default()) {
+            Ok((info, _)) if info.v1_pieces.is_some() => Arc::new(info),
+            Ok(_) => return self.stand_still(Error::OnlyV2.to_string()),
+            Err(error) => return self.stand_still(format!("the torrent's description cannot be read: {error}")),
+        };
+        // Whoever is connected was greeted as by one who knows nothing, and has said what
+        // it has to one who could not tell what that meant. They are let go and gone back
+        // to, first of all: they are known to be there.
+        let were: Vec<SocketAddr> = self.lines.drain().map(|(_, conn)| conn.addr).collect();
+        for addr in were.into_iter().rev() {
+            if self.queued.insert(addr) {
+                self.known.push_front(addr);
+            }
+        }
+        self.name = Some(info.name.clone());
+        self.what = What::Opening(info.clone());
+        let (swarm, dir, state, start) = (self.swarm, self.dir.clone(), self.state.clone(), self.start);
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let opened = keep_description(&state, &swarm, &bytes)
+                .and_then(|()| open(info, swarm, dir, state, start, events.clone()));
+            let _ = events.blocking_send(Event::Opened(opened));
+        });
+        self.tell();
+    }
+
+    /// The disk is open: the torrent is one like any other from here.
+    fn begin(&mut self, info: Arc<Info>, disk: Disk, have: &Bitfield) {
+        self.decoder = Decoder::for_pieces(info.piece_count());
+        let whole = Whole::new(&self.shared, info, disk, have);
+        if whole.torrent.is_finished() {
+            self.phase.send_replace(Phase::Whole);
+        }
+        self.what = What::Here(Box::new(whole));
+        self.tell();
     }
 
     /// A peer and we have shaken hands, or it has and we are about to.
@@ -603,7 +826,8 @@ impl Running {
         }
         let twice = self.lines.values().any(|conn| conn.id == theirs.peer_id);
         let full = self.lines.len() >= self.shared.config.most_peers;
-        if twice || full || self.error.is_some() || self.banned.contains(&addr.ip()) {
+        let opening = matches!(self.what, What::Opening(_));
+        if twice || full || opening || self.error.is_some() || self.banned.contains(&addr.ip()) {
             return;
         }
         let key = PeerKey(self.next_key);
@@ -617,9 +841,18 @@ impl Running {
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
         self.lines.insert(key, Conn { line, addr, id: theirs.peer_id });
         // What we know is in our handshake always; what both know is what the peer's adds.
-        let hello = Hello { fast: theirs.reserved.fast(), extended: theirs.reserved.extension_protocol() };
+        let hello = Hello {
+            fast: theirs.reserved.fast(),
+            extended: theirs.reserved.extension_protocol(),
+            addr: Some(addr),
+            dialed: we_went,
+        };
         let now = self.now();
-        self.torrent.peer_connected(key, hello, now);
+        match &mut self.what {
+            What::Asking(fetch) => fetch.peer_connected(key, hello),
+            What::Opening(_) => {}
+            What::Here(whole) => whole.torrent.peer_connected(key, hello, now),
+        }
     }
 
     /// A peer is not to be tried again for a while, longer each time.
@@ -639,47 +872,69 @@ impl Running {
         if let Some(conn) = self.lines.remove(&key) {
             self.leave_alone(conn.addr);
             let now = self.now();
-            self.torrent.peer_closed(key, now);
+            match &mut self.what {
+                What::Asking(fetch) => fetch.peer_closed(key),
+                What::Opening(_) => {}
+                What::Here(whole) => whole.torrent.peer_closed(key, now),
+            }
+        }
+    }
+
+    /// Says something to a peer; one that is not reading what it is told is let go.
+    fn say(&mut self, peer: PeerKey, message: torrent_core::torrent::Outgoing) {
+        let full =
+            self.lines.get(&peer).is_some_and(|conn| conn.line.to_write.try_send(ToPeer::Message(message)).is_err());
+        if full {
+            self.part(peer);
+        }
+    }
+
+    /// One that lied is let go, and nothing from where it is is taken again.
+    fn shut_out(&mut self, peer: PeerKey, lied: bool) {
+        if let Some(conn) = self.lines.remove(&peer) {
+            if lied {
+                self.banned.insert(conn.addr.ip());
+            }
+            self.leave_alone(conn.addr);
         }
     }
 
     /// Does everything the torrent says is to be done.
     fn act(&mut self) {
-        while let Some(output) = self.torrent.poll() {
+        while let What::Asking(fetch) = &mut self.what {
+            match fetch.poll() {
+                Some(metadata::Output::Send { peer, message }) => self.say(peer, message),
+                Some(metadata::Output::Lied { peer }) => self.shut_out(peer, true),
+                Some(metadata::Output::Done(bytes)) => self.described(bytes),
+                None => break,
+            }
+        }
+        while let Some(output) = self.whole().and_then(|whole| whole.torrent.poll()) {
+            let now = self.now();
+            let Some(whole) = self.whole() else { break };
             match output {
-                Output::Send { peer, message } => {
-                    let full = self
-                        .lines
-                        .get(&peer)
-                        .is_some_and(|conn| conn.line.to_write.try_send(ToPeer::Message(message)).is_err());
-                    if full {
-                        self.part(peer);
-                    }
-                }
-                Output::Upload { peer, request } => self.ask(Job::Read { peer, request }),
+                Output::Send { peer, message } => self.say(peer, message),
+                Output::Upload { peer, request } => whole.ask(Job::Read { peer, request }),
                 Output::Check { piece } => {
                     let blocks: Option<Vec<Held>> =
-                        self.air.remove(&piece).and_then(|blocks| blocks.into_iter().collect());
+                        whole.air.remove(&piece).and_then(|blocks| blocks.into_iter().collect());
                     match blocks {
-                        Some(blocks) => self.ask(Job::Check { piece, blocks }),
+                        Some(blocks) => whole.ask(Job::Check { piece, blocks }),
                         // The torrent counted blocks that are not here: it is told the
                         // piece is wrong, and fetches it again.
-                        None => {
-                            let now = self.now();
-                            self.torrent.checked(piece, torrent_core::torrent::Checked::Bad, now);
-                        }
+                        None => whole.torrent.checked(piece, torrent_core::torrent::Checked::Bad, now),
                     }
                 }
                 Output::Save { piece } => {
-                    self.here += u64::from(self.info.layout.piece_len(piece));
-                    self.ask(Job::Save { piece });
+                    whole.here += u64::from(whole.info.layout.piece_len(piece));
+                    whole.ask(Job::Save { piece });
                 }
                 Output::Discard { piece, remember } => {
-                    self.air.remove(&piece);
-                    self.ask(Job::Discard { piece, remember });
+                    whole.air.remove(&piece);
+                    whole.ask(Job::Discard { piece, remember });
                 }
                 Output::DiscardBlocks { piece, blocks } => {
-                    if let Some(held) = self.air.get_mut(&piece) {
+                    if let Some(held) = whole.air.get_mut(&piece) {
                         for block in blocks {
                             if let Some(place) = held.get_mut(block as usize) {
                                 *place = None;
@@ -687,14 +942,8 @@ impl Running {
                         }
                     }
                 }
-                Output::Close { peer, why } => {
-                    if let Some(conn) = self.lines.remove(&peer) {
-                        if why == Why::Lied {
-                            self.banned.insert(conn.addr.ip());
-                        }
-                        self.leave_alone(conn.addr);
-                    }
-                }
+                Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied),
+                Output::Peers { addrs, .. } => self.found(addrs, true),
                 Output::Finished => {
                     self.phase.send_if_modified(|phase| {
                         let fetching = *phase == Phase::Fetching;
@@ -709,21 +958,20 @@ impl Running {
         }
     }
 
-    fn ask(&mut self, job: Job) {
-        if let Some(disk) = &self.disk {
-            disk.ask(job);
-        }
-    }
-
     /// Goes to peers heard of, while there is room for more and something to get.
     fn dial(&mut self) {
+        let wanted = match &self.what {
+            What::Asking(_) => true,
+            What::Opening(_) => false,
+            What::Here(whole) => !whole.torrent.is_finished(),
+        };
         let config = &self.shared.config;
-        while self.error.is_none()
-            && !self.torrent.is_finished()
+        while wanted
+            && self.error.is_none()
             && self.dialing.len() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
-            let Some(addr) = self.known.pop_front() else { break };
+            let Some(addr) = self.known.pop_front().or_else(|| self.hearsay.pop_front()) else { break };
             self.queued.remove(&addr);
             if self.banned.contains(&addr.ip()) || self.lines.values().any(|conn| conn.addr == addr) {
                 continue;
@@ -739,31 +987,50 @@ impl Running {
 
     /// Says how the torrent stands, to whoever watches and to the trackers.
     fn tell(&mut self) {
-        let size = self.info.layout.size();
-        let (downloaded, uploaded) = (self.torrent.downloaded(), self.torrent.uploaded());
-        self.rates.measure(downloaded, uploaded);
-        let left = size - self.here.min(size);
-        self.counters.send_replace(Counters { uploaded, downloaded, left });
-        let have: &Bitfield = self.torrent.have();
-        let stats = Stats {
-            pieces: have.len(),
-            have: have.count(),
-            size,
-            left,
-            downloaded,
-            uploaded,
-            wasted: self.torrent.wasted(),
-            down_rate: self.rates.down,
-            up_rate: self.rates.up,
+        let now = self.now();
+        let mut stats = Stats {
+            name: self.name.clone(),
+            left: LEFT_UNKNOWN,
             peers: self.lines.len(),
-            known: self.known.len(),
-            finished: self.torrent.is_finished(),
-            holdup: self.torrent.holdup(self.now()),
+            known: self.known.len() + self.hearsay.len(),
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),
             trackers: self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+            ..Stats::default()
         };
-        self.stats.send_replace(stats);
+        match &self.what {
+            What::Asking(fetch) => stats.describing = fetch.progress(),
+            What::Opening(_) => {}
+            What::Here(whole) => {
+                let size = whole.info.layout.size();
+                let (downloaded, uploaded) = (whole.torrent.downloaded(), whole.torrent.uploaded());
+                self.rates.measure(downloaded, uploaded);
+                let have: &Bitfield = whole.torrent.have();
+                stats = Stats {
+                    described: true,
+                    pieces: have.len(),
+                    have: have.count(),
+                    size,
+                    left: size - whole.here.min(size),
+                    downloaded,
+                    uploaded,
+                    wasted: whole.torrent.wasted(),
+                    down_rate: self.rates.down,
+                    up_rate: self.rates.up,
+                    finished: whole.torrent.is_finished(),
+                    holdup: whole.torrent.holdup(now),
+                    ..stats
+                };
+            }
+        }
+        let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: stats.left };
+        self.counters.send_replace(counters);
+        if matches!(self.what, What::Here(_)) {
+            self.stats.send_replace(stats);
+        } else {
+            // What it is, is not known: neither is what is left of it, whatever a tracker is told.
+            self.stats.send_replace(Stats { left: 0, ..stats });
+        }
     }
 
     /// Stops: the trackers are told, the peers let go, and what was written made safe.
@@ -774,7 +1041,7 @@ impl Running {
         for tier in self.tiers.drain(..) {
             let _ = tier.await;
         }
-        if let Some(disk) = self.disk.take() {
+        if let Some(disk) = self.whole().and_then(|whole| whole.disk.take()) {
             let _ = tokio::task::spawn_blocking(move || disk.close()).await;
         }
         self.shared.torrents().remove(&self.swarm);

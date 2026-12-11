@@ -9,10 +9,10 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 
 | Module | What it is |
 |---|---|
-| `client` | The port peers come to and the torrents behind it. Each torrent is one task that owns its `Torrent` and is the only one to touch it; everything reaches it as an event, and it never waits on a socket or on the disk |
+| `client` | The port peers come to and the torrents behind it. Each torrent is one task that owns its `Torrent` and is the only one to touch it; everything reaches it as an event, and it never waits on a socket or on the disk. One added by a magnet link is asked of peers first, and what it is, is kept beside its journal |
 | `peer` | A peer over TCP: the handshake, a task that reads whole messages off the socket and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
-| `announce` | Trackers over HTTP and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
+| `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
 
 **A piece is never read back to be checked.** Its blocks stay in memory, each in the
 message it came in, are hashed there when the last has come, and are written in one go if
@@ -30,6 +30,18 @@ before any of it is waited for, a peer that does not read what is written to it 
 dropped, no more than 64 strangers at a time may be saying who they are, and where a
 peer that sent wrong bytes came from is not connected to again.
 
+**Who a tracker over HTTPS is, is the system's to say.** Its certificate is checked by
+the store of authorities and the rules of the system we run on, as a browser on it would,
+and not by a list carried along. A tracker asked in secret that sends us on to plain HTTP
+is not followed: what was asked has a passkey in it. On Android the app has to hand the
+check its way into the system first (`rustls_platform_verifier::android`); until it has,
+such a tracker is one that does not answer, and the others are asked as ever.
+
+**A peer's word for where peers are is the cheapest there is.** Peers heard of from peers
+(BEP 11) wait in a list of their own, a thousand at most, and are gone to when a tracker's
+and the user's have been; one peer is heard twice a minute at most. A torrent marked
+private tells nobody of its peers and gives nobody its description.
+
 ## What it does, measured
 
 `tests/loopback.rs` is two clients of ours and a tracker written for the test, on this
@@ -44,15 +56,29 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   two gibibytes long, a choke with something in it, a bitfield of the wrong length. Each
   is let go, and a client that came for the torrent is not disturbed. One that asks as the
   protocol has it is given the bytes it asked for, and refused what is no block.
+- A torrent known only by a magnet link: what it is (two pieces of description) is asked
+  of the peer a tracker gave, the torrent is fetched with nothing in vain, and taken up
+  again by its hash alone, with nobody to ask, it is known and whole. It then gives its
+  description to a third that has only the hash. A description kept from before that is
+  not the torrent's is not believed.
+- Peers written by hand are told of one another, each where it says it listens and none of
+  itself; a client told of a peer by a peer goes to it, and has the torrent from a seed it
+  heard of no other way. A private torrent's client offers neither lists nor description.
+- A tracker over TLS on this machine is asked and answers; sent on within the same place it
+  is followed, sent on to plain HTTP it is not; and with a certificate nobody vouches for
+  it is not spoken to at all.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
   gibibyte between two clients arrives at 1180 MiB/s and is safe on the disk at 956 MiB/s
   (an M4 Max; the network being no limit, this is the clients and the disk).
 
 ## Not here yet
 
-- Trackers over HTTPS. Peers are found by HTTP and UDP trackers, and by `--peer`.
-- Everything in step 3 of the core's list: encryption, the DHT, peer exchange, magnet
-  links, uTP, limits of speed.
+- The rest of step 3 of the core's list: encryption, the DHT, local discovery, web seeds,
+  port forwarding, uTP, limits of speed. Until there is a DHT, a magnet link with no
+  tracker and no peer in it has nobody to ask.
+- Keeping the peers that gave a description: they are let go and gone back to at once,
+  since they were greeted by one who could not read what they said they have.
+- Peers a magnet link names by name and not by number (`x.pe=host:port`).
 - Torrents of the second version only: their hash trees are not asked of peers yet.
 - Choosing files, and the order of pieces, from outside: the core does both, and `Handle`
   does not pass it on.

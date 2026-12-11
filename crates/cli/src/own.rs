@@ -2,8 +2,13 @@
 //! `torrent-drive`), while the rest of `bst` and the apps still run on librqbit.
 //!
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
+//!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!
-//! Downloads the torrent into `--downloads`, printing how it stands every second, and goes
+//! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
+//! it is, is kept in `--state`, and is asked for once.
+//!
+//! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
+//! goes in `--state`, or `.bst-own` there), printing how it stands every second, and goes
 //! on seeding it until Ctrl-C, when its trackers are told it is leaving. `--check` reads
 //! what is in the folder already and takes what is right, where otherwise only the journal
 //! in `--state` is believed. `--peer` names a peer to go to besides those trackers give.
@@ -13,6 +18,7 @@ use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::Context;
 use torrent_core::{
+    magnet,
     metainfo::{Limits, Metainfo},
     torrent::Holdup,
 };
@@ -29,6 +35,13 @@ fn why(holdup: Holdup) -> String {
 }
 
 fn line(stats: &Stats) -> String {
+    if !stats.described {
+        let how_far = match stats.describing {
+            Some((here, of)) => format!("{here} of {of} pieces of it here"),
+            None => "nobody has said how long it is".to_owned(),
+        };
+        return format!("asking what the torrent is: {how_far}  {} peers, {} more known", stats.peers, stats.known);
+    }
     let percent = if stats.size == 0 { 100.0 } else { 100.0 * (stats.size - stats.left) as f64 / stats.size as f64 };
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let mut line = format!(
@@ -51,14 +64,16 @@ fn line(stats: &Stats) -> String {
 }
 
 pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
-    let mut downloads = std::env::temp_dir().join("bst-downloads");
-    let mut state = std::env::temp_dir().join("bst-own-state");
+    // Where we are, and not a folder of a known name where everybody may write: somebody
+    // else's link waiting there would be written through.
+    let mut downloads = PathBuf::from(".");
+    let mut state = None;
     let mut config = Config::default();
     let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
-            "--state" => state = PathBuf::from(args.next().context("--state needs a folder")?),
+            "--state" => state = Some(PathBuf::from(args.next().context("--state needs a folder")?)),
             "--port" => {
                 let port: u16 =
                     args.next().context("--port needs a number")?.parse().context("--port needs a number")?;
@@ -72,25 +87,32 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                     .context("--peer needs an address, as 10.0.0.1:6881")?,
             ),
             other if other.starts_with("--") => anyhow::bail!("bst own does not know {other}"),
-            other => file = Some(PathBuf::from(other)),
+            other => file = Some(other.to_owned()),
         }
     }
-    let file = file.context("bst own needs a .torrent file")?;
-    let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-    let torrent = Metainfo::from_bytes(&bytes, &Limits::default())
-        .with_context(|| format!("{} is not a torrent", file.display()))?;
-    println!("{}: {} pieces, {} files", torrent.info.name, torrent.info.piece_count(), torrent.info.files.len());
+    let file = file.context("bst own needs a .torrent file or a magnet link")?;
+    let state = state.unwrap_or_else(|| downloads.join(".bst-own"));
+    let (files, state) = (std::path::absolute(&downloads)?, std::path::absolute(state)?);
+    // A file that is there is a file, whatever it is called; what is not is a link, or a hash.
+    let mut add = if std::path::Path::new(&file).is_file() {
+        let bytes = std::fs::read(&file).with_context(|| format!("reading {file}"))?;
+        let torrent =
+            Metainfo::from_bytes(&bytes, &Limits::default()).with_context(|| format!("{file} is not a torrent"))?;
+        Add::new(torrent, files, state)
+    } else {
+        let magnet = magnet::parse_any(&file)
+            .map_err(|error| anyhow::anyhow!("{file} is no file that is there, and no magnet link: {error}"))?;
+        Add::magnet(&magnet, files, state)
+    };
+    add.start = start;
+    add.peers.extend(peers);
 
     let client = Client::start(config).await.context("opening the port peers come to")?;
     println!("peers come to port {}; files go to {}", client.port(), downloads.display());
-    let add = Add { start, peers, ..Add::new(torrent, std::path::absolute(downloads)?, std::path::absolute(state)?) };
     let handle = client.add(add).await?;
 
     let mut trackers = Vec::new();
-    let mut was_whole = handle.stats().finished;
-    if was_whole {
-        println!("all of it is here");
-    }
+    let (mut was_described, mut was_whole) = (false, handle.stats().finished);
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -122,6 +144,14 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 }
             }
             trackers = stats.trackers.clone();
+        }
+        if stats.described && !was_described {
+            was_described = true;
+            let name = stats.name.as_deref().unwrap_or("it");
+            println!("{name}: {} pieces, {:.1} MiB", stats.pieces, stats.size as f64 / (1024.0 * 1024.0));
+            if was_whole {
+                println!("all of it is here");
+            }
         }
         println!("{}", line(&stats));
         if stats.finished && !was_whole {

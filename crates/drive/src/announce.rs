@@ -5,16 +5,21 @@
 //! that one is asked first from then on, and none is asked sooner than it said.
 
 use std::{
+    io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket, lookup_host},
     sync::watch,
     time::{Instant, sleep, timeout, timeout_at},
+};
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, crypto::aws_lc_rs, pki_types::ServerName},
 };
 use torrent_core::{
     PeerId,
@@ -42,33 +47,83 @@ pub(crate) fn chance() -> u64 {
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
-async fn fetch(host: &str, port: u16, request: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut stream = TcpStream::connect((host, port)).await?;
+/// Who a server over TLS is believed to be: whoever this system believes, by its own
+/// store of authorities and its own rules, as a browser on it would.
+fn as_the_system_has_it() -> Result<TlsConnector, String> {
+    static TLS: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let made = TLS.get_or_init(|| {
+        use rustls_platform_verifier::BuilderVerifierExt;
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .and_then(BuilderVerifierExt::with_platform_verifier)
+            .map_err(|error| error.to_string())?;
+        Ok(TlsConnector::from(Arc::new(config.with_no_client_auth())))
+    });
+    made.clone()
+}
+
+/// Sends a request and reads what comes back, until it is all there or the other side
+/// has said all it will.
+async fn talk(mut stream: impl AsyncRead + AsyncWrite + Unpin, request: &[u8]) -> io::Result<Vec<u8>> {
     stream.write_all(request).await?;
+    stream.flush().await?;
     let mut bytes = Vec::new();
     let mut some = [0; 4096];
     while bytes.len() <= tracker::LONGEST_ANSWER && !tracker::http_whole(&bytes) {
-        match stream.read(&mut some).await? {
-            0 => break,
-            read => bytes.extend_from_slice(&some[..read]),
+        match stream.read(&mut some).await {
+            Ok(0) => break,
+            Ok(read) => bytes.extend_from_slice(&some[..read]),
+            // A server that hangs up without the word TLS has for it. What it sent is
+            // what it sent; whether that is a whole answer is for whoever reads it.
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(error) => return Err(error),
         }
     }
     Ok(bytes)
 }
 
-async fn over_http(url: &str, announce: &Announce, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) -> Result<Vec<u8>, String> {
+    let said = |error: io::Error| error.to_string();
+    let stream = TcpStream::connect((url.host, url.port)).await.map_err(said)?;
+    if !url.secure {
+        return talk(stream, request).await.map_err(said);
+    }
+    let tls = match tls {
+        Some(tls) => tls.clone(),
+        None => as_the_system_has_it()?,
+    };
+    let name = ServerName::try_from(url.host.to_owned()).map_err(|_| "not a name a certificate could be for")?;
+    // In a task of its own: where the system's way of checking a certificate has not been
+    // set up (on Android it is the app that hands it over), asking it is a panic, and
+    // that is to be one tracker not answering and not the end of asking the others.
+    let greeting = tokio::spawn(async move { tls.connect(name, stream).await });
+    let stream = match greeting.await {
+        Ok(stream) => stream.map_err(said)?,
+        Err(_) => return Err("certificates cannot be checked here".to_owned()),
+    };
+    talk(stream, request).await.map_err(said)
+}
+
+async fn over_http(
+    url: &str,
+    announce: &Announce,
+    tracker_id: Option<&[u8]>,
+    tls: Option<&TlsConnector>,
+) -> Result<Answer, String> {
     let mut url = url.to_owned();
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
         let parsed = HttpUrl::parse(&url).ok_or("not an address of a tracker")?;
-        if parsed.secure {
-            return Err("trackers over https are not spoken to yet".to_owned());
-        }
         let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
-        let bytes = fetch(parsed.host, parsed.port, &request).await.map_err(|error| error.to_string())?;
+        let bytes = fetch(&parsed, &request, tls).await?;
+        let scheme = if parsed.secure { "https" } else { "http" };
         match tracker::http_reply(&bytes).map_err(|error| error.to_string())? {
             HttpReply::Body(body) => return tracker::http_answer(&body).map_err(|error| error.to_string()),
-            HttpReply::Moved(to) if to.starts_with('/') => url = format!("http://{}{to}", parsed.host_line()),
+            HttpReply::Moved(to) if to.starts_with('/') => url = format!("{scheme}://{}{to}", parsed.host_line()),
+            // What was asked in secret, a passkey with it, is not asked again in the open.
+            HttpReply::Moved(to) if parsed.secure && !HttpUrl::parse(&to).is_some_and(|to| to.secure) => {
+                return Err("it has moved to where nothing is secret".to_owned());
+            }
             HttpReply::Moved(to) => url = to,
         }
     }
@@ -120,7 +175,7 @@ pub(crate) async fn ask(url: &str, announce: &Announce, tracker_id: Option<&[u8]
     if tracker::udp_host(url).is_some() {
         over_udp(url, announce).await
     } else {
-        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id)).await;
+        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None)).await;
         asked.unwrap_or_else(|_| Err("no answer".to_owned()))
     }
 }
@@ -283,5 +338,156 @@ impl Tier {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::net::TcpListener;
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{
+            RootCertStore, ServerConfig,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        },
+    };
+
+    use super::*;
+
+    /// A piece of DER: what it is, how long, and the thing itself.
+    fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let content = parts.concat();
+        let mut out = vec![tag];
+        match content.len() {
+            short @ 0..=127 => out.push(short as u8),
+            long @ 128..=255 => out.extend([0x81, long as u8]),
+            long => out.extend([0x82, (long >> 8) as u8, long as u8]),
+        }
+        out.extend(content);
+        out
+    }
+
+    /// A certificate for `localhost` that nobody signed but its own key, and the key:
+    /// made anew each time, so that no key is kept anywhere.
+    fn certificate() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
+        use ::aws_lc_rs::{
+            rand::SystemRandom,
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair},
+        };
+        const SEQUENCE: u8 = 0x30;
+        let random = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &random).unwrap();
+        let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
+
+        let ecdsa_with_sha256 = der(SEQUENCE, &[&[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02]]);
+        let common_name = der(SEQUENCE, &[&[0x06, 0x03, 0x55, 0x04, 0x03], &der(0x0C, &[b"localhost"])]);
+        let name = der(SEQUENCE, &[&der(0x31, &[&common_name])]);
+        let validity = der(SEQUENCE, &[&der(0x17, &[b"200101000000Z"]), &der(0x18, &[b"21000101000000Z"])]);
+        let ec_public_key = [0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01];
+        let prime256v1 = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+        let public = der(
+            SEQUENCE,
+            &[&der(SEQUENCE, &[&ec_public_key, &prime256v1]), &der(0x03, &[&[0], key.public_key().as_ref()])],
+        );
+        let for_localhost = der(SEQUENCE, &[&der(0x82, &[b"localhost"])]);
+        let alternative_name = der(SEQUENCE, &[&[0x06, 0x03, 0x55, 0x1D, 0x11], &der(0x04, &[&for_localhost])]);
+        let no_authority = der(SEQUENCE, &[]);
+        let basic_constraints =
+            der(SEQUENCE, &[&[0x06, 0x03, 0x55, 0x1D, 0x13], &[0x01, 0x01, 0xFF], &der(0x04, &[&no_authority])]);
+        let extensions = der(0xA3, &[&der(SEQUENCE, &[&alternative_name, &basic_constraints])]);
+        let version_3 = [0xA0, 0x03, 0x02, 0x01, 0x02];
+        let serial = [0x02, 0x01, 0x01];
+        let to_be_signed =
+            der(SEQUENCE, &[&version_3, &serial, &ecdsa_with_sha256, &name, &validity, &name, &public, &extensions]);
+        let signature = key.sign(&random, &to_be_signed).unwrap();
+        let whole = der(SEQUENCE, &[&to_be_signed, &ecdsa_with_sha256, &der(0x03, &[&[0], signature.as_ref()])]);
+        (CertificateDer::from(whole), PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec())))
+    }
+
+    fn told() -> Announce {
+        Announce {
+            swarm: [3; 20],
+            peer_id: PeerId([b'p'; 20]),
+            port: 6881,
+            uploaded: 0,
+            downloaded: 0,
+            left: 9,
+            event: Event::Started,
+            want: 50,
+            key: 1,
+        }
+    }
+
+    /// A tracker over TLS on this machine: `/announce` answers, `/moved` sends to plain
+    /// HTTP, `/here` sends to `/announce`.
+    async fn tls_tracker() -> (u16, CertificateDer<'static>) {
+        let (certificate, key) = certificate();
+        let vouched_for = certificate.clone();
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    // One that does not believe the certificate goes no further than this.
+                    let Ok(mut stream) = acceptor.accept(stream).await else { return };
+                    let mut request = Vec::new();
+                    let mut some = [0; 1024];
+                    while !request.windows(4).any(|four| four == b"\r\n\r\n") {
+                        let read = stream.read(&mut some).await.unwrap();
+                        request.extend_from_slice(&some[..read]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    let reply = if request.starts_with("GET /announce?info_hash=") {
+                        let body = b"d8:intervali900e5:peers6:\x0a\x00\x00\x01\x1a\xe1e";
+                        [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes(), body].concat()
+                    } else if request.starts_with("GET /moved?") {
+                        b"HTTP/1.1 301 Moved\r\nLocation: http://localhost/announce\r\n\r\n".to_vec()
+                    } else {
+                        b"HTTP/1.1 302 Found\r\nLocation: /announce\r\n\r\n".to_vec()
+                    };
+                    stream.write_all(&reply).await.unwrap();
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (port, vouched_for)
+    }
+
+    #[tokio::test]
+    async fn a_tracker_is_asked_over_tls_and_one_nobody_vouches_for_is_not_believed() {
+        let (port, certificate) = tls_tracker().await;
+        // One who has been told to believe this certificate, as the system is told of others.
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let config = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let believing = TlsConnector::from(Arc::new(config));
+
+        let url = format!("https://localhost:{port}/announce");
+        let answer = over_http(&url, &told(), None, Some(&believing)).await.unwrap();
+        assert_eq!(answer.interval, Duration::from_secs(900));
+        assert_eq!(answer.peers, ["10.0.0.1:6881".parse::<SocketAddr>().unwrap()]);
+        // Moved within the same place it is followed; moved into the open it is not.
+        let here = format!("https://localhost:{port}/here");
+        assert_eq!(over_http(&here, &told(), None, Some(&believing)).await.unwrap().peers.len(), 1);
+        let moved = format!("https://localhost:{port}/moved");
+        let refused = over_http(&moved, &told(), None, Some(&believing)).await.unwrap_err();
+        assert_eq!(refused, "it has moved to where nothing is secret");
+
+        // As the system has it, a certificate nobody signed is nobody's: nothing is asked.
+        let unvouched = ask(&url, &told(), None).await.unwrap_err();
+        assert!(!unvouched.is_empty() && unvouched != "no answer", "{unvouched}");
     }
 }

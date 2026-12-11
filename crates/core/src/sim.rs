@@ -63,7 +63,7 @@ impl Spec {
             have: Bitfield::new(layout.piece_count()),
             manner: Manner::Honest,
             hashing: 500e6,
-            hello: Hello { fast: true, extended: true },
+            hello: Hello { fast: true, extended: true, ..Hello::default() },
             config: Config::default(),
         }
     }
@@ -304,7 +304,11 @@ impl Swarm {
                     return;
                 }
                 let (ours, theirs) = (self.nodes[a].spec.hello, self.nodes[b].spec.hello);
-                let hello = Hello { fast: ours.fast && theirs.fast, extended: ours.extended && theirs.extended };
+                let hello = Hello {
+                    fast: ours.fast && theirs.fast,
+                    extended: ours.extended && theirs.extended,
+                    ..Hello::default()
+                };
                 for (node, peer) in [(a, b), (b, a)] {
                     self.nodes[node].links.insert(peer, Link::default());
                     self.nodes[node].torrent.peer_connected(PeerKey(peer as u32), hello, now);
@@ -422,6 +426,8 @@ impl Swarm {
                 Output::Save { piece } => {
                     this.kept.remove(&piece);
                 }
+                // Everybody here is connected to whom they are going to be.
+                Output::Peers { .. } => {}
                 Output::Discard { piece, remember } => {
                     let blocks = this.kept.remove(&piece);
                     if let Some(blocks) = blocks.filter(|_| remember) {

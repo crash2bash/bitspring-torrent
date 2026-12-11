@@ -18,17 +18,20 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
+    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
 
 use crate::{
     bitfield::Bitfield,
+    exchange::{self, Told},
     layout::{BLOCK, Block, Layout},
+    metadata,
     pace::{self, Allowance, Pace, Tuning},
     picker::{Order, PeerKey, Picker},
     time::Time,
-    wire::{BlockRequest, ExtendedHandshake, HashRequest, Message},
+    wire::{BlockRequest, ExtendedHandshake, HashRequest, Message, MetadataMessage, PexFlags, UT_METADATA, UT_PEX},
 };
 
 /// The numbers a torrent goes by.
@@ -53,6 +56,14 @@ pub struct Config {
     pub dead_after: Duration,
     /// What we are called, in the extended handshake.
     pub client: String,
+    /// The port peers reach us at, which those we went to have no other way to know.
+    pub listen_port: Option<u16>,
+    /// The torrent's description, the `info` dictionary as it was read, for peers that
+    /// have only its hash to ask for (BEP 9). None, and nobody is given it.
+    pub description: Option<Arc<[u8]>>,
+    /// Peers are told of one another, and heard when they tell of others (BEP 11). Not
+    /// for a torrent marked private, whose peers are its tracker's to give.
+    pub exchange: bool,
     /// What chance starts from: the same number, the same choices.
     pub seed: u64,
 }
@@ -69,6 +80,9 @@ impl Default for Config {
             keep_alive: Duration::from_secs(100),
             dead_after: Duration::from_secs(240),
             client: "BitSpring".to_owned(),
+            listen_port: None,
+            description: None,
+            exchange: false,
             seed: 0,
         }
     }
@@ -81,6 +95,10 @@ pub struct Hello {
     pub fast: bool,
     /// Both sides know the extension protocol (BEP 10).
     pub extended: bool,
+    /// Where the connection is from, if whoever drives this knows.
+    pub addr: Option<SocketAddr>,
+    /// We went to it: where the connection is from is where it can be reached.
+    pub dialed: bool,
 }
 
 /// A message of ours, owning what it carries.
@@ -162,6 +180,11 @@ pub enum Output {
     Close {
         peer: PeerKey,
         why: Why,
+    },
+    /// A peer told of these peers: somewhere to try, on its word.
+    Peers {
+        from: PeerKey,
+        addrs: Vec<SocketAddr>,
     },
     /// Everything that was wanted is here.
     Finished,
@@ -275,6 +298,17 @@ struct Peer {
     heard: Time,
     said: Time,
     connected: Time,
+    /// Where it can be reached: where we went to it, or where it came from and the port
+    /// it says it listens on.
+    addr: Option<SocketAddr>,
+    from: Option<SocketAddr>,
+    dialed: bool,
+    /// The number it wants pieces of the description sent under, if it asks for them.
+    metadata_id: Option<u8>,
+    /// Pieces of the description it has been given.
+    described: u32,
+    /// What it has been told of the other peers.
+    told: Told,
 }
 
 impl Peer {
@@ -497,11 +531,27 @@ impl Torrent {
             heard: now,
             said: now,
             connected: now,
+            addr: hello.addr.filter(|_| hello.dialed),
+            from: hello.addr,
+            dialed: hello.dialed,
+            metadata_id: None,
+            described: 0,
+            told: Told::default(),
         };
         if hello.extended {
+            let mut m = Vec::new();
+            if self.config.description.is_some() {
+                m.push((UT_METADATA.to_owned(), metadata::OUR_ID));
+            }
+            if self.config.exchange {
+                m.push((UT_PEX.to_owned(), exchange::OUR_ID));
+            }
             let ours = ExtendedHandshake {
+                m,
                 client: Some(self.config.client.clone()),
+                listen_port: self.config.listen_port,
                 request_queue: Some(self.config.request_queue),
+                metadata_size: self.config.description.as_ref().and_then(|info| u32::try_from(info.len()).ok()),
                 upload_only: self.picker.is_finished(),
                 ..ExtendedHandshake::default()
             };
@@ -645,6 +695,37 @@ impl Torrent {
                         peer.pace.set_their_limit(limit);
                     }
                     peer.upload_only = theirs.upload_only;
+                    peer.metadata_id = theirs.id_of(UT_METADATA);
+                    if !peer.dialed
+                        && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
+                    {
+                        peer.addr = Some(SocketAddr::new(from.ip(), port));
+                    }
+                    if self.config.exchange {
+                        peer.told.knows(theirs.id_of(UT_PEX), now);
+                    }
+                }
+            }
+            Message::Extended { id: metadata::OUR_ID, payload } => {
+                // A piece of the description, to one that asks. Each piece twice over and
+                // no more: a request is a few bytes and its answer is sixteen thousand.
+                if let (Some(info), Some(id), Ok(MetadataMessage::Request { piece })) =
+                    (&self.config.description, peer.metadata_id, MetadataMessage::decode(payload))
+                {
+                    let most = 2 * (info.len() as u64).div_ceil(u64::from(metadata::PIECE)) + 2;
+                    let answer = if u64::from(peer.described) < most {
+                        peer.described += 1;
+                        metadata::serve(info, piece, id)
+                    } else {
+                        Outgoing::Extended { id, payload: MetadataMessage::Reject { piece }.encode() }
+                    };
+                    say(&mut self.out, key, peer, now, answer);
+                }
+            }
+            Message::Extended { id: exchange::OUR_ID, payload } if self.config.exchange => {
+                let addrs = peer.told.heard(payload, now);
+                if !addrs.is_empty() {
+                    self.out.push_back(Output::Peers { from: key, addrs });
                 }
             }
             Message::Extended { .. } => {}
@@ -771,6 +852,7 @@ impl Torrent {
             self.close(key, Why::Silent);
         }
         self.part_ways();
+        self.exchange(now);
         let keys: Vec<PeerKey> = self.peers.keys().copied().collect();
         for key in keys {
             self.interest(key, now);
@@ -779,6 +861,28 @@ impl Torrent {
         if self.next_choke.is_none_or(|at| now >= at) {
             self.next_choke = Some(now + self.config.choke_every);
             self.review(now);
+        }
+    }
+
+    /// Tells the peers whose turn it is which peers have come and gone.
+    fn exchange(&mut self, now: Time) {
+        if !self.config.exchange || !self.peers.values().any(|peer| peer.told.is_due(now)) {
+            return;
+        }
+        let mut there = BTreeMap::new();
+        for peer in self.peers.values() {
+            if let Some(addr) = peer.addr {
+                let seed = if peer.seed || peer.upload_only { PexFlags::SEED } else { 0 };
+                let reachable = if peer.dialed { PexFlags::REACHABLE } else { 0 };
+                there.insert(addr, PexFlags(seed | reachable));
+            }
+        }
+        for (key, peer) in &mut self.peers {
+            if peer.told.is_due(now)
+                && let Some((id, payload)) = peer.told.tell(&there, peer.addr, now)
+            {
+                say(&mut self.out, *key, peer, now, Outgoing::Extended { id, payload });
+            }
         }
     }
 
@@ -1222,8 +1326,8 @@ mod tests {
         Time::from_micros(millis * 1000)
     }
 
-    const FAST: Hello = Hello { fast: true, extended: true };
-    const OLD: Hello = Hello { fast: false, extended: false };
+    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false };
+    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false };
 
     fn empty() -> Torrent {
         Torrent::new(layout(), &Bitfield::new(PIECES), Config::default())
@@ -1305,6 +1409,111 @@ mod tests {
             }
         }
         rest
+    }
+
+    #[test]
+    fn the_description_is_given_to_one_that_asks_and_not_without_end() {
+        use crate::wire::PexMessage;
+        let info: Arc<[u8]> = (0..metadata::PIECE as usize + 9).map(|at| at as u8).collect();
+        let config = Config { description: Some(info.clone()), listen_port: Some(6881), ..Config::default() };
+        let mut torrent = Torrent::new(layout(), &Bitfield::full(PIECES), config);
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        let hello = said(&drain(&mut torrent), 1);
+        let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
+        let ours = ExtendedHandshake::decode(payload).unwrap();
+        assert_eq!((ours.id_of(UT_METADATA), ours.id_of(UT_PEX)), (Some(metadata::OUR_ID), None));
+        assert_eq!((ours.metadata_size, ours.listen_port), (Some(info.len() as u32), Some(6881)));
+
+        let ask = |torrent: &mut Torrent, piece: u32| {
+            let payload = MetadataMessage::Request { piece }.encode();
+            torrent.message(PeerKey(1), &Message::Extended { id: metadata::OUR_ID, payload: &payload }, at(1));
+            said(&drain(torrent), 1)
+        };
+        // Before it has said under what number it wants them, there is nothing to answer with.
+        assert_eq!(ask(&mut torrent, 0), []);
+        let theirs = ExtendedHandshake { m: vec![(UT_METADATA.to_owned(), 5)], ..ExtendedHandshake::default() };
+        torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
+        assert_eq!(ask(&mut torrent, 1), [metadata::serve(&info, 1, 5)]);
+        assert_eq!(ask(&mut torrent, 0), [metadata::serve(&info, 0, 5)]);
+        // A piece there is not is refused; and after each piece twice over and a little, all are.
+        let refusal = |piece| Outgoing::Extended { id: 5, payload: MetadataMessage::Reject { piece }.encode() };
+        assert_eq!(ask(&mut torrent, 2), [refusal(2)]);
+        for _ in 0..3 {
+            assert_eq!(ask(&mut torrent, 0), [metadata::serve(&info, 0, 5)]);
+        }
+        assert_eq!(ask(&mut torrent, 0), [refusal(0)]);
+        // A list of peers is nothing to a torrent that was not told to take them.
+        let list = PexMessage { added: vec![(([10, 0, 0, 1], 1).into(), PexFlags(0))], dropped: vec![] }.encode();
+        torrent.message(PeerKey(1), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(2));
+        assert_eq!(drain(&mut torrent), []);
+        // And one with no description to give does not say it has one, nor answer.
+        let mut torrent = whole();
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
+        drain(&mut torrent);
+        assert_eq!(ask(&mut torrent, 0), []);
+    }
+
+    #[test]
+    fn peers_are_told_of_one_another_and_heard() {
+        use crate::wire::PexMessage;
+        let config = Config { exchange: true, ..Config::default() };
+        let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
+        let addr = |last: u8, port: u16| SocketAddr::from(([10, 0, 0, last], port));
+        // One we went to, one that came and says where it listens, one that came and does not.
+        torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1, 6881)), dialed: true, ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(3), Hello { addr: Some(addr(3, 50_001)), ..FAST }, at(0));
+        let hello = said(&drain(&mut torrent), 1);
+        let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
+        assert_eq!(ExtendedHandshake::decode(payload).unwrap().id_of(UT_PEX), Some(exchange::OUR_ID));
+        let takes = |port| ExtendedHandshake {
+            m: vec![(UT_PEX.to_owned(), 9)],
+            listen_port: port,
+            upload_only: port == Some(7000),
+            ..ExtendedHandshake::default()
+        };
+        for (key, port) in [(1, None), (2, Some(7000)), (3, None)] {
+            torrent.message(PeerKey(key), &Message::Extended { id: 0, payload: &takes(port).encode() }, at(1));
+        }
+        torrent.tick(at(1000));
+        let outputs = drain(&mut torrent);
+        let told = |to: u32| {
+            let lists = said(&outputs, to).into_iter().filter_map(|message| match message {
+                Outgoing::Extended { id: 9, payload } => Some(PexMessage::decode(&payload).unwrap().added),
+                _ => None,
+            });
+            lists.collect::<Vec<_>>()
+        };
+        // Each of the others where it can be reached, and never itself; the one nobody
+        // knows how to reach is told to nobody.
+        let first = (addr(1, 6881), PexFlags(PexFlags::REACHABLE));
+        let second = (addr(2, 7000), PexFlags(PexFlags::SEED));
+        assert_eq!(told(1), [vec![second]]);
+        assert_eq!(told(2), [vec![first]]);
+        assert_eq!(told(3), [vec![first, second]]);
+        // Nothing has changed a minute on; then one goes.
+        torrent.tick(at(62_000));
+        assert!(
+            drain(&mut torrent)
+                .iter()
+                .all(|output| !matches!(output, Output::Send { message: Outgoing::Extended { .. }, .. }))
+        );
+        torrent.peer_closed(PeerKey(1), at(63_000));
+        torrent.tick(at(123_000));
+        let gone = said(&drain(&mut torrent), 3).into_iter().find_map(|message| match message {
+            Outgoing::Extended { id: 9, payload } => Some(PexMessage::decode(&payload).unwrap().dropped),
+            _ => None,
+        });
+        assert_eq!(gone, Some(vec![addr(1, 6881)]));
+
+        // What a peer tells of is passed on, and not as often as it likes.
+        let list = PexMessage { added: vec![(addr(8, 6881), PexFlags(0)), (addr(9, 0), PexFlags(0))], dropped: vec![] };
+        let list = list.encode();
+        torrent.message(PeerKey(2), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(124_000));
+        assert_eq!(drain(&mut torrent), [Output::Peers { from: PeerKey(2), addrs: vec![addr(8, 6881)] }]);
+        torrent.message(PeerKey(2), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(125_000));
+        assert_eq!(drain(&mut torrent), []);
     }
 
     #[test]
@@ -2015,7 +2224,11 @@ mod tests {
         let rounds = std::env::var("TORRENT_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(300u64);
         for seed in 1..=rounds {
             let mut chance = Chance(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), Config { seed, ..Config::default() });
+            // Every other time, with a description to give and peers to tell of.
+            let open = seed % 2 == 0;
+            let description: Option<Arc<[u8]>> = open.then(|| vec![7u8; 40_000].into());
+            let config = Config { seed, exchange: open, description, listen_port: Some(6881), ..Config::default() };
+            let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
             let mut now = 0u64;
             let mut there: BTreeSet<u32> = BTreeSet::new();
             let mut to_check: Vec<u32> = Vec::new();
@@ -2042,10 +2255,34 @@ mod tests {
                     length: if chance.below(10) == 0 { chance.below(2 * BLOCK) } else { BLOCK },
                 };
                 let bits = vec![chance.below(256) as u8; if chance.below(8) == 0 { 2 } else { 1 }];
-                let reqq = Item::dict([("reqq", Item::Int(i64::from(chance.below(5))))]).encode();
-                match chance.below(22) {
+                // What a peer says of itself, with the numbers it wants things sent under;
+                // and something under one of ours, that is or is not what goes there.
+                let reqq = Item::dict([
+                    ("m", Item::dict([(UT_METADATA, Item::Int(3)), (UT_PEX, Item::Int(i64::from(chance.below(3))))])),
+                    ("p", Item::Int(i64::from(chance.below(70_000)))),
+                    ("reqq", Item::Int(i64::from(chance.below(5)))),
+                ])
+                .encode();
+                let under = [metadata::OUR_ID, exchange::OUR_ID, 9][chance.below(3) as usize];
+                let about = match chance.below(4) {
+                    0 => MetadataMessage::Request { piece: chance.below(5) }.encode(),
+                    1 => {
+                        let somebody = SocketAddr::from(([10, 0, 0, chance.below(4) as u8], chance.below(3) as u16));
+                        crate::wire::PexMessage { added: vec![(somebody, PexFlags(0))], dropped: vec![somebody] }
+                            .encode()
+                    }
+                    2 => MetadataMessage::Data { piece: 0, total_size: 9, data: &[1; 9] }.encode(),
+                    _ => vec![chance.below(256) as u8; chance.below(40) as usize],
+                };
+                match chance.below(23) {
                     0 => {
-                        let hello = Hello { fast: chance.below(2) == 0, extended: chance.below(2) == 0 };
+                        let from = SocketAddr::from(([10, 0, 0, peer as u8], 6881));
+                        let hello = Hello {
+                            fast: chance.below(2) == 0,
+                            extended: chance.below(2) == 0,
+                            addr: (chance.below(3) > 0).then_some(from),
+                            dialed: chance.below(2) == 0,
+                        };
                         torrent.peer_connected(key, hello, at(now));
                         there.insert(peer);
                     }
@@ -2078,6 +2315,7 @@ mod tests {
                     16 => drop(torrent.message(key, &Message::RejectRequest(request), at(now))),
                     17 => drop(torrent.message(key, &Message::AllowedFast(piece), at(now))),
                     18 => drop(torrent.message(key, &Message::Extended { id: 0, payload: &reqq }, at(now))),
+                    19 => drop(torrent.message(key, &Message::Extended { id: under, payload: &about }, at(now))),
                     // Mostly a block that was asked for, of whoever it was asked of.
                     _ => {
                         let owed =

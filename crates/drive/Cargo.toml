@@ -12,6 +12,12 @@ torrent-core = { path = "../core" }
 # runtime between them and the disk.
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
 thiserror = "2"
+# Trackers over HTTPS. Who a server is believed to be is the system's own affair: its
+# store of authorities and its rules, not a list carried along and grown stale.
+tokio-rustls = "0.26"
+rustls-platform-verifier = "0.7"
 
 [dev-dependencies]
+# A key and a certificate made anew for each run of the test of trackers over TLS.
+aws-lc-rs = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

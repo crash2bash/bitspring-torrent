@@ -327,7 +327,10 @@ impl Journal {
             bytes.extend(entry(piece, salt));
         }
         let fresh = path.with_extension("new");
-        let mut file = File::create(&fresh)?;
+        // One left by a crash goes; and the new one is made, never opened: whatever is
+        // put in its place meanwhile, a link to somewhere else included, is refused.
+        let _ = fs::remove_file(&fresh);
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&fresh)?;
         file.write_all(&bytes)?;
         file.sync_data()?;
         drop(file);

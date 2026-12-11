@@ -8,11 +8,13 @@
 
 pub mod bencode;
 pub mod bitfield;
+pub mod exchange;
 pub mod hash;
 pub mod ids;
 pub mod layout;
 pub mod magnet;
 pub mod merkle;
+pub mod metadata;
 pub mod metainfo;
 pub mod pace;
 pub mod picker;

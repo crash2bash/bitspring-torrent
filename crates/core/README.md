@@ -40,6 +40,8 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
+| `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
+| `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
@@ -87,10 +89,11 @@ wants nothing gives the turn back at once, so there are never more turns than we
    has the sockets, the disk and the clock: TCP, HTTP and UDP trackers, pieces hashed in
    memory and written in one go, and a journal of what was written so that a torrent taken
    up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
-   README says what it does not do yet; trackers over HTTPS are the first of that.
-3. **Everything librqbit does for us now.** Encryption, the DHT, peer exchange, local
-   discovery, magnet links, web seeds, port forwarding, uTP and holepunching, speed limits,
-   streams, moving files, checking, making torrents. `vendor/README.md` is the list.
+   README says what it does not do yet.
+3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
+   (`metadata`), peer exchange (`exchange`). Still to come: encryption, the DHT, local
+   discovery, web seeds, port forwarding, uTP and holepunching, speed limits, streams,
+   moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).
