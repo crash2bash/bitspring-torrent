@@ -176,6 +176,21 @@ told again when a reader has read on or gone elsewhere, and every second: a read
 that is dropped says nothing, and is seen to be gone. The torrent stopped, or its
 disk failed, reading fails and does not wait.
 
+**One file means one file.** `Add::files` says which files are wanted (`Wanted`: all
+of them, some by number as the `so` of a magnet link has it, or each as much as is
+said), and `Handle::set_files` says it again at any time; `Handle::files` says how
+much of each is here, and `Handle::info` what the torrent is. A file that is not
+wanted is not fetched, not written to, and not made. The piece that ends a wanted
+file begins the next one, and what it has of a file that is not wanted is kept beside
+the journal (`<hash>.parts`, a small file for each such part, made safe before the
+piece is written down as here): it is read from there when the piece is checked,
+given to a peer or read by a stream, and put in the file when the file is wanted
+after all. What is here of a file that is wanted no more stays where it is. `Stats`
+says how much is wanted and how much of that is left, and it is finished when none
+is; a tracker is told what is left of all of it, and that it is complete only when
+all of it is here: one that has some of the files is no seed. `Handle::set_order`
+says whether pieces come rarest first or from the first to the last.
+
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
 `Client::set_limits` and `Handle::set_limits` change them, and whoever is waiting
@@ -341,11 +356,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Torrents of the second version only: their hash trees are not asked of peers yet.
 - Of streams: fetching first the parts of a film that say where everything in it is,
   which is for something that knows what a film is; looking further ahead for one
-  that plays faster than it comes, and less far for one that could not use it; a file
-  that was not chosen, since none can be left out yet; and saying what the torrent's
-  files are, by `Handle`: whoever opens a stream has the torrent's description.
-- Choosing files, and the order of pieces, from outside: the core does both, and `Handle`
-  does not pass it on.
+  that plays faster than it comes, and less far for one that could not use it. A file
+  that is not wanted is not opened: it is to be chosen first.
+- Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
+  wants say; remembering what was chosen from one run to the next, which is for
+  whoever adds the torrent to say again; and taking away what is here of a file that
+  is wanted no more.
 - A port for peers over IPv6. Peers over IPv6 are gone to; they cannot come.
 - Waiting for a disk that is behind: blocks wait in memory with no limit but the speed of
   the network, and hashing shares the one thread with writing.

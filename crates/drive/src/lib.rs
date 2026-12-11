@@ -19,7 +19,7 @@ mod utp;
 mod webseed;
 
 pub use announce::{Tracker, TrackerState};
-pub use client::{Add, Client, Config, Error, Handle, Stats};
+pub use client::{Add, Client, Config, Error, FileState, Handle, Stats, Wanted};
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::Start;
 pub use limit::SpeedLimits;
@@ -27,3 +27,4 @@ pub use lsd::LsdConfig;
 pub use peer::{Encryption, Transport};
 pub use portmap::{By, ForwardConfig, Forwarded};
 pub use stream::FileStream;
+pub use torrent_core::picker::{HIGHEST, NORMAL, Order, SKIP};

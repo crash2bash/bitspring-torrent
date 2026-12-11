@@ -8,6 +8,7 @@
 
 pub mod bencode;
 pub mod bitfield;
+pub mod choice;
 pub mod dht;
 pub mod exchange;
 pub mod hash;

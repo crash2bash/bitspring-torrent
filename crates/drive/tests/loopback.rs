@@ -31,7 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, SpeedLimits, Start, Stats, TrackerState, Transport,
+    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, NORMAL, SKIP, SpeedLimits, Start, Stats,
+    TrackerState, Transport, Wanted,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1342,6 +1343,104 @@ async fn a_file_is_read_from_anywhere_in_it_while_the_torrent_comes_and_what_is_
     leeching.close().await;
     seeding.close().await;
     for dir in [seed_dir, leech_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_all_is_whole() {
+    let seed_dir = scratch("choice-seed");
+    let contents = [bytes(100_000, 61), bytes(150_000, 62), bytes(120_000, 63)];
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["a.bin"], contents[0].clone()),
+        (&["sub", "b.bin"], contents[1].clone()),
+        (&["c.bin"], contents[2].clone()),
+    ];
+    let torrent = make(&seed_dir.join("files"), "choice", &files, 32 * 1024, &[]);
+    let with = async || {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, ..Config::default() }).await
+    };
+    let seeding = with().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!((seed.stats().wanted, seed.stats().left), (370_000, 0));
+
+    // The middle file alone is wanted: its pieces come, the first and last of which
+    // have the end of the file before and the beginning of the one after.
+    let only_b = vec![SKIP, NORMAL, SKIP];
+    let leech_dir = scratch("choice-leech");
+    let leeching = with().await;
+    let from_seed = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let add = |start| Add {
+        peers: from_seed.clone(),
+        files: Wanted::Each(only_b.clone()),
+        ..adding(&torrent, &leech_dir, start)
+    };
+    let mut leech = leeching.add(add(Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    let at = |dir: &Path, file: usize| files[file].0.iter().fold(dir.join("files/choice"), |at, part| at.join(part));
+    let kept_apart = |dir: &Path| {
+        let state = fs::read_dir(dir.join("state")).unwrap().flatten();
+        let parts = state.map(|entry| entry.path()).find(|path| path.extension().is_some_and(|is| is == "parts"));
+        parts.map_or(0, |parts| fs::read_dir(parts).unwrap().count())
+    };
+    let stands = |dir: &Path| {
+        (0..3).map(|file| fs::read(at(dir, file)).ok().map(|read| read == contents[file])).collect::<Vec<_>>()
+    };
+    // Five pieces of the twelve, and nothing left of them.
+    let stats = leech.stats();
+    assert_eq!((stats.have, stats.wanted, stats.left, stats.size), (5, 5 * 32_768, 0, 370_000));
+    let how = leech.files().await.unwrap();
+    assert_eq!(how.iter().map(|file| file.priority).collect::<Vec<_>>(), only_b);
+    assert_eq!(how.iter().map(|file| file.here).collect::<Vec<_>>(), [1696, 150_000, 12_144]);
+    assert_eq!(leech.info().await.unwrap().files.len(), 3);
+    // A file that is not wanted is not read as it comes, for it does not come; and
+    // what is said of the files is said of all of them.
+    assert!(leech.stream(0).await.is_err() && leech.stream(1).await.is_ok());
+    assert!(leech.set_files(vec![NORMAL; 2]).await.is_err());
+
+    // Stopped, what it has is on the disk: the file is whole, the others are not there
+    // at all, and what the two pieces at its ends have of them is kept beside the
+    // journal. Taken up again, by the journal and by reading it all, it is as it was.
+    for start in [Start::Journal, Start::Check] {
+        leech.stop().await;
+        assert_eq!((stands(&leech_dir), kept_apart(&leech_dir)), (vec![None, Some(true), None], 2), "{start:?}");
+        leech = leeching.add(add(start)).await.unwrap();
+        whole(&mut leech).await;
+        let stats = leech.stats();
+        assert_eq!((stats.have, stats.left, stats.downloaded), (5, 0, 0), "{start:?}");
+    }
+
+    // Another has the file of it, and of nobody else: the pieces at its ends are given
+    // from where they are kept.
+    let third_dir = scratch("choice-third");
+    let third = with().await;
+    let peers = vec![([127, 0, 0, 1], leeching.port()).into()];
+    let add = Add { peers, files: Wanted::Each(only_b.clone()), ..adding(&torrent, &third_dir, Start::Journal) };
+    let mut other = third.add(add).await.unwrap();
+    whole(&mut other).await;
+    other.stop().await;
+    assert_eq!(stands(&third_dir), [None, Some(true), None]);
+    third.close().await;
+
+    // The others are wanted after all, and the one that was is not: what was kept of
+    // them is put in them, the rest of them comes, and what is here of the one that
+    // is wanted no more stays.
+    leech.set_files(vec![NORMAL, SKIP, HIGHEST]).await.unwrap();
+    // Three whole pieces of the first, three of the last, and the short one at its end.
+    let stats = leech.stats();
+    assert_eq!((stats.finished, stats.wanted, stats.left), (false, 8 * 32_768 + 9_552, 6 * 32_768 + 9_552));
+    whole(&mut leech).await;
+    let stats = leech.stats();
+    assert_eq!((stats.have, stats.left, stats.wasted), (12, 0, 0));
+    leech.stop().await;
+    assert_eq!((stands(&leech_dir), kept_apart(&leech_dir)), (vec![Some(true); 3], 0));
+    seed.stop().await;
+    leeching.close().await;
+    seeding.close().await;
+    for dir in [seed_dir, leech_dir, third_dir] {
         let _ = fs::remove_dir_all(dir);
     }
 }

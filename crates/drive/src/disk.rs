@@ -54,6 +54,8 @@ pub(crate) enum Job {
     Discard { piece: u32, remember: bool },
     /// Read a block a peer asked for.
     Read { peer: PeerKey, request: BlockRequest },
+    /// Which files are wanted has changed: `apart` says of each whether it is not.
+    Choose { apart: Vec<bool> },
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
@@ -129,6 +131,12 @@ fn read_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()>
 }
 
 /// The files of a torrent under the folder it is kept in.
+///
+/// One file means one file: a file that is not wanted is not written to, and not made.
+/// A piece that holds the end of a wanted file holds the beginning of the next as
+/// well, wanted or not, and is not whole without it; what it holds of a file that is
+/// not wanted is kept apart, in a folder beside the journal, and read from there when
+/// the piece is read. When the file is wanted after all, it is put where it belongs.
 struct Files {
     layout: Arc<Layout>,
     /// Where each file is; nowhere for the filler between files, which is never written.
@@ -136,10 +144,16 @@ struct Files {
     open: HashMap<usize, File>,
     /// Files written to since they were last made safe.
     dirty: BTreeSet<usize>,
+    /// Of each file, whether it is not wanted.
+    apart: Vec<bool>,
+    /// Where what is kept apart is kept: a file for each piece's part of each file.
+    parts: PathBuf,
+    /// What is kept there: of which piece, in which file.
+    parted: BTreeSet<(u32, usize)>,
 }
 
 impl Files {
-    fn new(dir: &Path, info: &Info) -> io::Result<Files> {
+    fn new(dir: &Path, info: &Info, parts: &Path, apart: &[bool]) -> io::Result<Files> {
         let root = if info.single_file { dir.to_owned() } else { dir.join(metainfo::sanitise(&info.name)) };
         let mut paths = Vec::with_capacity(info.files.len());
         for file in &info.files {
@@ -159,7 +173,98 @@ impl Files {
         if paths.len() != info.layout.files().len() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the torrent's files and its pieces disagree"));
         }
-        Ok(Files { layout: Arc::new(info.layout.clone()), paths, open: HashMap::new(), dirty: BTreeSet::new() })
+        let mut files = Files {
+            layout: Arc::new(info.layout.clone()),
+            paths,
+            open: HashMap::new(),
+            dirty: BTreeSet::new(),
+            apart: Vec::new(),
+            parts: parts.to_owned(),
+            parted: BTreeSet::new(),
+        };
+        files.apart = files.said_apart(apart);
+        // What was kept apart before: each by its name, if it is as long as it should
+        // be. Anything else in the folder is nothing of ours to read.
+        for entry in fs::read_dir(parts).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let named = name.to_str().and_then(|name| name.split_once('.'));
+            let Some((Ok(piece), Ok(file))) = named.map(|(piece, file)| (piece.parse(), file.parse())) else {
+                continue;
+            };
+            let length = files.part_of(piece, file).map(|(_, length)| u64::from(length));
+            if length.is_some() && entry.metadata().ok().map(|meta| meta.len()) == length {
+                files.parted.insert((piece, file));
+            }
+        }
+        Ok(files)
+    }
+
+    /// Of each file whether it is kept apart, from what was said: one nothing was said
+    /// of is wanted, and what is nowhere on the disk anyway is not kept anywhere else.
+    fn said_apart(&self, said: &[bool]) -> Vec<bool> {
+        (0..self.paths.len()).map(|file| self.paths[file].is_some() && said.get(file) == Some(&true)).collect()
+    }
+
+    /// What a piece has of a file: where in the file it begins, and how long it is.
+    fn part_of(&self, piece: u32, file: usize) -> Option<(u64, u32)> {
+        let mut slices = self.layout.slices(piece, 0, self.layout.piece_len(piece));
+        slices.find(|slice| slice.file == file).map(|slice| (slice.offset, slice.length))
+    }
+
+    fn part_path(&self, piece: u32, file: usize) -> PathBuf {
+        self.parts.join(format!("{piece}.{file}"))
+    }
+
+    /// Keeps a piece's part of a file that is not wanted, safe before this returns: a
+    /// piece is written down as here only once all of it is.
+    fn keep_apart(&mut self, piece: u32, file: usize, bytes: &[u8]) -> io::Result<()> {
+        fs::create_dir_all(&self.parts)?;
+        let path = self.part_path(piece, file);
+        // Made, never opened: whatever is in its place is not written through.
+        let _ = fs::remove_file(&path);
+        let mut part = OpenOptions::new().write(true).create_new(true).open(&path)?;
+        part.write_all(bytes)?;
+        part.sync_data()?;
+        // And that it is there at all, where a folder can be made safe: it cannot
+        // everywhere, and a piece whose part is gone after all is not believed here.
+        if let Ok(folder) = File::open(&self.parts) {
+            let _ = folder.sync_all();
+        }
+        self.parted.insert((piece, file));
+        Ok(())
+    }
+
+    /// Which files are wanted has changed. What was kept apart of one that is wanted
+    /// now is put where it belongs, and made safe there before it is let go of here.
+    fn choose(&mut self, apart: &[bool]) -> io::Result<()> {
+        self.apart = self.said_apart(apart);
+        let back: Vec<(u32, usize)> = self.parted.iter().filter(|(_, file)| !self.apart[*file]).copied().collect();
+        for (piece, index) in &back {
+            let Some((begins, length)) = self.part_of(*piece, *index) else { continue };
+            let bytes = fs::read(self.part_path(*piece, *index))?;
+            if bytes.len() != length as usize {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "what was kept of a file is not what was kept"));
+            }
+            if let Some(file) = self.file(*index, true)? {
+                write_at(file, &bytes, begins)?;
+                self.dirty.insert(*index);
+            }
+        }
+        self.sync()?;
+        for (piece, index) in back {
+            let _ = fs::remove_file(self.part_path(piece, index));
+            self.parted.remove(&(piece, index));
+        }
+        self.make_empty()
+    }
+
+    /// What is kept apart of pieces that are not here is nothing: it goes.
+    fn keep_only(&mut self, have: &Bitfield) {
+        let gone: Vec<(u32, usize)> = self.parted.iter().filter(|(piece, _)| !have.get(*piece)).copied().collect();
+        for (piece, file) in gone {
+            let _ = fs::remove_file(self.part_path(piece, file));
+            self.parted.remove(&(piece, file));
+        }
     }
 
     /// The file, opened. `None` for filler. A file that is not there is made if `create`.
@@ -191,7 +296,10 @@ impl Files {
         for slice in layout.slices(piece, 0, bytes.len() as u32) {
             let part = &bytes[from..from + slice.length as usize];
             from += slice.length as usize;
-            if let Some(file) = self.file(slice.file, true)? {
+            if self.apart[slice.file] {
+                // All of the piece is written at once, so this is all it has of the file.
+                self.keep_apart(piece, slice.file, part)?;
+            } else if let Some(file) = self.file(slice.file, true)? {
                 write_at(file, part, slice.offset)?;
                 self.dirty.insert(slice.file);
             }
@@ -206,6 +314,11 @@ impl Files {
         for slice in layout.slices(piece, begin, out.len() as u32) {
             let part = &mut out[from..from + slice.length as usize];
             from += slice.length as usize;
+            if self.parted.contains(&(piece, slice.file)) {
+                let begins = self.part_of(piece, slice.file).map_or(slice.offset, |(begins, _)| begins);
+                read_at(&File::open(self.part_path(piece, slice.file))?, part, slice.offset - begins)?;
+                continue;
+            }
             match self.file(slice.file, false)? {
                 Some(file) => read_at(file, part, slice.offset)?,
                 None => part.fill(0),
@@ -227,7 +340,7 @@ impl Files {
     /// Files of nothing are files all the same, and no piece will ever make them.
     fn make_empty(&mut self) -> io::Result<()> {
         for index in 0..self.paths.len() {
-            if self.layout.files()[index].length == 0 {
+            if self.layout.files()[index].length == 0 && !self.apart[index] {
                 self.file(index, true)?;
             }
         }
@@ -246,6 +359,10 @@ impl Files {
             }
             for piece in self.layout.pieces_of(index) {
                 if !have.get(piece) {
+                    continue;
+                }
+                // What a piece has of the file may be kept somewhere else.
+                if self.parted.contains(&(piece, index)) {
                     continue;
                 }
                 let mut slices = self.layout.slices(piece, 0, self.layout.piece_len(piece));
@@ -379,6 +496,10 @@ impl Disk {
     /// Opens a torrent's files under `dir` and its journal at `journal`, and says what is
     /// here. `report` is called on the disk's thread with everything it does.
     ///
+    /// `apart` says of each file whether it is not wanted: such a file is not written
+    /// to, and what a piece shared with a wanted file has of it is kept beside the
+    /// journal ([`Job::Choose`] says so later).
+    ///
     /// This reads the disk, and with [`Start::Check`] all of it: not for a thread that
     /// has anything else to do.
     pub fn open(
@@ -387,9 +508,10 @@ impl Disk {
         info: Arc<Info>,
         id: [u8; 20],
         start: Start,
+        apart: &[bool],
         report: impl Fn(Done) + Send + 'static,
     ) -> io::Result<(Disk, Bitfield)> {
-        let mut files = Files::new(dir, &info)?;
+        let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart)?;
         // A torrent names its own files, and may name one as the journal is named, or a
         // folder as the folder the journal is in. So the journals are not kept anywhere
         // under where torrents write; asked of the file system and not of the names,
@@ -424,7 +546,9 @@ impl Disk {
                 have
             }
         };
-        files.make_empty()?;
+        files.keep_only(&have);
+        // What was kept apart of a file that is wanted now goes where it belongs.
+        files.choose(apart)?;
         let journal = Journal::begin(journal, &id, &have)?;
         let mut worker = Worker {
             info,
@@ -529,6 +653,10 @@ impl Worker {
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
             }
+            Job::Choose { apart } => {
+                self.files.choose(&apart)?;
+                Ok(None)
+            }
             Job::Give { piece, begin, length, answer } => {
                 // Whoever asked has gone elsewhere in the file, or away: nothing is read
                 // for nobody, ahead of what somebody waits for.
@@ -588,6 +716,81 @@ mod tests {
             have.set(*piece, true);
         }
         have
+    }
+
+    /// Three files of ten, twenty and ten bytes in pieces of sixteen: the first piece
+    /// ends the first file and begins the second, the second ends that and begins the
+    /// third, and the third is the rest of the third.
+    fn three_files() -> (Info, Vec<u8>) {
+        use torrent_core::bencode::Item;
+        let all: Vec<u8> = (0..40u8).collect();
+        let file = |name: &str, length: i64| {
+            Item::dict([("length", Item::from(length)), ("path", Item::list([Item::from(name)]))])
+        };
+        let pieces: Vec<u8> = all.chunks(16).flat_map(|piece| hash::sha1(piece).0).collect();
+        let info = Item::dict([
+            ("files", Item::list([file("a", 10), file("b", 20), file("c", 10)])),
+            ("name", Item::from("three")),
+            ("piece length", Item::from(16i64)),
+            ("pieces", Item::from(&pieces[..])),
+        ]);
+        (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn what_a_piece_has_of_a_file_that_is_not_wanted_is_kept_apart_until_the_file_is() {
+        let dir = scratch("apart");
+        let (info, all) = three_files();
+        let (files_in, parts) = (dir.join("files"), dir.join("state/three.parts"));
+        let at = |name: &str| files_in.join("three").join(name);
+        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap();
+        files.write(0, &all[..16]).unwrap();
+        files.write(1, &all[16..32]).unwrap();
+        files.sync().unwrap();
+        // The file between is whole; the others are not there, and what the two pieces
+        // have of them is beside the journal, and read from there.
+        assert_eq!(fs::read(at("b")).unwrap(), all[10..30]);
+        assert!(!at("a").exists() && !at("c").exists());
+        assert_eq!(
+            (fs::read(parts.join("0.0")).unwrap(), fs::read(parts.join("1.2")).unwrap()),
+            (all[..10].to_vec(), all[30..32].to_vec())
+        );
+        let read = |files: &mut Files, piece: u32, begin: u32, length: usize| {
+            let mut out = vec![0; length];
+            files.read(piece, begin, &mut out).map(|()| out)
+        };
+        assert_eq!(read(&mut files, 0, 0, 16).unwrap(), all[..16]);
+        assert_eq!(read(&mut files, 0, 3, 9).unwrap(), all[3..12]);
+        assert_eq!(read(&mut files, 1, 13, 3).unwrap(), all[29..32]);
+        assert!(read(&mut files, 2, 0, 8).is_err(), "a piece of a file that is not there");
+        drop(files);
+
+        // Looked at anew, what is kept is found by its name, if it is as long as it
+        // should be: the pieces are believed, and one whose part is cut short is not.
+        fs::write(parts.join("rubbish"), b"x").unwrap();
+        fs::write(parts.join("2.2"), b"short").unwrap();
+        fs::write(parts.join("9.9"), b"none such").unwrap();
+        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap();
+        assert_eq!(files.parted, BTreeSet::from([(0, 0), (1, 2)]));
+        let mut have = having(3, &[0, 1, 2]);
+        files.believe(&mut have);
+        assert_eq!(have, having(3, &[0, 1]));
+        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+
+        // The first is wanted after all: what was kept of it is in it, and kept
+        // nowhere else; the piece reads as it did. The last is as it was.
+        files.choose(&[false, false, true]).unwrap();
+        assert_eq!(fs::read(at("a")).unwrap(), all[..10]);
+        assert!(!parts.join("0.0").exists() && parts.join("1.2").exists() && !at("c").exists());
+        assert_eq!(read(&mut files, 0, 0, 16).unwrap(), all[..16]);
+        // What comes of it now is written to it, and of the last still kept apart.
+        files.choose(&[false, true, true]).unwrap();
+        files.write(1, &all[16..32]).unwrap();
+        assert_eq!(files.parted, BTreeSet::from([(1, 1), (1, 2)]));
+        // A piece that turns out not to be here has nothing kept of it.
+        files.keep_only(&having(3, &[0]));
+        assert!(files.parted.is_empty() && !parts.join("1.2").exists() && !parts.join("1.1").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

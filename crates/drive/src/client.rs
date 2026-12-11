@@ -30,12 +30,12 @@ use tokio::{
     time::MissedTickBehavior,
 };
 use torrent_core::{
-    Bitfield, InfoHash, PeerId, hash,
+    Bitfield, InfoHash, PeerId, choice, hash,
     magnet::Magnet,
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
-    picker::PeerKey,
+    picker::{HIGHEST, NORMAL, Order, PeerKey, SKIP},
     time::Time,
     torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
     wire::{Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, Reserved, normalised},
@@ -139,6 +139,25 @@ pub struct Add {
     /// How fast, at the most, for this torrent, under what the client has for them
     /// all: [`Handle::set_limits`] changes it.
     pub limits: SpeedLimits,
+    /// Which of its files are wanted: all of them, unless said otherwise.
+    /// [`Handle::set_files`] changes it.
+    pub files: Wanted,
+}
+
+/// Which files of a torrent are wanted.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Wanted {
+    /// All of them, alike.
+    #[default]
+    All,
+    /// These and no others, by their numbers in the torrent, as the `so` of a magnet
+    /// link says it. If the torrent turns out to have none of them, it is all of them:
+    /// a link that chooses nothing there is has chosen nothing.
+    Only(Vec<u32>),
+    /// Each as much as is said of it, in their order in the torrent: from [`SKIP`],
+    /// which is not at all, to [`HIGHEST`]. If that is not said of as many files as the
+    /// torrent turns out to have, they are all wanted alike.
+    Each(Vec<u8>),
 }
 
 impl Add {
@@ -154,6 +173,7 @@ impl Add {
             peers: Vec::new(),
             web_seeds: torrent.web_seeds,
             limits: SpeedLimits::default(),
+            files: Wanted::All,
         }
     }
 
@@ -172,6 +192,7 @@ impl Add {
             peers: magnet.peers.iter().filter_map(|peer| peer.parse().ok()).collect(),
             web_seeds: magnet.web_seeds.clone(),
             limits: SpeedLimits::default(),
+            files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
         }
     }
 }
@@ -188,8 +209,11 @@ pub struct Stats {
     pub describing: Option<(u32, u32)>,
     pub pieces: u32,
     pub have: u32,
-    /// Bytes of all its pieces, and of those still to come.
+    /// Bytes of all its pieces; of the pieces that are wanted, which is all of them
+    /// unless some of its files are not ([`Handle::set_files`]); and of those of the
+    /// wanted that are still to come.
     pub size: u64,
+    pub wanted: u64,
     pub left: u64,
     /// Bytes that came and were kept, sent, and that came for nothing.
     pub downloaded: u64,
@@ -244,7 +268,27 @@ pub(crate) enum Event {
     Local(SocketAddr),
     /// Something reads a file of the torrent while it comes.
     Stream(Ask),
+    /// Whoever has the torrent says which of its files it wants, or asks about them.
+    Files(Choice),
     Stop,
+}
+
+/// What may be said and asked of a torrent's files.
+pub(crate) enum Choice {
+    Set { files: Vec<u8>, answer: oneshot::Sender<Result<(), String>> },
+    Get { answer: oneshot::Sender<Result<Vec<FileState>, String>> },
+    Info { answer: oneshot::Sender<Result<Arc<Info>, String>> },
+    Order(Order),
+}
+
+/// How one file of a torrent stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileState {
+    /// How much it is wanted, from [`SKIP`] to [`HIGHEST`]. The filler between files
+    /// never is.
+    pub priority: u8,
+    /// Bytes of it that are here.
+    pub here: u64,
 }
 
 struct Shared {
@@ -390,11 +434,41 @@ fn open(
     dir: PathBuf,
     state: PathBuf,
     start: Start,
+    chosen: Wanted,
     events: mpsc::Sender<Event>,
 ) -> io::Result<(Disk, Bitfield)> {
     let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
     let report = move |done| drop(events.blocking_send(Event::Disk(done)));
-    Disk::open(&dir, &journal, info, swarm, start, report)
+    let apart = apart(&info, &chosen);
+    Disk::open(&dir, &journal, info, swarm, start, &apart, report)
+}
+
+/// How much each file of a torrent is wanted, from what was said of them. The filler
+/// between files is never wanted, whatever is said of it.
+fn wanted(info: &Info, chosen: &Wanted) -> Vec<u8> {
+    let files = info.files.len();
+    let mut each = match chosen {
+        Wanted::Each(each) if each.len() == files => each.iter().map(|wanted| (*wanted).min(HIGHEST)).collect(),
+        Wanted::Only(only) if only.iter().any(|file| (*file as usize) < files) => {
+            let mut each = vec![SKIP; files];
+            for file in only.iter().filter(|file| (**file as usize) < files) {
+                each[*file as usize] = NORMAL;
+            }
+            each
+        }
+        _ => vec![NORMAL; files],
+    };
+    for (wanted, file) in each.iter_mut().zip(&info.files) {
+        if file.padding {
+            *wanted = SKIP;
+        }
+    }
+    each
+}
+
+/// Of each file whether it is not wanted, for the disk: which writes nothing of such.
+fn apart(info: &Info, chosen: &Wanted) -> Vec<bool> {
+    wanted(info, chosen).iter().zip(&info.files).map(|(wanted, file)| *wanted == SKIP && !file.padding).collect()
 }
 
 impl Client {
@@ -590,7 +664,7 @@ impl Client {
     /// all its files takes. One known only by its hash is started at once, and is asked
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds, limits } = add;
+        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds, limits, files } = add;
         let limits = Through { client: self.shared.limits.clone(), torrent: Pair::new(limits) };
         let its_own = limits.torrent.clone();
         // Those a web server can be asked at, each once, and no more than so many: a
@@ -621,11 +695,12 @@ impl Client {
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let opening = {
-            let (dir, state, events) = (dir.clone(), state.clone(), events.clone());
+            let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
                 let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
-                open(info.clone(), swarm, dir, state, start, events).map(|(disk, have)| Some((info, disk, have)))
+                let opened = open(info.clone(), swarm, dir, state, start, chosen, events);
+                opened.map(|(disk, have)| Some((info, disk, have)))
             })
         };
         let opened = match opening.await {
@@ -633,7 +708,7 @@ impl Client {
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
         let what = match opened {
-            Ok(Some((info, disk, have))) => What::Here(Box::new(Whole::new(&self.shared, info, disk, &have))),
+            Ok(Some((info, disk, have))) => What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files))),
             Ok(None) => What::Asking(Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port))),
             Err(error) => {
                 self.shared.forget(&swarm);
@@ -646,7 +721,7 @@ impl Client {
             _ => name,
         };
         let (left, whole) = match &what {
-            What::Here(whole) => (whole.info.layout.size() - whole.here, whole.torrent.have().all()),
+            What::Here(whole) => (whole.missing, whole.torrent.have().all()),
             _ => (LEFT_UNKNOWN, false),
         };
         let (counters_out, counters_in) = watch::channel(Counters { uploaded: 0, downloaded: 0, left });
@@ -686,6 +761,8 @@ impl Client {
             fetching: Fetching { shared: self.shared.clone(), counted: false },
             shared: self.shared.clone(),
             limits,
+            chosen: files,
+            order: Order::Rarest,
             decoder,
             what,
             name,
@@ -801,6 +878,41 @@ impl Handle {
 
     pub fn limits(&self) -> SpeedLimits {
         self.limits.limits()
+    }
+
+    /// What the torrent is: its files, and all else its description says. Not before
+    /// that is known ([`Handle::described`]).
+    pub async fn info(&self) -> Result<Arc<Info>, String> {
+        self.asked(|answer| Choice::Info { answer }).await
+    }
+
+    /// How each file stands, in their order in the torrent: how much it is wanted, and
+    /// how much of it is here.
+    pub async fn files(&self) -> Result<Vec<FileState>, String> {
+        self.asked(|answer| Choice::Get { answer }).await
+    }
+
+    /// How much each file is wanted, in their order in the torrent and of every one of
+    /// them: from [`SKIP`], which is not at all, to [`HIGHEST`]. A file that is not
+    /// wanted is not fetched and not written to; nor is it made, if it is not there.
+    /// What a piece it shares with a wanted file has of it is kept beside the
+    /// torrent's journal, and put in the file if the file is wanted after all. What
+    /// is here of a file that is wanted no more stays where it is.
+    pub async fn set_files(&self, files: Vec<u8>) -> Result<(), String> {
+        self.asked(|answer| Choice::Set { files, answer }).await
+    }
+
+    /// How pieces that are wanted alike are chosen among: the rarest first, unless said
+    /// otherwise.
+    pub fn set_order(&self, order: Order) {
+        let _ = self.events.try_send(Event::Files(Choice::Order(order)));
+    }
+
+    async fn asked<T>(&self, ask: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Choice) -> Result<T, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Files(ask(answer))).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
     }
 
     /// A file of the torrent, by its place among the torrent's files, to be read from
@@ -974,14 +1086,17 @@ struct Whole {
     disk: Option<Disk>,
     /// Blocks of pieces that are not whole yet.
     air: HashMap<u32, Vec<Option<Held>>>,
-    /// Bytes of the pieces that are here.
-    here: u64,
+    /// Bytes of the pieces that are wanted, and of those of them that are not here.
+    wanted: u64,
+    left: u64,
+    /// Bytes of the pieces that are not here, wanted or not: what a tracker is told is
+    /// left, which is told how things are and not what we mean to do about them.
+    missing: u64,
 }
 
 impl Whole {
-    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield) -> Whole {
+    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield, chosen: &Wanted) -> Whole {
         let layout = Arc::new(info.layout.clone());
-        let here = have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum();
         // A torrent marked private is its tracker's affair: its peers are not told of
         // one another, nor is anybody with only its hash told what it is.
         let open = !info.private;
@@ -998,8 +1113,23 @@ impl Whole {
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
             ..shared.config.torrent.clone()
         };
+        let missing = layout.size() - have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum::<u64>();
         let torrent = Torrent::new(layout, have, config);
-        Whole { info, torrent, disk: Some(disk), air: HashMap::new(), here }
+        let mut whole = Whole { info, torrent, disk: Some(disk), air: HashMap::new(), wanted: 0, left: 0, missing };
+        // Nobody is connected yet, and nothing is said to anybody for this.
+        whole.want(chosen, Time::START);
+        whole
+    }
+
+    /// How much each file is wanted is said to the torrent, and what is wanted and
+    /// what is left of it counted anew.
+    fn want(&mut self, chosen: &Wanted, now: Time) {
+        let layout = &self.info.layout;
+        let pieces = choice::of_pieces(layout, &wanted(&self.info, chosen));
+        self.torrent.set_priorities(&pieces, now);
+        let bytes = |piece: u32| u64::from(layout.piece_len(piece));
+        self.wanted = (0u32..).zip(&pieces).filter(|(_, wanted)| **wanted > SKIP).map(|(piece, _)| bytes(piece)).sum();
+        self.left = self.torrent.picker().wanted().ones().map(bytes).sum();
     }
 
     fn ask(&self, job: Job) {
@@ -1055,6 +1185,10 @@ struct Running {
     shared: Arc<Shared>,
     /// How fast, at the most: the client's limits and this torrent's own.
     limits: Through,
+    /// How much each file is wanted, as it was last said; and how pieces wanted alike
+    /// are chosen among. Both are said to the torrent when there is one.
+    chosen: Wanted,
+    order: Order,
     fetching: Fetching,
     decoder: Decoder,
     what: What,
@@ -1393,6 +1527,7 @@ impl Running {
                 }
             }
             Event::Stream(ask) => self.reading(ask),
+            Event::Files(choice) => self.choosing(choice),
             Event::Stop => return false,
         }
         true
@@ -1410,6 +1545,66 @@ impl Running {
         self.readers.let_go();
         self.tell_the_network();
         self.tell();
+    }
+
+    /// Whoever has the torrent says which of its files it wants, or asks about them.
+    fn choosing(&mut self, choice: Choice) {
+        let now = self.now();
+        let not_yet = || "what the torrent is, is not known yet".to_owned();
+        match choice {
+            Choice::Order(order) => {
+                self.order = order;
+                if let Some(whole) = self.whole() {
+                    whole.torrent.set_order(order);
+                }
+            }
+            Choice::Info { answer } => {
+                let info = match &self.what {
+                    What::Here(whole) => Ok(whole.info.clone()),
+                    What::Opening(info, _) => Ok(info.clone()),
+                    What::Asking(_) | What::Still => Err(not_yet()),
+                };
+                let _ = answer.send(info);
+            }
+            Choice::Get { answer } => {
+                let chosen = &self.chosen;
+                let files = match &self.what {
+                    What::Here(whole) => {
+                        let (layout, have) = (&whole.info.layout, whole.torrent.have());
+                        let wanted = wanted(&whole.info, chosen);
+                        let state =
+                            |(file, priority)| FileState { priority, here: choice::here_of(layout, have, file) };
+                        Ok(wanted.into_iter().enumerate().map(state).collect())
+                    }
+                    _ => Err(not_yet()),
+                };
+                let _ = answer.send(files);
+            }
+            Choice::Set { files, answer } => {
+                let set = match (&mut self.what, &self.error) {
+                    (_, Some(error)) => Err(error.clone()),
+                    (What::Here(whole), None) if files.len() != whole.info.files.len() => Err(format!(
+                        "the torrent has {} files, and {} were spoken of",
+                        whole.info.files.len(),
+                        files.len()
+                    )),
+                    (What::Here(whole), None) => {
+                        // The disk first: what comes of a file wanted from now is
+                        // written to it, and what was kept of it elsewhere put there.
+                        let chosen = Wanted::Each(files);
+                        whole.ask(Job::Choose { apart: apart(&whole.info, &chosen) });
+                        whole.want(&chosen, now);
+                        self.chosen = chosen;
+                        Ok(())
+                    }
+                    _ => Err(not_yet()),
+                };
+                // How it stands now is told before whoever asked hears that it was done.
+                self.act();
+                self.tell();
+                let _ = answer.send(set);
+            }
+        }
     }
 
     /// Something that reads a file of the torrent asks for it, or for bytes of it.
@@ -1430,7 +1625,13 @@ impl Running {
         }
         match ask {
             Ask::Open { file, answer } => {
-                let _ = answer.send(self.readers.open(&whole.info.layout, file));
+                // Nothing comes of a file that is not wanted: it is to be chosen first.
+                let chosen = wanted(&whole.info, &self.chosen).get(file).is_none_or(|wanted| *wanted > SKIP);
+                let opened = match chosen {
+                    true => self.readers.open(&whole.info.layout, file),
+                    false => Err("the file is not one of those that are wanted".to_owned()),
+                };
+                let _ = answer.send(opened);
             }
             Ask::Read { reader, at, answer } => {
                 let job = self.readers.read(&whole.info.layout, whole.torrent.have(), &reader, at, answer);
@@ -1552,9 +1753,10 @@ impl Running {
         }
         self.name = Some(info.name.clone());
         let (swarm, dir, state, start) = (self.swarm, self.dir.clone(), self.state.clone(), self.start);
-        let (events, opened) = (self.events.clone(), info.clone());
+        let (events, opened, chosen) = (self.events.clone(), info.clone(), self.chosen.clone());
         let opening = tokio::task::spawn_blocking(move || {
-            keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, swarm, dir, state, start, events))
+            keep_description(&state, &swarm, &bytes)
+                .and_then(|()| open(opened, swarm, dir, state, start, chosen, events))
         });
         self.what = What::Opening(info, opening);
         self.tell_the_network();
@@ -1564,8 +1766,9 @@ impl Running {
     /// The disk is open: the torrent is one like any other from here.
     fn begin(&mut self, info: Arc<Info>, disk: Disk, have: &Bitfield) {
         self.decoder = Decoder::for_pieces(info.piece_count());
-        let whole = Whole::new(&self.shared, info, disk, have);
-        if whole.torrent.is_finished() {
+        let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen);
+        whole.torrent.set_order(self.order);
+        if whole.torrent.have().all() {
             self.phase.send_replace(Phase::Whole);
         }
         self.what = What::Here(Box::new(whole));
@@ -1814,7 +2017,12 @@ impl Running {
                     }
                 }
                 Output::Save { piece } => {
-                    whole.here += u64::from(whole.info.layout.piece_len(piece));
+                    let bytes = u64::from(whole.info.layout.piece_len(piece));
+                    whole.missing = whole.missing.saturating_sub(bytes);
+                    // One that came though it is wanted no more was not counted.
+                    if whole.torrent.picker().priority(piece) > SKIP {
+                        whole.left = whole.left.saturating_sub(bytes);
+                    }
                     whole.ask(Job::Save { piece });
                     // Whoever waited to read it reads it once it is written.
                     let waited = self.readers.saved(piece);
@@ -1845,12 +2053,15 @@ impl Running {
                     }
                 }
                 Output::Finished => {
+                    // All that is wanted is here. A tracker is told of it only if that
+                    // is all there is: one that has some of the files is no seed.
+                    let all = whole.torrent.have().all();
                     self.phase.send_if_modified(|phase| {
-                        let fetching = *phase == Phase::Fetching;
-                        if fetching {
+                        let completed = all && *phase == Phase::Fetching;
+                        if completed {
                             *phase = Phase::Completed;
                         }
-                        fetching
+                        completed
                     });
                     self.tell();
                 }
@@ -1977,7 +2188,8 @@ impl Running {
                     pieces: have.len(),
                     have: have.count(),
                     size,
-                    left: size - whole.here.min(size),
+                    wanted: whole.wanted,
+                    left: whole.left,
                     downloaded,
                     uploaded,
                     wasted: whole.torrent.wasted(),
@@ -1989,7 +2201,12 @@ impl Running {
                 };
             }
         }
-        let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: stats.left };
+        // A tracker is told what is left of all of it, whichever files are wanted.
+        let missing = match &self.what {
+            What::Here(whole) => whole.missing,
+            _ => stats.left,
+        };
+        let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: missing };
         self.counters.send_replace(counters);
         if matches!(self.what, What::Here(_)) {
             self.stats.send_replace(stats);

@@ -53,6 +53,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `utp` | A connection over UDP that gives way to everything else on the line (uTP, BEP 29): the packets, and one end of a connection, which is told what was heard and what time it is and says what datagram to send next. What is lost is sent again; how much is sent at once goes by how long packets stand in a queue on the way (LEDBAT) |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
+| `choice` | How much a piece is wanted, from how much the files with a byte in it are: as much as the most wanted of them; and how much of a file is here |
 | `stream` | Which pieces those that read a file while it comes are waiting for: what each reads now, then what each reads next, turn about, a little way on and never past the end of its file |
 
 On a torrent of a million pieces (`cargo test -p torrent-core --release a_million_pieces --
@@ -141,6 +142,16 @@ pieces); with several readers the first piece of each comes before the second of
 any. A block of theirs that is slow to come is asked of a second peer sooner than
 anything new is asked of anybody. Nothing past the end of the file is pressed for,
 and a reader that has gone presses for nothing.
+
+**One file means one file.** A file is wanted or it is not, and a piece is wanted as
+much as the most wanted file that has a byte in it (`choice`): the piece that ends
+one file begins the next, and is not whole without what it has of that. When what is
+wanted changes (`Torrent::set_priorities`), every peer is told again whether it has
+anything we want; it is finished when all that is wanted is here, and not finished
+when more is wanted after all. Those who were told that we want nothing of anybody
+(BEP 21) are told that we do, lest they take us for a seed. A block already asked
+for of a piece that is wanted no more is taken if it comes, and asked of nobody
+again.
 
 **A limit slows a torrent, and stops nothing.** What comes and goes is counted against
 a limit before it does, and is told how long to wait (`limit`): never that it may not
@@ -248,7 +259,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), holepunching (`punch`), speed limits (`limit`), and streams (`stream`). Still to come: moving files, checking, making torrents. `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), and choosing files (`choice`). Still to come: moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

@@ -6,6 +6,7 @@
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
+//!     bst own [the same] [--files 0,2] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -35,6 +36,10 @@
 //! `--down` and `--up` say how fast it may come and go at the most, in KiB a second:
 //! nothing, or 0, is as fast as it will.
 //!
+//! `--files` names the files to have, by their numbers in the torrent from 0, and no
+//! others are fetched or made: as the `so` of a magnet link does, which is heeded unless
+//! `--files` says otherwise.
+//!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
@@ -55,7 +60,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, ROUTERS, Start, Stats, TrackerState,
-    Transport,
+    Transport, Wanted,
 };
 
 fn why(holdup: Holdup) -> String {
@@ -76,7 +81,9 @@ fn line(stats: &Stats) -> String {
         };
         return format!("asking what the torrent is: {how_far}  {} peers, {} more known", stats.peers, stats.known);
     }
-    let percent = if stats.size == 0 { 100.0 } else { 100.0 * (stats.size - stats.left) as f64 / stats.size as f64 };
+    // Of what is wanted of it, which is all of it unless files were chosen.
+    let here = stats.wanted.saturating_sub(stats.left);
+    let percent = if stats.wanted == 0 { 100.0 } else { 100.0 * here as f64 / stats.wanted as f64 };
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let mut line = format!(
         "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers ({} hidden, {} over uTP), {} more known",
@@ -110,6 +117,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut config = Config::default();
     let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
     let (mut dht, mut routers) = (true, Vec::new());
+    let mut only = None;
     config.lsd = Some(LsdConfig::default());
     config.forward = Some(ForwardConfig::default());
     while let Some(arg) = args.next() {
@@ -133,6 +141,11 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                     .with_context(|| format!("{arg} needs a number of KiB a second, or 0 for no limit"))?;
                 let rate = torrent_core::limit::Rate::new(kib.saturating_mul(1024));
                 if arg == "--down" { config.limits.download = rate } else { config.limits.upload = rate }
+            }
+            "--files" => {
+                let numbers = args.next().context("--files needs the numbers of the files to have, as 0,2")?;
+                let numbers: Result<Vec<u32>, _> = numbers.split(',').map(|number| number.trim().parse()).collect();
+                only = Some(numbers.context("--files needs the numbers of the files to have, as 0,2")?);
             }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
@@ -176,11 +189,11 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     } else {
         let magnet = magnet::parse_any(&file)
             .map_err(|error| anyhow::anyhow!("{file} is no file that is there, and no magnet link: {error}"))?;
-        if magnet.select_only.is_some() {
-            println!("the link names files to have and no others: that is not done yet, and all of it is fetched");
-        }
         Add::magnet(&magnet, files, state)
     };
+    if let Some(only) = only {
+        add.files = Wanted::Only(only);
+    }
     add.start = start;
     add.peers.extend(peers);
 
@@ -274,6 +287,9 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             was_described = true;
             let name = stats.name.as_deref().unwrap_or("it");
             println!("{name}: {} pieces, {:.1} MiB", stats.pieces, stats.size as f64 / (1024.0 * 1024.0));
+            if stats.wanted < stats.size {
+                println!("of which {:.1} MiB are wanted", stats.wanted as f64 / (1024.0 * 1024.0));
+            }
             if was_whole {
                 println!("all of it is here");
             }
