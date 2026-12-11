@@ -218,15 +218,19 @@ there; the torrent goes on meanwhile, and what comes is written where they are n
 Nothing that is there already is written over or into: with something where any of
 its files would be, of those still to be made as well, none is moved. Each file is
 first given a second name, where it is to be, which is at once and takes nothing's
-place; to another disk it is written anew, under a name nothing has, and made safe.
+place; to another disk it is written anew, under a name nothing has, for whom the
+old one was for and nobody else, and made safe, as the names in the new folders are.
 Only when all of them are there are they taken away from where they were, so that
 until then they are where they were, all of them, and if one will not go, what was
 made of the others is unmade and it is said why. On a disk that gives a file no
-second name, each is given the new name in place of the old, never the name of
-something that is there, and the old back should a later one fail; should they not
-all go back, the torrent stops, saying that its files are in two places. A file that
-could not be taken away from where it was, though it is in the new folder as well,
-is named to whoever asked. The folders left with nothing in them are taken away, but
+second name, each is given the new name in place of the old, which the system is
+asked to do as one thing with taking nothing's place, and the old back should a
+later one fail; should they not all go back, the torrent stops, saying that its
+files are in two places. Where the system cannot be asked so (Windows, and macOS on
+a disk of another making), the file is written anew there too: looking first and
+renaming after is no way to be sure. A file that could not be taken away from where
+it was, or that something else has taken the name of meanwhile, is left, though it
+is in the new folder as well, and named to whoever asked. The folders left with nothing in them are taken away, but
 never the folder the torrent was kept in. The journal stays where it is, which is
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
@@ -366,8 +370,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   there is room there; keeping what is empty in a file empty when it is written
   anew; holding peers back meanwhile, which is for when the disk is behind at all
   (what comes while files are written anew waits in memory for as long as that
-  takes); and a folder among them that is a link, which is gone through, as it is
-  when the files are written.
+  takes); a folder among them that is a link, which is gone through, as it is
+  when the files are written; and on Windows, giving a file the new name in place
+  of the old where it has no second one (exFAT), which is asked of the system
+  itself there and not through what Rust has: until then such a move is a copy.
 - Of reading the files again: reading only some of them; going on, the next time,
   from where a reading that was given up had come to; and hashing on more threads
   than one.
