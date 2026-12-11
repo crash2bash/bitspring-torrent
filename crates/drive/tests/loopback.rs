@@ -1009,9 +1009,17 @@ async fn a_torrent_goes_over_utp_where_that_is_the_way_and_over_tcp_where_either
     let going = async |transport: Transport, encryption: Encryption| {
         let listen = "127.0.0.1:0".parse().unwrap();
         let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
-        let client = started(Config { listen, torrent, transport, encryption, ..Config::default() }).await;
-        assert_eq!(client.utp(), transport != Transport::Tcp);
-        client
+        // The port is free for TCP, and may be somebody else's for UDP: then there is
+        // no uTP there, and another port is tried.
+        loop {
+            let client =
+                started(Config { listen, torrent: torrent.clone(), transport, encryption, ..Config::default() });
+            let client = client.await;
+            if client.utp() == (transport != Transport::Tcp) {
+                break client;
+            }
+            client.close().await;
+        }
     };
 
     // One client has the torrent and another fetches it, with nothing but uTP to go

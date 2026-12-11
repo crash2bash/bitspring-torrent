@@ -113,6 +113,8 @@ pub struct Hello {
     pub dialed: bool,
     /// It says it has a node of the DHT (BEP 5).
     pub dht: bool,
+    /// The connection is over uTP: it is one that can be reached so.
+    pub utp: bool,
 }
 
 /// A message of ours, owning what it carries.
@@ -329,6 +331,8 @@ struct Peer {
     addr: Option<SocketAddr>,
     from: Option<SocketAddr>,
     dialed: bool,
+    /// The connection with it is over uTP.
+    utp: bool,
     /// The number it wants pieces of the description sent under, if it asks for them.
     metadata_id: Option<u8>,
     /// Pieces of the description it has been given.
@@ -562,6 +566,7 @@ impl Torrent {
             addr: hello.addr.filter(|_| hello.dialed),
             from: hello.addr,
             dialed: hello.dialed,
+            utp: hello.utp,
             metadata_id: None,
             described: 0,
             told: Told::default(),
@@ -922,7 +927,8 @@ impl Torrent {
             if let Some(addr) = peer.addr {
                 let seed = if peer.seed || peer.upload_only { PexFlags::SEED } else { 0 };
                 let reachable = if peer.dialed { PexFlags::REACHABLE } else { 0 };
-                there.insert(addr, PexFlags(seed | reachable));
+                let utp = if peer.utp { PexFlags::SUPPORTS_UTP } else { 0 };
+                there.insert(addr, PexFlags(seed | reachable | utp));
             }
         }
         let trust = self.config.trust;
@@ -1379,8 +1385,8 @@ mod tests {
         Time::from_micros(millis * 1000)
     }
 
-    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false, dht: false };
-    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false, dht: false };
+    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false };
+    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false, dht: false, utp: false };
 
     fn empty() -> Torrent {
         Torrent::new(layout(), &Bitfield::new(PIECES), Config::default())
@@ -1549,9 +1555,10 @@ mod tests {
         let config = Config { exchange: true, ..Config::default() };
         let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
         let addr = |last: u8, port: u16| SocketAddr::from(([10, 0, 0, last], port));
-        // One we went to, one that came and says where it listens, one that came and does not.
+        // One we went to, one that came, over uTP, and says where it listens, one that
+        // came and does not.
         torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1, 6881)), dialed: true, ..FAST }, at(0));
-        torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), utp: true, ..FAST }, at(0));
         torrent.peer_connected(PeerKey(3), Hello { addr: Some(addr(3, 50_001)), ..FAST }, at(0));
         // And one from abroad, who is not on the network the others are on.
         let abroad = SocketAddr::from(([8, 8, 8, 8], 50_002));
@@ -1580,10 +1587,10 @@ mod tests {
             });
             lists.collect::<Vec<_>>()
         };
-        // Each of the others where it can be reached, and never itself; the one nobody
-        // knows how to reach is told to nobody.
+        // Each of the others where it can be reached, and how, and never itself; the
+        // one nobody knows how to reach is told to nobody.
         let first = (addr(1, 6881), PexFlags(PexFlags::REACHABLE));
-        let second = (addr(2, 7000), PexFlags(PexFlags::SEED));
+        let second = (addr(2, 7000), PexFlags(PexFlags::SEED | PexFlags::SUPPORTS_UTP));
         assert_eq!(told(1), [vec![second]]);
         assert_eq!(told(2), [vec![first]]);
         assert_eq!(told(3), [vec![first, second]]);
@@ -2417,6 +2424,7 @@ mod tests {
                             addr: (chance.below(3) > 0).then_some(from),
                             dialed: chance.below(2) == 0,
                             dht: chance.below(2) == 0,
+                            utp: chance.below(2) == 0,
                         };
                         torrent.peer_connected(key, hello, at(now));
                         there.insert(peer);

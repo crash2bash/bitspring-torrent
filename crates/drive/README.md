@@ -131,12 +131,18 @@ answers something sent out; and uTP gives way to everything else on the line, wh
 TCP does not. One that comes over uTP is answered with a packet no longer than its
 own, and is a peer that came only once it shows the answer reached it: of those that
 have not there are at most 256, and the one that has waited longest gives way to the
-next. A packet that is for no connection is answered so that whoever sent it stops,
+next. What shows it is a number of sixteen bits, which is all uTP has, and one who
+cannot see the answer can guess: so one that is waited for says a wrong number three
+times and no more, and from one address eight are begun in ten seconds and no more,
+at which the number is guessed for an address once in some hours and not once in a
+second. A packet that is for no connection is answered so that whoever sent it stops,
 fifty times a second at the most. A connection let go of is kept ten seconds at the
 most for what was written to it to get there, and then the other end is told there
 is none. uTP is at the same port as peers come to over TCP, over UDP: the router is
-asked to let that through too. Where that socket cannot be had and no node of the DHT
-needs it, there is no uTP and the client is none the worse (`Client::utp`).
+asked to let that through too. Where that socket cannot be had and nothing needs it,
+neither a node of the DHT nor a client that goes by uTP alone, there is no uTP and the
+client is none the worse (`Client::utp`). A socket of the newer kind of address that
+takes the older kind too goes to both.
 
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
@@ -206,7 +212,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   and hidden. Two clients say of their one peer whether it is over uTP: it is where
   either has nothing else, TCP is where both have it and it gets there, one that speaks
   only TCP is still come to by one that speaks both, and two with no way in common are
-  no peers. A peer where nobody listens over TCP is reached over uTP at once.
+  no peers. A peer where nobody listens over TCP is reached over uTP at once. One
+  that guesses at the answer is heard three times, and a ninth that asks from one
+  address is not answered.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine

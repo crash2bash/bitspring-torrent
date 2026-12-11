@@ -386,8 +386,9 @@ impl Client {
         let torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>> = Arc::default();
         // The node of the DHT is at the same port, over UDP: a peer is told of the one
         // port, and a router that lets the one through lets the other. uTP goes by the
-        // same socket. Where there is to be a node, there is that socket or no client;
-        // where it would be for uTP alone and cannot be had, there is no uTP.
+        // same socket. Where there is to be a node, or uTP is all peers are gone to
+        // by, there is that socket or no client; where it would be for uTP beside
+        // TCP and cannot be had, there is no uTP.
         let wants_utp = config.transport != Transport::Tcp;
         let mut udp = None;
         if config.dht.is_some() || wants_utp {
@@ -398,7 +399,7 @@ impl Client {
                     let _ = held.set_send_buffer_size(UDP_HELD);
                     udp = Some(Arc::new(socket));
                 }
-                Err(error) if config.dht.is_some() => return Err(error),
+                Err(error) if config.dht.is_some() || config.transport == Transport::Utp => return Err(error),
                 Err(_) => {}
             }
         }
@@ -420,7 +421,7 @@ impl Client {
         let utp = wants_utp && udp.is_some();
         let udp = udp.map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
         let going = Going {
-            tcp: config.transport != Transport::Utp || !utp,
+            tcp: config.transport != Transport::Utp,
             utp: udp.as_ref().filter(|_| utp).map(utp::Socket::dialer),
         };
         let (commands, node) = match node {
@@ -1405,6 +1406,7 @@ impl Running {
             addr: Some(addr),
             dialed: we_went,
             dht: theirs.reserved.dht(),
+            utp,
         };
         let now = self.now();
         match &mut self.what {
@@ -1555,7 +1557,7 @@ impl Running {
                 Conn { line, addr, we_went: true, stranger: false, hidden, utp: false, id: PeerId(id), seed: Some(at) };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
-            let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false };
+            let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false, utp: false };
             let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
             whole.torrent.peer_connected(key, hello, now);
             (self.seeds[at].asked, self.seeds[at].gave) = (true, false);
