@@ -155,7 +155,8 @@ the client goes at once, over uTP and nothing else, as the other is going to it:
 gets through the other's router as the answer to what the other sent
 (`torrent_core::punch` says whose word is taken for what). It waits no turn among the
 peers being gone to, a hole being there for a moment, and there are eight such at once
-and no more. The same is done for others: two peers of ours that both know how are
+and no more, and none to the one place twice in a minute, however many peers say to
+go there. The same is done for others: two peers of ours that both know how are
 told to go to one another when one asks. Where the two then each have a connection to
 the other, one is kept, as below.
 

@@ -657,6 +657,7 @@ impl Client {
             hearsay: VecDeque::new(),
             queued: HashSet::new(),
             tried: HashMap::new(),
+            holes: Holes::default(),
             banned: HashSet::new(),
             gone: VecDeque::new(),
             ourselves: HashSet::new(),
@@ -839,6 +840,37 @@ struct Dial {
 /// How many peers are gone to through holes at once, besides those gone to otherwise:
 /// a hole is there for a moment, and whoever is to go through it does not wait a turn.
 const HOLES_AT_ONCE: usize = 8;
+/// How long before the same one is gone to through a hole again, whoever says to.
+const HOLE_AGAIN: Duration = Duration::from_secs(60);
+/// The most that are remembered as gone to through a hole.
+const MOST_HOLES: usize = 256;
+
+/// Where peers were gone to through holes, and when. A peer says to go, and any number
+/// of peers can say to go to the one place: so what is sent there at their word is
+/// counted by the place, and not only by who said it.
+#[derive(Default)]
+struct Holes {
+    made: HashMap<SocketAddr, Instant>,
+}
+
+impl Holes {
+    /// Whether to go there now, which is then remembered.
+    fn may(&mut self, addr: SocketAddr, now: Instant) -> bool {
+        let lately = |at: &Instant| now.saturating_duration_since(*at) < HOLE_AGAIN;
+        if self.made.get(&addr).is_some_and(lately) {
+            return false;
+        }
+        if self.made.len() >= MOST_HOLES {
+            self.made.retain(|_, at| lately(at));
+        }
+        // As many as that in a minute is nobody's honest need.
+        if self.made.len() >= MOST_HOLES {
+            return false;
+        }
+        self.made.insert(addr, now);
+        true
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Tried {
@@ -941,6 +973,7 @@ struct Running {
     queued: HashSet<SocketAddr>,
     /// Peers that were tried, and when: they are left alone for a while.
     tried: HashMap<SocketAddr, Tried>,
+    holes: Holes,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
     /// The last peers to have gone, and where each was.
@@ -1688,14 +1721,19 @@ impl Running {
     /// other sent. It waits no turn, a hole being there for a moment; but there are no
     /// more of these at once than a few, each being at a peer's word.
     fn punch(&mut self, addr: SocketAddr) {
+        let addr = normalised(addr);
         let config = &self.shared.config;
         let Some(utp) = self.shared.going.utp.clone() else { return };
+        // It was tried a moment ago, which is why it is gone to this way: that is not
+        // held against it. Being us, or shut out, or here, is.
         if self.error.is_some()
             || self.banned.contains(&addr.ip())
+            || self.ourselves.contains(&addr)
             || self.dialing.contains_key(&addr)
             || self.lines.values().any(|conn| conn.addr == addr)
             || self.lines.len() + self.dialing.len() >= config.most_peers
             || self.dialing.values().filter(|dial| dial.punched).count() >= HOLES_AT_ONCE
+            || !self.holes.may(addr, Instant::now())
         {
             return;
         }
@@ -1800,6 +1838,26 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    #[test]
+    fn nobody_is_gone_to_through_a_hole_twice_in_a_minute_whoever_says_to() {
+        let at = |last: u8, port: u16| SocketAddr::from(([203, 0, 113, last], port));
+        let began = Instant::now();
+        let after = |seconds: u64| began + Duration::from_secs(seconds);
+        let mut holes = Holes::default();
+        assert!(holes.may(at(1, 6881), after(0)));
+        assert!(!holes.may(at(1, 6881), after(1)) && !holes.may(at(1, 6881), after(59)));
+        assert!(holes.may(at(1, 6882), after(1)) && holes.may(at(2, 6881), after(1)));
+        assert!(holes.may(at(1, 6881), after(61)) && !holes.may(at(1, 6881), after(62)));
+        // No more places are remembered than so many, and where they all are of this
+        // minute nobody new is gone to: then those of the minute before are forgotten.
+        let mut holes = Holes::default();
+        let many = |from: u16| (from..from + MOST_HOLES as u16).map(move |port| at(9, port));
+        assert!(many(1).all(|addr| holes.may(addr, after(0))));
+        assert!(!holes.may(at(8, 1), after(30)));
+        assert!(many(1000).all(|addr| holes.may(addr, after(60))));
+        assert_eq!(holes.made.len(), MOST_HOLES);
+    }
 
     #[test]
     fn the_router_sends_what_comes_to_where_peers_come() {
