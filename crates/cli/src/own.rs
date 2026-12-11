@@ -5,7 +5,7 @@
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
-//!     bst own [the same] [--no-port-forwarding] ...
+//!     bst own [the same] [--no-port-forwarding] [--no-utp] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -29,6 +29,9 @@
 //! The router is asked to let peers in at the port they come to, by NAT-PMP or UPnP,
 //! unless `--no-port-forwarding`; it is told when we are done.
 //!
+//! A peer is gone to over TCP, and over uTP where TCP does not get there, and is taken
+//! whichever way it comes, unless `--no-utp`: then there is TCP and nothing else.
+//!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
@@ -49,6 +52,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, ROUTERS, Start, Stats, TrackerState,
+    Transport,
 };
 
 fn why(holdup: Holdup) -> String {
@@ -72,7 +76,7 @@ fn line(stats: &Stats) -> String {
     let percent = if stats.size == 0 { 100.0 } else { 100.0 * (stats.size - stats.left) as f64 / stats.size as f64 };
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let mut line = format!(
-        "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers ({} hidden), {} more known",
+        "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers ({} hidden, {} over uTP), {} more known",
         percent,
         stats.have,
         stats.pieces,
@@ -80,6 +84,7 @@ fn line(stats: &Stats) -> String {
         mib(stats.up_rate),
         stats.peers,
         stats.hidden,
+        stats.utp,
         stats.known,
     );
     if stats.web_seeds > 0 {
@@ -117,6 +122,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--no-dht" => dht = false,
             "--no-lsd" => config.lsd = None,
             "--no-port-forwarding" => config.forward = None,
+            "--no-utp" => config.transport = Transport::Tcp,
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,

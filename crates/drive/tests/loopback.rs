@@ -28,7 +28,9 @@ use torrent_core::{
         UT_PEX,
     },
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, Start, Stats, TrackerState};
+use torrent_drive::{
+    Add, Client, Config, DhtConfig, Encryption, Handle, LsdConfig, Start, Stats, TrackerState, Transport,
+};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -996,6 +998,78 @@ enum Gives {
     Lies,
     /// Nothing: the file is at another server, at this port.
     Elsewhere(u16),
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_goes_over_utp_where_that_is_the_way_and_over_tcp_where_either_end_has_nothing_else() {
+    let seed_dir = scratch("utp-seed");
+    let content = bytes(3_000_000, 21);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let torrent = make(&seed_dir.join("files"), "utp", &files, 64 * 1024, &[]);
+    let going = async |transport: Transport, encryption: Encryption| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        let client = started(Config { listen, torrent, transport, encryption, ..Config::default() }).await;
+        assert_eq!(client.utp(), transport != Transport::Tcp);
+        client
+    };
+
+    // One client has the torrent and another fetches it, with nothing but uTP to go
+    // by: in the open, and hidden from whoever is between.
+    let mut dirs = vec![seed_dir.clone()];
+    for (has, encryption, name) in
+        [(Transport::Utp, Encryption::Off, "utp-open"), (Transport::Both, Encryption::Required, "utp-hidden")]
+    {
+        let seeding = going(has, encryption).await;
+        let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        let leech_dir = scratch(name);
+        let leeching = going(Transport::Utp, encryption).await;
+        let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+        let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+        whole(&mut leech).await;
+        assert_eq!(leech.stats().downloaded, content.len() as u64, "{name}");
+        leech.stop().await;
+        seed.stop().await;
+        same(&seed_dir.join("files/utp"), &leech_dir.join("files/utp"), &files);
+        leeching.close().await;
+        seeding.close().await;
+        dirs.push(leech_dir);
+    }
+
+    // Two with nothing of the torrent yet stay with each other, and each says of its
+    // one peer whether the connection is over uTP. One that comes is taken either way;
+    // two with no way in common are no peers at all.
+    let empty_dir = scratch("utp-empty");
+    let meet = async |come_to: Transport, coming: Transport| {
+        let (come_to, coming) =
+            (going(come_to, Encryption::Preferred).await, going(coming, Encryption::Preferred).await);
+        let mut there = come_to.add(adding(&torrent, &empty_dir.join("there"), Start::Journal)).await.unwrap();
+        let peers = vec![([127, 0, 0, 1], come_to.port()).into()];
+        let add = Add { peers, ..adding(&torrent, &empty_dir.join("here"), Start::Journal) };
+        let mut here = coming.add(add).await.unwrap();
+        let met = async {
+            let stats =
+                (until(&mut here, |stats| stats.peers == 1).await, until(&mut there, |stats| stats.peers == 1).await);
+            (stats.0.utp, stats.1.utp)
+        };
+        let over_utp = timeout(Duration::from_secs(3), met).await.ok();
+        here.stop().await;
+        there.stop().await;
+        coming.close().await;
+        come_to.close().await;
+        over_utp
+    };
+    assert_eq!(meet(Transport::Utp, Transport::Utp).await, Some((1, 1)));
+    assert_eq!(meet(Transport::Both, Transport::Utp).await, Some((1, 1)));
+    // Where TCP gets there, and on one machine it does at once, it is the way.
+    assert_eq!(meet(Transport::Both, Transport::Both).await, Some((0, 0)));
+    assert_eq!(meet(Transport::Tcp, Transport::Both).await, Some((0, 0)));
+    assert_eq!(meet(Transport::Utp, Transport::Tcp).await, Some((0, 0)));
+    assert_eq!(meet(Transport::Tcp, Transport::Utp).await, None);
+    for dir in dirs.into_iter().chain([empty_dir]) {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 /// The files of a torrent as a web server has them: each by where it is asked for.

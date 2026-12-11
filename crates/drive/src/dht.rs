@@ -1,8 +1,10 @@
-//! The node of the DHT a client has: one UDP socket, at the port peers come to, and one
+//! The node of the DHT a client has: the UDP socket at the port peers come to, and one
 //! task that owns a `torrent_core::dht::Dht` and is the only one to touch it.
 //!
-//! The task gives the node the packets that come and the time, sends the packets the
-//! node says to send, and hands the peers it finds to the torrents they are of. Nothing
+//! The socket is shared with uTP (`crate::utp`), whose task reads it and hands on
+//! here whatever is not uTP's. The task gives the node the packets that come and the
+//! time, sends the packets the node says to send, and hands the peers it finds to the
+//! torrents they are of. Nothing
 //! is waited for but the socket, and that for a moment: a packet it will not take is not
 //! sent, as one lost on the way would not have arrived.
 //!
@@ -13,6 +15,7 @@ use std::{
     fs, io,
     net::{SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -24,7 +27,7 @@ use tokio::{
 };
 use torrent_core::{
     bencode::{self, Item, Limits},
-    dht::{self, Dht, NodeId, Output, krpc::LONGEST_PACKET},
+    dht::{self, Dht, NodeId, Output},
     reach::Trust,
     time::Time,
 };
@@ -150,9 +153,11 @@ pub(crate) struct Node {
     pub task: JoinHandle<()>,
 }
 
-/// Starts a node at `listen`. `found` is given what it finds out, for the torrent it is of.
+/// Starts a node that speaks by `socket` and is given what comes to it in `packets`.
+/// `found` is given what it finds out, for the torrent it is of.
 pub(crate) async fn start(
-    listen: SocketAddr,
+    socket: Arc<UdpSocket>,
+    packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
     found: impl Fn([u8; 20], Found) + Send + 'static,
@@ -160,7 +165,6 @@ pub(crate) async fn start(
     // The number the node goes by if it has none from another time, and what its tokens
     // and transactions are made from: with no chance to be had, there is no node.
     let made = (unguessable()?, unguessable()?);
-    let socket = UdpSocket::bind(listen).await?;
     let (commands, coming) = mpsc::channel(1024);
     let (known_out, known) = watch::channel(0);
     // The names of the routers are looked up meanwhile: it may take long, or never end.
@@ -187,12 +191,14 @@ pub(crate) async fn start(
             }
         }
     });
-    let task = tokio::spawn(run(socket, config, trust, made, coming, known_out, found));
+    let task = tokio::spawn(run(socket, packets, config, trust, made, coming, known_out, found));
     Ok(Node { commands, known, task })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
-    socket: UdpSocket,
+    socket: Arc<UdpSocket>,
+    mut packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
     (fresh, secret): (NodeId, [u8; 20]),
@@ -216,7 +222,6 @@ async fn run(
 
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut packet = vec![0u8; LONGEST_PACKET + 1];
     let mut waiting: Vec<([u8; 20], Option<u16>)> = Vec::new();
     let mut saved = Instant::now();
     let save = async |dht: &Dht| {
@@ -230,12 +235,10 @@ async fn run(
     };
     loop {
         tokio::select! {
-            received = socket.recv_from(&mut packet) => match received {
-                Ok((length, from)) if length <= LONGEST_PACKET => dht.packet(from, &packet[..length], now()),
-                Ok(_) => {}
-                // Some systems tell here of a packet of ours that nobody took. It is
-                // nothing; but it is not asked about again at once, a thousand times.
-                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            received = packets.recv() => match received {
+                Some((packet, from)) => dht.packet(from, &packet, now()),
+                // Nobody reads the socket any more: there is no node without it.
+                None => break,
             },
             _ = tick.tick() => {
                 dht.tick(now());

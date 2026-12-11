@@ -21,7 +21,7 @@ use std::{
 };
 
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, UdpSocket},
     sync::{Semaphore, mpsc, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
@@ -43,9 +43,9 @@ use crate::{
     dht::{self, Command, DhtConfig, Found},
     disk::{Disk, Done, Held, Job, Start},
     lsd::{self, LsdConfig},
-    peer::{self, Encryption, FromPeer, Line, Sock, ToPeer},
+    peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
     portmap::{self, ForwardConfig, Forwarded, Forwarding},
-    webseed,
+    utp, webseed,
 };
 
 /// How a client is set up.
@@ -73,6 +73,9 @@ pub struct Config {
     /// Whether the router is asked to let peers in, and how: at the port they come to,
     /// and for the node of the DHT, if there is one, at the same port over UDP.
     pub forward: Option<ForwardConfig>,
+    /// How peers are gone to: over TCP, over uTP, or whichever gets there. uTP goes by
+    /// the port peers come to, over UDP, as the node of the DHT does.
+    pub transport: Transport,
 }
 
 impl Default for Config {
@@ -87,6 +90,7 @@ impl Default for Config {
             lsd: None,
             nearby_web_seeds: false,
             forward: None,
+            transport: Transport::default(),
         }
     }
 }
@@ -183,6 +187,8 @@ pub struct Stats {
     pub peers: usize,
     /// Those of them with whom what is said is hidden from whoever is between.
     pub hidden: usize,
+    /// Those of them the connection with whom is over uTP.
+    pub utp: usize,
     /// Web servers the torrent's files are being asked of.
     pub web_seeds: usize,
     /// Peers heard of and not connected to.
@@ -238,6 +244,8 @@ struct Shared {
     dht_answers: bool,
     /// Local discovery, if there is any.
     lsd: Option<mpsc::Sender<lsd::Command>>,
+    /// By what peers are gone to.
+    going: Going,
 }
 
 impl Shared {
@@ -264,7 +272,17 @@ pub struct Client {
     dht: Option<(watch::Receiver<usize>, JoinHandle<()>)>,
     lsd: Option<JoinHandle<()>>,
     forward: Option<Forwarding>,
+    /// The socket over UDP at the port peers come to, if there is one, and whether uTP
+    /// is spoken by it.
+    udp: Option<utp::Socket>,
+    utp: bool,
 }
+
+/// How many that came over uTP wait to be asked who they are.
+const CAME_OVER_UTP: usize = 64;
+/// How much the socket over UDP is asked to hold of what comes and of what goes, where
+/// the system will: packets come faster than one task reads them one at a time.
+const UDP_HELD: usize = 4 << 20;
 
 /// How many peers that came may be saying who they are at once. More are not let in:
 /// each is a socket held for as long as it says nothing.
@@ -367,9 +385,26 @@ impl Client {
         let peer_id = PeerId::ours(*b"BS", *b"0200", random);
         let torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>> = Arc::default();
         // The node of the DHT is at the same port, over UDP: a peer is told of the one
-        // port, and a router that lets the one through lets the other.
+        // port, and a router that lets the one through lets the other. uTP goes by the
+        // same socket. Where there is to be a node, there is that socket or no client;
+        // where it would be for uTP alone and cannot be had, there is no uTP.
+        let wants_utp = config.transport != Transport::Tcp;
+        let mut udp = None;
+        if config.dht.is_some() || wants_utp {
+            match UdpSocket::bind(SocketAddr::new(config.listen.ip(), port)).await {
+                Ok(socket) => {
+                    let held = socket2::SockRef::from(&socket);
+                    let _ = held.set_recv_buffer_size(UDP_HELD);
+                    let _ = held.set_send_buffer_size(UDP_HELD);
+                    udp = Some(Arc::new(socket));
+                }
+                Err(error) if config.dht.is_some() => return Err(error),
+                Err(_) => {}
+            }
+        }
         let mut node = None;
-        if let Some(dht) = config.dht.clone() {
+        let mut to_the_node = None;
+        if let (Some(dht), Some(socket)) = (config.dht.clone(), &udp) {
             let torrents = torrents.clone();
             let found = move |swarm: [u8; 20], found: Found| {
                 let torrent = torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&swarm).cloned();
@@ -377,9 +412,17 @@ impl Client {
                     let _ = torrent.try_send(Event::Dht(found));
                 }
             };
-            let at = SocketAddr::new(config.listen.ip(), port);
-            node = Some(dht::start(at, dht, config.torrent.trust, found).await?);
+            let (packets, coming) = mpsc::channel(1024);
+            to_the_node = Some(packets);
+            node = Some(dht::start(socket.clone(), coming, dht, config.torrent.trust, found).await?);
         }
+        let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
+        let utp = wants_utp && udp.is_some();
+        let udp = udp.map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
+        let going = Going {
+            tcp: config.transport != Transport::Utp || !utp,
+            utp: udp.as_ref().filter(|_| utp).map(utp::Socket::dialer),
+        };
         let (commands, node) = match node {
             Some(node) => (Some(node.commands), Some((node.known, node.task))),
             None => (None, None),
@@ -404,7 +447,7 @@ impl Client {
         let forward = config
             .forward
             .and_then(|forward| to_where_peers_come(forward, config.listen.ip()))
-            .map(|forward| portmap::start(forward, config.torrent.trust, port, dht_answers));
+            .map(|forward| portmap::start(forward, config.torrent.trust, port, dht_answers || utp));
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -415,16 +458,24 @@ impl Client {
             dht: commands,
             dht_answers,
             lsd: to_the_network,
+            going,
         });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
             let shared = shared.clone();
             async move {
                 loop {
-                    let Ok((stream, addr)) = listener.accept().await else {
-                        // Out of sockets, most likely: there will be some again.
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        continue;
+                    let (stream, addr) = tokio::select! {
+                        came = listener.accept() => match came {
+                            Ok((stream, addr)) => (Stream::Tcp(stream), addr),
+                            Err(_) => {
+                                // Out of sockets, most likely: there will be some again.
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                                continue;
+                            }
+                        },
+                        // Those over uTP are known by now to be where they say.
+                        Some((stream, addr)) = coming_over_utp.recv() => (Stream::Utp(stream), addr),
                     };
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let shared = shared.clone();
@@ -442,13 +493,19 @@ impl Client {
                 }
             }
         });
-        Ok(Client { shared, accepting, dht: node, lsd: local, forward })
+        Ok(Client { shared, accepting, dht: node, lsd: local, forward, udp, utp })
     }
 
     /// Whether the network this machine is on is told of the torrents here and listened
     /// to: it was asked for, and its socket could be had.
     pub fn local_discovery(&self) -> bool {
         self.lsd.is_some()
+    }
+
+    /// Whether peers can come and be gone to over uTP: it was asked for, and the socket
+    /// over UDP at the port peers come to could be had.
+    pub fn utp(&self) -> bool {
+        self.utp
     }
 
     /// Whether the router lets peers in, and what it says of itself: nothing while it
@@ -472,6 +529,10 @@ impl Client {
         if let (Some(commands), Some((_, task))) = (&self.shared.dht, self.dht.take()) {
             let _ = commands.send(Command::Stop).await;
             let _ = task.await;
+        }
+        // Whoever is spoken with over uTP is told there is no such connection any more.
+        if let Some(udp) = self.udp.take() {
+            udp.stop().await;
         }
     }
 
@@ -707,6 +768,8 @@ struct Conn {
     stranger: bool,
     /// What is said over it is hidden from whoever is between.
     hidden: bool,
+    /// It is over uTP.
+    utp: bool,
     id: PeerId,
     /// Not a peer but a web server asked as one: which of the torrent's.
     seed: Option<usize>,
@@ -1331,9 +1394,10 @@ impl Running {
             self.ours().encode(&mut greeting);
         }
         let wrap = move |what| Event::Peer(key, what);
-        let hidden = stream.hidden();
+        let (hidden, utp) = (stream.hidden(), stream.over_utp());
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
-        self.lines.insert(key, Conn { line, addr, we_went, stranger, hidden, id: theirs.peer_id, seed: None });
+        let conn = Conn { line, addr, we_went, stranger, hidden, utp, id: theirs.peer_id, seed: None };
+        self.lines.insert(key, conn);
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
             fast: theirs.reserved.fast(),
@@ -1487,7 +1551,8 @@ impl Running {
             let mut id = *b"-WS0000-------------";
             id[12..].copy_from_slice(&(key.0 as u64).to_be_bytes());
             let addr = SocketAddr::from(([0, 0, 0, 0], 0));
-            let conn = Conn { line, addr, we_went: true, stranger: false, hidden, id: PeerId(id), seed: Some(at) };
+            let conn =
+                Conn { line, addr, we_went: true, stranger: false, hidden, utp: false, id: PeerId(id), seed: Some(at) };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
             let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false };
@@ -1589,8 +1654,9 @@ impl Running {
                 continue;
             }
             let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
+            let going = self.shared.going.clone();
             let task = tokio::spawn(async move {
-                let result = peer::dial(addr, ours, encryption).await;
+                let result = peer::dial(addr, ours, encryption, going).await;
                 let _ = events.send(Event::Dialed { addr, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
@@ -1606,6 +1672,7 @@ impl Running {
             left: LEFT_UNKNOWN,
             peers: self.lines.values().filter(|conn| conn.seed.is_none()).count(),
             hidden: self.lines.values().filter(|conn| conn.hidden && conn.seed.is_none()).count(),
+            utp: self.lines.values().filter(|conn| conn.utp).count(),
             web_seeds: self.lines.values().filter(|conn| conn.seed.is_some()).count(),
             known: self.known.len() + self.hearsay.len() + self.came_forward.len(),
             error: self.error.clone(),

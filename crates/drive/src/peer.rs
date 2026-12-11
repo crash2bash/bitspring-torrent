@@ -1,5 +1,10 @@
-//! A peer over TCP: the handshake, and then two tasks, one that reads whole messages off
-//! the socket and one that writes ours to it.
+//! A peer over TCP or uTP: the handshake, and then two tasks, one that reads whole
+//! messages off the connection and one that writes ours to it.
+//!
+//! A peer is gone to over TCP, and over uTP (`crate::utp`) where TCP does not get
+//! there or is slow to: one behind a router that lets nothing in may be reached over
+//! UDP all the same, where the router lets back in what answers something sent out.
+//! Whichever gets there first is the connection; what is said over it is the same.
 //!
 //! A connection may be hidden from whoever is between the two (`torrent_core::mse`): then
 //! the two first agree on a key, and every byte after goes through a cipher, the
@@ -12,10 +17,16 @@
 //! means is for the torrent. So a peer that sends faster than it is listened to waits in
 //! its own socket, and one that says a message is a mebibyte long is not believed.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{
         TcpStream,
         tcp::{OwnedReadHalf, OwnedWriteHalf},
@@ -29,7 +40,7 @@ use torrent_core::{
     wire::{BlockRequest, Decoder, HANDSHAKE_LEN, Handshake, encode_piece_header},
 };
 
-use crate::announce::unguessable;
+use crate::{announce::unguessable, utp};
 
 /// Whether what goes between a peer and us is hidden from whoever is between them.
 ///
@@ -45,6 +56,144 @@ pub enum Encryption {
     Preferred,
     /// Always: a peer that will not hide is not a peer.
     Required,
+}
+
+/// How peers are gone to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Transport {
+    /// Over TCP, and over uTP where TCP does not get there or is slow to. One that
+    /// comes is taken either way.
+    #[default]
+    Both,
+    /// Over TCP alone: nothing of uTP, coming or going.
+    Tcp,
+    /// Over uTP alone, which gives way to everything else on the line. One that comes
+    /// is taken either way.
+    Utp,
+}
+
+/// By what a peer may be gone to.
+#[derive(Clone)]
+pub(crate) struct Going {
+    pub tcp: bool,
+    pub utp: Option<utp::Dialer>,
+}
+
+/// How long TCP is given to get there before uTP is tried beside it.
+const HEAD_START: Duration = Duration::from_millis(300);
+
+/// A connection to a peer, whichever way it was made.
+pub(crate) enum Stream {
+    Tcp(TcpStream),
+    Utp(utp::Stream),
+}
+
+enum ReadHalf {
+    Tcp(OwnedReadHalf),
+    Utp(utp::Stream),
+}
+
+enum WriteHalf {
+    Tcp(OwnedWriteHalf),
+    Utp(utp::Stream),
+}
+
+impl Stream {
+    fn into_split(self) -> (ReadHalf, WriteHalf) {
+        match self {
+            Stream::Tcp(stream) => {
+                // Blocks are sixteen kibibytes and are written whole: waiting to fill
+                // a packet gains nothing and holds small messages back.
+                let _ = stream.set_nodelay(true);
+                let (reading, writing) = stream.into_split();
+                (ReadHalf::Tcp(reading), WriteHalf::Tcp(writing))
+            }
+            Stream::Utp(stream) => (ReadHalf::Utp(stream.clone()), WriteHalf::Utp(stream)),
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Tcp(stream) => Pin::new(stream).poll_read(context, into),
+            Stream::Utp(stream) => Pin::new(stream).poll_read(context, into),
+        }
+    }
+}
+
+impl AsyncRead for ReadHalf {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ReadHalf::Tcp(stream) => Pin::new(stream).poll_read(context, into),
+            ReadHalf::Utp(stream) => Pin::new(stream).poll_read(context, into),
+        }
+    }
+}
+
+/// Writing goes to whichever it is: the same four things for a connection and for the
+/// half of one that is written to.
+macro_rules! writes_to_either {
+    ($of:ident) => {
+        impl AsyncWrite for $of {
+            fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+                match self.get_mut() {
+                    $of::Tcp(stream) => Pin::new(stream).poll_write(context, bytes),
+                    $of::Utp(stream) => Pin::new(stream).poll_write(context, bytes),
+                }
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+                match self.get_mut() {
+                    $of::Tcp(stream) => Pin::new(stream).poll_flush(context),
+                    $of::Utp(stream) => Pin::new(stream).poll_flush(context),
+                }
+            }
+
+            fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+                match self.get_mut() {
+                    $of::Tcp(stream) => Pin::new(stream).poll_shutdown(context),
+                    $of::Utp(stream) => Pin::new(stream).poll_shutdown(context),
+                }
+            }
+        }
+    };
+}
+
+writes_to_either!(Stream);
+writes_to_either!(WriteHalf);
+
+/// Gets to a peer, by what it may be gone to by: over TCP, and over uTP if TCP does not
+/// get there or has not in a moment. Whichever gets there is the connection.
+async fn reach(addr: SocketAddr, going: &Going) -> io::Result<Stream> {
+    let utp = match (&going.utp, going.tcp) {
+        (None, true) => return Ok(Stream::Tcp(TcpStream::connect(addr).await?)),
+        (None, false) => return Err(io::Error::new(io::ErrorKind::Unsupported, "there is no way to go by")),
+        (Some(utp), false) => return Ok(Stream::Utp(utp.dial(addr).await?)),
+        (Some(utp), true) => utp,
+    };
+    let tcp = TcpStream::connect(addr);
+    tokio::pin!(tcp);
+    tokio::select! {
+        reached = &mut tcp => return match reached {
+            Ok(stream) => Ok(Stream::Tcp(stream)),
+            // Why TCP did not get there is what is said, if nothing does: it says more.
+            Err(error) => utp.dial(addr).await.map(Stream::Utp).map_err(|_| error),
+        },
+        () = tokio::time::sleep(HEAD_START) => {}
+    }
+    let over_udp = utp.dial(addr);
+    tokio::pin!(over_udp);
+    tokio::select! {
+        reached = &mut tcp => match reached {
+            Ok(stream) => Ok(Stream::Tcp(stream)),
+            Err(error) => over_udp.await.map(Stream::Utp).map_err(|_| error),
+        },
+        reached = &mut over_udp => match reached {
+            Ok(stream) => Ok(Stream::Utp(stream)),
+            Err(_) => tcp.await.map(Stream::Tcp),
+        },
+    }
 }
 
 /// How long a peer has to be reached, and then to say who it is.
@@ -122,17 +271,17 @@ impl<S: AsyncReadExt + Unpin> Reading<S> {
 
 /// A connection to a peer whose handshake has been heard.
 pub(crate) struct Sock {
-    reading: Reading<TcpStream>,
+    reading: Reading<Stream>,
     /// What is written to it goes through this, if it is hidden.
     cipher: Option<Rc4>,
 }
 
 impl Sock {
-    fn in_the_open(stream: TcpStream, already: Vec<u8>) -> Sock {
+    fn in_the_open(stream: Stream, already: Vec<u8>) -> Sock {
         Sock { reading: Reading { socket: stream, cipher: None, already, at: 0 }, cipher: None }
     }
 
-    fn agreed(stream: TcpStream, agreed: Agreed) -> Sock {
+    fn agreed(stream: Stream, agreed: Agreed) -> Sock {
         let reading = Reading { socket: stream, cipher: agreed.read, already: agreed.already, at: 0 };
         Sock { reading, cipher: agreed.write }
     }
@@ -141,10 +290,15 @@ impl Sock {
     pub(crate) fn hidden(&self) -> bool {
         self.cipher.is_some()
     }
+
+    /// Whether it goes over uTP.
+    pub(crate) fn over_utp(&self) -> bool {
+        matches!(self.reading.socket, Stream::Utp(_))
+    }
 }
 
 /// Agrees on a key with a peer we came to, our handshake going with the exchange.
-async fn agree(stream: &mut TcpStream, ours: &Handshake, ways: Ways) -> io::Result<Agreed> {
+async fn agree(stream: &mut Stream, ours: &Handshake, ways: Ways) -> io::Result<Agreed> {
     let mut first = Vec::with_capacity(HANDSHAKE_LEN);
     ours.encode(&mut first);
     let mut out = Vec::new();
@@ -167,12 +321,17 @@ async fn agree(stream: &mut TcpStream, ours: &Handshake, ways: Ways) -> io::Resu
 
 /// Reaches a peer and shakes hands: ours first, as the one who came. Hidden if it may be
 /// and the peer will; in the open if it may be and the peer will not.
-pub(crate) async fn dial(addr: SocketAddr, ours: Handshake, encryption: Encryption) -> io::Result<(Sock, Handshake)> {
+pub(crate) async fn dial(
+    addr: SocketAddr,
+    ours: Handshake,
+    encryption: Encryption,
+    going: Going,
+) -> io::Result<(Sock, Handshake)> {
     let same_torrent = |theirs: Handshake| {
         if theirs.info_hash == ours.info_hash { Ok(theirs) } else { Err(other("it answered for another torrent")) }
     };
     if encryption != Encryption::Off {
-        let mut stream = timeout(HANDSHAKE_WITHIN, TcpStream::connect(addr)).await.map_err(too_late)??;
+        let mut stream = timeout(HANDSHAKE_WITHIN, reach(addr, &going)).await.map_err(too_late)??;
         // Through the cipher only, if nothing is to be in the open; else as the peer likes.
         let ways = Ways { rc4: true, open: encryption == Encryption::Preferred };
         match timeout(HANDSHAKE_WITHIN, agree(&mut stream, &ours, ways)).await {
@@ -189,7 +348,7 @@ pub(crate) async fn dial(addr: SocketAddr, ours: Handshake, encryption: Encrypti
         }
     }
     let shake = async {
-        let mut stream = TcpStream::connect(addr).await?;
+        let mut stream = reach(addr, &going).await?;
         let mut bytes = Vec::with_capacity(HANDSHAKE_LEN);
         ours.encode(&mut bytes);
         stream.write_all(&bytes).await?;
@@ -204,7 +363,7 @@ pub(crate) async fn dial(addr: SocketAddr, ours: Handshake, encryption: Encrypti
 /// by how it begins. Ours is not sent yet: that is for whoever has the torrent, if
 /// anybody has. `which` says which torrent of ours goes by a name (`mse::named`).
 pub(crate) async fn greeted(
-    mut stream: TcpStream,
+    mut stream: Stream,
     encryption: Encryption,
     mut which: impl FnMut(&[u8; 20]) -> Option<[u8; 20]>,
 ) -> io::Result<(Sock, Handshake)> {
@@ -254,7 +413,7 @@ pub(crate) async fn greeted(
 
 /// Reads messages until the peer is gone or sends what is no message.
 async fn read<E>(
-    mut socket: Reading<OwnedReadHalf>,
+    mut socket: Reading<ReadHalf>,
     decoder: Decoder,
     events: &mpsc::Sender<E>,
     wrap: &impl Fn(FromPeer) -> E,
@@ -293,7 +452,7 @@ async fn read<E>(
 
 /// Writes what there is to write, as much at once as has gathered.
 async fn write<E>(
-    mut socket: OwnedWriteHalf,
+    mut socket: WriteHalf,
     mut cipher: Option<Rc4>,
     greeting: Vec<u8>,
     mut to_write: mpsc::Receiver<ToPeer>,
@@ -370,10 +529,7 @@ where
     E: Send + 'static,
     W: Fn(FromPeer) -> E + Clone + Send + Sync + 'static,
 {
-    // Blocks are sixteen kibibytes and are written whole: waiting to fill a packet gains
-    // nothing and holds small messages back.
     let Sock { reading: Reading { socket: stream, cipher: read_cipher, already, at }, cipher: write_cipher } = sock;
-    let _ = stream.set_nodelay(true);
     let (reading, writing) = stream.into_split();
     let reading = Reading { socket: reading, cipher: read_cipher, already, at };
     let (to_write, queued) = mpsc::channel(queue);
@@ -387,4 +543,50 @@ where
         let _ = events.send(wrap(FromPeer::Closed(why))).await;
     });
     Line { to_write, tasks: [reader.abort_handle(), writer.abort_handle()] }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tokio::{
+        net::{TcpListener, UdpSocket},
+        sync::mpsc,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_peer_is_reached_over_tcp_where_that_gets_there_and_over_utp_where_it_does_not() {
+        // Somebody who takes connections over uTP at a port where nobody listens over TCP.
+        let (udp, there) = loop {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let there = udp.local_addr().unwrap();
+            if TcpListener::bind(there).await.is_ok() {
+                break (Arc::new(udp), there);
+            }
+        };
+        let (came, _coming) = mpsc::channel(4);
+        let answering = utp::Socket::start(udp, true, None, came);
+        let ours = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (came, _nobody) = mpsc::channel(1);
+        let asking = utp::Socket::start(ours, true, None, came);
+        let both = Going { tcp: true, utp: Some(asking.dialer()) };
+        let reached = timeout(HANDSHAKE_WITHIN, reach(there, &both)).await.unwrap().unwrap();
+        assert!(matches!(reached, Stream::Utp(_)));
+        // With TCP alone to go by, there is no getting there, and it is said why.
+        let tcp = Going { tcp: true, utp: None };
+        assert_eq!(reach(there, &tcp).await.err().map(|error| error.kind()), Some(io::ErrorKind::ConnectionRefused));
+        // Once somebody listens over TCP there, that is the way; and over uTP still,
+        // for one that has nothing else.
+        let listener = TcpListener::bind(there).await.unwrap();
+        assert!(matches!(reach(there, &both).await.unwrap(), Stream::Tcp(_)));
+        let utp = Going { tcp: false, utp: Some(asking.dialer()) };
+        assert!(matches!(reach(there, &utp).await.unwrap(), Stream::Utp(_)));
+        let neither = Going { tcp: false, utp: None };
+        assert_eq!(reach(there, &neither).await.err().map(|error| error.kind()), Some(io::ErrorKind::Unsupported));
+        drop(listener);
+        asking.stop().await;
+        answering.stop().await;
+    }
 }

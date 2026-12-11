@@ -10,10 +10,11 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | Module | What it is |
 |---|---|
 | `client` | The port peers come to and the torrents behind it. Each torrent is one task that owns its `Torrent` and is the only one to touch it; everything reaches it as an event, and it never waits on a socket or on the disk. One added by a magnet link is asked of peers first, and what it is, is kept beside its journal |
-| `peer` | A peer over TCP: the handshake, a task that reads whole messages off the socket and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
+| `peer` | A peer over TCP or uTP, whichever gets there: the handshake, a task that reads whole messages off the connection and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
+| `utp` | uTP over the UDP socket at the port peers come to, which the node of the DHT speaks by too: one task that has the socket and every connection over it (the core's `utp`), and streams that are read and written like any other |
 | `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
 | `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
-| `dht` | The client's node of the DHT: one UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
+| `dht` | The client's node of the DHT: the UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
 
 **A piece is never read back to be checked.** Its blocks stay in memory, each in the
 message it came in, are hashed there when the last has come, and are written in one go if
@@ -120,6 +121,23 @@ IPv6 asks no router, which would send on over IPv4 what nothing of ours might he
 `Client::forwarded` is whether peers are let in, how, and the address the router says
 the world knows it by. `bst own` asks unless `--no-port-forwarding`.
 
+**A peer is reached over TCP, and over uTP where TCP does not get there.**
+`Config::transport` says how peers are gone to: `Both` (as it is unless said otherwise),
+`Tcp` or `Utp`. With both, TCP is tried, and uTP beside it if TCP has not got there in
+three tenths of a second, or at once if it is refused; whichever gets there is the
+connection, and what is said over it is the same, hidden or not. One behind a router
+that lets nothing in may be reached so all the same, where the router lets back in what
+answers something sent out; and uTP gives way to everything else on the line, which
+TCP does not. One that comes over uTP is answered with a packet no longer than its
+own, and is a peer that came only once it shows the answer reached it: of those that
+have not there are at most 256, and the one that has waited longest gives way to the
+next. A packet that is for no connection is answered so that whoever sent it stops,
+fifty times a second at the most. A connection let go of is kept ten seconds at the
+most for what was written to it to get there, and then the other end is told there
+is none. uTP is at the same port as peers come to over TCP, over UDP: the router is
+asked to let that through too. Where that socket cannot be had and no node of the DHT
+needs it, there is no uTP and the client is none the worse (`Client::utp`).
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -184,6 +202,15 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   Of a private torrent nothing is said, and nothing said of it is acted on.
 - A peer the client went to comes to the client meanwhile: one connection is left, the
   same whichever side is asked, and it goes on being one.
+- A torrent goes from one client to another with nothing but uTP to go by, in the open
+  and hidden. Two clients say of their one peer whether it is over uTP: it is where
+  either has nothing else, TCP is where both have it and it gets there, one that speaks
+  only TCP is still come to by one that speaks both, and two with no way in common are
+  no peers. A peer where nobody listens over TCP is reached over uTP at once.
+- `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
+  over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
+  of 1232 bytes and a call to the system each, in one task: what TCP on one machine
+  does not pay.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
   gibibyte between two clients arrives at 1306 MiB/s and is safe on the disk at 1050 MiB/s
   in the open, and at 757 and 674 MiB/s hidden: the cipher is a byte at a time, on each
@@ -191,7 +218,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: uTP, limits of speed.
+- The rest of step 3 of the core's list: holepunching, limits of speed.
+- Of uTP: packets as long as the way takes (they are 1232 bytes, which every way
+  takes); several packets to the system at a call, which is what would make it fast
+  on a fast line; telling the system not to say of every packet nobody took, on
+  Windows; and trying it against other clients, which wants a real network.
 - Of port forwarding: PCP, which routers after NAT-PMP speak; a way in over IPv6,
   where a router lets nothing in either; reading where the router is from the system,
   where it is not at the first address of the network (UPnP finds it all the same);

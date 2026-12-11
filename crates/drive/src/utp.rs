@@ -1,0 +1,835 @@
+//! uTP over the socket at the port peers come to: one task that has the socket and every
+//! connection over it, and streams that read and write like any other.
+//!
+//! The socket is the one the node of the DHT speaks by: a peer is told of the one port,
+//! and a router that lets the one through lets the other. What comes to it is told apart
+//! by how it begins. A packet of uTP is given to the connection it is for
+//! (`torrent_core::utp`), which says what to send back; whatever else comes is the
+//! node's.
+//!
+//! One task does all of it, so nothing is locked for long: a connection is locked while
+//! it is told something or asked what it has to say, and never while anything is waited
+//! for. A stream reads what its connection has and gives it what is to be sent; the task
+//! is told there is something to say and says it.
+//!
+//! Anybody can say they are anywhere and ask for a connection. One who asks is answered,
+//! with a packet no longer than their own, and is handed on as a peer that came only
+//! once it shows that the answer reached it: until then it is one of a few that are
+//! waited for, the oldest of which gives way to the next.
+
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, VecDeque},
+    io,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
+    sync::{Notify, mpsc, oneshot},
+    task::JoinHandle,
+};
+use torrent_core::{
+    dht::krpc::LONGEST_PACKET,
+    time::Time,
+    utp::{self, Connection, Kind, Packet, State, Why},
+};
+
+use crate::announce::unguessable;
+
+/// The most connections there are at once, and the most of them that came and have not
+/// shown yet that they are where they say.
+const MOST: usize = 2048;
+const MOST_UNMET: usize = 256;
+/// The most packets for nobody that are answered in a second: anybody can send them,
+/// and say they came from anywhere.
+const MOST_REFUSED: u32 = 50;
+/// How long a packet is waited with for the socket to take it.
+const SENT_WITHIN: Duration = Duration::from_millis(50);
+/// How much room a connection has to have again for whoever waits to write to it to be
+/// told so.
+const ROOM_WORTH_TELLING: usize = 16 * 1024;
+/// A connection is not asked again what it has to say sooner than this, whatever it
+/// says of when.
+const SOONEST: Duration = Duration::from_millis(1);
+/// How many packets one connection sends before the others, and what comes, have their
+/// turn.
+const AT_A_TIME: usize = 64;
+/// How long a connection nobody has any more is kept, for what was written to it to
+/// get there.
+const LEFT_TO_ARRIVE: Duration = Duration::from_secs(10);
+/// How many times running the socket may say something is wrong before it is left
+/// alone a moment.
+const WRONGS: u32 = 16;
+
+/// Which connection: where its other end is, and the number it goes by here.
+type Key = (SocketAddr, u16);
+
+struct Inner {
+    core: Connection,
+    /// Who waits to read of it, and to write to it.
+    reader: Option<Waker>,
+    writer: Option<Waker>,
+    /// The task has been told there is something to say, and has not said it yet.
+    prodded: bool,
+    /// Whoever writes to it said that was all.
+    shut: bool,
+    /// The task is no more: nothing will come of it or go by it.
+    gone: bool,
+}
+
+impl Inner {
+    /// Wakes whoever waits for what there now is.
+    fn wake(&mut self) {
+        let over = self.gone || matches!(self.core.state(), State::Closed(_));
+        if (over || self.core.unread() > 0 || self.core.ended())
+            && let Some(reader) = self.reader.take()
+        {
+            reader.wake();
+        }
+        if (over || self.core.takes() >= ROOM_WORTH_TELLING)
+            && let Some(writer) = self.writer.take()
+        {
+            writer.wake();
+        }
+    }
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// Told whenever the task has done something with it.
+    changed: Notify,
+}
+
+impl Shared {
+    fn new(core: Connection) -> Arc<Shared> {
+        let inner = Inner { core, reader: None, writer: None, prodded: false, shut: false, gone: false };
+        Arc::new(Shared { inner: Mutex::new(inner), changed: Notify::new() })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// What the task is told.
+enum Prod {
+    /// This connection has something to say.
+    Say(Key),
+    /// Nobody has this connection any more.
+    Dropped(Key, Arc<Shared>),
+    /// Somebody wants a connection to there.
+    Dial(SocketAddr, oneshot::Sender<io::Result<Stream>>),
+    Stop,
+}
+
+struct Handle {
+    shared: Arc<Shared>,
+    key: Key,
+    prods: mpsc::UnboundedSender<Prod>,
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.prods.send(Prod::Dropped(self.key, self.shared.clone()));
+    }
+}
+
+/// A connection over uTP, to read of and write to. Another of the same connection may
+/// be had, so that one task reads and another writes. When the last is dropped, what
+/// was written is given a while to get there, and then the other end is told there is
+/// no such connection any more.
+#[derive(Clone)]
+pub(crate) struct Stream {
+    handle: Arc<Handle>,
+}
+
+fn why(why: Why) -> io::Error {
+    match why {
+        Why::Done => io::ErrorKind::BrokenPipe.into(),
+        Why::Reset => io::ErrorKind::ConnectionReset.into(),
+        Why::Silent => io::ErrorKind::TimedOut.into(),
+    }
+}
+
+fn no_socket() -> io::Error {
+    io::Error::new(io::ErrorKind::NotConnected, "the socket it went by is closed")
+}
+
+impl Stream {
+    /// Tells the task there is something to say, unless it has been told already.
+    fn prod(&self, mut inner: MutexGuard<'_, Inner>) {
+        let told = std::mem::replace(&mut inner.prodded, true);
+        drop(inner);
+        if !told {
+            let _ = self.handle.prods.send(Prod::Say(self.handle.key));
+        }
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(self: Pin<&mut Self>, context: &mut Context<'_>, into: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let mut inner = self.handle.shared.lock();
+        let read = inner.core.read(into.initialize_unfilled());
+        if read > 0 {
+            into.advance(read);
+            // There is room again that the other end thinks there is not.
+            if inner.core.owes() {
+                self.prod(inner);
+            }
+            return Poll::Ready(Ok(()));
+        }
+        match inner.core.state() {
+            // It said all it had: the end.
+            _ if inner.core.ended() => Poll::Ready(Ok(())),
+            State::Closed(Why::Done) => Poll::Ready(Ok(())),
+            State::Closed(other) => Poll::Ready(Err(why(other))),
+            _ if inner.gone => Poll::Ready(Err(no_socket())),
+            _ => {
+                inner.reader = Some(context.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(self: Pin<&mut Self>, context: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+        let mut inner = self.handle.shared.lock();
+        if let State::Closed(closed) = inner.core.state() {
+            return Poll::Ready(Err(why(closed)));
+        }
+        if inner.gone {
+            return Poll::Ready(Err(no_socket()));
+        }
+        if inner.shut {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let taken = inner.core.give(bytes);
+        if taken == 0 && !bytes.is_empty() {
+            inner.writer = Some(context.waker().clone());
+            return Poll::Pending;
+        }
+        self.prod(inner);
+        Poll::Ready(Ok(taken))
+    }
+
+    /// What was written is sent as the way allows: there is nothing to hurry.
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut inner = self.handle.shared.lock();
+        inner.shut = true;
+        inner.core.close();
+        self.prod(inner);
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// By which connections over uTP are asked for.
+#[derive(Clone)]
+pub(crate) struct Dialer {
+    prods: mpsc::UnboundedSender<Prod>,
+}
+
+impl Dialer {
+    /// A connection to `addr`, once whoever is there has answered.
+    pub(crate) async fn dial(&self, addr: SocketAddr) -> io::Result<Stream> {
+        let (reply, made) = oneshot::channel();
+        self.prods.send(Prod::Dial(addr, reply)).map_err(|_| no_socket())?;
+        let stream = made.await.map_err(|_| no_socket())??;
+        let shared = stream.handle.shared.clone();
+        loop {
+            // Listened for from before it is looked at, so that nothing is missed between.
+            let changed = shared.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            let (state, gone) = {
+                let inner = shared.lock();
+                (inner.core.state(), inner.gone)
+            };
+            match state {
+                State::Open => return Ok(stream),
+                State::Closed(closed) => return Err(why(closed)),
+                State::Opening if gone => return Err(no_socket()),
+                State::Opening => changed.await,
+            }
+        }
+    }
+}
+
+/// The task, as whoever started it has it.
+pub(crate) struct Socket {
+    prods: mpsc::UnboundedSender<Prod>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Socket {
+    /// Starts reading `udp`. What is not uTP goes to `others`, if anybody is to have it.
+    /// With `speaks`, those who come by uTP are answered and handed to `came` once they
+    /// are known to be where they say, and connections can be asked for; without, what
+    /// is uTP is let lie.
+    pub(crate) fn start(
+        udp: Arc<UdpSocket>,
+        speaks: bool,
+        others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+        came: mpsc::Sender<(Stream, SocketAddr)>,
+    ) -> Socket {
+        let (prods, prodded) = mpsc::unbounded_channel();
+        let mux = Mux {
+            udp,
+            prods: prods.clone(),
+            conns: HashMap::new(),
+            timers: BinaryHeap::new(),
+            unmet: VecDeque::new(),
+            came,
+            others,
+            speaks,
+            began: Instant::now(),
+            datagram: Vec::with_capacity(utp::DATAGRAM),
+            refused: (Time::START, 0),
+        };
+        Socket { prods, task: Some(tokio::spawn(mux.run(prodded))) }
+    }
+
+    pub(crate) fn dialer(&self) -> Dialer {
+        Dialer { prods: self.prods.clone() }
+    }
+
+    /// Tells every other end there is no such connection any more, and ends.
+    pub(crate) async fn stop(mut self) {
+        let _ = self.prods.send(Prod::Stop);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = self.prods.send(Prod::Stop);
+    }
+}
+
+struct Conn {
+    shared: Arc<Shared>,
+    /// When the task will next ask it what it has to say.
+    scheduled: Option<Time>,
+    /// It came, and has not been handed on as a peer yet.
+    coming: bool,
+    /// Nobody has it any more, and it is kept until then for what was written to it
+    /// to get there.
+    left: Option<Time>,
+}
+
+struct Mux {
+    udp: Arc<UdpSocket>,
+    prods: mpsc::UnboundedSender<Prod>,
+    conns: HashMap<Key, Conn>,
+    timers: BinaryHeap<Reverse<(Time, SocketAddr, u16)>>,
+    /// Those that came and were not handed on, the oldest first.
+    unmet: VecDeque<Key>,
+    came: mpsc::Sender<(Stream, SocketAddr)>,
+    others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+    speaks: bool,
+    began: Instant,
+    datagram: Vec<u8>,
+    /// Since when packets for nobody are counted, and how many were answered since.
+    refused: (Time, u32),
+}
+
+impl Mux {
+    fn now(&self) -> Time {
+        Time::from_micros(self.began.elapsed().as_micros() as u64)
+    }
+
+    async fn run(mut self, mut prods: mpsc::UnboundedReceiver<Prod>) {
+        let mut packet = vec![0u8; 65_536];
+        let mut wrongs = 0;
+        loop {
+            let due = self.timers.peek().map(|Reverse((at, ..))| self.began + Duration::from_micros(at.micros()));
+            let sleep = async {
+                match due {
+                    Some(due) => tokio::time::sleep_until(due.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                received = self.udp.recv_from(&mut packet) => match received {
+                    Ok((length, from)) => {
+                        wrongs = 0;
+                        self.packet(&packet[..length], from).await;
+                    }
+                    // Some systems tell here of a packet of ours that nobody took. It
+                    // is nothing, and nobody else is kept waiting for it; but a socket
+                    // that says nothing else is not asked again at once, without end.
+                    Err(_) => {
+                        wrongs += 1;
+                        if wrongs > WRONGS {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                },
+                prod = prods.recv() => match prod {
+                    None | Some(Prod::Stop) => break,
+                    Some(Prod::Say(key)) => self.flush(key).await,
+                    Some(Prod::Dropped(key, shared)) => self.dropped(key, &shared).await,
+                    Some(Prod::Dial(addr, reply)) => {
+                        // If nobody waits for it any more, it is dropped, and comes
+                        // back here as one nobody has.
+                        let made = self.dial(addr).await;
+                        let _ = reply.send(made);
+                    }
+                },
+                () = sleep => self.timed().await,
+            }
+        }
+        let now = self.now();
+        let conns: Vec<(Key, Conn)> = self.conns.drain().collect();
+        for (key, conn) in conns {
+            let reset = {
+                let mut inner = conn.shared.lock();
+                inner.gone = true;
+                let over = matches!(inner.core.state(), State::Closed(_));
+                inner.reader.take().into_iter().chain(inner.writer.take()).for_each(Waker::wake);
+                (!over).then(|| inner.core.reset(now))
+            };
+            conn.shared.changed.notify_waiters();
+            if let Some(reset) = reset {
+                self.datagram = reset;
+                self.send(key.0).await;
+            }
+        }
+    }
+
+    async fn send(&self, to: SocketAddr) {
+        // A socket takes a packet at once, or all but: it is waited on a moment and no
+        // longer. What it did not take is as one lost on the way, and is sent again.
+        if self.udp.try_send_to(&self.datagram, to).is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+            drop(tokio::time::timeout(SENT_WITHIN, self.udp.send_to(&self.datagram, to)).await);
+        }
+    }
+
+    async fn packet(&mut self, bytes: &[u8], from: SocketAddr) {
+        let Some(packet) = Packet::read(bytes) else {
+            if let Some(others) = &self.others
+                && bytes.len() <= LONGEST_PACKET
+            {
+                let _ = others.try_send((bytes.to_vec(), from));
+            }
+            return;
+        };
+        if !self.speaks {
+            return;
+        }
+        let now = self.now();
+        let known = |id: &u16| self.conns.contains_key(&(from, *id));
+        let id = match packet.kind {
+            // One that says there is no such connection marks it with the number of
+            // either end, and the two are one apart.
+            Kind::Reset => {
+                [packet.conn, packet.conn.wrapping_sub(1), packet.conn.wrapping_add(1)].into_iter().find(known)
+            }
+            _ => Some(packet.to()).filter(known),
+        };
+        match id {
+            Some(id) => {
+                if let Some(conn) = self.conns.get(&(from, id)) {
+                    conn.shared.lock().core.heard(&packet, now);
+                }
+                self.flush((from, id)).await;
+            }
+            None if packet.kind == Kind::Syn => self.asked(&packet, from, now).await,
+            None => self.refuse(&packet, from, now).await,
+        }
+    }
+
+    /// Somebody asks for a connection.
+    async fn asked(&mut self, syn: &Packet<'_>, from: SocketAddr, now: Time) {
+        if self.conns.len() >= MOST {
+            return;
+        }
+        let Ok(chance) = unguessable() else { return };
+        let Some(core) = Connection::from(syn, u16::from_be_bytes([chance[0], chance[1]]), now) else { return };
+        let key = (from, core.id());
+        // No more are waited for than so many: the one that has waited longest gives way.
+        while self.unmet.len() >= MOST_UNMET {
+            if let Some(oldest) = self.unmet.pop_front()
+                && self.conns.get(&oldest).is_some_and(|conn| conn.coming)
+            {
+                self.conns.remove(&oldest);
+            }
+        }
+        self.unmet.push_back(key);
+        self.conns.insert(key, Conn { shared: Shared::new(core), scheduled: None, coming: true, left: None });
+        self.flush(key).await;
+    }
+
+    /// Answers a packet that is for no connection here, so that whoever sent it stops.
+    async fn refuse(&mut self, packet: &Packet<'_>, from: SocketAddr, now: Time) {
+        if now.since(self.refused.0) >= Duration::from_secs(1) {
+            self.refused = (now, 0);
+        }
+        if self.refused.1 >= MOST_REFUSED {
+            return;
+        }
+        if let Some(refusal) = utp::refusal(packet, now) {
+            self.refused.1 += 1;
+            self.datagram = refusal;
+            self.send(from).await;
+        }
+    }
+
+    /// Makes a connection to `addr` and asks for it.
+    async fn dial(&mut self, addr: SocketAddr) -> io::Result<Stream> {
+        if !self.speaks {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "uTP is not spoken here"));
+        }
+        if self.udp.local_addr()?.is_ipv4() != addr.is_ipv4() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "the socket does not go there"));
+        }
+        if self.conns.len() >= MOST {
+            return Err(io::Error::other("too many connections over uTP"));
+        }
+        let chance = unguessable()?;
+        // A number no connection with that address goes by, nor is one away from: the
+        // other end will go by the one after it.
+        let mut id = u16::from_be_bytes([chance[0], chance[1]]);
+        let taken = |id: u16| (0..3).any(|by| self.conns.contains_key(&(addr, id.wrapping_add(by).wrapping_sub(1))));
+        let mut tries = 0;
+        while taken(id) {
+            tries += 1;
+            if tries > 64 {
+                return Err(io::Error::other("too many connections over uTP to one address"));
+            }
+            id = id.wrapping_add(u16::from(chance[4 + tries % 16]) + 3);
+        }
+        let seq = u16::from_be_bytes([chance[2], chance[3]]);
+        let key = (addr, id);
+        let shared = Shared::new(Connection::to(id, seq, self.now()));
+        self.conns.insert(key, Conn { shared: shared.clone(), scheduled: None, coming: false, left: None });
+        self.flush(key).await;
+        Ok(Stream { handle: Arc::new(Handle { shared, key, prods: self.prods.clone() }) })
+    }
+
+    /// Nobody has this connection any more. What was written to it and has not got
+    /// there is given a while to; then the other end is told, and it is forgotten.
+    async fn dropped(&mut self, key: Key, shared: &Arc<Shared>) {
+        let Some(conn) = self.conns.get_mut(&key).filter(|conn| Arc::ptr_eq(&conn.shared, shared)) else { return };
+        let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
+        let waits = {
+            let mut inner = shared.lock();
+            let waits = inner.core.state() == State::Open && !inner.core.all_arrived();
+            if waits {
+                inner.core.close();
+            }
+            waits
+        };
+        if waits {
+            conn.left = Some(now + LEFT_TO_ARRIVE);
+            self.flush(key).await;
+        } else {
+            self.forget(key, now).await;
+        }
+    }
+
+    /// Forgets a connection, telling the other end there is none if it does not know.
+    async fn forget(&mut self, key: Key, now: Time) {
+        let Some(conn) = self.conns.remove(&key) else { return };
+        let reset = {
+            let inner = conn.shared.lock();
+            (!matches!(inner.core.state(), State::Closed(_))).then(|| inner.core.reset(now))
+        };
+        if let Some(reset) = reset {
+            self.datagram = reset;
+            self.send(key.0).await;
+        }
+    }
+
+    /// The time has come that some connections said to be asked again at.
+    async fn timed(&mut self) {
+        let now = self.now();
+        let mut due = Vec::new();
+        while let Some(Reverse((at, addr, id))) = self.timers.peek().copied() {
+            if at > now {
+                break;
+            }
+            self.timers.pop();
+            due.push((at, (addr, id)));
+        }
+        for (at, key) in due {
+            // One that was asked meanwhile, and gave another time, is asked at that.
+            if let Some(conn) = self.conns.get_mut(&key)
+                && conn.scheduled == Some(at)
+            {
+                conn.scheduled = None;
+                self.flush(key).await;
+            }
+        }
+    }
+
+    /// Sends what a connection has to say, wakes whoever waits for what there now is,
+    /// and notes when it is to be asked again.
+    async fn flush(&mut self, key: Key) {
+        let Some(conn) = self.conns.get(&key) else { return };
+        let shared = conn.shared.clone();
+        let now = self.now();
+        let mut sent = 0;
+        loop {
+            let more = {
+                let mut inner = shared.lock();
+                // One with much to say does not keep the rest waiting: it is told to
+                // come back, after whatever else there is to do.
+                inner.prodded = sent == AT_A_TIME;
+                sent < AT_A_TIME && inner.core.say(now, &mut self.datagram)
+            };
+            if !more {
+                break;
+            }
+            self.send(key.0).await;
+            sent += 1;
+        }
+        if sent == AT_A_TIME {
+            let _ = self.prods.send(Prod::Say(key));
+        }
+        let (next, state, met, arrived) = {
+            let mut inner = shared.lock();
+            inner.wake();
+            (inner.core.next(), inner.core.state(), inner.core.met(), inner.core.all_arrived())
+        };
+        shared.changed.notify_waiters();
+        let Some(conn) = self.conns.get_mut(&key) else { return };
+        if let Some(until) = conn.left {
+            if arrived || now >= until || matches!(state, State::Closed(_)) {
+                self.forget(key, now).await;
+                return;
+            }
+            // It is looked at again when the time is up, whatever it says of when.
+            if conn.scheduled.is_none_or(|at| until < at) {
+                conn.scheduled = Some(until);
+                self.timers.push(Reverse((until, key.0, key.1)));
+            }
+        }
+        if conn.coming {
+            // It never showed it was where it said: nobody has it, and nobody is told.
+            if matches!(state, State::Closed(_)) {
+                self.conns.remove(&key);
+                return;
+            }
+            if met {
+                conn.coming = false;
+                let handle = Handle { shared: shared.clone(), key, prods: self.prods.clone() };
+                // With nobody to take it, it is dropped, and comes back as one nobody has.
+                let _ = self.came.try_send((Stream { handle: Arc::new(handle) }, key.0));
+            }
+        }
+        if let Some(next) = next.map(|next| next.max(now + SOONEST))
+            && conn.scheduled.is_none_or(|at| next < at)
+        {
+            conn.scheduled = Some(next);
+            self.timers.push(Reverse((next, key.0, key.1)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// A socket of this machine's with uTP over it: where it is, how to ask for
+    /// connections by it, and those that come to it.
+    async fn here(speaks: bool) -> (SocketAddr, Socket, mpsc::Receiver<(Stream, SocketAddr)>) {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let at = udp.local_addr().unwrap();
+        let (came, coming) = mpsc::channel(16);
+        (at, Socket::start(udp, speaks, None, came), coming)
+    }
+
+    fn some(length: usize, seed: u8) -> Vec<u8> {
+        (0..length).map(|at| (at as u8).wrapping_mul(31).wrapping_add((at >> 8) as u8) ^ seed).collect()
+    }
+
+    #[tokio::test]
+    async fn what_is_written_at_one_end_is_read_at_the_other_both_ways_at_once() {
+        let (_, asking, _) = here(true).await;
+        let (there, answering, mut coming) = here(true).await;
+        let ours = asking.dialer().dial(there).await.unwrap();
+        // The one who asked says something first, as a peer does; and then the other
+        // has it as one that came.
+        let (mut read, mut write) = (ours.clone(), ours);
+        write.write_all(b"hello").await.unwrap();
+        let (theirs, _) = tokio::time::timeout(LONG, coming.recv()).await.unwrap().unwrap();
+        let (mut their_read, mut their_write) = (theirs.clone(), theirs);
+        let mut hello = [0; 5];
+        their_read.read_exact(&mut hello).await.unwrap();
+        assert_eq!(&hello, b"hello");
+
+        let (there_and, back) = (some(3 << 20, 1), some(2 << 20, 2));
+        let writing = tokio::spawn({
+            let there_and = there_and.clone();
+            async move {
+                write.write_all(&there_and).await.unwrap();
+                write
+            }
+        });
+        let answering_back = tokio::spawn({
+            let back = back.clone();
+            async move {
+                their_write.write_all(&back).await.unwrap();
+                their_write
+            }
+        });
+        let reading = tokio::spawn(async move {
+            let mut came = vec![0; 3 << 20];
+            their_read.read_exact(&mut came).await.unwrap();
+            (came, their_read)
+        });
+        let mut came_back = vec![0; 2 << 20];
+        tokio::time::timeout(LONG, read.read_exact(&mut came_back)).await.unwrap().unwrap();
+        let (came, mut their_read) = tokio::time::timeout(LONG, reading).await.unwrap().unwrap();
+        assert!(came == there_and && came_back == back);
+        let (write, their_write) = (writing.await.unwrap(), answering_back.await.unwrap());
+
+        // One end says it is done: the other reads to the end, and no further.
+        let mut write = write;
+        write.shutdown().await.unwrap();
+        assert_eq!(write.write(b"more").await.map_err(|error| error.kind()), Err(io::ErrorKind::BrokenPipe));
+        let mut rest = Vec::new();
+        tokio::time::timeout(LONG, their_read.read_to_end(&mut rest)).await.unwrap().unwrap();
+        assert!(rest.is_empty());
+        // What is written and then let go of gets there all the same; and then the
+        // other end is told there is no such connection any more.
+        let last = some(200_000, 3);
+        let mut their_write = their_write;
+        their_write.write_all(&last).await.unwrap();
+        drop((their_read, their_write));
+        let mut came_last = Vec::new();
+        tokio::time::timeout(LONG, read.read_to_end(&mut came_last)).await.unwrap().unwrap();
+        assert!(came_last == last);
+        let told = async {
+            loop {
+                match write.write(b"more").await.map_err(|error| error.kind()) {
+                    Err(io::ErrorKind::BrokenPipe) => tokio::time::sleep(Duration::from_millis(5)).await,
+                    other => break other,
+                }
+            }
+        };
+        assert_eq!(tokio::time::timeout(LONG, told).await.unwrap(), Err(io::ErrorKind::ConnectionReset));
+        asking.stop().await;
+        answering.stop().await;
+    }
+
+    /// How fast it goes with nothing between: `cargo test --release -p torrent-drive
+    /// --lib how_fast -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measurement"]
+    async fn how_fast_it_goes_on_one_machine() {
+        let (_, asking, _) = here(true).await;
+        let (there, answering, mut coming) = here(true).await;
+        let mut ours = asking.dialer().dial(there).await.unwrap();
+        ours.write_all(b"hello").await.unwrap();
+        let (mut theirs, _) = coming.recv().await.unwrap();
+        let much = 256 << 20;
+        let began = Instant::now();
+        let writing = tokio::spawn(async move {
+            let some = some(1 << 16, 5);
+            for _ in 0..much >> 16 {
+                ours.write_all(&some).await.unwrap();
+            }
+            ours.shutdown().await.unwrap();
+            ours
+        });
+        let mut came = 0;
+        let mut some = vec![0; 1 << 16];
+        loop {
+            match theirs.read(&mut some).await.unwrap() {
+                0 => break,
+                read => came += read,
+            }
+        }
+        let took = began.elapsed();
+        assert_eq!(came, much + 5);
+        println!("{} MiB in {took:.2?}: {:.0} MiB a second", much >> 20, (much >> 20) as f64 / took.as_secs_f64());
+        drop(writing.await.unwrap());
+        asking.stop().await;
+        answering.stop().await;
+    }
+
+    #[tokio::test]
+    async fn what_is_not_utp_is_somebody_elses_and_where_utp_is_not_spoken_nobody_answers() {
+        // A socket where uTP is spoken, shared with whoever has the rest.
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let there = udp.local_addr().unwrap();
+        let (others, mut to_others) = mpsc::channel(4);
+        let (came, mut coming) = mpsc::channel(1);
+        let shared = Socket::start(udp, true, Some(others), came);
+        let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let from = stranger.local_addr().unwrap();
+        stranger.send_to(b"d1:y1:qe", there).await.unwrap();
+        let (bytes, whence) = tokio::time::timeout(LONG, to_others.recv()).await.unwrap().unwrap();
+        assert_eq!((&bytes[..], whence), (&b"d1:y1:qe"[..], from));
+
+        // What looks like uTP and is for no connection is answered so that it stops;
+        // and one who only asks, and never says the answer came, is handed to nobody.
+        let mut data = Vec::new();
+        let packet = Packet {
+            kind: Kind::Data,
+            conn: 7,
+            sent: 1,
+            delay: 0,
+            window: 1000,
+            seq: 5,
+            ack: 9,
+            also: &[],
+            data: b"x",
+        };
+        packet.write(&mut data);
+        stranger.send_to(&data, there).await.unwrap();
+        let mut answer = [0; 64];
+        let (length, _) = tokio::time::timeout(LONG, stranger.recv_from(&mut answer)).await.unwrap().unwrap();
+        let refusal = Packet::read(&answer[..length]).unwrap();
+        assert_eq!((refusal.kind, refusal.conn, refusal.ack), (Kind::Reset, 7, 5));
+        let mut syn = Vec::new();
+        Packet { kind: Kind::Syn, conn: 40, ..packet }.write(&mut syn);
+        stranger.send_to(&syn[..utp::HEADER], there).await.unwrap();
+        let (length, _) = tokio::time::timeout(LONG, stranger.recv_from(&mut answer)).await.unwrap().unwrap();
+        let answered = Packet::read(&answer[..length]).unwrap();
+        assert_eq!((answered.kind, answered.conn, answered.ack, length), (Kind::State, 40, 5, utp::HEADER));
+        assert!(tokio::time::timeout(Duration::from_millis(300), coming.recv()).await.is_err());
+
+        // Where it is not spoken, nothing of it is answered, and none can be asked for.
+        let (deaf, silent, _) = here(false).await;
+        stranger.send_to(&syn[..utp::HEADER], deaf).await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), stranger.recv_from(&mut answer)).await.is_err());
+        assert_eq!(silent.dialer().dial(there).await.err().map(|error| error.kind()), Some(io::ErrorKind::Unsupported));
+        // One that asks where it is spoken and nobody takes those that come is told
+        // there is no such connection, once it has said something.
+        drop(coming);
+        let (_, asking, _) = here(true).await;
+        let mut ours = asking.dialer().dial(there).await.unwrap();
+        ours.write_all(b"hello").await.unwrap();
+        let mut more = [0; 1];
+        let ended = tokio::time::timeout(LONG, ours.read(&mut more)).await.unwrap();
+        assert_eq!(ended.map_err(|error| error.kind()), Err(io::ErrorKind::ConnectionReset));
+        // And when the socket is closed, whoever has a connection by it is told.
+        let (taking, taken, _kept) = here(true).await;
+        let (_, closing, _) = here(true).await;
+        let mut held = closing.dialer().dial(taking).await.unwrap();
+        closing.stop().await;
+        let ended = tokio::time::timeout(LONG, held.read(&mut more)).await.unwrap();
+        assert_eq!(ended.map_err(|error| error.kind()), Err(io::ErrorKind::NotConnected));
+        taken.stop().await;
+        shared.stop().await;
+    }
+}

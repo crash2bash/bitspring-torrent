@@ -13,6 +13,7 @@ mod disk;
 mod lsd;
 mod peer;
 mod portmap;
+mod utp;
 mod webseed;
 
 pub use announce::{Tracker, TrackerState};
@@ -20,5 +21,5 @@ pub use client::{Add, Client, Config, Error, Handle, Stats};
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::Start;
 pub use lsd::LsdConfig;
-pub use peer::Encryption;
+pub use peer::{Encryption, Transport};
 pub use portmap::{By, ForwardConfig, Forwarded};
