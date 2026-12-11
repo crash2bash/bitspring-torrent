@@ -79,6 +79,8 @@ enum Router {
     Another,
     /// Gives the one asked for over TCP, and says nothing of the one over UDP.
     HalfSilent,
+    /// Gives the one asked for over TCP, and the one after it over UDP.
+    AnotherOverUdp,
 }
 
 /// A router that knows NAT-PMP, on this machine. What it was asked is kept.
@@ -97,7 +99,8 @@ async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>
                 [0, 1, ..] if does == Router::HalfSilent => continue,
                 [0, op @ (1 | 2), 0, 0, i0, i1, e0, e1, l0, l1, l2, l3] => {
                     let external = u16::from_be_bytes([e0, e1]);
-                    let another = does == Router::Another && external != 0;
+                    let another =
+                        (does == Router::Another || does == Router::AnotherOverUdp && op == 1) && external != 0;
                     let given = if another { external.wrapping_add(1) } else { external }.to_be_bytes();
                     vec![0, op + 128, 0, 0, 0, 0, 0, 9, i0, i1, given[0], given[1], l0, l1, l2, l3]
                 }
@@ -151,6 +154,21 @@ async fn a_router_asked_by_nat_pmp_lets_peers_in_and_is_told_when_we_are_done() 
         portmap::natpmp_answer(&[0, 130, 0, 0, 0, 0, 0, 9, 0, 1, 0, 1, 0, 0, 0, 1]),
         Ok(NatPmp::Mapped { .. })
     ));
+
+    // A router that will not let the same port through over UDP still lets peers in
+    // over TCP: the port it gave over UDP is given back, and the other is kept.
+    let (router, asked) = nat_pmp_router(Router::AnotherOverUdp).await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let port = client.port();
+    let forwarded = let_in(&client).await;
+    assert_eq!(forwarded, Forwarded { by: By::NatPmp, address: Some(Ipv4Addr::new(203, 0, 113, 7)), port });
+    let map = |protocol, external, lifetime| portmap::natpmp_map(protocol, port, external, lifetime).to_vec();
+    let asked = asked.lock().unwrap().clone();
+    let expected =
+        [map(Protocol::Tcp, port, 7200), map(Protocol::Udp, port, 7200), map(Protocol::Udp, 0, 0), vec![0, 0]];
+    assert_eq!(asked, expected);
+    client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

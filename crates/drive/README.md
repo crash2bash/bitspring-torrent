@@ -103,7 +103,8 @@ Four are asked at once, of sixteen at most; `Stats::web_seeds`.
 **The router is asked to let peers in.** A machine behind a router goes to peers, and
 none can come to it unless the router sends on what comes to a port of its own. With
 `Config::forward` the router is asked for the port peers come to, and for the same
-port over UDP where there is a node of the DHT: by NAT-PMP at the first address of the
+port over UDP where there is a node of the DHT or uTP is spoken (a router that will
+not give that one still lets peers in over TCP): by NAT-PMP at the first address of the
 network this machine is on, which is where a router usually is; and where nothing
 answers there, by UPnP, searching the network for a gateway, fetching what it says of
 itself and writing to it (`torrent_core::portmap` says which answers are believed). No
@@ -144,7 +145,8 @@ is none. uTP is at the same port as peers come to over TCP, over UDP: the router
 asked to let that through too. Where that socket cannot be had and nothing needs it,
 neither a node of the DHT nor a client that goes by uTP alone, there is no uTP and the
 client is none the worse (`Client::utp`). A socket of the newer kind of address that
-takes the older kind too goes to both.
+takes the older kind too goes to both. A client that is let go of and not closed
+leaves the connections of its torrents as they are, over uTP as over TCP.
 
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
@@ -229,6 +231,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 ## Not here yet
 
 - The rest of step 3 of the core's list: holepunching, limits of speed.
+- No more than so many peers from one address, over TCP or uTP: those that come are
+  held in bounds all together (so many saying who they are at once, so many to a
+  torrent), and not each address by itself.
+- Going to a peer over the other of TCP and uTP when whoever answers over the one is
+  not the peer: the two are one port, and are taken to be one peer's.
 - Of uTP: packets as long as the way takes (they are 1232 bytes, which every way
   takes); several packets to the system at a call, which is what would make it fast
   on a fast line; telling the system not to say of every packet nobody took, on

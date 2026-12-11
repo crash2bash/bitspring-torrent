@@ -50,7 +50,6 @@ use torrent_core::{
     dht::krpc::LONGEST_PACKET,
     time::Time,
     utp::{self, Connection, Kind, Packet, State, Why},
-    wire::normalised,
 };
 
 use crate::announce::unguessable;
@@ -175,6 +174,18 @@ pub(crate) struct Stream {
     handle: Arc<Handle>,
 }
 
+/// An older address that came by a socket of the newer kind, as the older address it
+/// is. A newer one is left as it came: which network it is on is part of it.
+fn plain(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(newer) => match newer.ip().to_ipv4_mapped() {
+            Some(older) => SocketAddr::new(older.into(), newer.port()),
+            None => addr,
+        },
+        older => older,
+    }
+}
+
 fn why(why: Why) -> io::Error {
     match why {
         Why::Done => io::ErrorKind::BrokenPipe.into(),
@@ -291,7 +302,9 @@ impl Dialer {
     }
 }
 
-/// The task, as whoever started it has it.
+/// The task, as whoever started it has it. Letting go of this does not end it: it goes
+/// on for as long as anybody has a connection by it or a way to ask for one, as a
+/// connection over TCP goes on when whoever listened for it listens no more.
 pub(crate) struct Socket {
     prods: mpsc::UnboundedSender<Prod>,
     task: Option<JoinHandle<()>>,
@@ -313,7 +326,7 @@ impl Socket {
             newer: udp.local_addr().is_ok_and(|at| at.is_ipv6()),
             waited: false,
             udp,
-            prods: prods.clone(),
+            prods: prods.downgrade(),
             conns: HashMap::new(),
             timers: BinaryHeap::new(),
             unmet: VecDeque::new(),
@@ -341,12 +354,6 @@ impl Socket {
     }
 }
 
-impl Drop for Socket {
-    fn drop(&mut self) {
-        let _ = self.prods.send(Prod::Stop);
-    }
-}
-
 struct Conn {
     shared: Arc<Shared>,
     /// When the task will next ask it what it has to say.
@@ -365,7 +372,9 @@ struct Conn {
 
 struct Mux {
     udp: Arc<UdpSocket>,
-    prods: mpsc::UnboundedSender<Prod>,
+    /// By which the task is told things: its own hold on it is not one that keeps
+    /// the task going, which goes on for as long as anybody else has one.
+    prods: mpsc::WeakUnboundedSender<Prod>,
     conns: HashMap<Key, Conn>,
     timers: BinaryHeap<Reverse<(Time, SocketAddr, u16)>>,
     /// Those that came and were not handed on, the oldest first.
@@ -489,7 +498,7 @@ impl Mux {
         }
         let now = self.now();
         // An older address that came by a socket of the newer kind is the older address.
-        let from = normalised(from);
+        let from = plain(from);
         let known = |id: &u16| self.conns.contains_key(&(from, *id));
         let id = match packet.kind {
             // One that says there is no such connection marks it with the number of
@@ -554,6 +563,11 @@ impl Mux {
         let Ok(chance) = unguessable() else { return };
         let Some(core) = Connection::from(syn, u16::from_be_bytes([chance[0], chance[1]]), now) else { return };
         let key = (from, core.id());
+        // A connection goes by two numbers, one apart, and one that says there is no
+        // such connection names either: so no two with one address are neighbours.
+        if [key.1.wrapping_sub(1), key.1.wrapping_add(1)].iter().any(|id| self.conns.contains_key(&(from, *id))) {
+            return;
+        }
         // No more are waited for than so many: the one that has waited longest gives way.
         while self.unmet.len() >= MOST_UNMET {
             if let Some(oldest) = self.unmet.pop_front() {
@@ -586,7 +600,7 @@ impl Mux {
         if !self.speaks {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "uTP is not spoken here"));
         }
-        let addr = normalised(addr);
+        let addr = plain(addr);
         if addr.is_ipv6() && !self.newer {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "the socket does not go there"));
         }
@@ -612,7 +626,8 @@ impl Mux {
         let conn = Conn { shared: shared.clone(), scheduled: None, coming: false, wrong: 0, counted: None, left: None };
         self.conns.insert(key, conn);
         self.flush(key).await;
-        Ok(Stream { handle: Arc::new(Handle { shared, key, prods: self.prods.clone() }) })
+        let prods = self.prods.upgrade().ok_or_else(no_socket)?;
+        Ok(Stream { handle: Arc::new(Handle { shared, key, prods }) })
     }
 
     /// Nobody has this connection any more. What was written to it and has not got
@@ -692,9 +707,11 @@ impl Mux {
         }
         // One with much to say does not keep the rest waiting, and nor does a socket
         // that takes no more: it is told to come back, after whatever else there is.
-        if sent == AT_A_TIME || !took {
+        if (sent == AT_A_TIME || !took)
+            && let Some(prods) = self.prods.upgrade()
+        {
             shared.lock().prodded = true;
-            let _ = self.prods.send(Prod::Say(key));
+            let _ = prods.send(Prod::Say(key));
         }
         let (next, state, met, arrived) = {
             let mut inner = shared.lock();
@@ -730,9 +747,11 @@ impl Mux {
                 {
                     self.asked.1[place] = self.asked.1[place].saturating_sub(1);
                 }
-                let handle = Handle { shared: shared.clone(), key, prods: self.prods.clone() };
                 // With nobody to take it, it is dropped, and comes back as one nobody has.
-                let _ = self.came.try_send((Stream { handle: Arc::new(handle) }, key.0));
+                if let Some(prods) = self.prods.upgrade() {
+                    let handle = Handle { shared: shared.clone(), key, prods };
+                    let _ = self.came.try_send((Stream { handle: Arc::new(handle) }, key.0));
+                }
             }
         }
         if let Some(next) = next.map(|next| next.max(now + SOONEST))
@@ -978,8 +997,23 @@ mod tests {
         let mut more = [0; 1];
         let ended = tokio::time::timeout(LONG, ours.read(&mut more)).await.unwrap();
         assert_eq!(ended.map_err(|error| error.kind()), Err(io::ErrorKind::ConnectionReset));
+        // A socket that is let go of goes on for those who have connections by it,
+        // and for whoever can still ask for one.
+        let (taking, taken, mut kept) = here(true).await;
+        let (_, let_go, _) = here(true).await;
+        let asks = let_go.dialer();
+        let mut before = asks.dial(taking).await.unwrap();
+        drop(let_go);
+        let mut after = asks.dial(taking).await.unwrap();
+        for ours in [&mut before, &mut after] {
+            ours.write_all(b"hello").await.unwrap();
+            let (mut theirs, _) = tokio::time::timeout(LONG, kept.recv()).await.unwrap().unwrap();
+            theirs.write_all(b"again").await.unwrap();
+            let mut again = [0; 5];
+            tokio::time::timeout(LONG, ours.read_exact(&mut again)).await.unwrap().unwrap();
+            assert_eq!(&again, b"again");
+        }
         // And when the socket is closed, whoever has a connection by it is told.
-        let (taking, taken, _kept) = here(true).await;
         let (_, closing, _) = here(true).await;
         let mut held = closing.dialer().dial(taking).await.unwrap();
         closing.stop().await;
@@ -990,7 +1024,8 @@ mod tests {
         // begun in ten seconds, and no more: one was, above, by the stranger. The one
         // nobody took showed it, and is not counted.
         let mut begun = 1;
-        for conn in 100..120 {
+        // (Not by numbers next to one another, which one address does not have two of.)
+        for conn in (100..160).step_by(3) {
             let mut syn = Vec::new();
             Packet { kind: Kind::Syn, conn, ..packet }.write(&mut syn);
             stranger.send_to(&syn[..utp::HEADER], there).await.unwrap();

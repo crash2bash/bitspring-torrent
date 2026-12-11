@@ -221,14 +221,10 @@ async fn natpmp(
 ) -> Result<(Option<Ipv4Addr>, Duration), String> {
     let socket = UdpSocket::bind((local, 0)).await.map_err(|error| error.to_string())?;
     let mut lifetime = natpmp_port(&socket, local, gateway, Protocol::Tcp, port, held).await?;
-    if udp {
-        match natpmp_port(&socket, local, gateway, Protocol::Udp, port, held).await {
-            Ok(given) => lifetime = lifetime.min(given),
-            Err(why) => {
-                let _ = socket.send_to(&portmap::natpmp_map(Protocol::Tcp, port, 0, 0), gateway).await;
-                return Err(why);
-            }
-        }
+    // Peers come over TCP whatever comes of the rest: a router that will not let
+    // the same port through over UDP still lets them in.
+    if udp && let Ok(given) = natpmp_port(&socket, local, gateway, Protocol::Udp, port, held).await {
+        lifetime = lifetime.min(given);
     }
     if lifetime < SHORTEST {
         for protocol in [Protocol::Tcp, Protocol::Udp] {
@@ -396,7 +392,6 @@ async fn through(
     held: &mut Vec<Held>,
 ) -> Result<(Option<Ipv4Addr>, Duration), String> {
     let mut lease = UPNP_FOR;
-    let mut added = Vec::new();
     for protocol in [Protocol::Tcp, Protocol::Udp].into_iter().take(if udp { 2 } else { 1 }) {
         let holding = Held::Upnp { service: service.clone(), protocol, local };
         if !hold(held, holding.clone()) {
@@ -414,12 +409,13 @@ async fn through(
             if matches!(no, No::Said(..)) {
                 held.retain(|one| *one != holding);
             }
-            for protocol in added {
-                let _ = write(service, "DeletePortMapping", &portmap::to_delete(protocol, port)).await;
+            // Peers come over TCP whatever comes of the rest: a gateway that will
+            // not let the same port through over UDP still lets them in.
+            if protocol == Protocol::Udp {
+                break;
             }
             return Err(no.why());
         }
-        added.push(protocol);
     }
     let address = write(service, "GetExternalIPAddress", &[]).await.ok().flatten();
     let lasts = if lease == 0 { LATEST * 2 } else { Duration::from_secs(u64::from(lease)) };
