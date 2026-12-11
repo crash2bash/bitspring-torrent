@@ -236,6 +236,8 @@ const NEW: Duration = Duration::from_secs(60);
 const HEDGES_AT_ONCE: usize = 16;
 /// The most pieces a peer's word is taken for that it may be asked while it chokes us.
 const MOST_ALLOWED_FAST: usize = 64;
+/// How many blocks taken back from a peer are remembered as having been asked of it.
+const MOST_TAKEN_BACK: usize = 256;
 
 #[derive(Debug)]
 struct Peer {
@@ -256,6 +258,10 @@ struct Peer {
     pace: Pace,
     /// What we asked of it and have not had, in the order asked.
     owed: VecDeque<Block>,
+    /// What we asked of it and took back, when it went quiet or choked us without the
+    /// fast extension: the latest of it. It may have been on its way already, and what
+    /// was asked for is taken if it still comes.
+    taken_back: VecDeque<Block>,
     /// Pieces it lets us ask for while it chokes us.
     may_ask_choked: BTreeSet<u32>,
     /// It refused a request since the last tick, and is not asked again until the next.
@@ -269,6 +275,16 @@ struct Peer {
     heard: Time,
     said: Time,
     connected: Time,
+}
+
+impl Peer {
+    /// Remembers a block as asked of this peer and not waited for any more.
+    fn took_back(&mut self, block: Block) {
+        if self.taken_back.len() == MOST_TAKEN_BACK {
+            self.taken_back.pop_front();
+        }
+        self.taken_back.push_back(block);
+    }
 }
 
 /// One torrent and the peers it is connected to.
@@ -400,7 +416,7 @@ impl Torrent {
         // The peers that would be asked for something, if they let us: not those whose
         // only pieces we lack are pieces they are kept from.
         let would_ask = |(key, peer): &(&PeerKey, &Peer)| {
-            let mut kept_from = self.kept_from(**key, peer).peekable();
+            let mut kept_from = self.kept_from(**key, peer, now).peekable();
             if kept_from.peek().is_none() {
                 return peer.interesting;
             }
@@ -471,6 +487,7 @@ impl Torrent {
             upload_only: false,
             pace: Pace::new(None, self.config.tuning),
             owed: VecDeque::new(),
+            taken_back: VecDeque::new(),
             may_ask_choked: BTreeSet::new(),
             refused: false,
             their_requests: VecDeque::new(),
@@ -522,8 +539,11 @@ impl Torrent {
                 // a refusal, and choking is no answer. Without it, choking is the refusal.
                 if !peer.fast {
                     peer.pace.dropped(peer.owed.len() as u32);
-                    for block in peer.owed.drain(..) {
+                    // The first asked last: it is the likeliest to be on its way, and the
+                    // last to be forgotten.
+                    while let Some(block) = peer.owed.pop_back() {
                         self.picker.gave_up(block, key);
+                        peer.took_back(block);
                     }
                     self.fill_all(now);
                 }
@@ -536,7 +556,16 @@ impl Torrent {
                 peer.interested_in_us = true;
                 self.unchoke_if_room(key, now);
             }
-            Message::NotInterested => peer.interested_in_us = false,
+            Message::NotInterested => {
+                peer.interested_in_us = false;
+                // A turn is for one who wants something: kept by one who does not, and
+                // counted as free, it would be a turn more than there are each time a
+                // peer changed its mind.
+                if !peer.choked_by_us {
+                    Torrent::choke(&mut self.out, key, peer, now);
+                    self.next_choke = None;
+                }
+            }
             Message::Have(piece) => {
                 if piece >= pieces {
                     return self.broke(key, Rule::NoSuchPiece);
@@ -727,6 +756,7 @@ impl Torrent {
                 {
                     dropped += 1;
                     self.picker.gave_up(block, *key);
+                    peer.took_back(block);
                     let length = self.layout.block_len(block);
                     let request = BlockRequest { piece: block.piece, begin: block.begin(), length };
                     say(&mut self.out, *key, peer, now, Outgoing::Cancel(request));
@@ -828,26 +858,60 @@ impl Torrent {
     }
 
     /// Whether a peer may be asked for blocks of a piece. It may not if it had a part in
-    /// that piece when it was found wrong and somebody else has the piece: who had no part
-    /// in it then is who fetches it now. If only those who had a part have it, one of them
-    /// fetches it alone, and then right or wrong there is no doubt whose doing it was.
-    fn may_fetch(&self, key: PeerKey, piece: u32) -> bool {
+    /// that piece when it was found wrong and somebody else can give the piece: who had no
+    /// part in it then is who fetches it now. If nobody of those can, one of them that had
+    /// a part fetches it alone, and then right or wrong there is no doubt whose doing it was.
+    ///
+    /// Who can give it is who has it and can be asked now, or was asked and may yet send
+    /// it. A peer that has it and chokes us, or has stopped answering, keeps nobody waiting.
+    fn may_fetch(&self, key: PeerKey, piece: u32, now: Time) -> bool {
         let Some(senders) = self.suspects.get(&piece) else { return true };
         let suspect = |peer: &PeerKey| senders.contains(&Some(*peer));
         if !suspect(&key) {
             return true;
         }
+        let gives = |peer: &Peer| {
+            let lets_us = !peer.choking_us || peer.may_ask_choked.contains(&piece);
+            peer.owed.iter().any(|owed| owed.piece == piece) || (lets_us && !peer.pace.silent(now))
+        };
         let having = || self.peers.iter().filter(|(_, peer)| peer.has.get(piece));
-        if having().any(|(other, _)| !suspect(other)) {
+        if having().any(|(other, peer)| !suspect(other) && gives(peer)) {
             return false;
         }
-        // The first of them that lets us ask; failing that, the first.
-        let alone = having().find(|(_, peer)| !peer.choking_us).or_else(|| having().next());
+        // The first of them that can give it; failing that, the first.
+        let alone = having().find(|(other, peer)| suspect(other) && gives(peer)).or_else(|| having().next());
         alone.is_some_and(|(alone, _)| *alone == key)
     }
 
+    /// Before a block of a piece that was found wrong is taken: the piece is to be all
+    /// from peers that had no part in it, or all from one that had. What is here of it
+    /// from anybody else is let go, or a peer that lied could send a block, go quiet, and
+    /// have the piece found wrong again with somebody else's name beside its own.
+    fn alone_in(&mut self, key: PeerKey, piece: u32) {
+        let Some(suspects) = self.suspects.get(&piece) else { return };
+        if self.checking.contains(&piece) {
+            return;
+        }
+        let suspect = |peer: PeerKey| suspects.contains(&Some(peer));
+        let alone = suspect(key);
+        let goes = |from: PeerKey| from != key && (alone || suspect(from));
+        let senders = self.picker.senders(piece);
+        let blocks: Vec<u32> =
+            (0u32..).zip(&senders).filter(|(_, from)| from.is_some_and(goes)).map(|(index, _)| index).collect();
+        if blocks.is_empty() {
+            return;
+        }
+        for index in &blocks {
+            let block = Block { piece, index: *index };
+            if self.picker.block_failed(block).is_some() {
+                self.wasted += u64::from(self.layout.block_len(block));
+            }
+        }
+        self.out.push_back(Output::DiscardBlocks { piece, blocks });
+    }
+
     /// The pieces a peer may be asked for now, if that is not simply the pieces it has.
-    fn narrowed(&self, key: PeerKey, peer: &Peer) -> Option<Bitfield> {
+    fn narrowed(&self, key: PeerKey, peer: &Peer, now: Time) -> Option<Bitfield> {
         let mut narrowed = None;
         if peer.choking_us {
             let mut only = Bitfield::new(peer.has.len());
@@ -856,15 +920,15 @@ impl Torrent {
             }
             narrowed = Some(only);
         }
-        for piece in self.kept_from(key, peer) {
+        for piece in self.kept_from(key, peer, now) {
             narrowed.get_or_insert_with(|| peer.has.clone()).set(piece, false);
         }
         narrowed
     }
 
     /// The pieces a peer has and may not be asked for ([`Torrent::may_fetch`]).
-    fn kept_from<'a>(&'a self, key: PeerKey, peer: &'a Peer) -> impl Iterator<Item = u32> + 'a {
-        self.suspects.keys().copied().filter(move |piece| peer.has.get(*piece) && !self.may_fetch(key, *piece))
+    fn kept_from<'a>(&'a self, key: PeerKey, peer: &'a Peer, now: Time) -> impl Iterator<Item = u32> + 'a {
+        self.suspects.keys().copied().filter(move |piece| peer.has.get(*piece) && !self.may_fetch(key, *piece, now))
     }
 
     /// Asks a peer for as much as it has room for.
@@ -877,7 +941,7 @@ impl Torrent {
         if room == 0 {
             return;
         }
-        let narrowed = self.narrowed(key, peer);
+        let narrowed = self.narrowed(key, peer, now);
         let has = narrowed.as_ref().unwrap_or(&peer.has);
         let order = if peer.pace.silent(now) { Order::Commonest } else { self.order };
         let mut picked = std::mem::take(&mut self.scratch);
@@ -927,19 +991,31 @@ impl Torrent {
             return self.broke(key, Rule::NotABlock);
         }
         let length = length as u32;
-        let allowed = self.may_fetch(key, piece);
+        let allowed = self.may_fetch(key, piece, now);
         let Some(peer) = self.peers.get_mut(&key) else { return Verdict::Done };
         let owed = peer.owed.iter().position(|owed| *owed == block);
         if let Some(at) = owed {
             peer.owed.remove(at);
             peer.pace.arrived(now, length);
         }
+        // Only what was asked of this peer is taken from it. A block nobody asked it for
+        // would let one peer put a wrong block in any piece it liked, and in pieces of
+        // files that are not wanted at all, where a peer that is asked can spoil only
+        // what it is asked for.
+        let taken_back = peer.taken_back.iter().position(|taken| *taken == block);
+        if let Some(at) = taken_back {
+            peer.taken_back.remove(at);
+        }
+        let asked = owed.is_some() || taken_back.is_some();
         // From a peer that is kept away from this piece, asked before it was: not taken,
         // or the piece could never be told from the one that was wrong.
         if !allowed && owed.is_some() {
             self.picker.gave_up(block, key);
         }
-        let arrival = allowed.then(|| self.picker.received(block, key)).filter(|arrival| arrival.fresh);
+        if allowed && asked {
+            self.alone_in(key, piece);
+        }
+        let arrival = (allowed && asked).then(|| self.picker.received(block, key)).filter(|arrival| arrival.fresh);
         let Some(arrival) = arrival else {
             self.wasted += u64::from(length);
             self.fill(key, now);
@@ -1010,7 +1086,7 @@ impl Torrent {
     /// A peer that has just said it is interested is not kept waiting for the next round
     /// if there is a turn free.
     fn unchoke_if_room(&mut self, key: PeerKey, now: Time) {
-        let taken = self.peers.values().filter(|peer| !peer.choked_by_us && peer.interested_in_us).count();
+        let taken = self.peers.values().filter(|peer| !peer.choked_by_us).count();
         let Some(peer) = self.peers.get_mut(&key) else { return };
         if taken < self.config.upload_slots && peer.choked_by_us && !peer.seed {
             peer.choked_by_us = false;
@@ -1608,56 +1684,208 @@ mod tests {
         assert!(torrent.is_finished());
     }
 
+    /// Two peers that let us ask and have everything, and of every piece who sent each
+    /// block the first time, with the piece that was found wrong. One of the two lied:
+    /// when that piece comes right, its blocks are not what they were.
+    struct TwoAndALie {
+        liar: u32,
+        first: RefCell<BTreeMap<u32, Vec<(u32, u32)>>>,
+        bad_piece: Cell<Option<u32>>,
+    }
+
+    impl TwoAndALie {
+        fn new(liar: u32) -> TwoAndALie {
+            TwoAndALie { liar, first: RefCell::default(), bad_piece: Cell::new(None) }
+        }
+
+        fn sent(&self, peer: u32, request: BlockRequest) {
+            self.first.borrow_mut().entry(request.piece).or_default().push((request.begin / BLOCK, peer));
+        }
+
+        /// The first whole piece that is of peers 1 and 2 and nobody else is wrong.
+        fn wrong(&self, piece: u32) -> Option<Checked> {
+            let first = self.first.borrow();
+            let senders = &first[&piece][..layout().blocks_in(piece) as usize];
+            match self.bad_piece.get() {
+                None => {
+                    let of = |peer: u32| senders.iter().any(|(_, from)| *from == peer);
+                    (of(1) && of(2) && !of(3)).then(|| {
+                        self.bad_piece.set(Some(piece));
+                        Checked::Bad
+                    })
+                }
+                Some(bad) if bad == piece => {
+                    let differed =
+                        senders.iter().filter(|(_, peer)| *peer == self.liar).map(|(block, _)| *block).collect();
+                    Some(Checked::Good { differed })
+                }
+                Some(_) => None,
+            }
+        }
+
+        /// Who sent the blocks of the wrong piece after the first time.
+        fn again(&self) -> Vec<u32> {
+            let bad = self.bad_piece.get().unwrap();
+            self.first.borrow()[&bad][layout().blocks_in(bad) as usize..].iter().map(|(_, peer)| *peer).collect()
+        }
+    }
+
+    fn lied(outputs: &[Output]) -> Vec<u32> {
+        let lied = |output: &Output| match output {
+            Output::Close { peer, why: Why::Lied } => Some(peer.0),
+            _ => None,
+        };
+        outputs.iter().filter_map(lied).collect()
+    }
+
     #[test]
     fn the_blocks_that_differ_name_the_liar() {
         let mut torrent = empty();
+        for peer in 1..=3 {
+            seed_joins(&mut torrent, peer, FAST, at(0));
+        }
+        let mut now = 0;
+        let lie = TwoAndALie::new(2);
+        let answer = |peer: u32, request: BlockRequest| {
+            lie.sent(peer, request);
+            true
+        };
+        let rest = serve(&mut torrent, &mut now, answer, |piece| lie.wrong(piece));
+        let bad = lie.bad_piece.get().unwrap();
+        assert!(rest.contains(&Output::Discard { piece: bad, remember: true }));
+        // The second time it was fetched by the peer that had no part in the first, and
+        // when it came right it was known which of the two had lied.
+        assert_eq!(lie.again(), [3; BLOCKS as usize]);
+        assert_eq!(lied(&rest), [2]);
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn one_that_had_no_part_and_does_not_let_us_ask_keeps_nobody_waiting() {
+        let mut torrent = empty();
         seed_joins(&mut torrent, 1, FAST, at(0));
         seed_joins(&mut torrent, 2, FAST, at(0));
-        // A third has everything too, and does not let us ask yet.
+        // A third has everything too, and chokes us from first to last.
         torrent.peer_connected(PeerKey(3), FAST, at(0));
         torrent.message(PeerKey(3), &Message::HaveAll, at(0));
         let mut now = 0;
-        // Who sent each block of each piece, in the order they came.
-        let first: RefCell<BTreeMap<u32, Vec<(u32, u32)>>> = RefCell::default();
-        let bad_piece = Cell::new(None);
+        let lie = TwoAndALie::new(2);
         let answer = |peer: u32, request: BlockRequest| {
-            first.borrow_mut().entry(request.piece).or_default().push((request.begin / BLOCK, peer));
+            lie.sent(peer, request);
             true
         };
-        let wrong = |piece: u32| match bad_piece.get() {
-            None => {
-                bad_piece.set(Some(piece));
-                Some(Checked::Bad)
-            }
-            // It comes right the second time, and the blocks peer 2 sent the first
-            // time are not what they were.
-            Some(bad) if bad == piece => {
-                let first = first.borrow();
-                let senders = &first[&piece][..BLOCKS as usize];
-                let differed = senders.iter().filter(|(_, peer)| *peer == 2).map(|(block, _)| *block).collect();
-                Some(Checked::Good { differed })
-            }
-            Some(_) => None,
-        };
-        // The first piece that is whole is wrong, and it is of the two. Neither is asked
-        // for it again while there is a third that has it: everything else comes, and
-        // that piece waits for the third.
-        let rest = serve(&mut torrent, &mut now, answer, wrong);
-        let bad = bad_piece.get().unwrap();
-        assert!(rest.contains(&Output::Discard { piece: bad, remember: true }));
-        assert_eq!(torrent.have().count(), PIECES - 1);
-        assert_eq!(first.borrow()[&bad].len(), BLOCKS as usize);
-        // Why nothing comes is the third, and not the two that would send it gladly.
-        assert_eq!(torrent.holdup(at(now)), Some(Holdup::AllChoking { peers: 1 }));
-        torrent.message(PeerKey(3), &Message::Unchoke, at(now));
-        let rest = serve(&mut torrent, &mut now, answer, wrong);
-        let first = first.into_inner();
-        let lied: Vec<&Output> =
-            rest.iter().filter(|output| matches!(output, Output::Close { why: Why::Lied, .. })).collect();
-        assert_eq!(lied, [&Output::Close { peer: PeerKey(2), why: Why::Lied }]);
-        // The second time it was fetched by the peer that had no part in the first.
-        assert!(first[&bad][BLOCKS as usize..].iter().all(|(_, peer)| *peer == 3), "{:?}", first[&bad]);
+        let rest = serve(&mut torrent, &mut now, answer, |piece| lie.wrong(piece));
+        // The piece is not kept for the third: one of the two fetches it alone.
+        let again = lie.again();
+        assert!(again.len() == BLOCKS as usize && again.iter().all(|peer| *peer == again[0]), "{again:?}");
+        assert_eq!(lied(&rest), [2]);
         assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn one_that_sends_a_block_of_it_and_goes_quiet_is_not_found_beside_another_again() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        seed_joins(&mut torrent, 2, FAST, at(0));
+        let mut now = 0;
+        let lie = TwoAndALie::new(1);
+        // Peer 1 lied, and is the one asked for the piece again, alone. It sends one block
+        // of it and no more.
+        let mut alone = 0;
+        let mut answer = |peer: u32, request: BlockRequest| {
+            if lie.bad_piece.get() == Some(request.piece) && peer == 1 {
+                alone += 1;
+                if alone > 1 {
+                    return false;
+                }
+            }
+            lie.sent(peer, request);
+            true
+        };
+        let mut rest = Vec::new();
+        // Time passes with nothing to do while it is waited for; then it is the other's.
+        for _ in 0..200 {
+            rest.extend(serve(&mut torrent, &mut now, &mut answer, |piece| lie.wrong(piece)));
+            now += 1000;
+            torrent.tick(at(now));
+        }
+        let bad = lie.bad_piece.get().unwrap();
+        // What it sent is let go, and the piece is all the other's: it comes right, and
+        // it is known who lied. With that block kept the piece would be of the two again.
+        let let_go = |output: &Output| matches!(output, Output::DiscardBlocks { piece, blocks } if *piece == bad && blocks.len() == 1);
+        assert!(rest.iter().any(let_go), "{rest:?}");
+        let again = lie.again();
+        assert_eq!((again[0], &again[1..]), (1, &[2; BLOCKS as usize][..]));
+        assert_eq!(lied(&rest), [1]);
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn only_what_was_asked_of_a_peer_is_taken_from_it() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        assert_eq!(asked.len(), 2);
+        // A block of a piece it was asked nothing of, and another of the piece it was.
+        let elsewhere = (0..PIECES).find(|piece| asked.iter().all(|asked| asked.piece != *piece)).unwrap();
+        let beside =
+            (0..BLOCKS).map(|index| index * BLOCK).find(|begin| asked.iter().all(|asked| asked.begin != *begin));
+        let unasked = [
+            BlockRequest { piece: elsewhere, begin: 0, length: BLOCK },
+            BlockRequest { piece: asked[0].piece, begin: beside.unwrap(), length: BLOCK },
+        ];
+        for block in unasked {
+            assert_eq!(give(&mut torrent, 1, block, at(10)), Verdict::Done);
+        }
+        assert_eq!((torrent.downloaded(), torrent.wasted()), (0, 2 * u64::from(BLOCK)));
+        assert_eq!(torrent.picker().senders(elsewhere), []);
+        assert_eq!(drain(&mut torrent), []);
+        // What was asked of it and taken back when it went quiet is taken, if it comes.
+        for second in 1..=31 {
+            torrent.tick(at(second * 1000));
+        }
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Cancel(asked[1])]);
+        assert!(matches!(give(&mut torrent, 1, asked[1], at(31_500)), Verdict::Keep(_)));
+        assert_eq!(give(&mut torrent, 1, asked[1], at(31_600)), Verdict::Done);
+        assert_eq!(torrent.downloaded(), u64::from(BLOCK));
+        // The one block it was left with comes too, and it is asked again as before. The
+        // torrent is whole in the end, with what was not taken fetched as any other.
+        assert!(matches!(give(&mut torrent, 1, asked[0], at(31_700)), Verdict::Keep(_)));
+        let mut now = 32_000;
+        serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(torrent.is_finished());
+    }
+
+    #[test]
+    fn a_turn_is_not_kept_by_one_that_wants_nothing() {
+        let mut torrent = wanted_by(4, Config::default());
+        assert_eq!(unchoked(&torrent), [1, 2, 3, 4]);
+        drain(&mut torrent);
+        // One after another they want nothing any more, and others come that do.
+        for key in 1..=4 {
+            torrent.message(PeerKey(key), &Message::NotInterested, at(100));
+            assert_eq!(said(&drain(&mut torrent), key), [Outgoing::Choke]);
+            torrent.peer_connected(PeerKey(key + 10), FAST, at(100));
+            torrent.message(PeerKey(key + 10), &Message::Interested, at(100));
+        }
+        assert_eq!(unchoked(&torrent), [11, 12, 13, 14]);
+        // Wanting something again does not make a fifth turn, however often it is said.
+        for _ in 0..3 {
+            for key in 1..=4 {
+                torrent.message(PeerKey(key), &Message::Interested, at(200));
+                torrent.message(PeerKey(key), &Message::NotInterested, at(200));
+                torrent.message(PeerKey(key), &Message::Interested, at(200));
+            }
+        }
+        assert_eq!(unchoked(&torrent), [11, 12, 13, 14]);
+        // And one without a turn is given nothing.
+        drain(&mut torrent);
+        let block = BlockRequest { piece: 0, begin: 0, length: BLOCK };
+        torrent.message(PeerKey(1), &Message::Request(block), at(300));
+        assert_eq!(drain(&mut torrent), [Output::Send { peer: PeerKey(1), message: Outgoing::Reject(block) }]);
+        // The round that comes changes nothing of how many there are.
+        torrent.tick(at(1000));
+        assert_eq!(unchoked(&torrent).len(), 4);
     }
 
     #[test]

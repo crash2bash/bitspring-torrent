@@ -60,7 +60,7 @@ it holds the torrent to, with peers of 1 MiB a second:
 | Swarm | What comes of it |
 |---|---|
 | One seed, one peer, 64 MiB | 64.35 s, where 64 s is the uplink itself; nothing fetched twice |
-| One seed, twenty peers at once, 32 MiB | All done in 41 to 45 s, the seed having given 42 MiB of the 640; 1% fetched for nothing |
+| One seed, twenty peers at once, 32 MiB | All done in 41 to 44 s, the seed having given 43 MiB of the 640; under half a percent fetched for nothing |
 | A seed of 4 MiB/s and one of 64 KiB/s | 16.2 s of the 15.75 the two could do at best: the slow one does not hold the last blocks |
 | A peer that stops sending near the end | 34.6 s, where knowing at once would have made it 34.3; the fixed half minute of silence others wait is gone |
 | A peer of three that spoils one block in forty | Named and dropped, and only it; twelve pieces at most fetched again |
@@ -68,8 +68,13 @@ it holds the torrent to, with peers of 1 MiB a second:
 
 A piece that hashes wrong and came from several peers names nobody. It is fetched again
 from peers that had no part in it, and when it comes right, the blocks that differ from what
-they were say who sent the wrong ones: nobody is dropped on suspicion. `torrent`'s own tests
-are conversations written out, and one that says anything to it in any order
+they were say who sent the wrong ones: nobody is dropped on suspicion. If none of those can
+give it, one that had a part fetches it alone, and what anybody else sent of it is let go, so
+that a peer cannot lie, go quiet, and be found beside another again. Only a block that was
+asked of a peer is taken from it: one that nobody asked for would let a single peer spoil any
+piece it liked. And a turn to be uploaded to is for a peer that wants something: saying it
+wants nothing gives the turn back at once, so there are never more turns than were set.
+`torrent`'s own tests are conversations written out, and one that says anything to it in any order
 (`TORRENT_ROUNDS=20000 cargo test -p torrent-core --release --lib whatever_is_said`).
 
 ## What comes next, in order
