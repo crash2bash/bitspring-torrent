@@ -47,10 +47,15 @@ private tells nobody of its peers and gives nobody its description.
 is `None` until whoever makes the client says where to begin from (`ROUTERS` are the nodes
 most begin from); `bst own` does, and `--no-dht` does not. A torrent is searched for when
 it starts, every quarter of an hour after, every two minutes while it has nobody, and
-sooner than that until some node has been told we have it. What the DHT finds waits with
-what peers say, behind what trackers and the user gave. Peers that have a node are told
-where ours is, and theirs is asked whether it is there. A torrent marked private is
-neither looked for nor said to be had.
+sooner than that until some node has said it heard that we have it. That we have it is
+said only of a torrent whose description is here: while only its hash is known it is
+looked for and nothing is said, since it may yet turn out to be private. What the DHT
+finds waits with what peers say, behind what trackers and the user gave. Peers that have
+a node are told where ours is, unless ours only asks, and theirs is asked whether it is
+there. A torrent marked private is neither looked for nor said to be had, and what a node
+says of who has it is not heard, asked for or not; one that turns out private when its
+description comes forgets what strangers said of it and does not go back to those it
+went to on their word. A torrent that is stopped is no longer looked for or spoken of.
 
 ## What it does, measured
 

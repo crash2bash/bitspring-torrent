@@ -29,7 +29,7 @@ use torrent_core::{
     time::Time,
 };
 
-use crate::announce::chance;
+use crate::announce::{chance, unguessable};
 
 /// The nodes most begin from, when they know no others.
 pub const ROUTERS: [&str; 4] = [
@@ -65,6 +65,8 @@ pub(crate) enum Command {
         swarm: [u8; 20],
         port: Option<u16>,
     },
+    /// A torrent is here no more: it is not looked for, nor is anybody told we have it.
+    Forget([u8; 20]),
     /// A peer says it has a node, there.
     Node(SocketAddr),
     /// Where the routers are, their names having been looked up.
@@ -75,7 +77,8 @@ pub(crate) enum Command {
 /// What the node found out, for a torrent.
 pub(crate) enum Found {
     Peers(Vec<SocketAddr>),
-    /// A search ended: so many nodes asked, so many told that we have the torrent.
+    /// A search ended: so many nodes asked, so many told that we have the torrent and
+    /// heard to say so.
     Searched {
         asked: usize,
         told: usize,
@@ -92,8 +95,11 @@ const MOST_SAVED: usize = 300;
 const MOST_WAITING: usize = 1000;
 /// How long a packet is waited with for the socket to take it.
 const SENT_WITHIN: Duration = Duration::from_millis(50);
-/// How long the name of a router is looked up for.
+/// How long the name of a router is looked up for; and how long after none could be
+/// looked up they are again, at first and at most.
 const LOOKED_UP_WITHIN: Duration = Duration::from_secs(20);
+const LOOKED_UP_AGAIN: Duration = Duration::from_secs(5);
+const LOOKED_UP_SELDOM: Duration = Duration::from_secs(5 * 60);
 
 /// The number this node went by another time and the nodes it knew, if they were kept.
 fn kept(path: &Path) -> Option<(NodeId, Vec<SocketAddr>)> {
@@ -122,20 +128,22 @@ fn keep(path: &Path, id: &NodeId, nodes: &[(NodeId, SocketAddrV4)]) -> io::Resul
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    let fresh = path.with_extension("new");
-    let _ = fs::remove_file(&fresh);
-    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    fs::rename(&fresh, path)
-}
-
-fn made_up() -> [u8; 20] {
-    let mut out = [0; 20];
-    for part in out.chunks_mut(8) {
-        part.copy_from_slice(&chance().to_le_bytes()[..part.len()]);
+    // Beside it, under a name nothing else has: no file of anybody's is in the way, or
+    // is taken out of it, and two that write at once do not write the one file.
+    let mut name =
+        path.file_name().ok_or_else(|| io::Error::other("no file is named to keep the nodes in"))?.to_owned();
+    name.push(format!(".{}-{:016x}.new", std::process::id(), chance()));
+    let fresh = path.with_file_name(name);
+    let written = (|| {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(&fresh, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&fresh);
     }
-    out
+    written
 }
 
 /// A client's node, as the client holds it.
@@ -159,14 +167,24 @@ pub(crate) async fn start(
     let routers = config.routers.clone();
     let to_node = commands.clone();
     tokio::spawn(async move {
-        let mut addrs = Vec::new();
-        for router in routers {
-            if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, tokio::net::lookup_host(router)).await {
-                addrs.extend(found.filter(SocketAddr::is_ipv4).take(2));
+        // Until some are found, and seldomer each time: begun with no network, there is
+        // one later. And no longer than there is a node to tell.
+        let mut again = LOOKED_UP_AGAIN;
+        while !routers.is_empty() {
+            let mut addrs = Vec::new();
+            for router in &routers {
+                if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, tokio::net::lookup_host(router)).await {
+                    addrs.extend(found.filter(SocketAddr::is_ipv4).take(2));
+                }
             }
-        }
-        if !addrs.is_empty() {
-            let _ = to_node.send(Command::Routers(addrs)).await;
+            if !addrs.is_empty() {
+                let _ = to_node.send(Command::Routers(addrs)).await;
+                return;
+            }
+            tokio::select! {
+                () = to_node.closed() => return,
+                () = tokio::time::sleep(again) => again = (again * 2).min(LOOKED_UP_SELDOM),
+            }
         }
     });
     let task = tokio::spawn(run(socket, config, trust, coming, known_out, found));
@@ -187,10 +205,9 @@ async fn run(
         let path = config.state.clone();
         tokio::task::spawn_blocking(move || path.as_deref().and_then(kept)).await.ok().flatten()
     };
-    let (id, nodes) = was.unwrap_or_else(|| (made_up(), Vec::new()));
-    let core =
-        dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only, secret: made_up() };
-    let mut dht = Dht::new(id, core, now());
+    let (id, nodes) = was.unwrap_or_else(|| (unguessable(), Vec::new()));
+    let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
+    let mut dht = Dht::new(id, unguessable(), core, now());
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {
         dht.add_node(node, now());
@@ -221,10 +238,10 @@ async fn run(
             },
             _ = tick.tick() => {
                 dht.tick(now());
+                // Those that waited for somebody to ask, or for fewer searches at once: each
+                // waits on until it is being looked for.
                 if dht.has_whom_to_ask() {
-                    for (swarm, port) in waiting.drain(..) {
-                        dht.search(swarm, port, now());
-                    }
+                    waiting.retain(|(swarm, port)| !dht.search(*swarm, *port, now()) && !dht.is_searching(swarm));
                 }
                 if saved.elapsed() >= SAVED_EVERY {
                     saved = Instant::now();
@@ -235,13 +252,19 @@ async fn run(
             command = coming.recv() => match command {
                 None | Some(Command::Stop) => break,
                 Some(Command::Search { swarm, port }) => {
-                    if dht.has_whom_to_ask() {
-                        if !dht.search(swarm, port, now()) && !dht.is_searching(&swarm) {
-                            found(swarm, Found::Searched { asked: 0, told: 0 });
-                        }
-                    } else if waiting.len() < MOST_WAITING && waiting.iter().all(|(known, _)| *known != swarm) {
+                    let begun = dht.has_whom_to_ask() && (dht.search(swarm, port, now()) || dht.is_searching(&swarm));
+                    if let Some(known) = waiting.iter_mut().find(|(known, _)| *known == swarm) {
+                        // What was last said of it is what holds.
+                        known.1 = port;
+                    } else if !begun && waiting.len() < MOST_WAITING {
                         waiting.push((swarm, port));
+                    } else if !begun {
+                        found(swarm, Found::Searched { asked: 0, told: 0 });
                     }
+                }
+                Some(Command::Forget(swarm)) => {
+                    waiting.retain(|(known, _)| *known != swarm);
+                    dht.give_up(&swarm);
                 }
                 Some(Command::Node(addr)) => dht.add_node(addr, now()),
                 Some(Command::Routers(routers)) => dht.bootstrap(routers, now()),
@@ -276,8 +299,14 @@ mod tests {
         let nodes: Vec<(NodeId, SocketAddrV4)> = (0..400u16)
             .map(|which| ([7; 20], SocketAddrV4::new([11, 0, (which >> 8) as u8, which as u8].into(), 6881 + which)))
             .collect();
+        // A file that happens to be beside it is nothing to this, and is left as it is.
+        let beside = path.with_extension("new");
+        fs::create_dir_all(beside.parent().unwrap()).unwrap();
+        fs::write(&beside, b"somebody's").unwrap();
         keep(&path, &[9; 20], &nodes).unwrap();
         keep(&path, &[9; 20], &nodes).unwrap();
+        assert_eq!(fs::read(&beside).unwrap(), b"somebody's");
+        assert_eq!(fs::read_dir(beside.parent().unwrap()).unwrap().count(), 2, "nothing is left lying about");
         let (id, was) = kept(&path).unwrap();
         assert_eq!((id, was.len()), ([9; 20], MOST_SAVED));
         assert_eq!(was[299], SocketAddr::from(([11, 0, 1, 43], 6881 + 299)));
@@ -288,7 +317,7 @@ mod tests {
         }
         fs::write(&path, vec![b'x'; 70_000]).unwrap();
         assert_eq!(kept(&path), None);
-        assert_ne!(made_up(), made_up());
+        assert_ne!(unguessable(), unguessable());
         fs::remove_dir_all(dir).unwrap();
     }
 }

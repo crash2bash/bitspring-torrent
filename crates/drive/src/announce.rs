@@ -47,6 +47,18 @@ pub(crate) fn chance() -> u64 {
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
+/// Twenty bytes nobody could guess, from where the system keeps its own: for what a
+/// secret is made of. (And from the above, were the system to have none to give.)
+pub(crate) fn unguessable() -> [u8; 20] {
+    let mut out = [0; 20];
+    if aws_lc_rs::default_provider().secure_random.fill(&mut out).is_err() {
+        for part in out.chunks_mut(8) {
+            part.copy_from_slice(&chance().to_le_bytes()[..part.len()]);
+        }
+    }
+    out
+}
+
 /// Who a server over TLS is believed to be: whoever this system believes, by its own
 /// store of authorities and its own rules, as a browser on it would.
 fn as_the_system_has_it() -> Result<TlsConnector, String> {

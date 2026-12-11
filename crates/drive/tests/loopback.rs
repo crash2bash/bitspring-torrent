@@ -18,6 +18,7 @@ use tokio::{
 use torrent_core::{
     PeerId,
     bencode::Item,
+    dht::krpc::{self, Body, Query},
     exchange, hash,
     magnet::Magnet,
     metainfo::{Limits, Metainfo},
@@ -621,13 +622,13 @@ async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
         |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, read_only: false };
     let kept = seed_dir.join("state").join("dht.nodes");
     let seeding = client_with(Some(on_this_machine(Vec::new(), Some(kept.clone())))).await;
+    assert_eq!((seeding.dht_nodes(), client().await.dht_nodes()), (Some(0), None));
     let router = vec![format!("127.0.0.1:{}", seeding.port())];
     let bystanders = [
         client_with(Some(on_this_machine(router.clone(), None))).await,
         client_with(Some(on_this_machine(router.clone(), None))).await,
     ];
     let leeching = client_with(Some(on_this_machine(router.clone(), None))).await;
-    assert_eq!((seeding.dht_nodes(), client().await.dht_nodes()), (Some(0), None));
 
     // One has the torrent, and says so to the nodes it knows, once it knows any.
     let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
@@ -665,7 +666,36 @@ async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
     tokio::time::sleep(Duration::from_millis(2500)).await;
     assert_eq!(quiet.stats().dht, None);
     quiet.stop().await;
-    for dir in [seed_dir, leech_dir, private_dir] {
+
+    // And one that tells our node it has such a torrent is not gone to, as one that says
+    // so of any other torrent is. Here nothing of either torrent is on the disk yet.
+    let says = async |node: u16, swarm: [u8; 20], port: u16| {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let node = ("127.0.0.1", node);
+        let ask = |query: Query| krpc::question(b"tt", &[7; 20], &query, true);
+        socket.send_to(&ask(Query::GetPeers { info_hash: swarm }), node).await.unwrap();
+        let mut packet = [0; 1500];
+        let (length, _) = timeout(LONG, socket.recv_from(&mut packet)).await.unwrap().unwrap();
+        let Body::Reply(reply) = krpc::decode(&packet[..length]).unwrap().body else { panic!("no answer") };
+        let having = Query::AnnouncePeer { info_hash: swarm, port, implied_port: false, token: reply.token.unwrap() };
+        socket.send_to(&ask(having), node).await.unwrap();
+        let (length, _) = timeout(LONG, socket.recv_from(&mut packet)).await.unwrap().unwrap();
+        assert!(matches!(krpc::decode(&packet[..length]).unwrap().body, Body::Reply(_)), "it is heard");
+    };
+    let empty_dir = scratch("dht-empty");
+    let hash_of = |torrent: &[u8]| Metainfo::from_bytes(torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let open = alone.add(adding(&torrent, &empty_dir.join("open"), Start::Check)).await.unwrap();
+    says(alone.port(), hash_of(&torrent), door.local_addr().unwrap().port()).await;
+    timeout(LONG, door.accept()).await.expect("one that says it has a torrent is gone to").unwrap();
+    open.stop().await;
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let close = alone.add(adding(&private, &empty_dir.join("private"), Start::Check)).await.unwrap();
+    says(alone.port(), hash_of(&private), door.local_addr().unwrap().port()).await;
+    assert!(timeout(Duration::from_secs(3), door.accept()).await.is_err(), "nobody is gone to on a stranger's word");
+    assert_eq!(close.stats().dht, None);
+    close.stop().await;
+    for dir in [seed_dir, leech_dir, private_dir, empty_dir] {
         fs::remove_dir_all(dir).unwrap();
     }
 }

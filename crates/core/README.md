@@ -70,9 +70,13 @@ minutes of that network take five seconds.
 **What a node of the DHT is told is weighed.** An answer is taken only from the address
 that was asked, saying back a transaction nobody could guess; a node is counted as known
 only once it has answered; that somebody has a torrent is believed only with a token that
-was given to the address it speaks from, in the last ten minutes; where nodes and peers
-are said to be is weighed by `reach`; a search ends after two hundred nodes or a minute,
-whatever it is told; and no more than 16 kB of answers are sent in a second, whoever asks.
+was given to the address it speaks from, in the last ten minutes; one address is one peer
+of a torrent whatever ports it names, and a peer of five hundred torrents at most, so
+nobody fills what is kept by itself; where nodes and peers are said to be is weighed by
+`reach`; a search ends after two hundred nodes or a minute, whatever it is told; a node
+told that we have a torrent is counted when it has said it heard; and no more than 16 kB
+of answers are sent in a second, whoever asks. What tokens and transactions are made from
+is given by whoever makes the node: there is none it would make do with.
 
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What

@@ -217,10 +217,11 @@ pub fn question(transaction: &[u8], id: &NodeId, query: &Query, read_only: bool)
 }
 
 /// An answer, as the packet to send. `to` is where the question came from, which the
-/// asker is told: it may not know what it looks like from outside (BEP 42).
-pub fn answer(transaction: &[u8], reply: &Reply, to: SocketAddr) -> Vec<u8> {
+/// asker is told: it may not know what it looks like from outside (BEP 42). `looked` is
+/// for an answer to one that asked who is near: the nodes are said then, were there none.
+pub fn answer(transaction: &[u8], reply: &Reply, to: SocketAddr, looked: bool) -> Vec<u8> {
     let mut answer = Item::dict([("id", Item::from(&reply.id[..]))]);
-    if !reply.nodes.is_empty() {
+    if looked || !reply.nodes.is_empty() {
         let mut nodes = Vec::with_capacity(reply.nodes.len() * 26);
         for (id, addr) in &reply.nodes {
             nodes.extend_from_slice(id);
@@ -325,11 +326,18 @@ mod tests {
             values: vec!["10.1.1.1:7000".parse().unwrap(), "[2001:db8::1]:7001".parse().unwrap()],
             token: Some(b"tok".to_vec()),
         };
-        let packet = answer(b"tx", &reply, "203.0.113.5:4000".parse().unwrap());
+        let packet = answer(b"tx", &reply, "203.0.113.5:4000".parse().unwrap(), true);
         assert_eq!(decode(&packet).unwrap(), Packet { transaction: b"tx", body: Body::Reply(reply) });
         // The asker is told where it was seen.
         let seen = bencode::decode(&packet, Limits::MESSAGE).unwrap().root.bytes("ip").unwrap().to_vec();
         assert_eq!(seen, [203, 0, 113, 5, 0x0F, 0xA0]);
+        // One that was asked who is near says so, were it nobody; one that was not, does not.
+        let nobody = Reply { id: THEM, ..Reply::default() };
+        let said = |looked| answer(b"tx", &nobody, "203.0.113.5:4000".parse().unwrap(), looked);
+        let has_nodes = |packet: &[u8]| {
+            bencode::decode(packet, Limits::MESSAGE).unwrap().root.get("r").unwrap().bytes("nodes").is_some()
+        };
+        assert!(has_nodes(&said(true)) && !has_nodes(&said(false)));
         let packet = error(b"tx", METHOD_UNKNOWN, "no such question");
         let expected = Body::Error { code: 204, message: "no such question".to_owned() };
         assert_eq!(decode(&packet).unwrap(), Packet { transaction: b"tx", body: expected });
@@ -392,7 +400,7 @@ mod tests {
         let good = [
             question(b"aa", &US, &Query::GetPeers { info_hash: THEM }, false),
             question(b"aa", &US, &announce, true),
-            answer(b"aa", &reply, "10.0.0.9:9".parse().unwrap()),
+            answer(b"aa", &reply, "10.0.0.9:9".parse().unwrap(), false),
             error(b"aa", PROTOCOL, "no"),
         ];
         for round in 0..20_000 {

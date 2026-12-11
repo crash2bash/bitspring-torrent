@@ -43,10 +43,7 @@ impl Net {
     }
 
     fn new(nodes: usize) -> Net {
-        let made = |which: usize| {
-            let config = Config { secret: id(which, "secret"), ..Config::default() };
-            Dht::new(id(which, "node"), config, Time::START)
-        };
+        let made = |which: usize| Dht::new(id(which, "node"), id(which, "secret"), Config::default(), Time::START);
         Net {
             nodes: (0..nodes).map(made).collect(),
             at: (0..nodes).map(|which| (Net::addr(which), which)).collect(),
@@ -88,7 +85,7 @@ impl Net {
         let reply = Reply { id: id(self.at[&to], "node"), nodes, token: Some(b"lie".to_vec()), ..Reply::default() };
         let arrives = (self.millis + 50, self.sent);
         self.sent += 1;
-        self.flying.insert(arrives, (to, from, krpc::answer(asked.transaction, &reply, from)));
+        self.flying.insert(arrives, (to, from, krpc::answer(asked.transaction, &reply, from, true)));
     }
 
     /// Fifty milliseconds pass.
@@ -154,13 +151,14 @@ fn a_torrent_is_found_by_those_who_look_among_hundreds_of_nodes_some_dead_and_so
     // The router is nobody's node, though everybody began from it; and it knows many.
     assert!(net.nodes[5].nodes().iter().all(|(_, addr)| SocketAddr::V4(*addr) != Net::addr(0)));
 
-    // One says it has a torrent. The eight nearest are told.
+    // One says it has a torrent. The eight nearest are told, and those whose word that
+    // they heard was not lost on the way are counted.
     let torrent = id(0, "torrent");
     let now = net.now();
     assert!(net.nodes[7].search(torrent, Some(7000), now));
     net.run(20);
     let (asked, told) = net.searched[7][0];
-    assert!(told == 8 && (8..40).contains(&asked), "{asked} asked, {told} told");
+    assert!((6..=8).contains(&told) && (8..40).contains(&asked), "{asked} asked, {told} told");
     let before = net.sent;
 
     // And whoever looks for it, from wherever, is told of the one that has it.

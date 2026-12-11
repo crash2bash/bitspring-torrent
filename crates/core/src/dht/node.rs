@@ -50,10 +50,12 @@ const MOST_ROUTERS: usize = 16;
 const SECRET_FOR: Duration = Duration::from_secs(5 * 60);
 /// How long it is believed that somebody has a torrent, having said so once.
 const KEPT_FOR: Duration = Duration::from_secs(30 * 60);
-/// The torrents peers are kept of, the peers of one, and the peers in all.
+/// The torrents peers are kept of, the peers of one, the peers in all, and the torrents
+/// one address may be kept as a peer of: no one address is let be most of what is kept.
 const MOST_TORRENTS: usize = 2000;
 const MOST_OF_ONE: usize = 100;
 const MOST_KEPT: usize = 20_000;
+const MOST_FROM_ONE: u32 = 500;
 /// The peers told of in one answer.
 const MOST_TOLD: usize = 50;
 /// The bytes of answers sent in a second, and the most that may be sent at once.
@@ -74,14 +76,11 @@ pub struct Config {
     /// Ask, and answer nothing: for one that cannot be reached from outside, or that is
     /// to spend little (BEP 43).
     pub read_only: bool,
-    /// What tokens and transactions are made from. Nobody is to know it or guess it:
-    /// who knows it can say that anybody has anything.
-    pub secret: [u8; 20],
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { trust: Trust::default(), one_per_address: true, read_only: false, secret: [0; 20] }
+        Config { trust: Trust::default(), one_per_address: true, read_only: false }
     }
 }
 
@@ -93,7 +92,7 @@ pub enum Output {
     /// among the others. None of them is told twice in one search.
     Peers { info_hash: NodeId, peers: Vec<SocketAddr> },
     /// A search has ended: so many nodes were asked, and so many told that we have the
-    /// torrent.
+    /// torrent, each of which has said that it heard.
     Searched { info_hash: NodeId, asked: usize, told: usize },
 }
 
@@ -103,8 +102,8 @@ enum Why {
     Ping,
     /// For a search.
     Search(u32),
-    /// To tell it we have a torrent.
-    Announce,
+    /// To tell it we have a torrent: one of the nodes told at the end of a search.
+    Announce(u32),
 }
 
 /// A question that is out.
@@ -115,8 +114,19 @@ struct Asked {
     id: Option<NodeId>,
     at: Time,
     /// The part of the transaction that is not its number.
-    check: [u8; 2],
+    check: [u8; 6],
     why: Why,
+}
+
+/// The nodes nearest a torrent are being told that we have it.
+#[derive(Debug)]
+struct Telling {
+    info_hash: NodeId,
+    /// The nodes the search asked.
+    asked: usize,
+    /// Those told that have not said they heard, and those that have.
+    out: usize,
+    heard: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +176,8 @@ impl Search {
 #[derive(Debug)]
 pub struct Dht {
     config: Config,
+    /// What tokens and transactions are made from.
+    secret: [u8; 20],
     table: Table,
     out: VecDeque<Output>,
     drawn: u64,
@@ -173,6 +185,7 @@ pub struct Dht {
     next: u16,
     searches: BTreeMap<u32, Search>,
     next_search: u32,
+    tellings: BTreeMap<u32, Telling>,
     routers: Vec<SocketAddrV4>,
     /// When to begin again with few nodes known, and how long was waited the last time.
     again_at: Time,
@@ -183,6 +196,8 @@ pub struct Dht {
     /// Who has said they have what, and when.
     kept: BTreeMap<NodeId, Vec<(SocketAddr, Time)>>,
     kept_in_all: usize,
+    /// The torrents each address is kept as a peer of.
+    kept_from: BTreeMap<IpAddr, u32>,
     swept: Time,
     /// The bytes that may be sent in answers now.
     allowance: u64,
@@ -194,16 +209,20 @@ pub struct Dht {
 const FIRST_AGAIN: Duration = Duration::from_secs(5);
 
 impl Dht {
-    pub fn new(id: NodeId, config: Config, now: Time) -> Dht {
+    /// `secret` is what tokens and transactions are made from: twenty bytes that nobody
+    /// knows or could guess. Who knows them can say that anybody has anything.
+    pub fn new(id: NodeId, secret: [u8; 20], config: Config, now: Time) -> Dht {
         let mut dht = Dht {
             table: Table::new(id, config.one_per_address, now),
             config,
+            secret,
             out: VecDeque::new(),
             drawn: 0,
             asked: BTreeMap::new(),
             next: 0,
             searches: BTreeMap::new(),
             next_search: 0,
+            tellings: BTreeMap::new(),
             routers: Vec::new(),
             again_at: now,
             again_after: FIRST_AGAIN,
@@ -211,6 +230,7 @@ impl Dht {
             secret_since: now,
             kept: BTreeMap::new(),
             kept_in_all: 0,
+            kept_from: BTreeMap::new(),
             swept: now,
             allowance: ANSWERED_AT_ONCE,
             allowed_at: now,
@@ -256,7 +276,7 @@ impl Dht {
     fn draw(&mut self) -> NodeId {
         self.drawn += 1;
         let mut from = [0; 28];
-        from[..20].copy_from_slice(&self.config.secret);
+        from[..20].copy_from_slice(&self.secret);
         from[20..].copy_from_slice(&self.drawn.to_le_bytes());
         hash::sha1(&from).0
     }
@@ -282,14 +302,18 @@ impl Dht {
         }
         let number = self.next;
         self.next = self.next.wrapping_add(1);
+        // The number is for finding the question again; the rest is so that nobody who
+        // did not see the question can answer it, though they say they are who was asked.
         let drawn = self.draw();
-        let check = [drawn[0], drawn[1]];
+        let check = [drawn[0], drawn[1], drawn[2], drawn[3], drawn[4], drawn[5]];
         let [high, low] = number.to_be_bytes();
         self.asked.insert(number, Asked { to, id, at: now, check, why });
         if let Some(id) = id {
             self.table.asked(&id, now);
         }
-        let packet = krpc::question(&[high, low, check[0], check[1]], self.table.own(), query, self.config.read_only);
+        let mut transaction = [high, low, 0, 0, 0, 0, 0, 0];
+        transaction[2..].copy_from_slice(&check);
+        let packet = krpc::question(&transaction, self.table.own(), query, self.config.read_only);
         self.out.push_back(Output::Send { to: SocketAddr::V4(to), packet });
         true
     }
@@ -332,6 +356,12 @@ impl Dht {
     /// `false` if it is being looked for already, or too much is.
     pub fn search(&mut self, info_hash: NodeId, announce: Option<u16>, now: Time) -> bool {
         !self.is_searching(&info_hash) && self.look(info_hash, Kind::Peers { announce }, now)
+    }
+
+    /// A torrent is not looked for any more, nor is anybody told that we have it: what
+    /// is not said yet is not said. Nothing comes out for it.
+    pub fn give_up(&mut self, info_hash: &NodeId) {
+        self.searches.retain(|_, search| search.target != *info_hash || search.kind == Kind::Nodes);
     }
 
     fn look(&mut self, target: NodeId, kind: Kind, now: Time) -> bool {
@@ -380,13 +410,15 @@ impl Dht {
             let waited_for = |state: &State| matches!(state, State::Asked(at) if now.since(*at) < SLOW);
             let out = search.candidates.iter().filter(|candidate| waited_for(&candidate.state)).count();
             // The eight nearest of those that may answer yet are the ones it is about.
-            let (mut among, mut next, mut waiting) = (0, None, false);
+            // One that is slow is passed over for the next to be asked, and still it may
+            // answer: the search does not end while anything it asked is out.
+            let waiting = search.candidates.iter().any(|candidate| matches!(candidate.state, State::Asked(_)));
+            let (mut among, mut next) = (0, None);
             for (at, candidate) in search.candidates.iter().enumerate() {
                 match &candidate.state {
                     State::Failed => continue,
                     State::Asked(_) if !waited_for(&candidate.state) => continue,
-                    State::Asked(_) => waiting = true,
-                    State::Answered(_) => {}
+                    State::Asked(_) | State::Answered(_) => {}
                     State::New => next = next.or(Some(at)),
                 }
                 among += 1;
@@ -423,10 +455,15 @@ impl Dht {
     }
 
     /// A search is over. The nearest that answered are told we have the torrent, if we
-    /// are to say so.
+    /// are to say so; and the search is said to be over when they have said they heard,
+    /// or have had their time to.
     fn ended(&mut self, search: Search, now: Time) {
         let Kind::Peers { announce } = search.kind else { return };
-        let mut told = 0;
+        let mut number = self.next_search;
+        while self.tellings.contains_key(&number) {
+            number = number.wrapping_add(1);
+        }
+        let mut out = 0;
         if let Some(port) = announce {
             let nearest = search.candidates.iter().filter_map(|candidate| match &candidate.state {
                 State::Answered(Some(token)) => Some((candidate.addr, candidate.id, token.clone())),
@@ -434,10 +471,26 @@ impl Dht {
             });
             for (addr, id, token) in nearest.take(K) {
                 let query = Query::AnnouncePeer { info_hash: search.target, port, implied_port: false, token };
-                told += usize::from(self.ask(addr, id, &query, Why::Announce, now));
+                out += usize::from(self.ask(addr, id, &query, Why::Announce(number), now));
             }
         }
-        self.out.push_back(Output::Searched { info_hash: search.target, asked: search.asked, told });
+        if out == 0 {
+            self.out.push_back(Output::Searched { info_hash: search.target, asked: search.asked, told: 0 });
+        } else {
+            self.tellings.insert(number, Telling { info_hash: search.target, asked: search.asked, out, heard: 0 });
+        }
+    }
+
+    /// A node that was told we have a torrent has said it heard, or has not.
+    fn told(&mut self, number: u32, heard: bool) {
+        let Some(telling) = self.tellings.get_mut(&number) else { return };
+        telling.out = telling.out.saturating_sub(1);
+        telling.heard += usize::from(heard);
+        if telling.out == 0
+            && let Some(Telling { info_hash, asked, heard, .. }) = self.tellings.remove(&number)
+        {
+            self.out.push_back(Output::Searched { info_hash, asked, told: heard });
+        }
     }
 
     /// A packet came.
@@ -455,13 +508,17 @@ impl Dht {
             }
             Body::Error { .. } => {
                 // It is there, and of no use for this.
-                if let Some(Asked { to, why: Why::Search(number), .. }) = self.take(packet.transaction, from)
-                    && let Some(mut search) = self.searches.remove(&number)
-                {
-                    for candidate in search.candidates.iter_mut().filter(|candidate| candidate.addr == to) {
-                        candidate.state = State::Failed;
+                match self.take(packet.transaction, from) {
+                    Some(Asked { to, why: Why::Search(number), .. }) => {
+                        if let Some(mut search) = self.searches.remove(&number) {
+                            for candidate in search.candidates.iter_mut().filter(|candidate| candidate.addr == to) {
+                                candidate.state = State::Failed;
+                            }
+                            self.go_on(number, search, now);
+                        }
                     }
-                    self.go_on(number, search, now);
+                    Some(Asked { why: Why::Announce(number), .. }) => self.told(number, false),
+                    _ => {}
                 }
             }
         }
@@ -470,10 +527,10 @@ impl Dht {
     /// The question a packet answers, if it is from where that was asked and says back
     /// all of the transaction.
     fn take(&mut self, transaction: &[u8], from: SocketAddrV4) -> Option<Asked> {
-        let &[high, low, first, second] = transaction else { return None };
+        let (&[high, low], check) = transaction.split_first_chunk::<2>()?;
         let number = u16::from_be_bytes([high, low]);
         let asked = self.asked.get(&number)?;
-        if asked.to != from || asked.check != [first, second] {
+        if asked.to != from || asked.check != check {
             return None;
         }
         self.asked.remove(&number)
@@ -481,7 +538,19 @@ impl Dht {
 
     fn answered(&mut self, asked: Asked, reply: Reply, now: Time) {
         let from = asked.to;
+        if let Why::Announce(number) = asked.why {
+            self.told(number, true);
+        }
+        // One that says it is us is no node to know, and what it says of others is not heard.
         if reply.id == *self.table.own() {
+            if let Why::Search(number) = asked.why
+                && let Some(mut search) = self.searches.remove(&number)
+            {
+                for candidate in search.candidates.iter_mut().filter(|candidate| candidate.addr == from) {
+                    candidate.state = State::Failed;
+                }
+                self.go_on(number, search, now);
+            }
             return;
         }
         // Somebody else is there now than was.
@@ -546,14 +615,15 @@ impl Dht {
             return;
         }
         self.allow(now);
+        self.change_secrets(now);
         let own = *self.table.own();
         let (to, ip) = (SocketAddr::V4(from), IpAddr::V4(*from.ip()));
         let trust = self.config.trust;
         let packet = match query {
-            Query::Ping => krpc::answer(transaction, &Reply { id: own, ..Reply::default() }, to),
+            Query::Ping => krpc::answer(transaction, &Reply { id: own, ..Reply::default() }, to, false),
             Query::FindNode { target } => {
                 let reply = Reply { id: own, nodes: self.near(&target, from), ..Reply::default() };
-                krpc::answer(transaction, &reply, to)
+                krpc::answer(transaction, &reply, to, true)
             }
             Query::GetPeers { info_hash } => {
                 let chance = self.draw();
@@ -569,7 +639,7 @@ impl Dht {
                 }
                 let token = Self::token(&self.secrets[0], *from.ip(), &info_hash).to_vec();
                 let reply = Reply { id: own, nodes: self.near(&info_hash, from), values, token: Some(token) };
-                krpc::answer(transaction, &reply, to)
+                krpc::answer(transaction, &reply, to, true)
             }
             Query::AnnouncePeer { info_hash, port, implied_port, token } => {
                 let given = self.secrets.iter().any(|secret| token == Self::token(secret, *from.ip(), &info_hash));
@@ -581,7 +651,7 @@ impl Dht {
                         // drives this knows whether it is.
                         self.out.push_back(Output::Peers { info_hash, peers: vec![peer] });
                     }
-                    krpc::answer(transaction, &Reply { id: own, ..Reply::default() }, to)
+                    krpc::answer(transaction, &Reply { id: own, ..Reply::default() }, to, false)
                 } else {
                     krpc::error(transaction, krpc::PROTOCOL, "that token was not given to you, or was long ago")
                 }
@@ -607,30 +677,50 @@ impl Dht {
         }
     }
 
-    /// One says it has a torrent, and has shown that it is where it says.
+    /// One says it has a torrent, and has shown that it is where it says. One address is
+    /// one peer of a torrent, whatever ports it names one after another, and a peer of
+    /// no more torrents than so many: nobody fills what is kept by itself.
     fn keep(&mut self, info_hash: NodeId, peer: SocketAddr, now: Time) {
         if !self.kept.contains_key(&info_hash) && self.kept.len() >= MOST_TORRENTS {
             return;
         }
-        if let Some(known) =
-            self.kept.get_mut(&info_hash).and_then(|kept| kept.iter_mut().find(|(addr, _)| *addr == peer))
-        {
-            known.1 = now;
+        let known =
+            self.kept.get_mut(&info_hash).and_then(|kept| kept.iter_mut().find(|(addr, _)| addr.ip() == peer.ip()));
+        if let Some(known) = known {
+            *known = (peer, now);
             return;
         }
-        if self.kept_in_all >= MOST_KEPT {
+        let from_it = self.kept_from.get(&peer.ip()).copied().unwrap_or(0);
+        if self.kept_in_all >= MOST_KEPT || from_it >= MOST_FROM_ONE {
             return;
         }
         let kept = self.kept.entry(info_hash).or_default();
         if kept.len() >= MOST_OF_ONE {
             // The one that said so longest ago gives way.
             if let Some(oldest) = kept.iter_mut().min_by_key(|(_, at)| *at) {
+                if let Some(count) = self.kept_from.get_mut(&oldest.0.ip()) {
+                    *count = count.saturating_sub(1);
+                }
                 *oldest = (peer, now);
+                *self.kept_from.entry(peer.ip()).or_default() += 1;
             }
             return;
         }
         kept.push((peer, now));
         self.kept_in_all += 1;
+        *self.kept_from.entry(peer.ip()).or_default() += 1;
+    }
+
+    /// The secret tokens are made with is changed for another when it has been in use
+    /// long enough; the one before it is good a while yet, and after a long time with no
+    /// time told, neither is.
+    fn change_secrets(&mut self, now: Time) {
+        let since = now.since(self.secret_since);
+        if since >= SECRET_FOR {
+            let before = if since >= SECRET_FOR * 2 { self.draw() } else { self.secrets[0] };
+            self.secrets = [self.draw(), before];
+            self.secret_since = now;
+        }
     }
 
     fn allow(&mut self, now: Time) {
@@ -653,6 +743,9 @@ impl Dht {
             if let Some(id) = asked.id {
                 self.table.failed(&id, asked.to);
             }
+            if let Why::Announce(number) = asked.why {
+                self.told(number, false);
+            }
             if let Why::Search(number) = asked.why
                 && let Some(search) = self.searches.get_mut(&number)
             {
@@ -670,10 +763,7 @@ impl Dht {
             }
         }
 
-        if now.since(self.secret_since) >= SECRET_FOR {
-            self.secrets = [self.draw(), self.secrets[0]];
-            self.secret_since = now;
-        }
+        self.change_secrets(now);
         if now.since(self.swept) >= Duration::from_secs(60) {
             self.swept = now;
             self.kept.retain(|_, kept| {
@@ -681,6 +771,10 @@ impl Dht {
                 !kept.is_empty()
             });
             self.kept_in_all = self.kept.values().map(Vec::len).sum();
+            self.kept_from.clear();
+            for (peer, _) in self.kept.values().flatten() {
+                *self.kept_from.entry(peer.ip()).or_default() += 1;
+            }
         }
 
         // With few nodes known, it is begun again from whoever is known and the routers,
@@ -736,9 +830,12 @@ mod tests {
         SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, which), 6881)
     }
 
+    fn at_port(which: u8, port: u16) -> SocketAddr {
+        SocketAddr::from(([11, 0, 0, which], port))
+    }
+
     fn node(which: u8) -> Dht {
-        let config = Config { secret: [which; 20], ..Config::default() };
-        Dht::new([which; 20], config, at(0))
+        Dht::new([which; 20], [which; 20], Config::default(), at(0))
     }
 
     fn sent(dht: &mut Dht) -> Vec<(SocketAddr, Vec<u8>)> {
@@ -775,7 +872,7 @@ mod tests {
         let (to, packet) = sent(dht).pop().unwrap();
         assert_eq!(to, addr(which));
         let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
-        let answer = krpc::answer(&transaction, &Reply { id: [which; 20], ..Reply::default() }, to);
+        let answer = krpc::answer(&transaction, &Reply { id: [which; 20], ..Reply::default() }, to, false);
         dht.packet(addr(which), &answer, now);
     }
 
@@ -840,7 +937,7 @@ mod tests {
         assert_eq!(sent(&mut dht), []);
 
         // One that only asks answers nothing.
-        let mut quiet = Dht::new([1; 20], Config { read_only: true, ..Config::default() }, at(0));
+        let mut quiet = Dht::new([1; 20], [1; 20], Config { read_only: true, ..Config::default() }, at(0));
         assert_eq!(ask(&mut quiet, 50, &Query::Ping, at(1)), None);
     }
 
@@ -891,21 +988,48 @@ mod tests {
         // (And what was left of before, which was less than one answer.)
         assert!(more > ANSWERED_A_SECOND / 2 && more <= ANSWERED_A_SECOND + 300, "{more}");
 
-        // One address says it has the torrent at port after port: a hundred are kept.
+        // One address says it has the torrent at port after port: it is one peer of it,
+        // at the port it said last.
         let mut dht = node(1);
         let hash = [0x33; 20];
         let mut now = 0;
-        for port in 2000..2300 {
+        let mut says = |dht: &mut Dht, from: u8, info_hash: NodeId, port: u16| {
             now += 100;
-            let token = Dht::token(&dht.secrets[0], Ipv4Addr::new(11, 0, 0, 50), &hash).to_vec();
-            let having = Query::AnnouncePeer { info_hash: hash, port, implied_port: false, token };
-            reply(ask(&mut dht, 50, &having, at(now)));
+            let token = Dht::token(&dht.secrets[0], Ipv4Addr::new(11, 0, 0, from), &info_hash).to_vec();
+            let having = Query::AnnouncePeer { info_hash, port, implied_port: false, token };
+            reply(ask(dht, from, &having, at(now)));
+        };
+        for port in 2000..2300 {
+            says(&mut dht, 50, hash, port);
+        }
+        assert_eq!((dht.kept[&hash].as_slice(), dht.kept_in_all), (&[(at_port(50, 2299), at(30_000))][..], 1));
+        // A hundred and fifty say so, each from where it is: a hundred are kept, those that
+        // said so last, and fifty of them are told at a time.
+        let mut dht = node(1);
+        for from in 60..210 {
+            says(&mut dht, from, hash, 7000);
         }
         assert_eq!((dht.kept[&hash].len(), dht.kept_in_all), (MOST_OF_ONE, MOST_OF_ONE));
-        // And of them fifty are told at a time, the newest among them sooner or later.
-        let told = reply(ask(&mut dht, 51, &Query::GetPeers { info_hash: hash }, at(now + 100)));
+        assert!(dht.kept[&hash].iter().all(|(peer, _)| peer.ip() >= IpAddr::from([11, 0, 0, 110])));
+        assert_eq!(dht.kept_from.values().sum::<u32>(), 100);
+        let told = reply(ask(&mut dht, 51, &Query::GetPeers { info_hash: hash }, at(60_000)));
         assert_eq!(told.values.len(), MOST_TOLD);
-        assert!(dht.kept[&hash].iter().all(|(peer, _)| peer.port() >= 2200));
+        // And one that says it has torrent after torrent is kept as a peer of so many, and
+        // leaves room for everybody else.
+        let mut dht = node(1);
+        for torrent in 0..MOST_FROM_ONE + 100 {
+            let mut info_hash = [0x44; 20];
+            info_hash[..4].copy_from_slice(&torrent.to_be_bytes());
+            says(&mut dht, 50, info_hash, 7000);
+        }
+        assert_eq!((dht.kept.len(), dht.kept_in_all), (MOST_FROM_ONE as usize, MOST_FROM_ONE as usize));
+        says(&mut dht, 51, [0x45; 20], 7000);
+        assert_eq!(dht.kept_in_all, MOST_FROM_ONE as usize + 1);
+        // What is counted for an address is what is kept of it, when the old is swept out.
+        dht.tick(at(200_000));
+        assert_eq!((dht.kept_from[&IpAddr::from([11, 0, 0, 50])], dht.kept_from.len()), (MOST_FROM_ONE, 2));
+        dht.tick(at(200_000 + 31 * 60_000));
+        assert!(dht.kept.is_empty() && dht.kept_from.is_empty() && dht.kept_in_all == 0);
     }
 
     #[test]
@@ -917,9 +1041,9 @@ mod tests {
         assert_eq!(asked.len(), 1, "asked once, though told of twice");
         let (_, packet) = asked.pop().unwrap();
         let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
-        assert_eq!(transaction.len(), 4);
+        assert_eq!(transaction.len(), 8);
         let answer = |transaction: &[u8], id: u8| {
-            krpc::answer(transaction, &Reply { id: [id; 20], ..Reply::default() }, addr(1))
+            krpc::answer(transaction, &Reply { id: [id; 20], ..Reply::default() }, addr(1), false)
         };
         // From somewhere else; with a transaction that is nearly it; saying it is us.
         dht.packet(addr(3), &answer(&transaction, 2), at(1));
@@ -1001,7 +1125,7 @@ mod tests {
             ],
             token: Some(b"token".to_vec()),
         };
-        dht.packet(addr(2), &krpc::answer(transaction, &told, addr(1)), at(2));
+        dht.packet(addr(2), &krpc::answer(transaction, &told, addr(1), true), at(2));
         assert_eq!(dht.poll(), Some(Output::Peers { info_hash: hash, peers: vec!["11.0.0.20:7000".parse().unwrap()] }));
         // Only the one node is asked next: and when it does not answer, the search ends
         // with the first told that we have the torrent.
@@ -1009,12 +1133,38 @@ mod tests {
         assert_eq!(asked.iter().map(|(to, _)| *to).collect::<Vec<_>>(), [addr(6)]);
         dht.tick(at(7100));
         let Some(Output::Send { to, packet }) = dht.poll() else { panic!() };
-        let Body::Query { query, .. } = krpc::decode(&packet).unwrap().body else { panic!() };
+        let Packet { transaction, body: Body::Query { query, .. } } = krpc::decode(&packet).unwrap() else { panic!() };
         let expected =
             Query::AnnouncePeer { info_hash: hash, port: 7000, implied_port: false, token: b"token".to_vec() };
         assert_eq!((to, query), (addr(2), expected));
-        assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 2, told: 1 }));
         assert!(!dht.is_searching(&hash));
+        // The search is said to be over when the one told has said it heard: one told.
+        // (What else the node asks meanwhile, of its own, is nothing to this.)
+        assert!(sent(&mut dht).iter().all(|(to, _)| *to == addr(2)));
+        dht.packet(
+            addr(2),
+            &krpc::answer(transaction, &Reply { id: [2; 20], ..Reply::default() }, addr(1), false),
+            at(7200),
+        );
+        assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 2, told: 1 }));
+        // And when it never says so, or says no: none told.
+        for refuses in [false, true] {
+            let mut dht = node(1);
+            introduce(&mut dht, 2, at(0));
+            assert!(dht.search(hash, Some(7000), at(1)));
+            let (_, packet) = sent(&mut dht).pop().unwrap();
+            let asked = krpc::decode(&packet).unwrap().transaction.to_vec();
+            let knows = Reply { id: [2; 20], token: Some(b"token".to_vec()), ..Reply::default() };
+            dht.packet(addr(2), &krpc::answer(&asked, &knows, addr(1), true), at(2));
+            let (_, packet) = sent(&mut dht).pop().unwrap();
+            let asked = krpc::decode(&packet).unwrap().transaction.to_vec();
+            if refuses {
+                dht.packet(addr(2), &krpc::error(&asked, krpc::PROTOCOL, "no"), at(3));
+            } else {
+                dht.tick(at(6000));
+            }
+            assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 1, told: 0 }), "{refuses}");
+        }
 
         // With nobody known and nowhere to begin, a search is over as it starts. What we
         // were told ourselves, as a node, is found all the same.
