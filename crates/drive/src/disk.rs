@@ -11,7 +11,7 @@
 //! a peer is never read before the piece it is of has been written.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tokio::sync::oneshot;
@@ -67,6 +67,69 @@ pub(crate) enum Job {
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
+}
+
+/// What reading all of a torrent's files against its hashes came to: what is here, and
+/// how that is other than what was written down as here before the reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// Somebody asked for it (`Handle::recheck`); else it is how the torrent was begun
+    /// ([`Start::Check`]).
+    pub asked: bool,
+    /// When it was done.
+    pub finished: SystemTime,
+    /// How long the reading took.
+    pub took: Duration,
+    /// Bytes read: all of the torrent, wanted or not.
+    pub read: u64,
+    pub pieces: u32,
+    /// Pieces that are here and whole.
+    pub good: u32,
+    /// Pieces that were written down as here and are not: spoiled, or gone with their
+    /// file. They are fetched again.
+    pub lost: u32,
+    pub lost_bytes: u64,
+    /// Pieces that are here and whole and were not written down as here: a file put
+    /// where the torrent's files go, by somebody else. All that is here, of a torrent
+    /// nothing was written down of.
+    pub found: u32,
+    pub found_bytes: u64,
+    /// The files that lost something, by their numbers in the torrent, and how many
+    /// bytes of each are in the pieces that were lost: more than were spoiled, a piece
+    /// being lost whole.
+    pub lost_files: Vec<(usize, u64)>,
+}
+
+impl Check {
+    fn of(info: &Info, before: &Bitfield, have: &Bitfield, took: Duration) -> Check {
+        let layout = &info.layout;
+        let bytes =
+            |pieces: &mut dyn Iterator<Item = u32>| pieces.map(|piece| u64::from(layout.piece_len(piece))).sum();
+        let lost = || before.ones().filter(|piece| !have.get(*piece));
+        let found = || have.ones().filter(|piece| !before.get(*piece));
+        let mut lost_in: BTreeMap<usize, u64> = BTreeMap::new();
+        for piece in lost() {
+            for slice in layout.slices(piece, 0, layout.piece_len(piece)) {
+                // Filler between files is nobody's to miss.
+                if info.files.get(slice.file).is_some_and(|file| !file.padding) {
+                    *lost_in.entry(slice.file).or_default() += u64::from(slice.length);
+                }
+            }
+        }
+        Check {
+            asked: false,
+            finished: SystemTime::now(),
+            took,
+            read: layout.size(),
+            pieces: have.len(),
+            good: have.count(),
+            lost: lost().count() as u32,
+            lost_bytes: bytes(&mut lost()),
+            found: found().count() as u32,
+            found_bytes: bytes(&mut found()),
+            lost_files: lost_in.into_iter().collect(),
+        }
+    }
 }
 
 /// Something the disk did.
@@ -810,7 +873,7 @@ impl Disk {
         apart: &[bool],
         off: &AtomicBool,
         report: impl Fn(Done) + Send + 'static,
-    ) -> io::Result<(Disk, Bitfield)> {
+    ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart)?;
         // A torrent names its own files, and may name one as the journal is named, or a
         // folder as the folder the journal is in. So the journals are not kept anywhere
@@ -827,6 +890,7 @@ impl Disk {
             }
         }
         let pieces = info.piece_count();
+        let mut check = None;
         let have = match start {
             Start::Journal => {
                 let mut have = Journal::read(journal, &id, pieces);
@@ -834,6 +898,9 @@ impl Disk {
                 have
             }
             Start::Check => {
+                let began = Instant::now();
+                // What was written down as here, to say afterwards what of it is not.
+                let before = Journal::read(journal, &id, pieces);
                 let mut have = Bitfield::new(pieces);
                 let mut piece_bytes = Vec::new();
                 let mut told = Instant::now();
@@ -857,6 +924,7 @@ impl Disk {
                     let why = "the reading of the torrent's files was called off";
                     return Err(io::Error::new(io::ErrorKind::Interrupted, why));
                 }
+                check = Some(Check::of(&info, &before, &have, began.elapsed()));
                 have
             }
         };
@@ -900,7 +968,7 @@ impl Disk {
                 error.to_string()
             })
         })?;
-        Ok((Disk { jobs: Some(jobs), thread: Some(thread) }, have))
+        Ok((Disk { jobs: Some(jobs), thread: Some(thread) }, have, check))
     }
 
     pub fn ask(&self, job: Job) {
@@ -1265,10 +1333,40 @@ mod tests {
         };
         assert_eq!(open(true).map(|_| ()).unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(!journal.exists());
-        let (disk, have) = open(false).unwrap();
+        let (disk, have, check) = open(false).unwrap();
         assert_eq!(have, having(3, &[0, 1, 2]));
         disk.close().unwrap();
         assert!(journal.exists());
+        // Nothing was written down of it: all that is here was found, and none lost.
+        let check = check.unwrap();
+        assert_eq!((check.pieces, check.good, check.read), (3, 3, 40));
+        assert_eq!((check.found, check.found_bytes, check.lost, check.lost_bytes), (3, 40, 0, 0));
+        assert!(check.lost_files.is_empty() && !check.asked);
+
+        // The second file is spoiled in its last bytes, which are in the second piece
+        // alone: that piece is lost, with what it has of the first file none and of
+        // the third two bytes, and nothing is found that was not known of.
+        let mut spoiled = all[10..30].to_vec();
+        spoiled[18] ^= 0xff;
+        fs::write(files_in.join("three/b"), &spoiled).unwrap();
+        let (disk, have, check) = open(false).unwrap();
+        disk.close().unwrap();
+        let check = check.unwrap();
+        assert_eq!(have, having(3, &[0, 2]));
+        assert_eq!((check.good, check.lost, check.lost_bytes, check.found, check.found_bytes), (2, 1, 16, 0, 0));
+        assert_eq!(check.lost_files, [(1, 14), (2, 2)]);
+        // Read once more as it is: what was lost was written down as lost, and is not
+        // lost anew.
+        let (disk, _, check) = open(false).unwrap();
+        disk.close().unwrap();
+        let check = check.unwrap();
+        assert_eq!((check.good, check.lost, check.found), (2, 0, 0));
+        // And believed as it was written down, nothing is said of a reading.
+        let off = AtomicBool::new(false);
+        let (disk, have, check) =
+            Disk::open(&files_in, &journal, info.clone(), [7; 20], Start::Journal, &[false; 3], &off, |_| {}).unwrap();
+        disk.close().unwrap();
+        assert_eq!((have, check), (having(3, &[0, 2]), None));
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -45,7 +45,7 @@ use torrent_core::{
 use crate::{
     announce::{Counters, Phase, Tracker, Trackers, chance},
     dht::{self, Command, DhtConfig, Found},
-    disk::{Disk, Done, Held, Job, Start},
+    disk::{Check, Disk, Done, Held, Job, Start},
     limit::{Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
@@ -223,6 +223,9 @@ pub struct Stats {
     /// While its files are being read to find what of it is here: the pieces that have
     /// been, and how many there are ([`Handle::recheck`]).
     pub checking: Option<(u32, u32)>,
+    /// What the last reading of its files came to, if they have been read since it
+    /// was added: how much is here, and what was thought to be and is not.
+    pub check: Option<Arc<Check>>,
     pub pieces: u32,
     pub have: u32,
     /// Bytes of all its pieces; of the pieces that are wanted, which is all of them
@@ -484,7 +487,7 @@ struct Open {
 }
 
 /// Opens the disk of a torrent, on a thread that may wait.
-fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield)> {
+fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
     let Open { swarm, dir, state, start, chosen, events, disk, off, heard } = with;
     let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
     let report = move |done| match done {
@@ -769,15 +772,19 @@ impl Client {
                 let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
                 let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false };
                 let opened = open(info.clone(), with);
-                opened.map(|(disk, have)| Some((info, disk, have)))
+                opened.map(|(disk, have, check)| Some((info, disk, have, check)))
             })
         };
         let opened = match opening.await {
             Ok(opened) => opened,
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
+        let mut check = None;
         let what = match opened {
-            Ok(Some((info, disk, have))) => What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files))),
+            Ok(Some((info, disk, have, found))) => {
+                check = found.map(Arc::new);
+                What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files)))
+            }
             Ok(None) => What::Asking(Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port))),
             Err(error) => {
                 self.shared.forget(&swarm);
@@ -839,6 +846,7 @@ impl Client {
             off,
             checking: None,
             again: false,
+            check,
             moving: false,
             before: Before::default(),
             stats: stats_out,
@@ -1406,7 +1414,7 @@ enum What {
     /// Only its hash is known: what it is, is being asked of peers.
     Asking(Fetch),
     /// What it is has come, and its disk is being opened. Nobody is connected.
-    Opening(Arc<Info>, JoinHandle<io::Result<(Disk, Bitfield)>>),
+    Opening(Arc<Info>, JoinHandle<io::Result<(Disk, Bitfield, Option<Check>)>>),
     Here(Box<Whole>),
     /// Its disk could not be opened, or it is being wound up: nothing more is done.
     Still,
@@ -1482,6 +1490,8 @@ struct Running {
     checking: Option<(u32, u32)>,
     /// Its files are being read again, having been open already.
     again: bool,
+    /// What the last reading of its files came to.
+    check: Option<Arc<Check>>,
     /// Its files are being taken to another folder.
     moving: bool,
     /// What it had done before its files were last read again.
@@ -1685,7 +1695,9 @@ impl Running {
                 } => {
                     let opened = opened.unwrap_or_else(|_| Err(io::Error::other("the disk's thread could not be started")));
                     match (opened, &self.what) {
-                        (Ok((disk, have)), What::Opening(info, _)) => self.begin(info.clone(), disk, &have),
+                        (Ok((disk, have, check)), What::Opening(info, _)) => {
+                            self.begin(info.clone(), disk, &have, check)
+                        }
                         (Err(error), _) => {
                             // Not to be waited on again: it has said all it will.
                             self.what = What::Still;
@@ -2308,7 +2320,12 @@ impl Running {
     }
 
     /// The disk is open: the torrent is one like any other from here.
-    fn begin(&mut self, info: Arc<Info>, disk: Disk, have: &Bitfield) {
+    fn begin(&mut self, info: Arc<Info>, disk: Disk, have: &Bitfield, check: Option<Check>) {
+        // A torrent begun from what was written down has had no reading: what the
+        // last one came to, if there was one, is what is said still.
+        if let Some(check) = check {
+            self.check = Some(Arc::new(Check { asked: self.again, ..check }));
+        }
         self.decoder = Decoder::for_pieces(info.piece_count());
         let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen);
         whole.torrent.set_order(self.order);
@@ -2795,6 +2812,7 @@ impl Running {
             _ => stats.left,
         };
         stats.checking = self.checking;
+        stats.check = self.check.clone();
         // While its files are read again, a tracker is told what it was told before:
         // what is left is not known, and is not said to be nothing or everything.
         // Nor of one that has come to a stand: what was last so is so still.
@@ -2829,7 +2847,7 @@ impl Running {
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
         let disk = match std::mem::replace(&mut self.what, What::Still) {
-            What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, _)| disk),
+            What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, ..)| disk),
             What::Here(mut whole) => {
                 let disk = whole.disk.take();
                 self.what = What::Here(whole);

@@ -1915,6 +1915,15 @@ async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled
     whole(&mut leech).await;
     let pieces = leech.stats().pieces;
     assert_eq!((pieces, leech.stats().downloaded), (16, size));
+    // The one that had the files had them read when it was added, by nobody's asking,
+    // and all of them were found; the other was begun from what was written down, and
+    // has had no reading.
+    let found = seed.stats().check.expect("its files were read");
+    assert_eq!(
+        (found.asked, found.pieces, found.good, found.found, found.lost, found.read),
+        (false, 16, 16, 16, 0, size)
+    );
+    assert_eq!(leech.stats().check, None);
 
     // Read again with nothing amiss: it is all here still, and what it is, is known
     // all the while. What it had fetched, it has fetched still.
@@ -1923,6 +1932,9 @@ async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled
     timeout(LONG, leech.checked()).await.expect("in a minute").expect("no stop");
     let stats = until(&mut leech, |stats| stats.finished).await;
     assert_eq!((stats.have, stats.left, stats.downloaded, stats.peers), (pieces, 0, size, 0));
+    let nothing = stats.check.expect("its files were read");
+    assert_eq!((nothing.asked, nothing.good, nothing.lost, nothing.found), (true, 16, 0, 0));
+    assert!(nothing.lost_files.is_empty());
     assert!(leech.files().await.unwrap().iter().all(|file| file.here > 0));
 
     // Something else has had its hands on the files: some bytes in the middle of the
@@ -1940,6 +1952,12 @@ async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled
     whole(&mut leech).await;
     let again = 32_768 + (size - 9 * 32_768);
     let stats = leech.stats();
+    // What the reading came to is said, and said still when all is here again: the
+    // pieces that were lost, and how much of each file is in them. The piece the two
+    // files share is lost to both.
+    let lost = stats.check.clone().expect("its files were read");
+    assert_eq!((lost.asked, lost.good, lost.lost, lost.lost_bytes, lost.found), (true, 8, 8, again, 0));
+    assert_eq!(lost.lost_files, [(0, 32_768 + (300_000 - 9 * 32_768)), (1, 200_001)]);
     assert_eq!((stats.have, stats.left, stats.downloaded, stats.wasted), (pieces, 0, size + again, 0));
     until(&mut seed, |stats| stats.uploaded == size + again).await;
     leech.stop().await;

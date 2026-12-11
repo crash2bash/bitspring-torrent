@@ -350,6 +350,14 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut trackers = Vec::new();
     let mut searched = None;
     let (mut was_described, mut was_whole) = (false, handle.stats().finished);
+    if let Some(check) = handle.stats().check {
+        let seconds = check.took.as_secs_f64();
+        println!("the files were read in {seconds:.1} s: {} of {} pieces are here", check.good, check.pieces);
+        if check.lost > 0 {
+            let (lost, files) = (check.lost, check.lost_files.len());
+            println!("{lost} pieces that were here are not, in {files} files: they are fetched again");
+        }
+    }
     let mut let_in = None;
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {

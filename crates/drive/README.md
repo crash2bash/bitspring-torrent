@@ -210,7 +210,12 @@ still; a tracker is not told a second time that it is complete; and what the dis
 it had before says after is not heard, so that a piece it found right, and that was
 not written, is not taken to be here. A torrent that is stopped while its files are
 read does not wait for the reading, which is given up with nothing written down of
-it: it stands as it stood before.
+it: it stands as it stood before. What a reading came to is said from then on
+(`Stats::check`, a `Check`), of one that was asked for and of one a torrent was
+begun with: how long it took, how many pieces are here and whole, how many were
+written down as here and are not (spoiled, or gone with their file), which files
+those are in and how many bytes of each, and how many are here that were not
+written down, as a file somebody put there is.
 
 **The files are taken to another folder, whole or not at all.** `Handle::move_to`
 keeps a torrent's files in another folder from now on, and takes those there are
@@ -449,8 +454,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of the old where it has no second one (exFAT), which is asked of the system
   itself there and not through what Rust has: until then such a move is a copy.
 - Of reading the files again: reading only some of them; going on, the next time,
-  from where a reading that was given up had come to; and hashing on more threads
-  than one.
+  from where a reading that was given up had come to; hashing on more threads
+  than one; and what the last reading came to kept from one run to the next, which
+  is said only of a reading since the torrent was added.
 
 - Of limits: counting what is not blocks; moving up those that wait behind a turn
   that was given back (it goes to whoever comes next); giving a torrent that fetches little the
