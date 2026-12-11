@@ -31,8 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, NORMAL, SKIP, SpeedLimits, Start, Stats,
-    TrackerState, Transport, Wanted,
+    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, NORMAL, Order, SKIP, SpeedLimits, Start,
+    Stats, TrackerState, Transport, Wanted,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1428,7 +1428,10 @@ async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_
     // The others are wanted after all, and the one that was is not: what was kept of
     // them is put in them, the rest of them comes, and what is here of the one that
     // is wanted no more stays.
+    leech.set_order(Order::InOrder).await.unwrap();
     leech.set_files(vec![NORMAL, SKIP, HIGHEST]).await.unwrap();
+    // When that is said to be done, what was kept apart is where it belongs.
+    assert_eq!(kept_apart(&leech_dir), 0);
     // Three whole pieces of the first, three of the last, and the short one at its end.
     let stats = leech.stats();
     assert_eq!((stats.finished, stats.wanted, stats.left), (false, 8 * 32_768 + 9_552, 6 * 32_768 + 9_552));
@@ -1437,10 +1440,57 @@ async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_
     assert_eq!((stats.have, stats.left, stats.wasted), (12, 0, 0));
     leech.stop().await;
     assert_eq!((stands(&leech_dir), kept_apart(&leech_dir)), (vec![Some(true); 3], 0));
+
+    // Chosen by number, as a link has it, a number of no file choosing nothing. It
+    // has what it wants and parts from the seed, having nothing to ask of it; when it
+    // wants the rest, in the same run, it goes back to the seed and has all of it.
+    let late_dir = scratch("choice-late");
+    let late = with().await;
+    let add = Add {
+        peers: from_seed.clone(),
+        files: Wanted::Only(vec![1, 9]),
+        ..adding(&torrent, &late_dir, Start::Journal)
+    };
+    let mut later = late.add(add).await.unwrap();
+    whole(&mut later).await;
+    assert_eq!((later.stats().have, later.stats().wanted), (5, 5 * 32_768));
+    until(&mut later, |stats| stats.peers == 0).await;
+    later.set_files(vec![NORMAL; 3]).await.unwrap();
+    whole(&mut later).await;
+    assert_eq!((later.stats().have, later.stats().left), (12, 0));
+    later.stop().await;
+    assert_eq!((stands(&late_dir), kept_apart(&late_dir)), (vec![Some(true); 3], 0));
+    // And numbers of no file at all: nothing is wanted, and nothing comes.
+    let none_dir = scratch("choice-none");
+    let add =
+        Add { peers: from_seed.clone(), files: Wanted::Only(vec![9]), ..adding(&torrent, &none_dir, Start::Journal) };
+    let mut nothing = late.add(add).await.unwrap();
+    whole(&mut nothing).await;
+    assert_eq!((nothing.stats().have, nothing.stats().wanted, nothing.stats().left), (0, 0, 0));
+    nothing.stop().await;
+    // One that reads a file and waits for what is not here is told when the file is
+    // wanted no more, and does not wait for what will not come; nor does it after.
+    let lonely_dir = scratch("choice-lonely");
+    let lonely = late.add(adding(&torrent, &lonely_dir, Start::Journal)).await.unwrap();
+    // Well into the file: its first piece is the last of the file before it, which
+    // is wanted still, and that piece would be waited for as before.
+    use tokio::io::AsyncSeekExt;
+    let mut film = lonely.stream(2).await.unwrap();
+    film.seek(std::io::SeekFrom::Start(50_000)).await.unwrap();
+    let mut byte = [0u8; 1];
+    assert!(timeout(Duration::from_millis(200), film.read(&mut byte)).await.is_err(), "there is nobody to have it of");
+    lonely.set_files(vec![NORMAL, NORMAL, SKIP]).await.unwrap();
+    for _ in 0..2 {
+        let told = timeout(LONG, film.read(&mut byte)).await.expect("told, and not left waiting");
+        assert!(told.unwrap_err().to_string().contains("not one of those that are wanted"));
+    }
+    lonely.stop().await;
+    late.close().await;
+
     seed.stop().await;
     leeching.close().await;
     seeding.close().await;
-    for dir in [seed_dir, leech_dir, third_dir] {
+    for dir in [seed_dir, leech_dir, third_dir, late_dir, none_dir, lonely_dir] {
         let _ = fs::remove_dir_all(dir);
     }
 }

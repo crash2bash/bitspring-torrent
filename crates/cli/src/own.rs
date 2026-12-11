@@ -38,7 +38,7 @@
 //!
 //! `--files` names the files to have, by their numbers in the torrent from 0, and no
 //! others are fetched or made: as the `so` of a magnet link does, which is heeded unless
-//! `--files` says otherwise.
+//! `--files` says otherwise. A number the torrent has no file for chooses nothing.
 //!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
@@ -287,17 +287,25 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             was_described = true;
             let name = stats.name.as_deref().unwrap_or("it");
             println!("{name}: {} pieces, {:.1} MiB", stats.pieces, stats.size as f64 / (1024.0 * 1024.0));
-            if stats.wanted < stats.size {
+            if stats.wanted == 0 && stats.size > 0 {
+                println!("none of its files is one of those named: nothing of it is wanted, and nothing is fetched");
+            } else if stats.wanted < stats.size {
                 println!("of which {:.1} MiB are wanted", stats.wanted as f64 / (1024.0 * 1024.0));
             }
             if was_whole {
-                println!("all of it is here");
+                println!(
+                    "{}",
+                    if stats.have == stats.pieces { "all of it is here" } else { "all that is wanted is here" }
+                );
             }
         }
         println!("{}", line(&stats));
         if stats.finished && !was_whole {
             was_whole = true;
-            println!("all of it is here; seeding until Ctrl-C");
+            match stats.have == stats.pieces {
+                true => println!("all of it is here; seeding until Ctrl-C"),
+                false => println!("all that is wanted of it is here; giving what is here until Ctrl-C"),
+            }
         }
     }
     println!("telling the trackers, and making what was written safe");

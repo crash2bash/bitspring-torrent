@@ -55,7 +55,8 @@ pub(crate) enum Job {
     /// Read a block a peer asked for.
     Read { peer: PeerKey, request: BlockRequest },
     /// Which files are wanted has changed: `apart` says of each whether it is not.
-    Choose { apart: Vec<bool> },
+    /// `answer` hears when what was kept apart of those wanted now is in them.
+    Choose { apart: Vec<bool>, answer: oneshot::Sender<Result<(), String>> },
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
@@ -206,9 +207,17 @@ impl Files {
     }
 
     /// What a piece has of a file: where in the file it begins, and how long it is.
+    /// From where the two are, and not by going through the files of the piece, which
+    /// may be very many and each be asked about.
     fn part_of(&self, piece: u32, file: usize) -> Option<(u64, u32)> {
-        let mut slices = self.layout.slices(piece, 0, self.layout.piece_len(piece));
-        slices.find(|slice| slice.file == file).map(|slice| (slice.offset, slice.length))
+        let extent = self.layout.files().get(file)?;
+        if piece >= self.layout.piece_count() {
+            return None;
+        }
+        let begins = u64::from(piece) * u64::from(self.layout.piece_length());
+        let ends = begins + u64::from(self.layout.piece_len(piece));
+        let (from, to) = (begins.max(extent.offset), ends.min(extent.offset + extent.length));
+        (from < to).then(|| (from - extent.offset, (to - from) as u32))
     }
 
     fn part_path(&self, piece: u32, file: usize) -> PathBuf {
@@ -653,8 +662,10 @@ impl Worker {
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
             }
-            Job::Choose { apart } => {
-                self.files.choose(&apart)?;
+            Job::Choose { apart, answer } => {
+                let chosen = self.files.choose(&apart);
+                let _ = answer.send(chosen.as_ref().map(|_| ()).map_err(|error| error.to_string()));
+                chosen?;
                 Ok(None)
             }
             Job::Give { piece, begin, length, answer } => {

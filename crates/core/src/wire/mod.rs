@@ -26,8 +26,8 @@ mod message;
 
 pub use compact::{normalised, parse_compact_v4, parse_compact_v6, push_compact};
 pub use extended::{
-    DontHave, EXTENDED_HANDSHAKE, ExtendedError, ExtendedHandshake, HolepunchMessage, LT_DONTHAVE, MetadataMessage,
-    PexFlags, PexMessage, UT_HOLEPUNCH, UT_METADATA, UT_PEX,
+    DontHave, EXTENDED_HANDSHAKE, ExtendedError, ExtendedHandshake, HolepunchMessage, LT_DONTHAVE, LT_UPLOAD_ONLY,
+    MetadataMessage, PexFlags, PexMessage, UT_HOLEPUNCH, UT_METADATA, UT_PEX,
 };
 pub use handshake::{HANDSHAKE_LEN, Handshake, HandshakeError, Reserved};
 pub use message::{BlockRequest, DecodeError, Decoder, HashRequest, Message, PIECE_HEADER_LEN, encode_piece_header};

@@ -179,13 +179,19 @@ disk failed, reading fails and does not wait.
 **One file means one file.** `Add::files` says which files are wanted (`Wanted`: all
 of them, some by number as the `so` of a magnet link has it, or each as much as is
 said), and `Handle::set_files` says it again at any time; `Handle::files` says how
-much of each is here, and `Handle::info` what the torrent is. A file that is not
+much of each is here, and `Handle::info` what the torrent is. A number the torrent
+has no file for chooses nothing, and if none of them does nothing is wanted: what
+was said is not taken for something else. The filler after a file goes with the
+file. A file that is not
 wanted is not fetched, not written to, and not made. The piece that ends a wanted
 file begins the next one, and what it has of a file that is not wanted is kept beside
 the journal (`<hash>.parts`, a small file for each such part, made safe before the
 piece is written down as here): it is read from there when the piece is checked,
 given to a peer or read by a stream, and put in the file when the file is wanted
-after all. What is here of a file that is wanted no more stays where it is. `Stats`
+after all: `set_files` returns when that is done, and not before. What is here of a
+file that is wanted no more stays where it is. With all it wants here, a torrent
+parts from those it has nothing to ask of; when more is wanted they are gone back
+to, at once. One that reads a file and waits for what will not come now is told so. `Stats`
 says how much is wanted and how much of that is left, and it is finished when none
 is; a tracker is told what is left of all of it, and that it is complete only when
 all of it is here: one that has some of the files is no seed. `Handle::set_order`
@@ -361,7 +367,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
   wants say; remembering what was chosen from one run to the next, which is for
   whoever adds the torrent to say again; and taking away what is here of a file that
-  is wanted no more.
+  is wanted no more. What is kept apart is believed as the files are, by being there
+  and as long as it should be: if somebody takes it away, and the file it is part of
+  is there and long enough from a time when it was wanted, the piece is believed
+  until the torrent is checked.
 - A port for peers over IPv6. Peers over IPv6 are gone to; they cannot come.
 - Waiting for a disk that is behind: blocks wait in memory with no limit but the speed of
   the network, and hashing shares the one thread with writing.

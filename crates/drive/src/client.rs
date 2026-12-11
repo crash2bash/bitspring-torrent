@@ -151,8 +151,8 @@ pub enum Wanted {
     #[default]
     All,
     /// These and no others, by their numbers in the torrent, as the `so` of a magnet
-    /// link says it. If the torrent turns out to have none of them, it is all of them:
-    /// a link that chooses nothing there is has chosen nothing.
+    /// link says it. A number the torrent turns out to have no file for chooses
+    /// nothing; if none of them does, nothing is wanted, and [`Stats::wanted`] says so.
     Only(Vec<u32>),
     /// Each as much as is said of it, in their order in the torrent: from [`SKIP`],
     /// which is not at all, to [`HIGHEST`]. If that is not said of as many files as the
@@ -278,14 +278,14 @@ pub(crate) enum Choice {
     Set { files: Vec<u8>, answer: oneshot::Sender<Result<(), String>> },
     Get { answer: oneshot::Sender<Result<Vec<FileState>, String>> },
     Info { answer: oneshot::Sender<Result<Arc<Info>, String>> },
-    Order(Order),
+    Order { order: Order, answer: oneshot::Sender<Result<(), String>> },
 }
 
 /// How one file of a torrent stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileState {
-    /// How much it is wanted, from [`SKIP`] to [`HIGHEST`]. The filler between files
-    /// never is.
+    /// How much it is wanted, from [`SKIP`] to [`HIGHEST`]. The filler after a file is
+    /// wanted as much as the file is.
     pub priority: u8,
     /// Bytes of it that are here.
     pub here: u64,
@@ -444,12 +444,14 @@ fn open(
 }
 
 /// How much each file of a torrent is wanted, from what was said of them. The filler
-/// between files is never wanted, whatever is said of it.
+/// after a file is there to end its last piece, and is wanted as much as that file is,
+/// whatever is said of it: so the piece is whole when the file is wanted, and a torrent
+/// of which everything is wanted has every piece of it.
 fn wanted(info: &Info, chosen: &Wanted) -> Vec<u8> {
     let files = info.files.len();
     let mut each = match chosen {
         Wanted::Each(each) if each.len() == files => each.iter().map(|wanted| (*wanted).min(HIGHEST)).collect(),
-        Wanted::Only(only) if only.iter().any(|file| (*file as usize) < files) => {
+        Wanted::Only(only) => {
             let mut each = vec![SKIP; files];
             for file in only.iter().filter(|file| (**file as usize) < files) {
                 each[*file as usize] = NORMAL;
@@ -458,9 +460,14 @@ fn wanted(info: &Info, chosen: &Wanted) -> Vec<u8> {
         }
         _ => vec![NORMAL; files],
     };
+    // Filler before any file is as the first file after it.
+    let first = info.files.iter().zip(&each).find(|(file, _)| !file.padding).map_or(NORMAL, |(_, wanted)| *wanted);
+    let mut before = first;
     for (wanted, file) in each.iter_mut().zip(&info.files) {
         if file.padding {
-            *wanted = SKIP;
+            *wanted = before;
+        } else {
+            before = *wanted;
         }
     }
     each
@@ -904,8 +911,8 @@ impl Handle {
 
     /// How pieces that are wanted alike are chosen among: the rarest first, unless said
     /// otherwise.
-    pub fn set_order(&self, order: Order) {
-        let _ = self.events.try_send(Event::Files(Choice::Order(order)));
+    pub async fn set_order(&self, order: Order) -> Result<(), String> {
+        self.asked(|answer| Choice::Order { order, answer }).await
     }
 
     async fn asked<T>(&self, ask: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Choice) -> Result<T, String> {
@@ -1552,11 +1559,12 @@ impl Running {
         let now = self.now();
         let not_yet = || "what the torrent is, is not known yet".to_owned();
         match choice {
-            Choice::Order(order) => {
+            Choice::Order { order, answer } => {
                 self.order = order;
                 if let Some(whole) = self.whole() {
                     whole.torrent.set_order(order);
                 }
+                let _ = answer.send(Ok(()));
             }
             Choice::Info { answer } => {
                 let info = match &self.what {
@@ -1581,28 +1589,68 @@ impl Running {
                 let _ = answer.send(files);
             }
             Choice::Set { files, answer } => {
-                let set = match (&mut self.what, &self.error) {
-                    (_, Some(error)) => Err(error.clone()),
-                    (What::Here(whole), None) if files.len() != whole.info.files.len() => Err(format!(
+                // Whatever the torrent has said and has not been done yet is done
+                // first: a piece it has just found right is counted as come before
+                // what is left is counted anew, and not once more after.
+                self.act();
+                let refused = match (&self.what, &self.error) {
+                    (_, Some(error)) => Some(error.clone()),
+                    (What::Here(whole), None) if files.len() != whole.info.files.len() => Some(format!(
                         "the torrent has {} files, and {} were spoken of",
                         whole.info.files.len(),
                         files.len()
                     )),
-                    (What::Here(whole), None) => {
-                        // The disk first: what comes of a file wanted from now is
-                        // written to it, and what was kept of it elsewhere put there.
-                        let chosen = Wanted::Each(files);
-                        whole.ask(Job::Choose { apart: apart(&whole.info, &chosen) });
-                        whole.want(&chosen, now);
-                        self.chosen = chosen;
-                        Ok(())
-                    }
-                    _ => Err(not_yet()),
+                    (What::Here(_), None) => None,
+                    _ => Some(not_yet()),
                 };
-                // How it stands now is told before whoever asked hears that it was done.
+                let What::Here(whole) = &mut self.what else { return drop(answer.send(Err(not_yet()))) };
+                if let Some(refused) = refused {
+                    return drop(answer.send(Err(refused)));
+                }
+                let was_finished = whole.torrent.is_finished();
+                let chosen = Wanted::Each(files);
+                let apart = apart(&whole.info, &chosen);
+                whole.want(&chosen, now);
+                let finished = whole.torrent.is_finished();
+                // Whoever reads a file and waits for what will not come now waits no more.
+                let picker = whole.torrent.picker();
+                self.readers.chosen(|piece| picker.priority(piece) > SKIP);
+                self.chosen = chosen;
+                // More is wanted than was, of a torrent that wanted nothing: those it
+                // parted from, having nothing to ask of them, are gone back to.
+                if was_finished && !finished {
+                    self.go_back();
+                }
+                // How it stands now is told before whoever asked hears that it was
+                // done: which is when what was kept of the files wanted now is in them,
+                // and that is for the disk to say. What comes of them from now is
+                // written to them: the disk hears of this before it hears of that.
                 self.act();
                 self.tell();
-                let _ = answer.send(set);
+                match self.whole().and_then(|whole| whole.disk.as_ref()) {
+                    Some(disk) => disk.ask(Job::Choose { apart, answer }),
+                    None => drop(answer.send(Err("the torrent was stopped".to_owned()))),
+                }
+            }
+        }
+    }
+
+    /// Those that were here and went, for no fault of theirs, are gone to again: there
+    /// is something to ask of them now. One a tracker or whoever added the torrent
+    /// named, as such; one only a stranger told of, as that, if strangers are heard.
+    fn go_back(&mut self) {
+        let private = matches!(&self.what, What::Here(whole) if whole.info.private);
+        let were: Vec<SocketAddr> =
+            self.tried.iter().filter(|(_, tried)| !tried.unreached).map(|(addr, _)| *addr).collect();
+        for addr in were {
+            self.tried.remove(&addr);
+            let stranger = !self.vouched.contains(&addr);
+            if self.no_use_going(addr) || (stranger && private) {
+                continue;
+            }
+            let (list, most) = if stranger { (&mut self.hearsay, MOST_HEARSAY) } else { (&mut self.known, MOST_KNOWN) };
+            if list.len() < most && self.queued.insert(addr) {
+                list.push_back(addr);
             }
         }
     }
@@ -1629,12 +1677,14 @@ impl Running {
                 let chosen = wanted(&whole.info, &self.chosen).get(file).is_none_or(|wanted| *wanted > SKIP);
                 let opened = match chosen {
                     true => self.readers.open(&whole.info.layout, file),
-                    false => Err("the file is not one of those that are wanted".to_owned()),
+                    false => Err(crate::stream::NOT_WANTED.to_owned()),
                 };
                 let _ = answer.send(opened);
             }
             Ask::Read { reader, at, answer } => {
-                let job = self.readers.read(&whole.info.layout, whole.torrent.have(), &reader, at, answer);
+                let picker = whole.torrent.picker();
+                let comes = |piece| picker.priority(piece) > SKIP;
+                let job = self.readers.read(&whole.info.layout, whole.torrent.have(), &reader, at, comes, answer);
                 if let Some(job) = job {
                     whole.ask(job);
                 }
@@ -2019,6 +2069,7 @@ impl Running {
                 Output::Save { piece } => {
                     let bytes = u64::from(whole.info.layout.piece_len(piece));
                     whole.missing = whole.missing.saturating_sub(bytes);
+                    let all = whole.torrent.have().all();
                     // One that came though it is wanted no more was not counted.
                     if whole.torrent.picker().priority(piece) > SKIP {
                         whole.left = whole.left.saturating_sub(bytes);
@@ -2028,6 +2079,17 @@ impl Running {
                     let waited = self.readers.saved(piece);
                     if let Some(whole) = self.whole() {
                         waited.into_iter().for_each(|job| whole.ask(job));
+                    }
+                    // The last of all of it: a tracker is told that it is complete,
+                    // whether or not that piece was one of those wanted.
+                    if all {
+                        self.phase.send_if_modified(|phase| {
+                            let completed = *phase == Phase::Fetching;
+                            if completed {
+                                *phase = Phase::Completed;
+                            }
+                            completed
+                        });
                     }
                 }
                 Output::Discard { piece, remember } => {
@@ -2052,19 +2114,10 @@ impl Running {
                         let _ = dht.try_send(Command::Node(addr));
                     }
                 }
-                Output::Finished => {
-                    // All that is wanted is here. A tracker is told of it only if that
-                    // is all there is: one that has some of the files is no seed.
-                    let all = whole.torrent.have().all();
-                    self.phase.send_if_modified(|phase| {
-                        let completed = all && *phase == Phase::Fetching;
-                        if completed {
-                            *phase = Phase::Completed;
-                        }
-                        completed
-                    });
-                    self.tell();
-                }
+                // All that is wanted is here. A tracker is told that it is complete
+                // when all there is is here, which is said where the last piece comes:
+                // one that has some of the files is no seed.
+                Output::Finished => self.tell(),
             }
         }
     }
@@ -2255,6 +2308,47 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use super::*;
+
+    #[test]
+    fn the_filler_after_a_file_is_wanted_as_the_file_is_and_what_names_no_file_chooses_nothing() {
+        use torrent_core::bencode::Item;
+        // Two files of a piece and a half, each with filler to the end of its piece;
+        // and before the first, as nobody would write it, filler of a whole piece.
+        let file = |name: &str, length: i64, filler: bool| {
+            let mut file = Item::dict([("length", Item::from(length)), ("path", Item::list([Item::from(name)]))]);
+            if filler {
+                file.insert("attr", "p");
+            }
+            file
+        };
+        let files = [("pad0", 16, true), ("a", 24, false), ("pad1", 8, true), ("b", 24, false), ("pad2", 8, true)];
+        let info = Item::dict([
+            ("files", Item::list(files.map(|(name, length, filler)| file(name, length, filler)))),
+            ("name", Item::from("padded")),
+            ("piece length", Item::from(16i64)),
+            ("pieces", Item::from(&[0u8; 100][..])),
+        ]);
+        let (info, _) = Info::from_bytes(&info.encode(), &Limits::default()).unwrap();
+        assert_eq!(info.files.iter().map(|file| file.padding).collect::<Vec<_>>(), [true, false, true, false, true]);
+        let pieces = |chosen: &Wanted| choice::of_pieces(&info.layout, &wanted(&info, chosen));
+        // All of it wanted, every piece of it is, the one of nothing but filler too:
+        // or it would never all be here.
+        assert_eq!(wanted(&info, &Wanted::All), [NORMAL; 5]);
+        assert_eq!(pieces(&Wanted::All), [NORMAL; 5]);
+        // The filler goes with the file before it, whatever is said of it; and before
+        // any file, with the first.
+        let each = Wanted::Each(vec![HIGHEST, SKIP, HIGHEST, 9, SKIP]);
+        assert_eq!(wanted(&info, &each), [SKIP, SKIP, SKIP, HIGHEST, HIGHEST]);
+        assert_eq!(pieces(&each), [SKIP, SKIP, SKIP, HIGHEST, HIGHEST]);
+        assert_eq!(apart(&info, &each), [false, true, false, false, false], "and is nowhere on the disk either way");
+        // Said of another number of files than there are, it is said of none.
+        assert_eq!(wanted(&info, &Wanted::Each(vec![SKIP; 4])), [NORMAL; 5]);
+        // By number: those and no others; and a number of no file chooses nothing.
+        assert_eq!(wanted(&info, &Wanted::Only(vec![1, 7])), [NORMAL, NORMAL, NORMAL, SKIP, SKIP]);
+        assert_eq!(pieces(&Wanted::Only(vec![3])), [SKIP, SKIP, SKIP, NORMAL, NORMAL]);
+        assert_eq!(wanted(&info, &Wanted::Only(vec![7, 8])), [SKIP; 5]);
+        assert_eq!(wanted(&info, &Wanted::Only(vec![])), [SKIP; 5]);
+    }
 
     #[test]
     fn nobody_is_gone_to_through_a_hole_twice_in_a_minute_whoever_says_to() {

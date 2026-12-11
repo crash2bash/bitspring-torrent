@@ -25,6 +25,10 @@ pub const UT_METADATA: &str = "ut_metadata";
 pub const UT_PEX: &str = "ut_pex";
 /// A peer both sides are connected to bringing them together through their routers (BEP 55).
 pub const UT_HOLEPUNCH: &str = "ut_holepunch";
+/// A peer saying that it wants nothing of anybody, or that it does again, after the
+/// handshake that said so first: one byte, nought or not. It is libtorrent's, and what
+/// clients made with it heed; to them a second handshake takes nothing back.
+pub const LT_UPLOAD_ONLY: &str = "upload_only";
 /// A piece a peer said it had and has no more (BEP 54).
 pub const LT_DONTHAVE: &str = "lt_donthave";
 
@@ -145,6 +149,17 @@ impl ExtendedHandshake {
     /// The handshake as the payload of an extended message with id [`EXTENDED_HANDSHAKE`].
     /// `m` is always written, empty if need be; of the rest only what is set.
     pub fn encode(&self) -> Vec<u8> {
+        self.written(false)
+    }
+
+    /// The handshake said again, because something of it has changed. A peer may take
+    /// what a later handshake does not name to be as it was: so whether we want nothing
+    /// of anybody is said either way, that it may be taken back.
+    pub fn encode_again(&self) -> Vec<u8> {
+        self.written(true)
+    }
+
+    fn written(&self, again: bool) -> Vec<u8> {
         let mut m = BTreeMap::new();
         for (name, id) in &self.m {
             m.entry(name.clone().into_bytes()).or_insert(Item::Int(i64::from(*id)));
@@ -173,8 +188,8 @@ impl ExtendedHandshake {
         if let Some(size) = self.metadata_size.filter(|size| *size != 0) {
             dict.insert("metadata_size", size);
         }
-        if self.upload_only {
-            dict.insert("upload_only", 1u32);
+        if self.upload_only || again {
+            dict.insert("upload_only", u32::from(self.upload_only));
         }
         if let Some(preferred) = self.encryption_preferred {
             dict.insert("e", u32::from(preferred));
@@ -673,6 +688,11 @@ mod tests {
         assert_eq!(ExtendedHandshake::default().encode(), b"d1:mdee");
         let seed = ExtendedHandshake { upload_only: true, encryption_preferred: Some(false), ..Default::default() };
         assert_eq!(seed.encode(), b"d1:ei0e1:mde11:upload_onlyi1ee");
+        // Said again, it says so either way: what was said can be taken back.
+        assert_eq!(seed.encode_again(), seed.encode());
+        let no_seed = ExtendedHandshake { upload_only: false, ..seed };
+        assert_eq!(no_seed.encode(), b"d1:ei0e1:mdee");
+        assert_eq!(no_seed.encode_again(), b"d1:ei0e1:mde11:upload_onlyi0ee");
     }
 
     #[test]

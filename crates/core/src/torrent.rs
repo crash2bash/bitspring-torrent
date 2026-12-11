@@ -34,8 +34,8 @@ use crate::{
     reach::Trust,
     time::Time,
     wire::{
-        BlockRequest, ExtendedHandshake, HashRequest, HolepunchMessage, Message, MetadataMessage, PexFlags,
-        UT_HOLEPUNCH, UT_METADATA, UT_PEX,
+        BlockRequest, ExtendedHandshake, HashRequest, HolepunchMessage, LT_UPLOAD_ONLY, Message, MetadataMessage,
+        PexFlags, UT_HOLEPUNCH, UT_METADATA, UT_PEX,
     },
 };
 
@@ -304,6 +304,9 @@ const HEDGES_AT_ONCE: usize = 16;
 const MOST_ALLOWED_FAST: usize = 64;
 /// How many blocks taken back from a peer are remembered as having been asked of it.
 const MOST_TAKEN_BACK: usize = 256;
+/// The number we would have a peer say under that it wants nothing of anybody, or
+/// that it does again ([`LT_UPLOAD_ONLY`]).
+const UPLOAD_ONLY_ID: u8 = 4;
 
 #[derive(Debug)]
 struct Peer {
@@ -323,6 +326,8 @@ struct Peer {
     upload_only: bool,
     /// Whether we have told it that we want nothing of anybody, if it can be told.
     told_upload_only: Option<bool>,
+    /// The number it wants that said under when it changes, if it knows of that.
+    upload_only_id: Option<u8>,
     pace: Pace,
     /// What we asked of it and have not had, in the order asked.
     owed: VecDeque<Block>,
@@ -570,6 +575,7 @@ impl Torrent {
         if self.config.holepunch {
             m.push((UT_HOLEPUNCH.to_owned(), punch::OUR_ID));
         }
+        m.push((LT_UPLOAD_ONLY.to_owned(), UPLOAD_ONLY_ID));
         ExtendedHandshake {
             m,
             client: Some(self.config.client.clone()),
@@ -605,12 +611,17 @@ impl Torrent {
         self.said_finished = finished;
         // One that was told we want nothing of anybody is told that we do after all,
         // and the other way about: it may tell others we are a seed, or let us go for
-        // one when it has all of it itself. It is said as it was said, all of it again.
-        let ours = self.greeting().encode();
+        // one when it has all of it itself. It is said as it was said, all of it again
+        // and this either way; and under the number of its own that some have for it,
+        // who take nothing back for a second handshake.
+        let ours = self.greeting().encode_again();
         for (key, peer) in &mut self.peers {
             if peer.told_upload_only.is_some_and(|told| told != finished) {
                 peer.told_upload_only = Some(finished);
                 say(&mut self.out, *key, peer, now, Outgoing::Extended { id: 0, payload: ours.clone() });
+                if let Some(id) = peer.upload_only_id {
+                    say(&mut self.out, *key, peer, now, Outgoing::Extended { id, payload: vec![u8::from(finished)] });
+                }
             }
         }
         for key in self.peers.keys().copied().collect::<Vec<_>>() {
@@ -684,6 +695,7 @@ impl Torrent {
             interesting: false,
             upload_only: false,
             told_upload_only: hello.extended.then(|| self.picker.is_finished()),
+            upload_only_id: None,
             pace: {
                 let mut pace = Pace::new(None, self.config.tuning);
                 pace.kept_waiting(self.kept_waiting, now);
@@ -875,6 +887,9 @@ impl Torrent {
                     if let Some(change) = theirs.said_of(UT_METADATA) {
                         peer.metadata_id = change;
                     }
+                    if let Some(change) = theirs.said_of(LT_UPLOAD_ONLY) {
+                        peer.upload_only_id = change;
+                    }
                     peer.greeted = true;
                     if !peer.dialed
                         && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
@@ -891,6 +906,12 @@ impl Torrent {
                     {
                         peer.holepunch_id = change;
                     }
+                }
+            }
+            Message::Extended { id: UPLOAD_ONLY_ID, payload } => {
+                // It wants nothing of anybody now, or does again: a byte, nought or not.
+                if let [wants_nothing] = payload {
+                    peer.upload_only = *wants_nothing != 0;
                 }
             }
             Message::Extended { id: metadata::OUR_ID, payload } => {
@@ -2303,24 +2324,42 @@ mod tests {
         // One that was told, when it came, that we want nothing of anybody is told
         // that we do when we do, and that we do not when we do not again; once each.
         torrent.peer_connected(PeerKey(2), Hello { extended: true, ..OLD }, at(now));
-        let told = |outputs: &[Output]| -> Vec<bool> {
-            let greetings = said(outputs, 2).into_iter().filter_map(|said| match said {
-                Outgoing::Extended { id: 0, payload } => ExtendedHandshake::decode(&payload).ok(),
+        // What it is told of that, as it is written: in a handshake, where nothing is
+        // said of it unless it is so or is said again, and under a number of its own.
+        let told = |outputs: &[Output]| -> Vec<(u8, Option<i64>)> {
+            let said = said(outputs, 2).into_iter().filter_map(|said| match said {
+                Outgoing::Extended { id: 0, payload } => {
+                    let written = crate::bencode::decode(&payload, crate::bencode::Limits::MESSAGE).unwrap();
+                    Some((0, written.root.get("upload_only").and_then(|is| is.as_int())))
+                }
+                Outgoing::Extended { id, payload } => Some((id, payload.first().map(|is| i64::from(*is)))),
                 _ => None,
             });
-            greetings.map(|ours| ours.upload_only).collect()
+            said.collect()
         };
-        assert_eq!(told(&drain(&mut torrent)), [true]);
+        assert_eq!(told(&drain(&mut torrent)), [(0, Some(1))]);
         wanted[6] = NORMAL;
         torrent.set_priorities(&wanted, at(now));
-        assert_eq!(told(&drain(&mut torrent)), [false]);
+        assert_eq!(told(&drain(&mut torrent)), [(0, Some(0))]);
         torrent.set_priorities(&wanted, at(now));
         wanted[5] = NORMAL;
         torrent.set_priorities(&wanted, at(now));
         assert_eq!(told(&drain(&mut torrent)), []);
+        // One that has a number for it is told under that as well.
+        let theirs = ExtendedHandshake { m: vec![(LT_UPLOAD_ONLY.to_owned(), 9)], ..ExtendedHandshake::default() };
+        torrent.message(PeerKey(2), &Message::Extended { id: 0, payload: &theirs.encode() }, at(now));
         wanted[5..7].fill(SKIP);
         torrent.set_priorities(&wanted, at(now));
-        assert_eq!(told(&drain(&mut torrent)), [true]);
+        assert_eq!(told(&drain(&mut torrent)), [(0, Some(1)), (9, Some(1))]);
+        wanted[6] = NORMAL;
+        torrent.set_priorities(&wanted, at(now));
+        assert_eq!(told(&drain(&mut torrent)), [(0, Some(0)), (9, Some(0))]);
+        // And it says the same of itself, under the number we gave it for that.
+        assert!(!torrent.peers[&PeerKey(2)].upload_only);
+        torrent.message(PeerKey(2), &Message::Extended { id: UPLOAD_ONLY_ID, payload: &[1] }, at(now));
+        assert!(torrent.peers[&PeerKey(2)].upload_only);
+        torrent.message(PeerKey(2), &Message::Extended { id: UPLOAD_ONLY_ID, payload: &[0] }, at(now));
+        assert!(!torrent.peers[&PeerKey(2)].upload_only);
     }
 
     #[test]

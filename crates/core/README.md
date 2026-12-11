@@ -149,9 +149,12 @@ one file begins the next, and is not whole without what it has of that. When wha
 wanted changes (`Torrent::set_priorities`), every peer is told again whether it has
 anything we want; it is finished when all that is wanted is here, and not finished
 when more is wanted after all. Those who were told that we want nothing of anybody
-(BEP 21) are told that we do, lest they take us for a seed. A block already asked
-for of a piece that is wanted no more is taken if it comes, and asked of nobody
-again.
+(BEP 21) are told that we do, lest they take us for a seed: in a handshake said
+again, which says it either way, and under the number of its own that clients made
+with libtorrent have for it (`upload_only`), who take nothing back for a second
+handshake; and a peer that says so of itself that way is heard. A block already
+asked for of a piece that is wanted no more is taken if it comes, and asked of
+nobody again.
 
 **A limit slows a torrent, and stops nothing.** What comes and goes is counted against
 a limit before it does, and is told how long to wait (`limit`): never that it may not
