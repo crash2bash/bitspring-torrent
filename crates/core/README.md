@@ -107,8 +107,9 @@ are read at all.
 the torrent has for it, byte for byte and each part written as an address has it, and
 not by the name it was made safe to write under here: the server has the files as
 whoever made the torrent had them, so `metainfo` keeps the one beside the other where
-they differ. What a seed asks with, a word that lets one in, is asked with for every
-file. What the server says before the body is read up to sixteen kibibytes and no
+they differ. A name that is the way out of a folder (`..`) is no file's, and nothing
+is asked for by it. What a seed asks with, a word that lets one in, is asked with for
+every file. What the server says before the body is read up to sixteen kibibytes and no
 further, and need not be text where it is not looked at; the body is the part asked for
 only if the server says so, or the start of the whole file where its start was what was
 asked for; a body in chunks is put together with a limit on every line of it. A file

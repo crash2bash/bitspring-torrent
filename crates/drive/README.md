@@ -95,7 +95,8 @@ at: one on a network of somebody's own only with `Config::nearby_web_seeds`
 (`Encryption::Required`), only a server asked over `https` is asked: what is asked of
 one says which torrent this is. One that gave what was not the torrent's is not asked
 again, though it was found out after it had gone, which goes for a peer as well; one
-that was no use is left alone for half a minute, and twice as long each time after.
+that gave nothing the torrent kept is left alone for half a minute, and twice as long
+each time after.
 Four are asked at once, of sixteen at most; `Stats::web_seeds`.
 
 **Of two connections that cross, both sides keep the same one.** When each of two peers
@@ -163,7 +164,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of web seeds: those over FTP, and those of the other, older kind (`httpseeds`,
   BEP 17); asking a server for more than a piece or so at once, since pieces are asked
   of it in the order the torrent picks them, which is not one after another; a
-  torrent of the second version only. And a real server: it was tried against one on
+  torrent of the second version only, and the names in the tree of one byte for byte
+  where they are not text. And a real server: it was tried against one on
   this machine and over plain HTTP, the way to a server over TLS being the trackers'.
 - Of local discovery: a network whose machines have addresses anybody can reach (a
   campus, a host with no router before it), since which networks this machine is on is

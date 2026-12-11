@@ -35,7 +35,6 @@ use torrent_core::{
     picker::PeerKey,
     time::Time,
     torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
-    tracker::HttpUrl,
     wire::{Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, Reserved, normalised},
 };
 
@@ -287,10 +286,9 @@ const MOST_SEEDS: usize = 16;
 const MOST_GONE: usize = 256;
 const SEEDS_AT_ONCE: usize = 4;
 /// How long a web seed that was no use is left alone the first time; twice as long each
-/// time after, up to the longest. One that gave for this long was of use.
+/// time after, up to the longest. One that gave anything the torrent kept was of use.
 const SEED_RETRIED: Duration = Duration::from_secs(30);
 const SEED_LONGEST: Duration = Duration::from_secs(30 * 60);
-const SEED_OF_USE: Duration = Duration::from_secs(60);
 /// The most peers that came forward on the network this machine is on and wait to be
 /// gone to.
 const MOST_FORWARD: usize = 64;
@@ -474,8 +472,11 @@ impl Client {
         let mut seeds: Vec<WebSeed> = Vec::new();
         for url in web_seeds {
             let known = seeds.iter().any(|seed| seed.url == url);
-            if !known && seeds.len() < MOST_SEEDS && HttpUrl::parse(&url).is_some() {
-                seeds.push(WebSeed { url, asked: None, failed: 0, again: None, lied: false });
+            // One that would never be asked takes no place among them.
+            let open = !url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+            let never = open && self.shared.config.encryption == Encryption::Required;
+            if !known && !never && seeds.len() < MOST_SEEDS && torrent_core::webseed::usable(&url) {
+                seeds.push(WebSeed { url, asked: false, gave: false, failed: 0, again: None, lied: false });
             }
         }
         let Some(swarm) = info_hash.v1().map(|v1| v1.0) else { return Err(Error::OnlyV2) };
@@ -701,7 +702,9 @@ enum Whence {
 struct WebSeed {
     url: String,
     /// It is being asked now.
-    asked: Option<Instant>,
+    asked: bool,
+    /// It has given something since it was last begun on.
+    gave: bool,
     /// How many times in a row it was no use.
     failed: u32,
     /// Not before then.
@@ -1055,6 +1058,10 @@ impl Running {
             Event::Peer(key, FromPeer::Frame(frame)) => match (self.decoder.decode(&frame), &mut self.what) {
                 (Ok(Some((message, _))), What::Here(whole)) => {
                     if let Verdict::Keep(block) = whole.torrent.message(key, &message, now) {
+                        let seed = self.lines.get(&key).and_then(|conn| conn.seed);
+                        if let Some(seed) = seed.and_then(|seed| self.seeds.get_mut(seed)) {
+                            seed.gave = true;
+                        }
                         let blocks = whole.info.layout.blocks_in(block.piece) as usize;
                         let piece = whole.air.entry(block.piece).or_insert_with(|| (0..blocks).map(|_| None).collect());
                         if let Some(place) = piece.get_mut(block.index as usize) {
@@ -1321,18 +1328,10 @@ impl Running {
     /// A connection is over, by the peer's doing or the socket's.
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
-            if self.gone.len() >= MOST_GONE {
-                self.gone.pop_front();
-            }
+            self.went(key, &conn);
             match conn.seed {
-                Some(seed) => {
-                    self.gone.push_back((key, Whence::Seed(seed)));
-                    self.seed_over(seed, false);
-                }
-                None => {
-                    self.gone.push_back((key, Whence::Addr(conn.addr.ip())));
-                    self.leave_alone(conn.addr);
-                }
+                Some(seed) => self.seed_over(seed, false),
+                None => self.leave_alone(conn.addr),
             }
             let now = self.now();
             match &mut self.what {
@@ -1354,15 +1353,30 @@ impl Running {
 
     /// One that lied is let go, and nothing from where it is is taken again.
     fn shut_out(&mut self, peer: PeerKey, lied: bool) {
-        if let Some(conn) = self.lines.remove(&peer) {
-            if let Some(seed) = conn.seed {
-                return self.seed_over(seed, lied);
-            }
+        let Some(conn) = self.lines.remove(&peer) else {
+            // It went of itself a moment before it was to be let go.
             if lied {
-                self.banned.insert(conn.addr.ip());
+                self.lied_and_left(peer);
             }
-            self.leave_alone(conn.addr);
+            return;
+        };
+        self.went(peer, &conn);
+        if let Some(seed) = conn.seed {
+            return self.seed_over(seed, lied);
         }
+        if lied {
+            self.banned.insert(conn.addr.ip());
+        }
+        self.leave_alone(conn.addr);
+    }
+
+    /// Where a peer that is gone was is remembered for a while.
+    fn went(&mut self, key: PeerKey, conn: &Conn) {
+        if self.gone.len() >= MOST_GONE {
+            self.gone.pop_front();
+        }
+        let whence = conn.seed.map_or(Whence::Addr(conn.addr.ip()), Whence::Seed);
+        self.gone.push_back((key, whence));
     }
 
     /// One that has gone already turns out to have lied: nothing from where it was is
@@ -1391,8 +1405,8 @@ impl Running {
     /// torrent's; later, and each time later still, if it was no use; soon, if it was.
     fn seed_over(&mut self, seed: usize, lied: bool) {
         let Some(seed) = self.seeds.get_mut(seed) else { return };
-        let of_use = seed.asked.take().is_some_and(|asked| asked.elapsed() >= SEED_OF_USE);
-        seed.failed = if of_use { 0 } else { seed.failed + 1 };
+        seed.failed = if seed.gave { 0 } else { seed.failed + 1 };
+        (seed.asked, seed.gave) = (false, false);
         let rest = SEED_RETRIED * 2u32.saturating_pow(seed.failed.saturating_sub(1)).min(64);
         seed.again = Some(Instant::now() + rest.min(SEED_LONGEST));
         seed.lied |= lied;
@@ -1405,18 +1419,19 @@ impl Running {
         if self.error.is_some() || whole.torrent.is_finished() {
             return;
         }
-        let mut asking = self.seeds.iter().filter(|seed| seed.asked.is_some()).count();
+        let mut asking = self.seeds.iter().filter(|seed| seed.asked).count();
         for at in 0..self.seeds.len() {
             let seed = &self.seeds[at];
             let rested = seed.again.is_none_or(|again| again <= Instant::now());
-            if asking >= SEEDS_AT_ONCE || self.lines.len() >= self.shared.config.most_peers {
+            // A peer being gone to has its place already: a seed does not take it.
+            if asking >= SEEDS_AT_ONCE || self.lines.len() + self.dialing.len() >= self.shared.config.most_peers {
                 break;
             }
             let hidden = seed.url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
             // Where everything between peers and us is to be hidden, a server is not
             // asked in the open either: what is asked of it says which torrent this is.
             let secret = self.shared.config.encryption == Encryption::Required;
-            if seed.asked.is_some() || seed.lied || !rested || (secret && !hidden) {
+            if seed.asked || seed.lied || !rested || (secret && !hidden) {
                 continue;
             }
             let What::Here(whole) = &mut self.what else { return };
@@ -1441,7 +1456,7 @@ impl Running {
             let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false };
             let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
             whole.torrent.peer_connected(key, hello, now);
-            self.seeds[at].asked = Some(Instant::now());
+            (self.seeds[at].asked, self.seeds[at].gave) = (true, false);
             asking += 1;
         }
     }

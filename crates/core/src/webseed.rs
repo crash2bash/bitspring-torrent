@@ -23,6 +23,22 @@ const LONGEST_CHUNK_LINE: usize = 256;
 /// The most that may follow the last chunk.
 const LONGEST_TRAILER: usize = 4096;
 
+/// The longest an address is let be: what [`HttpUrl`] takes for a path.
+const LONGEST_ADDRESS: usize = 4096;
+
+/// Whether a seed, as a torrent has it, is somewhere a web server can be asked at all.
+pub fn usable(seed: &str) -> bool {
+    let seed = seed.split('#').next().unwrap_or(seed);
+    seed.len() <= LONGEST_ADDRESS && HttpUrl::parse(seed.split('?').next().unwrap_or(seed)).is_some()
+}
+
+/// Whether a name is one a file or folder at a server can have. `.` and `..` are not:
+/// to a server they are the folder itself and the one above, and what is asked for by
+/// them is not in the folder the seed is.
+fn names_something(name: &[u8]) -> bool {
+    !matches!(name, b"" | b"." | b"..")
+}
+
 /// A name as it goes in an address: all but letters, digits and four marks by number.
 fn written(name: &[u8], to: &mut String) {
     for &byte in name {
@@ -50,6 +66,13 @@ pub fn address(seed: &str, name: &[u8], single_file: bool, path: &[&[u8]]) -> Op
         None => (seed, ""),
     };
     HttpUrl::parse(folder)?;
+    // Before anything is written out: a torrent's names are as long as it likes, and
+    // written as an address has them they are no shorter.
+    let used = if single_file { 1 } else { path.len() + 1 };
+    let long = name.len() + path.iter().map(|part| part.len()).sum::<usize>() + used;
+    if seed.len() + long > LONGEST_ADDRESS {
+        return None;
+    }
     // With no path at all, the seed is the server's own folder.
     let bare = folder.split_once("://").is_some_and(|(_, rest)| !rest.contains('/'));
     let mut address = folder.to_owned();
@@ -58,10 +81,13 @@ pub fn address(seed: &str, name: &[u8], single_file: bool, path: &[&[u8]]) -> Op
             address.push('/');
         }
         if address.ends_with('/') {
+            if !names_something(name) {
+                return None;
+            }
             written(name, &mut address);
         }
     } else {
-        if path.is_empty() {
+        if path.is_empty() || !names_something(name) || !path.iter().all(|part| names_something(part)) {
             return None;
         }
         if !address.ends_with('/') {
@@ -99,9 +125,17 @@ pub fn moved(from: &str, to: &str) -> Option<String> {
             Some(at) => to.split_at(at),
             None => (to, ""),
         };
-        let folder = from.path.split('?').next().unwrap_or("/");
-        let folder = &folder[..folder.rfind('/').map_or(0, |at| at + 1)];
-        let joined = if path.starts_with('/') { path.to_owned() } else { format!("{folder}{path}") };
+        let (was, asked) = match from.path.find('?') {
+            Some(at) => from.path.split_at(at),
+            None => (from.path, ""),
+        };
+        let folder = &was[..was.rfind('/').map_or(0, |at| at + 1)];
+        // With no path of its own it is the same file, asked with something else.
+        let (joined, asks) = match path {
+            "" => (was.to_owned(), if asks.is_empty() { asked } else { asks }),
+            path if path.starts_with('/') => (path.to_owned(), asks),
+            path => (format!("{folder}{path}"), asks),
+        };
         let mut parts: Vec<&str> = Vec::new();
         for part in joined.split('/').skip(1) {
             match part {
@@ -144,7 +178,9 @@ pub struct Part {
 /// The torrent's bytes from `start` on, `length` of them, as bytes of its files, in order.
 /// What is past the end of the torrent is nobody's.
 pub fn parts(layout: &Layout, start: u64, length: u64) -> Vec<Part> {
-    let end = start.saturating_add(length).min(layout.size());
+    // Not `layout.size()`: where files begin at pieces there are gaps between them, which
+    // are in where a file is and not in how much there is of the torrent.
+    let end = start.saturating_add(length);
     let files = layout.files();
     let from = files.partition_point(|file| file.offset.saturating_add(file.length) <= start);
     let mut parts = Vec::new();
@@ -254,7 +290,8 @@ pub fn head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Error> {
             head.length = Some(length);
         } else if is("content-range") {
             // `bytes 0-99/1000`, the whole length not always there (`/*`).
-            let part = value.strip_prefix("bytes").map(str::trim_start).and_then(|rest| rest.split_once('/'));
+            let unit = value.get(..5).filter(|unit| unit.eq_ignore_ascii_case("bytes"));
+            let part = unit.map(|_| value[5..].trim_start()).and_then(|rest| rest.split_once('/'));
             let (part, _) = part.ok_or(Error::NotHttp)?;
             let (first, last) = part.split_once('-').ok_or(Error::NotHttp)?;
             let (first, last) = (number(first.trim()), number(last.trim()));
@@ -496,13 +533,29 @@ mod tests {
         );
         // Nothing where there is nothing to ask a web server at.
         assert_eq!(many("http://seed.example/", &[]), None);
+        // Nor by a name that is no file's, but the way out of the folder the seed is.
+        for out in [&["..", "secret"][..], &["a", ".."], &["."], &["a", "", "b"]] {
+            assert_eq!(many("http://seed.example/pub/?key=1", out), None, "{out:?}");
+        }
+        assert_eq!(address("http://seed.example/pub/", b"..", false, &[b"a"]), None);
+        assert_eq!(address("http://seed.example/pub/", b"..", true, &[b".."]), None);
+        assert!(many("http://seed.example/", &["..a", "b..", "..."]).is_some());
+        // A seed is somewhere to ask or it is not, whatever the torrent's files are.
+        for seed in ["http://seed.example", "https://seed.example?key=1", "http://seed.example/pub/?key=1#top"] {
+            assert!(usable(seed), "{seed}");
+        }
+        for seed in ["ftp://seed.example/pub/", "seed.example", "http://user:secret@seed.example/", ""] {
+            assert!(!usable(seed), "{seed}");
+        }
         for seed in
             ["ftp://seed.example/pub/", "seed.example/pub/", "http://user:secret@seed.example/", "http:///pub/", ""]
         {
             assert_eq!(one(seed), None, "{seed}");
         }
-        // And nothing longer than an address may be.
+        // And nothing longer than an address may be: which is seen before it is written.
         assert_eq!(many("http://seed.example/", &["я".repeat(800).as_str()]), None);
+        assert_eq!(many("http://seed.example/", &["a".repeat(5000).as_str()]), None);
+        assert_eq!(address("http://seed.example/", &vec![b'a'; 50_000_000], true, &[b"a"]), None);
     }
 
     #[test]
@@ -518,6 +571,9 @@ mod tests {
         assert_eq!(to("../other/").as_deref(), Some("https://seed.example:8443/pub/other/"));
         assert_eq!(to("..").as_deref(), Some("https://seed.example:8443/pub/"));
         assert_eq!(moved("http://seed.example", "a").as_deref(), Some("http://seed.example/a"));
+        // The same file, asked with something else: or with what it was asked with.
+        assert_eq!(to("?key=2").as_deref(), Some("https://seed.example:8443/pub/films/a.mkv?key=2"));
+        assert_eq!(to("#part").as_deref(), Some(from));
         // Nowhere a web server is, or nothing that is an address.
         for nowhere in ["ftp://other.example/a.mkv", "javascript:alert(1)//", "http://", "a b", "//user@cdn.example/a"]
         {
@@ -559,6 +615,12 @@ mod tests {
         assert_eq!(of(0, 400), [(0, 0, 250), (2, 0, 100), (3, 0, 50)]);
         // What is past the end is nobody's, and nothing is nothing.
         assert_eq!(of(390, 1000), [(3, 40, 10)]);
+        // Where each file begins at a piece, a file is where it begins and not where
+        // the one before it ended.
+        let aligned = Layout::piece_aligned(16_384, [1, 1]).unwrap();
+        let of_aligned: Vec<(usize, u64, u64)> =
+            parts(&aligned, 0, 32_768).iter().map(|part| (part.file, part.offset, part.length)).collect();
+        assert_eq!(of_aligned, [(0, 0, 1), (1, 0, 1)]);
         assert_eq!(of(400, 10), []);
         assert_eq!(of(u64::MAX, u64::MAX), []);
         assert_eq!(of(10, 0), []);
@@ -620,6 +682,8 @@ mod tests {
             assert_eq!(said(bad), Err(Error::NotHttp), "{bad}");
         }
         assert_eq!(said("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), Err(Error::TwoLengths));
+        let unit = said("HTTP/1.1 206 OK\r\nContent-Range: Bytes 5-9/10\r\n\r\n").unwrap().unwrap().0;
+        assert_eq!(unit.part, Some((5, 9)));
         // What is not text in it is in what nobody reads.
         let named = b"HTTP/1.1 206 OK\r\nContent-Disposition: attachment; filename=\"caf\xe9\"\r\nContent-Range: bytes 0-0/1\r\n\r\n";
         assert_eq!(super::head(named).unwrap().unwrap().0.part, Some((0, 0)));
