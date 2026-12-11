@@ -63,7 +63,7 @@ pub(crate) enum Job {
     Choose { apart: Vec<bool>, answer: oneshot::Sender<Result<(), String>> },
     /// The torrent's files are to be kept in another folder from now on, and those
     /// there are, taken there. [`Done::Moved`] says how it went.
-    Move { to: PathBuf, answer: oneshot::Sender<Result<(), String>> },
+    Move { to: PathBuf, answer: oneshot::Sender<Result<Vec<PathBuf>, String>> },
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
@@ -87,11 +87,12 @@ pub(crate) enum Done {
         of: u32,
     },
     /// The torrent's files were taken to another folder, or were not and are where
-    /// they were: `answer` is to hear which, once whoever has the torrent knows.
+    /// they were: `answer` is to hear which, once whoever has the torrent knows. Of
+    /// those that were, the ones that could not be taken away from where they were.
     Moved {
         to: PathBuf,
-        result: Result<(), String>,
-        answer: oneshot::Sender<Result<(), String>>,
+        result: Result<Vec<PathBuf>, String>,
+        answer: oneshot::Sender<Result<Vec<PathBuf>, String>>,
     },
     /// The disk would not: nothing more is to be asked of it.
     Failed(String),
@@ -101,9 +102,80 @@ pub(crate) enum Done {
 enum NotMoved {
     /// And every one of them is where it was.
     Refused(io::Error),
-    /// And they could not all be put back: some are in the one folder and some in
-    /// the other, and nothing more can be made of them as they are.
-    Torn(io::Error),
+    /// And nothing more can be made of them as they are: what was written could not
+    /// be made safe, or they could not all be put back, and are some in the one
+    /// folder and some in the other.
+    Failed(io::Error),
+}
+
+/// How a file came to be in another folder.
+#[derive(Clone, Copy)]
+enum Gone {
+    /// It was given a second name, there.
+    Named,
+    /// It was written anew, there.
+    Anew,
+    /// It was given the new name in place of the old.
+    Renamed,
+}
+
+/// How a file is given a second name, and how one name in place of another where no
+/// file can have two: neither ever in the place of something that is there.
+struct How<'a> {
+    link: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+}
+
+impl How<'_> {
+    /// As the system does it.
+    const SYSTEM: How<'static> = How { link: &|old, new| fs::hard_link(old, new), rename: &renamed };
+}
+
+/// Gives a file another name in place of the one it has, but never the name of
+/// something that is there: asked of the system as one thing where it can be, and
+/// looked for first where it cannot.
+fn renamed(old: &Path, new: &Path) -> io::Result<()> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, old, CWD, new, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            // A disk that cannot be asked that way: as below.
+            Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    if fs::symlink_metadata(new).is_ok() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{} is in the way", new.display())));
+    }
+    fs::rename(old, new)
+}
+
+/// Writes a file anew under another name, which nothing has, and makes it safe.
+fn anew(old: &Path, new: &Path) -> io::Result<()> {
+    let mut from = File::open(old)?;
+    let mut into = OpenOptions::new().write(true).create_new(true).open(new)?;
+    let written = io::copy(&mut from, &mut into).and_then(|_| into.sync_all());
+    if written.is_err() {
+        // Half of it there is nothing there; and it is ours, having been made here.
+        drop(into);
+        let _ = fs::remove_file(new);
+    }
+    written
+}
+
+/// The names in a folder are made safe, where the system has a way to ask for that
+/// and as far as it will: some disks will not, and are no less used for it.
+fn made_safe(folder: &Path) {
+    #[cfg(unix)]
+    if let Ok(folder) = File::open(folder) {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
 }
 
 /// How often it is said how far the reading of a torrent's files has come.
@@ -397,69 +469,109 @@ impl Files {
 
     /// Takes the files there are to another folder, where they are kept from now on;
     /// those there are not yet are made there when they are. Nothing that is there
-    /// already is written over: with something in the way, nothing is moved. Each is
-    /// given its new name where that can be, which is at once; to another disk it is
-    /// written anew and made safe, and taken away from where it was only when all
-    /// of them are there. Should one fail, those that went before it are put back.
+    /// already is written over or into: with something where any of the torrent's
+    /// files would be, nothing is moved.
     ///
-    /// `renamed` gives a file another name, as the system does.
-    fn move_to(
-        &mut self,
-        info: &Info,
-        to: &Path,
-        renamed: impl Fn(&Path, &Path) -> io::Result<()>,
-    ) -> Result<(), NotMoved> {
+    /// Each file is first given a second name, where it is to be, or is written anew
+    /// there and made safe where the disk is another; only when all of them are there
+    /// are they taken away from where they were. Until then they are where they were,
+    /// all of them, and if one will not go, what was made of the others is unmade.
+    /// On a disk that gives a file no second name, it is given the new in place of
+    /// the old, and the old back again should a later one fail.
+    ///
+    /// Gives the files that could not be taken away from where they were, though
+    /// they are where they are to be as well.
+    fn move_to(&mut self, info: &Info, to: &Path, how: &How<'_>) -> Result<Vec<PathBuf>, NotMoved> {
         let places = Files::places(to, info).map_err(NotMoved::Refused)?;
         // What was written is made safe where it is, and nothing is held open by
-        // the name it is about to lose.
-        self.sync().map_err(NotMoved::Refused)?;
+        // the name it is about to lose. What cannot be made safe is the disk's
+        // failing, here as anywhere: it is not written down as safe after.
+        self.sync().map_err(NotMoved::Failed)?;
         self.open.clear();
-        let there = |path: &Path| fs::symlink_metadata(path).is_ok();
-        let both = self.paths.iter().zip(&places).filter_map(|(old, new)| old.as_ref().zip(new.as_ref()));
-        let moves: Vec<(&PathBuf, &PathBuf)> = both.filter(|(old, new)| old != new && there(old)).collect();
-        if let Some((_, new)) = moves.iter().find(|(_, new)| there(new)) {
-            let what = format!("{} is in the way", new.display());
-            return Err(NotMoved::Refused(io::Error::new(io::ErrorKind::AlreadyExists, what)));
-        }
-        // Those that are there, and whether each was written anew.
-        let mut gone: Vec<(&PathBuf, &PathBuf, bool)> = Vec::new();
-        let mut failed = None;
-        for (old, new) in &moves {
-            let made = new.parent().map_or(Ok(()), fs::create_dir_all);
-            let taken = made.and_then(|()| match renamed(old, new) {
-                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
-                    let copied = fs::copy(old, new).and_then(|_| File::open(new)?.sync_all());
-                    // Half of it there is nothing there.
-                    copied.map(|()| true).inspect_err(|_| drop(fs::remove_file(new)))
+        let refused = |kind, what: String| NotMoved::Refused(io::Error::new(kind, what));
+        // Whether something is there, and whether it is a file. Not being let look
+        // is not there being nothing.
+        let at = |path: &Path| match fs::symlink_metadata(path) {
+            Ok(is) => Ok(Some(is.is_file())),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(refused(error.kind(), format!("{}: {error}", path.display()))),
+        };
+        let mut moves = Vec::new();
+        for (old, new) in self.paths.iter().zip(&places).filter_map(|(old, new)| old.as_ref().zip(new.as_ref())) {
+            if old == new {
+                continue;
+            }
+            // In the way of any of them, of those still to be made as well: what
+            // comes of such a file would be written into what is there.
+            if at(new)?.is_some() {
+                return Err(refused(io::ErrorKind::AlreadyExists, format!("{} is in the way", new.display())));
+            }
+            match at(old)? {
+                Some(true) => moves.push((old, new)),
+                // A folder by a file's name would be taken with all that is in it.
+                Some(false) => {
+                    return Err(refused(io::ErrorKind::InvalidInput, format!("{} is not a file", old.display())));
                 }
-                renamed => renamed.map(|()| false),
+                None => {}
+            }
+        }
+        let mut gone: Vec<(&PathBuf, &PathBuf, Gone)> = Vec::new();
+        let mut failed = None;
+        for (old, new) in moves {
+            let made = new.parent().map_or(Ok(()), fs::create_dir_all);
+            let taken = made.and_then(|()| match (how.link)(old, new) {
+                Ok(()) => Ok(Gone::Named),
+                // Something came to be there since it was looked at: it is not ours.
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(error),
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => anew(old, new).map(|()| Gone::Anew),
+                // A disk that gives a file no second name.
+                Err(_) => match (how.rename)(old, new) {
+                    Ok(()) => Ok(Gone::Renamed),
+                    Err(error) if error.kind() == io::ErrorKind::CrossesDevices => anew(old, new).map(|()| Gone::Anew),
+                    Err(error) => Err(error),
+                },
             });
             match taken {
-                Ok(anew) => gone.push((old, new, anew)),
+                Ok(went) => gone.push((old, new, went)),
                 Err(error) => {
-                    failed =
-                        Some(io::Error::new(error.kind(), format!("{} to {}: {error}", old.display(), new.display())));
+                    let what = format!("{} to {}: {error}", old.display(), new.display());
+                    failed = Some(io::Error::new(error.kind(), what));
                     break;
                 }
             }
         }
         if let Some(failed) = failed {
-            // Put back, the last first: one written anew is still where it was.
-            for (old, new, anew) in gone.into_iter().rev() {
-                let back = if anew { fs::remove_file(new) } else { renamed(new, old) };
+            // Unmade, the last first. What was made is ours to take away; a name
+            // given in place of the old is given back, if nothing has its place.
+            for (old, new, went) in gone.into_iter().rev() {
+                let back = match went {
+                    Gone::Named | Gone::Anew => fs::remove_file(new),
+                    Gone::Renamed => (how.rename)(new, old),
+                };
                 if let Err(error) = back {
                     let what = format!("{failed}; and {} could not be put back: {error}", old.display());
-                    return Err(NotMoved::Torn(io::Error::new(error.kind(), what)));
+                    return Err(NotMoved::Failed(io::Error::new(error.kind(), what)));
                 }
             }
             return Err(NotMoved::Refused(failed));
         }
-        // All of them are there. What is left where they were is taken away: the
-        // files that were written anew, and the folders with nothing in them now,
-        // up to the folder the torrent was kept in and not that.
-        for (old, _, anew) in &gone {
-            if *anew {
-                let _ = fs::remove_file(old);
+        // All of them are there. Their names there are made safe, as far as the
+        // system will, before any is taken away from where it was.
+        let mut folders: BTreeSet<&Path> = BTreeSet::new();
+        for (_, new, _) in &gone {
+            let mut folder = new.parent();
+            while let Some(under) = folder.filter(|folder| folder.starts_with(to) && folders.insert(folder)) {
+                folder = under.parent();
+            }
+        }
+        folders.into_iter().rev().for_each(made_safe);
+        // What is left where they were is taken away: the files, and the folders
+        // with nothing in them now, up to the folder the torrent was kept in and
+        // not that.
+        let mut left = Vec::new();
+        for (old, _, went) in &gone {
+            if !matches!(went, Gone::Renamed) && fs::remove_file(old).is_err() {
+                left.push((*old).clone());
             }
             let mut folder = old.parent();
             while let Some(empty) = folder.filter(|folder| *folder != self.dir && folder.starts_with(&self.dir)) {
@@ -470,7 +582,7 @@ impl Files {
             }
         }
         (self.dir, self.paths) = (to.to_owned(), places);
-        Ok(())
+        Ok(left)
     }
 
     /// Files of nothing are files all the same, and no piece will ever make them.
@@ -816,26 +928,32 @@ impl Worker {
             }
             Job::Move { to, answer } => {
                 // The journals are not kept anywhere under where a torrent writes:
-                // there no more than where it was.
-                let kept_under = |to: &Path| -> io::Result<bool> {
+                // there no more than where it was. And where the files are is
+                // nowhere to take them, by whatever name it is called.
+                let looked = |to: &Path| -> io::Result<(bool, bool)> {
                     fs::create_dir_all(to)?;
-                    let Some(beside) = &self.beside else { return Ok(false) };
-                    Ok(fs::canonicalize(beside)?.starts_with(fs::canonicalize(to)?))
+                    let to = fs::canonicalize(to)?;
+                    let under = match &self.beside {
+                        Some(beside) => fs::canonicalize(beside)?.starts_with(&to),
+                        None => false,
+                    };
+                    Ok((under, fs::canonicalize(&self.files.dir).is_ok_and(|here| here == to)))
                 };
-                let moved = match kept_under(&to) {
-                    Ok(false) => self.files.move_to(&self.info, &to, |old, new| fs::rename(old, new)),
-                    Ok(true) => Err(NotMoved::Refused(io::Error::new(
+                let moved = match looked(&to) {
+                    Ok((true, _)) => Err(NotMoved::Refused(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         "journals are kept inside the folder the torrent's files would go in",
                     ))),
+                    Ok((false, true)) => Ok(Vec::new()),
+                    Ok((false, false)) => self.files.move_to(&self.info, &to, &How::SYSTEM),
                     Err(error) => Err(NotMoved::Refused(error)),
                 };
                 match moved {
-                    Ok(()) => Ok(Some(Done::Moved { to, result: Ok(()), answer })),
+                    Ok(left) => Ok(Some(Done::Moved { to, result: Ok(left), answer })),
                     Err(NotMoved::Refused(error)) => {
                         Ok(Some(Done::Moved { to, result: Err(error.to_string()), answer }))
                     }
-                    Err(NotMoved::Torn(error)) => {
+                    Err(NotMoved::Failed(error)) => {
                         let _ = answer.send(Err(error.to_string()));
                         Err(error)
                     }
@@ -936,36 +1054,44 @@ mod tests {
         let mut files = Files::new(&old, &info, &parts, &[false, false, true]).unwrap();
         files.write(0, &all[..16]).unwrap();
         files.write(1, &all[16..32]).unwrap();
-        let rename = |old: &Path, new: &Path| fs::rename(old, new);
         let at = |dir: &Path, name: &str| dir.join("three").join(name);
         let read = |files: &mut Files, piece: u32, begin: u32, length: usize| {
             let mut out = vec![0; length];
             files.read(piece, begin, &mut out).map(|()| out)
         };
+        let will_not = |_: &Path, _: &Path| Err(io::Error::other("it will not"));
 
-        // Something is in the way of one of them: none is moved, and it is not touched.
+        // Something is in the way of one of them, or of the one that is still to be
+        // made, which would be written into: none is moved, and it is not touched.
         fs::create_dir_all(new.join("three")).unwrap();
-        fs::write(at(&new, "b"), b"somebody's").unwrap();
-        let in_the_way = files.move_to(&info, &new, rename);
-        assert!(matches!(in_the_way, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::AlreadyExists));
-        assert!(at(&old, "a").exists() && !at(&new, "a").exists());
-        assert_eq!(fs::read(at(&new, "b")).unwrap(), b"somebody's");
-        assert_eq!(read(&mut files, 0, 0, 16).unwrap(), all[..16]);
-        fs::remove_file(at(&new, "b")).unwrap();
+        for in_the_way in ["b", "c"] {
+            fs::write(at(&new, in_the_way), b"somebody's").unwrap();
+            let refused = files.move_to(&info, &new, &How::SYSTEM);
+            assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::AlreadyExists));
+            assert!(at(&old, "a").exists() && !at(&new, "a").exists());
+            assert_eq!(fs::read(at(&new, in_the_way)).unwrap(), b"somebody's");
+            assert_eq!(read(&mut files, 0, 0, 16).unwrap(), all[..16]);
+            fs::remove_file(at(&new, in_the_way)).unwrap();
+        }
 
-        // The second will not go: the first is put back, and they are read as before.
-        let not_the_second = |old: &Path, new: &Path| match old.ends_with("b") {
-            true => Err(io::Error::other("it will not go")),
-            false => fs::rename(old, new),
-        };
-        assert!(matches!(files.move_to(&info, &new, not_the_second), Err(NotMoved::Refused(_))));
-        assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists());
-        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        // The second will not go: what was made of the first is unmade, and they are
+        // read as before. So it is when something comes to be in its way meanwhile.
+        for why in [io::ErrorKind::Other, io::ErrorKind::AlreadyExists] {
+            let not_the_second = |old: &Path, new: &Path| match old.ends_with("b") {
+                true => Err(io::Error::from(why)),
+                false => fs::hard_link(old, new),
+            };
+            let how = How { link: &not_the_second, rename: &will_not };
+            assert!(matches!(files.move_to(&info, &new, &how), Err(NotMoved::Refused(_))));
+            assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists());
+            assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        }
 
         // To another disk, where a file cannot be given a name: written anew, and
         // taken away from where it was, with the folder that has nothing in it now.
         let another_disk = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
-        assert!(files.move_to(&info, &new, another_disk).is_ok());
+        let how = How { link: &another_disk, rename: &will_not };
+        assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
         assert_eq!(
             (fs::read(at(&new, "a")).unwrap(), fs::read(at(&new, "b")).unwrap()),
             (all[..10].to_vec(), all[10..30].to_vec())
@@ -979,19 +1105,37 @@ mod tests {
         files.sync().unwrap();
         assert_eq!(fs::read(at(&new, "c")).unwrap(), all[30..]);
 
-        // Back, by their names; and to where they are, which is nothing to do.
-        assert!(files.move_to(&info, &old, rename).is_ok() && files.move_to(&info, &old, rename).is_ok());
+        // Back, by a second name each; and to where they are, which is nothing to do.
+        assert_eq!(files.move_to(&info, &old, &How::SYSTEM).ok(), Some(Vec::new()));
+        assert_eq!(files.move_to(&info, &old, &How::SYSTEM).ok(), Some(Vec::new()));
         assert!(at(&old, "c").exists() && !new.join("three").exists());
         assert_eq!(read(&mut files, 2, 0, 8).unwrap(), all[32..]);
+        // On a disk that gives a file no second name, by the new name in place of
+        // the old; and never in the place of something that is there.
+        let how = How { link: &will_not, rename: &renamed };
+        assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
+        assert!(at(&new, "a").exists() && at(&new, "c").exists() && !old.join("three").exists());
+        fs::write(dir.join("other"), b"somebody's").unwrap();
+        assert_eq!(renamed(&at(&new, "a"), &dir.join("other")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dir.join("other")).unwrap(), b"somebody's");
+
+        // A folder by the name of one of its files is not taken, with all that is in it.
+        fs::remove_file(at(&new, "c")).unwrap();
+        fs::create_dir_all(at(&new, "c").join("somebody's")).unwrap();
+        let not_a_file = files.move_to(&info, &old, &How::SYSTEM);
+        assert!(matches!(not_a_file, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(at(&new, "a").exists() && !at(&old, "a").exists());
+        fs::remove_dir_all(at(&new, "c")).unwrap();
 
         // One will not go, and the one before it will not come back: they are in two
         // places, and that is said for what it is.
         let went = std::cell::Cell::new(0);
         let once = |old: &Path, new: &Path| {
             went.set(went.get() + 1);
-            if went.get() == 1 { fs::rename(old, new) } else { Err(io::Error::other("it will not go")) }
+            if went.get() == 1 { fs::rename(old, new) } else { Err(io::Error::other("it will not")) }
         };
-        assert!(matches!(files.move_to(&info, &new, once), Err(NotMoved::Torn(_))));
+        let how = How { link: &will_not, rename: &once };
+        assert!(matches!(files.move_to(&info, &old, &how), Err(NotMoved::Failed(_))));
         fs::remove_dir_all(dir).unwrap();
     }
 

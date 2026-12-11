@@ -1637,8 +1637,11 @@ async fn the_files_of_a_torrent_are_taken_to_another_folder_and_given_and_read_a
     fs::remove_dir_all(&other).unwrap();
 
     // To where nothing is: they are there, and not where they were.
-    seed.move_to(&other).await.unwrap();
+    assert_eq!(seed.move_to(&other).await, Ok(Vec::new()));
     assert!(!was.exists() && seed_dir.join("files").exists());
+    // And to where they are, by another name for it, is nothing to do.
+    assert_eq!(seed.move_to(other.join("../other")).await, Ok(Vec::new()));
+    assert!(other.join("moved/one.bin").exists());
     same(&other.join("moved"), &other.join("moved"), &files);
 
     // It is given from where it is now, and read again from there when that is asked.

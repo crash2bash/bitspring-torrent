@@ -279,7 +279,7 @@ pub(crate) enum Event {
     /// Whoever has the torrent wants its files kept in another folder.
     Move {
         to: PathBuf,
-        answer: oneshot::Sender<Result<(), String>>,
+        answer: oneshot::Sender<Result<Vec<PathBuf>, String>>,
     },
     Stop,
 }
@@ -963,7 +963,10 @@ impl Handle {
     /// where it is not, which is as long as that takes. Nothing that is there already
     /// is written over: with something in the way, or anything else amiss, they stay
     /// where they are, all of them, and this says why. The torrent goes on meanwhile.
-    pub async fn move_to(&self, dir: impl Into<PathBuf>) -> Result<(), String> {
+    ///
+    /// Gives the files that are in the new folder and could not be taken away from
+    /// the old one as well: none, as a rule.
+    pub async fn move_to(&self, dir: impl Into<PathBuf>) -> Result<Vec<PathBuf>, String> {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
         self.events.send(Event::Move { to: dir.into(), answer }).await.map_err(|_| stopped())?;
@@ -2031,16 +2034,13 @@ impl Running {
     /// The torrent's files are kept in another folder from now on, and those there are,
     /// taken there. It goes on as it was meanwhile: what comes while they are taken
     /// is written when they are there.
-    fn move_to(&mut self, to: PathBuf, answer: oneshot::Sender<Result<(), String>>) {
+    fn move_to(&mut self, to: PathBuf, answer: oneshot::Sender<Result<Vec<PathBuf>, String>>) {
         let cannot = match (&self.what, &self.error) {
             (_, Some(error)) => Some(error.clone()),
             (What::Here(_), None) if self.moving => Some("the torrent's files are being moved already".to_owned()),
             (What::Here(whole), None) if whole.disk.is_some() => None,
-            // Nothing of it is anywhere yet: it is where it will be.
-            (What::Asking(_), None) => {
-                self.dir = to;
-                return drop(answer.send(Ok(())));
-            }
+            // Which files it has is not known, nor then what would be in their way.
+            (What::Asking(_), None) => Some("what the torrent is, is not known yet".to_owned()),
             (What::Opening(..), None) => Some("the torrent's files are being read".to_owned()),
             (What::Here(_) | What::Still, None) => Some("the torrent was stopped".to_owned()),
         };
