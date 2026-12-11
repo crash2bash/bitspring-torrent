@@ -4,6 +4,7 @@
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
+//!     bst own [the same] [--encryption off|preferred|required] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -14,6 +15,10 @@
 //! it comes to know are kept in `--state` for another time. `--this-machine` is for
 //! trying things out with everything on one machine: peers and nodes at this machine's
 //! own address are then believed about one another, as otherwise they are not.
+//!
+//! What goes between a peer and us is hidden from whoever is between them where the
+//! peer will have it so (`preferred`, as it is unless said otherwise), always
+//! (`required`: a peer that will not is no peer), or never (`off`).
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
@@ -30,7 +35,7 @@ use torrent_core::{
     metainfo::{Limits, Metainfo},
     torrent::Holdup,
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, ROUTERS, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, ROUTERS, Start, Stats, TrackerState};
 
 fn why(holdup: Holdup) -> String {
     match holdup {
@@ -53,13 +58,14 @@ fn line(stats: &Stats) -> String {
     let percent = if stats.size == 0 { 100.0 } else { 100.0 * (stats.size - stats.left) as f64 / stats.size as f64 };
     let mib = |bytes: f64| bytes / (1024.0 * 1024.0);
     let mut line = format!(
-        "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers, {} more known",
+        "{:5.1}%  {}/{} pieces  down {:.2} MiB/s  up {:.2} MiB/s  {} peers ({} hidden), {} more known",
         percent,
         stats.have,
         stats.pieces,
         mib(stats.down_rate),
         mib(stats.up_rate),
         stats.peers,
+        stats.hidden,
         stats.known,
     );
     if stats.wasted > 0 {
@@ -92,6 +98,14 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--no-dht" => dht = false,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
+            "--encryption" => {
+                config.encryption = match args.next().as_deref() {
+                    Some("off") => Encryption::Off,
+                    Some("preferred") => Encryption::Preferred,
+                    Some("required") => Encryption::Required,
+                    _ => anyhow::bail!("--encryption needs one of: off, preferred, required"),
+                }
+            }
             "--peer" => peers.push(
                 args.next()
                     .context("--peer needs an address")?

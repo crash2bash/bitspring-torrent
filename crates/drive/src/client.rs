@@ -21,7 +21,7 @@ use std::{
 };
 
 use tokio::{
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     sync::{Semaphore, mpsc, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
@@ -31,6 +31,7 @@ use torrent_core::{
     magnet::Magnet,
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
+    mse,
     picker::PeerKey,
     time::Time,
     torrent::{Hello, Holdup, Output, Torrent, Verdict, Why},
@@ -41,7 +42,7 @@ use crate::{
     announce::{Counters, Phase, Tier, Tracker, TrackerState, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Disk, Done, Held, Job, Start},
-    peer::{self, FromPeer, Line, ToPeer},
+    peer::{self, Encryption, FromPeer, Line, Sock, ToPeer},
 };
 
 /// How a client is set up.
@@ -57,6 +58,8 @@ pub struct Config {
     pub torrent: torrent_core::torrent::Config,
     /// The node of the DHT, if there is to be one: at the port peers come to, over UDP.
     pub dht: Option<DhtConfig>,
+    /// Whether what goes between peers and us is hidden from whoever is between.
+    pub encryption: Encryption,
 }
 
 impl Default for Config {
@@ -67,6 +70,7 @@ impl Default for Config {
             dials_at_once: 8,
             torrent: torrent_core::torrent::Config::default(),
             dht: None,
+            encryption: Encryption::default(),
         }
     }
 }
@@ -157,6 +161,8 @@ pub struct Stats {
     pub down_rate: f64,
     pub up_rate: f64,
     pub peers: usize,
+    /// Those of them with whom what is said is hidden from whoever is between.
+    pub hidden: usize,
     /// Peers heard of and not connected to.
     pub known: usize,
     pub finished: bool,
@@ -177,14 +183,14 @@ pub(crate) enum Event {
     Disk(Done),
     /// A peer came to us, and has said who it is.
     Came {
-        stream: TcpStream,
+        stream: Sock,
         theirs: Handshake,
         addr: SocketAddr,
     },
     /// A peer we went to was reached, or was not.
     Dialed {
         addr: SocketAddr,
-        result: io::Result<(TcpStream, Handshake)>,
+        result: io::Result<(Sock, Handshake)>,
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
@@ -333,7 +339,7 @@ impl Client {
             let shared = shared.clone();
             async move {
                 loop {
-                    let Ok((mut stream, addr)) = listener.accept().await else {
+                    let Ok((stream, addr)) = listener.accept().await else {
                         // Out of sockets, most likely: there will be some again.
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
@@ -341,9 +347,14 @@ impl Client {
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let shared = shared.clone();
                     tokio::spawn(async move {
-                        let theirs = peer::greeted(&mut stream).await;
+                        // One that comes hidden names its torrent by a hash of its hash:
+                        // which of ours that is, is found by naming each the same way.
+                        let which = |name: &[u8; 20]| {
+                            shared.torrents().keys().find(|swarm| mse::named(swarm) == *name).copied()
+                        };
+                        let greeted = peer::greeted(stream, shared.config.encryption, which).await;
                         drop(turn);
-                        let Ok(theirs) = theirs else { return };
+                        let Ok((stream, theirs)) = greeted else { return };
                         let torrent = shared.torrents().get(&theirs.info_hash).cloned();
                         if let Some(torrent) = torrent {
                             let _ = torrent.try_send(Event::Came { stream, theirs, addr });
@@ -576,6 +587,8 @@ struct Conn {
     /// Where the connection is from: where the peer is, if we went to it.
     addr: SocketAddr,
     we_went: bool,
+    /// What is said over it is hidden from whoever is between.
+    hidden: bool,
     id: PeerId,
 }
 
@@ -998,7 +1011,7 @@ impl Running {
     }
 
     /// A peer and we have shaken hands, or it has and we are about to.
-    fn meet(&mut self, stream: TcpStream, theirs: Handshake, addr: SocketAddr, we_went: bool) {
+    fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool) {
         let addr = normalised(addr);
         if theirs.peer_id == self.shared.peer_id {
             // Ourselves, by an address a tracker gave us: not one to go to again. The
@@ -1022,8 +1035,9 @@ impl Running {
             self.ours().encode(&mut greeting);
         }
         let wrap = move |what| Event::Peer(key, what);
+        let hidden = stream.hidden();
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
-        self.lines.insert(key, Conn { line, addr, we_went, id: theirs.peer_id });
+        self.lines.insert(key, Conn { line, addr, we_went, hidden, id: theirs.peer_id });
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
             fast: theirs.reserved.fast(),
@@ -1173,9 +1187,9 @@ impl Running {
                 self.strangers.insert(addr);
             }
             self.dialing.insert(addr);
-            let (events, ours) = (self.events.clone(), self.ours());
+            let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
             tokio::spawn(async move {
-                let result = peer::dial(addr, ours).await;
+                let result = peer::dial(addr, ours, encryption).await;
                 let _ = events.send(Event::Dialed { addr, result }).await;
             });
         }
@@ -1188,6 +1202,7 @@ impl Running {
             name: self.name.clone(),
             left: LEFT_UNKNOWN,
             peers: self.lines.len(),
+            hidden: self.lines.values().filter(|conn| conn.hidden).count(),
             known: self.known.len() + self.hearsay.len(),
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),

@@ -40,6 +40,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
+| `mse` | What goes between two peers hidden from whoever is between them (Message Stream Encryption): a key agreed on, the torrent shown to be the same one, and RC4 from there, as either side of the exchange |
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
@@ -78,6 +79,17 @@ told that we have a torrent is counted when it has said it heard; and no more th
 of answers are sent in a second, whoever asks. What tokens and transactions are made from
 is given by whoever makes the node: there is none it would make do with.
 
+**Encryption hides, and keeps no secret.** `mse` is what every client calls protocol
+encryption: it hides what this is from equipment that slows BitTorrent down by the look of
+its handshake, and many peers will have nothing else. Nobody is shown to be who they say,
+and RC4 is no cipher to trust: whoever means to read what is said, can. It is here as the
+rest is: each side is given the bytes that came and says which to send, with the twenty
+bytes of chance it starts from given by whoever drives it. The peer's key is not taken if
+it is one that makes a secret anybody could work out; a peer that does not go on as the
+exchange has it is given up after as many bytes as the exchange allows, and no more are
+kept; and the exchange in whatever pieces, with bytes changed on the way, ends one way or
+the other.
+
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What
 it holds the torrent to, with peers of 1 MiB a second:
@@ -113,9 +125,9 @@ wants nothing gives the turn back at once, so there are never more turns than we
    up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
-   (`metadata`), peer exchange (`exchange`), the DHT (`dht`). Still to come: encryption,
-   local discovery, web seeds, port forwarding, uTP and holepunching, speed limits, streams,
-   moving files, checking, making torrents. `vendor/README.md` is the list.
+   (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`). Still to
+   come: local discovery, web seeds, port forwarding, uTP and holepunching, speed limits,
+   streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

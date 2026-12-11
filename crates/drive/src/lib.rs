@@ -16,3 +16,4 @@ pub use announce::{Tracker, TrackerState};
 pub use client::{Add, Client, Config, Error, Handle, Stats};
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::Start;
+pub use peer::Encryption;

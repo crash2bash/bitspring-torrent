@@ -1,6 +1,12 @@
 //! A peer over TCP: the handshake, and then two tasks, one that reads whole messages off
 //! the socket and one that writes ours to it.
 //!
+//! A connection may be hidden from whoever is between the two (`torrent_core::mse`): then
+//! the two first agree on a key, and every byte after goes through a cipher, the
+//! handshake too. One that comes to us is taken either way, told apart by its first
+//! twenty bytes; one we go to is asked to hide first and, if it will not, gone to again in
+//! the open, unless we are told to have nothing in the open or nothing hidden.
+//!
 //! What a peer sends is not understood here. A message is read as far as knowing how long
 //! it is and that a message of its kind may be that long, and handed on whole; what it
 //! means is for the torrent. So a peer that sends faster than it is listened to waits in
@@ -18,9 +24,28 @@ use tokio::{
     time::timeout,
 };
 use torrent_core::{
+    mse::{self, Agreed, Initiator, Rc4, Responder, Step, Ways},
     torrent::Outgoing,
     wire::{BlockRequest, Decoder, HANDSHAKE_LEN, Handshake, encode_piece_header},
 };
+
+use crate::announce::unguessable;
+
+/// Whether what goes between a peer and us is hidden from whoever is between them.
+///
+/// It is hidden from equipment that slows BitTorrent down by the look of it, and from
+/// nobody who means to read it: see `torrent_core::mse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Encryption {
+    /// Never: a peer that comes hidden is not taken.
+    Off,
+    /// A peer we go to is asked to hide, and gone to in the open if it will not; one
+    /// that comes is taken either way.
+    #[default]
+    Preferred,
+    /// Always: a peer that will not hide is not a peer.
+    Required,
+}
 
 /// How long a peer has to be reached, and then to say who it is.
 pub(crate) const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
@@ -53,41 +78,183 @@ fn other(text: impl Into<String>) -> io::Error {
     io::Error::other(text.into())
 }
 
-async fn read_handshake(stream: &mut TcpStream) -> io::Result<Handshake> {
-    let mut bytes = [0; HANDSHAKE_LEN];
-    stream.read_exact(&mut bytes).await?;
-    match Handshake::decode(&bytes) {
-        Ok(Some(handshake)) => Ok(handshake),
-        Ok(None) => Err(other("a handshake cut short")),
-        Err(error) => Err(other(error.to_string())),
+fn too_late<T>(_: T) -> io::Error {
+    io::Error::from(io::ErrorKind::TimedOut)
+}
+
+/// What is read of a connection: what came with its opening first, and then what the
+/// socket gives, through the cipher if there is one.
+struct Reading<S> {
+    socket: S,
+    cipher: Option<Rc4>,
+    /// What came already and is not read yet, as it is to be read.
+    already: Vec<u8>,
+    at: usize,
+}
+
+impl<S: AsyncReadExt + Unpin> Reading<S> {
+    async fn exact(&mut self, into: &mut [u8]) -> io::Result<()> {
+        let here = (self.already.len() - self.at).min(into.len());
+        into[..here].copy_from_slice(&self.already[self.at..self.at + here]);
+        self.at += here;
+        if self.at == self.already.len() {
+            (self.already, self.at) = (Vec::new(), 0);
+        }
+        if here < into.len() {
+            self.socket.read_exact(&mut into[here..]).await?;
+            if let Some(cipher) = &mut self.cipher {
+                cipher.apply(&mut into[here..]);
+            }
+        }
+        Ok(())
+    }
+
+    async fn handshake(&mut self) -> io::Result<Handshake> {
+        let mut bytes = [0; HANDSHAKE_LEN];
+        self.exact(&mut bytes).await?;
+        match Handshake::decode(&bytes) {
+            Ok(Some(handshake)) => Ok(handshake),
+            Ok(None) => Err(other("a handshake cut short")),
+            Err(error) => Err(other(error.to_string())),
+        }
     }
 }
 
-/// Reaches a peer and shakes hands: ours first, as the one who came.
-pub(crate) async fn dial(addr: SocketAddr, ours: Handshake) -> io::Result<(TcpStream, Handshake)> {
+/// A connection to a peer whose handshake has been heard.
+pub(crate) struct Sock {
+    reading: Reading<TcpStream>,
+    /// What is written to it goes through this, if it is hidden.
+    cipher: Option<Rc4>,
+}
+
+impl Sock {
+    fn in_the_open(stream: TcpStream, already: Vec<u8>) -> Sock {
+        Sock { reading: Reading { socket: stream, cipher: None, already, at: 0 }, cipher: None }
+    }
+
+    fn agreed(stream: TcpStream, agreed: Agreed) -> Sock {
+        let reading = Reading { socket: stream, cipher: agreed.read, already: agreed.already, at: 0 };
+        Sock { reading, cipher: agreed.write }
+    }
+
+    /// Whether what goes over it is hidden.
+    pub(crate) fn hidden(&self) -> bool {
+        self.cipher.is_some()
+    }
+}
+
+/// Agrees on a key with a peer we came to, our handshake going with the exchange.
+async fn agree(stream: &mut TcpStream, ours: &Handshake, ways: Ways) -> io::Result<Agreed> {
+    let mut first = Vec::with_capacity(HANDSHAKE_LEN);
+    ours.encode(&mut first);
+    let mut out = Vec::new();
+    let mut exchange = Initiator::new(ours.info_hash, ways, unguessable(), &first, &mut out);
+    let mut came = [0; 1024];
+    loop {
+        stream.write_all(&out).await?;
+        out.clear();
+        let length = stream.read(&mut came).await?;
+        if length == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if let Step::Done(agreed) =
+            exchange.feed(&came[..length], &mut out).map_err(|error| other(error.to_string()))?
+        {
+            return Ok(*agreed);
+        }
+    }
+}
+
+/// Reaches a peer and shakes hands: ours first, as the one who came. Hidden if it may be
+/// and the peer will; in the open if it may be and the peer will not.
+pub(crate) async fn dial(addr: SocketAddr, ours: Handshake, encryption: Encryption) -> io::Result<(Sock, Handshake)> {
+    let same_torrent = |theirs: Handshake| {
+        if theirs.info_hash == ours.info_hash { Ok(theirs) } else { Err(other("it answered for another torrent")) }
+    };
+    if encryption != Encryption::Off {
+        let mut stream = timeout(HANDSHAKE_WITHIN, TcpStream::connect(addr)).await.map_err(too_late)??;
+        // Through the cipher only, if nothing is to be in the open; else as the peer likes.
+        let ways = Ways { rc4: true, open: encryption == Encryption::Preferred };
+        match timeout(HANDSHAKE_WITHIN, agree(&mut stream, &ours, ways)).await {
+            Ok(Ok(agreed)) => {
+                let mut sock = Sock::agreed(stream, agreed);
+                let theirs = timeout(HANDSHAKE_WITHIN, sock.reading.handshake()).await.map_err(too_late)??;
+                return Ok((sock, same_torrent(theirs)?));
+            }
+            // It is there and will not hide, or does not know how: then not at all, or
+            // in the open, by a connection made anew.
+            Ok(Err(error)) if encryption == Encryption::Required => return Err(error),
+            Err(late) if encryption == Encryption::Required => return Err(too_late(late)),
+            _ => {}
+        }
+    }
     let shake = async {
         let mut stream = TcpStream::connect(addr).await?;
         let mut bytes = Vec::with_capacity(HANDSHAKE_LEN);
         ours.encode(&mut bytes);
         stream.write_all(&bytes).await?;
-        let theirs = read_handshake(&mut stream).await?;
-        if theirs.info_hash != ours.info_hash {
-            return Err(other("it answered for another torrent"));
-        }
-        Ok((stream, theirs))
+        let mut sock = Sock::in_the_open(stream, Vec::new());
+        let theirs = sock.reading.handshake().await?;
+        Ok((sock, same_torrent(theirs)?))
     };
-    timeout(HANDSHAKE_WITHIN, shake).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    timeout(HANDSHAKE_WITHIN, shake).await.map_err(too_late)?
 }
 
-/// Hears who a peer that came to us is, and for which torrent. Ours is not sent yet: that
-/// is for whoever has the torrent, if anybody has.
-pub(crate) async fn greeted(stream: &mut TcpStream) -> io::Result<Handshake> {
-    timeout(HANDSHAKE_WITHIN, read_handshake(stream)).await.map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+/// Hears who a peer that came to us is, and for which torrent: in the open, or hidden,
+/// by how it begins. Ours is not sent yet: that is for whoever has the torrent, if
+/// anybody has. `which` says which torrent of ours goes by a name (`mse::named`).
+pub(crate) async fn greeted(
+    mut stream: TcpStream,
+    encryption: Encryption,
+    mut which: impl FnMut(&[u8; 20]) -> Option<[u8; 20]>,
+) -> io::Result<(Sock, Handshake)> {
+    let greeting = async {
+        let mut start = [0; 20];
+        stream.read_exact(&mut start).await?;
+        if start == *mse::PLAIN_START {
+            if encryption == Encryption::Required {
+                return Err(other("it came in the open"));
+            }
+            let mut sock = Sock::in_the_open(stream, start.to_vec());
+            let theirs = sock.reading.handshake().await?;
+            return Ok((sock, theirs));
+        }
+        if encryption == Encryption::Off {
+            return Err(other("it came with no handshake"));
+        }
+        let ways = Ways { rc4: true, open: encryption == Encryption::Preferred };
+        let mut exchange = Responder::new(ways, unguessable());
+        let (mut out, mut came) = (Vec::new(), [0; 1024]);
+        let mut length = start.len();
+        came[..length].copy_from_slice(&start);
+        let agreed = loop {
+            let step =
+                exchange.feed(&came[..length], &mut out, &mut which).map_err(|error| other(error.to_string()))?;
+            stream.write_all(&out).await?;
+            out.clear();
+            if let Step::Done(agreed) = step {
+                break *agreed;
+            }
+            length = stream.read(&mut came).await?;
+            if length == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        };
+        let skey = agreed.skey;
+        let mut sock = Sock::agreed(stream, agreed);
+        let theirs = sock.reading.handshake().await?;
+        // The torrent the key was agreed for, and no other behind it.
+        if theirs.info_hash != skey {
+            return Err(other("it came for one torrent and greeted for another"));
+        }
+        Ok((sock, theirs))
+    };
+    timeout(HANDSHAKE_WITHIN, greeting).await.map_err(too_late)?
 }
 
 /// Reads messages until the peer is gone or sends what is no message.
 async fn read<E>(
-    mut socket: OwnedReadHalf,
+    mut socket: Reading<OwnedReadHalf>,
     decoder: Decoder,
     events: &mpsc::Sender<E>,
     wrap: &impl Fn(FromPeer) -> E,
@@ -95,13 +262,13 @@ async fn read<E>(
     loop {
         // The length, and with it the kind: enough to know whether to read the rest.
         let mut head = [0; 5];
-        if let Err(error) = socket.read_exact(&mut head[..4]).await {
+        if let Err(error) = socket.exact(&mut head[..4]).await {
             return error.to_string();
         }
         let mut frame = if head[..4] == [0; 4] {
             head[..4].to_vec()
         } else {
-            if let Err(error) = socket.read_exact(&mut head[4..]).await {
+            if let Err(error) = socket.exact(&mut head[4..]).await {
                 return error.to_string();
             }
             let needed = match decoder.needed(&head) {
@@ -114,7 +281,7 @@ async fn read<E>(
             frame
         };
         if frame.len() > 5
-            && let Err(error) = socket.read_exact(&mut frame[5..]).await
+            && let Err(error) = socket.exact(&mut frame[5..]).await
         {
             return error.to_string();
         }
@@ -127,6 +294,7 @@ async fn read<E>(
 /// Writes what there is to write, as much at once as has gathered.
 async fn write<E>(
     mut socket: OwnedWriteHalf,
+    mut cipher: Option<Rc4>,
     greeting: Vec<u8>,
     mut to_write: mpsc::Receiver<ToPeer>,
     events: &mpsc::Sender<E>,
@@ -153,6 +321,9 @@ async fn write<E>(
             && let Ok(what) = to_write.try_recv()
         {
             put(&mut bytes, &mut blocks, what);
+        }
+        if let Some(cipher) = &mut cipher {
+            cipher.apply(&mut bytes);
         }
         match timeout(WRITE_WITHIN, socket.write_all(&bytes)).await {
             Ok(Ok(())) => {}
@@ -188,7 +359,7 @@ impl Drop for Line {
 /// `events`, as `wrap` makes of it what goes there. [`FromPeer::Closed`] comes when either
 /// half ends, and so perhaps twice, unless the line is dropped first.
 pub(crate) fn run<E, W>(
-    stream: TcpStream,
+    sock: Sock,
     greeting: Vec<u8>,
     decoder: Decoder,
     queue: usize,
@@ -201,8 +372,10 @@ where
 {
     // Blocks are sixteen kibibytes and are written whole: waiting to fill a packet gains
     // nothing and holds small messages back.
+    let Sock { reading: Reading { socket: stream, cipher: read_cipher, already, at }, cipher: write_cipher } = sock;
     let _ = stream.set_nodelay(true);
     let (reading, writing) = stream.into_split();
+    let reading = Reading { socket: reading, cipher: read_cipher, already, at };
     let (to_write, queued) = mpsc::channel(queue);
     let (reader_events, reader_wrap) = (events.clone(), wrap.clone());
     let reader = tokio::spawn(async move {
@@ -210,7 +383,7 @@ where
         let _ = reader_events.send(reader_wrap(FromPeer::Closed(why))).await;
     });
     let writer = tokio::spawn(async move {
-        let why = write(writing, greeting, queued, &events, &wrap).await;
+        let why = write(writing, write_cipher, greeting, queued, &events, &wrap).await;
         let _ = events.send(wrap(FromPeer::Closed(why))).await;
     });
     Line { to_write, tasks: [reader.abort_handle(), writer.abort_handle()] }

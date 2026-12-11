@@ -57,6 +57,15 @@ says of who has it is not heard, asked for or not; one that turns out private wh
 description comes forgets what strangers said of it and does not go back to those it
 went to on their word. A torrent that is stopped is no longer looked for or spoken of.
 
+**What goes between peers is hidden where the peer will have it so.** `Config::encryption`
+is `Preferred` unless said otherwise: a peer we go to is asked to hide first
+(`torrent_core::mse`), our handshake going with the exchange so that nothing in the open
+says what this is, and gone to again in the open if it will not; a peer that comes is
+taken either way, told apart by its first twenty bytes. `Required` has nothing in the
+open, `Off` nothing hidden. One that comes hidden names its torrent by a hash of its
+hash, and must greet for the torrent the key was agreed for. `Stats::hidden` is how many
+of a torrent's peers it is so with; `bst own --encryption off|preferred|required`.
+
 ## What it does, measured
 
 `tests/loopback.rs` is two clients of ours and a tracker written for the test, on this
@@ -86,14 +95,21 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - A tracker over TLS on this machine is asked and answers; sent on within the same place it
   is followed, sent on to plain HTTP it is not; and with a certificate nobody vouches for
   it is not spoken to at all.
+- A torrent goes between two clients through one that stands between them and keeps what
+  it sees: hidden where both will, and then neither the protocol's name nor the torrent's
+  own bytes are among what was seen; in the open where one of them will not hide, by a
+  second connection, and then both are. One that will have nothing in the open takes
+  nobody who comes so, and one that will have nothing hidden nobody who comes hidden.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
-  gibibyte between two clients arrives at 1180 MiB/s and is safe on the disk at 956 MiB/s
-  (an M4 Max; the network being no limit, this is the clients and the disk).
+  gibibyte between two clients arrives at 1306 MiB/s and is safe on the disk at 1050 MiB/s
+  in the open, and at 757 and 674 MiB/s hidden: the cipher is a byte at a time, on each
+  side (an M4 Max; the network being no limit, this is the clients and the disk).
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: encryption, local discovery, web seeds, port
-  forwarding, uTP, limits of speed.
+- The rest of step 3 of the core's list: local discovery, web seeds, port forwarding, uTP,
+  limits of speed.
+- Remembering which peers will not hide: each is asked to, every time it is gone to.
 - Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
   (BEP 42), and the real network. Everything above was measured on this machine; no
   router outside has been asked anything yet.

@@ -17,6 +17,7 @@ pub mod magnet;
 pub mod merkle;
 pub mod metadata;
 pub mod metainfo;
+pub mod mse;
 pub mod pace;
 pub mod picker;
 pub mod reach;

@@ -28,7 +28,7 @@ use torrent_core::{
         UT_PEX,
     },
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, Handle, Start, Stats, TrackerState};
+use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, Handle, Start, Stats, TrackerState};
 
 const LONG: Duration = Duration::from_secs(60);
 
@@ -234,6 +234,45 @@ async fn client_with(dht: Option<DhtConfig>) -> Client {
     let trust = Trust { this_machine: true };
     let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
     Client::start(Config { listen, torrent, dht, ..Config::default() }).await.unwrap()
+}
+
+async fn client_hiding(encryption: Encryption) -> Client {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    Client::start(Config { listen, torrent, encryption, ..Config::default() }).await.unwrap()
+}
+
+/// Stands between whoever comes and a port on this machine: what each says is passed on
+/// to the other, and kept, each one's by itself.
+async fn between(port: u16) -> (SocketAddr, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let said: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
+    let kept = said.clone();
+    tokio::spawn(async move {
+        while let Ok((coming, _)) = listener.accept().await {
+            let Ok(going) = TcpStream::connect(("127.0.0.1", port)).await else { continue };
+            let ((from_one, to_one), (from_other, to_other)) = (coming.into_split(), going.into_split());
+            for (mut from, mut to) in [(from_one, to_other), (from_other, to_one)] {
+                let kept = kept.clone();
+                let which = {
+                    let mut kept = kept.lock().unwrap();
+                    kept.push(Vec::new());
+                    kept.len() - 1
+                };
+                tokio::spawn(async move {
+                    let mut bytes = [0; 16 * 1024];
+                    while let Ok(length @ 1..) = from.read(&mut bytes).await {
+                        kept.lock().unwrap()[which].extend_from_slice(&bytes[..length]);
+                        if to.write_all(&bytes[..length]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    });
+    (addr, said)
 }
 
 fn adding(torrent: &[u8], dir: &Path, start: Start) -> Add {
@@ -742,8 +781,13 @@ async fn peers_are_told_of_one_another_and_not_of_a_private_torrent() {
     teller.say(Message::HaveNone).await;
     let list = PexMessage { added: vec![(somebody.local_addr().unwrap(), PexFlags(0))], dropped: vec![] };
     teller.say(Message::Extended { id: exchange::OUR_ID, payload: &list.encode() }).await;
+    // Hidden first: a key, which is no handshake. Let go, it comes again in the open.
     let (mut gone_to, _) = timeout(LONG, somebody.accept()).await.expect("somebody comes").unwrap();
     let mut greeting = [0; 68];
+    timeout(LONG, gone_to.read_exact(&mut greeting)).await.expect("the beginning of a key").unwrap();
+    assert!(Handshake::decode(&greeting).is_err());
+    drop(gone_to);
+    let (mut gone_to, _) = timeout(LONG, somebody.accept()).await.expect("it comes again").unwrap();
     timeout(LONG, gone_to.read_exact(&mut greeting)).await.expect("a handshake").unwrap();
     assert_eq!(Handshake::decode(&greeting).unwrap().unwrap().info_hash, swarm);
     // And is told of the seed by nobody but a peer: it goes there, and has the torrent.
@@ -769,43 +813,141 @@ async fn peers_are_told_of_one_another_and_not_of_a_private_torrent() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_goes_between_two_clients_is_hidden_where_both_will_and_in_the_open_where_one_will_not() {
+    let seed_dir = scratch("hidden-seed");
+    let content = bytes(300_000, 9);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let torrent = make(&seed_dir.join("files"), "hidden", &files, 32 * 1024, &[]);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let found = |within: &[u8], what: &[u8]| within.windows(what.len()).any(|window| window == what);
+
+    // One client has the torrent and another fetches it, each as it is set up, through
+    // one that stands between them and keeps what it sees: the protocol, and what the
+    // torrent is, or neither.
+    let mut dirs = vec![seed_dir.clone()];
+    let mut goes = async |has: Encryption, fetches: Encryption, hidden: bool, name: &str| {
+        let seeding = client_hiding(has).await;
+        let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        let (through, seen) = between(seeding.port()).await;
+        let leech_dir = scratch(name);
+        let leeching = client_hiding(fetches).await;
+        let add = Add { peers: vec![through], ..adding(&torrent, &leech_dir, Start::Journal) };
+        let mut leech = leeching.add(add).await.unwrap();
+        whole(&mut leech).await;
+        leech.stop().await;
+        seed.stop().await;
+        same(&seed_dir.join("files/hidden"), &leech_dir.join("files/hidden"), &files);
+        dirs.push(leech_dir);
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().map(Vec::len).sum::<usize>() > content.len(), "{name}: it all went through");
+        let protocol = seen.iter().any(|said| found(said, b"BitTorrent protocol"));
+        let what_it_is = seen.iter().any(|said| found(said, &content[70_000..70_064]));
+        assert_eq!((protocol, what_it_is), (!hidden, !hidden), "{name}: what the one between saw");
+    };
+    goes(Encryption::Preferred, Encryption::Preferred, true, "hidden-both").await;
+    goes(Encryption::Required, Encryption::Required, true, "hidden-only").await;
+    goes(Encryption::Required, Encryption::Preferred, true, "hidden-for-one").await;
+    // One that will not hide is gone to in the open, by one that would as soon have hidden.
+    goes(Encryption::Off, Encryption::Preferred, false, "open-for-one").await;
+    goes(Encryption::Preferred, Encryption::Off, false, "open-for-the-other").await;
+    goes(Encryption::Off, Encryption::Off, false, "open-both").await;
+
+    // Two with nothing of the torrent yet stay with each other, and each says of its one
+    // peer whether what goes between them is hidden. Two that have no way in common
+    // are no peers at all.
+    let empty_dir = scratch("hidden-empty");
+    let meet = async |one: Encryption, other: Encryption| {
+        let (come_to, coming) = (client_hiding(one).await, client_hiding(other).await);
+        let mut there = come_to.add(adding(&torrent, &empty_dir.join("there"), Start::Journal)).await.unwrap();
+        let peers = vec![([127, 0, 0, 1], come_to.port()).into()];
+        let add = Add { peers, ..adding(&torrent, &empty_dir.join("here"), Start::Journal) };
+        let mut here = coming.add(add).await.unwrap();
+        let met = async {
+            let stats =
+                (until(&mut here, |stats| stats.peers == 1).await, until(&mut there, |stats| stats.peers == 1).await);
+            (stats.0.hidden, stats.1.hidden)
+        };
+        let hidden = timeout(Duration::from_secs(2), met).await.ok();
+        here.stop().await;
+        there.stop().await;
+        hidden
+    };
+    assert_eq!(meet(Encryption::Preferred, Encryption::Preferred).await, Some((1, 1)));
+    assert_eq!(meet(Encryption::Required, Encryption::Preferred).await, Some((1, 1)));
+    assert_eq!(meet(Encryption::Off, Encryption::Preferred).await, Some((0, 0)));
+    assert_eq!(meet(Encryption::Preferred, Encryption::Off).await, Some((0, 0)));
+    assert_eq!(meet(Encryption::Required, Encryption::Off).await, None);
+    assert_eq!(meet(Encryption::Off, Encryption::Required).await, None);
+    dirs.push(empty_dir);
+
+    // One that will have nothing in the open takes nobody who comes so; and one that
+    // will have nothing hidden, nobody who begins with what is no handshake.
+    let only = client_hiding(Encryption::Required).await;
+    let mut seed = only.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let mut ours = Vec::new();
+    Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([b'x'; 20]) }
+        .encode(&mut ours);
+    let mut plain = Stranger::come(only.port()).await;
+    plain.stream.write_all(&ours).await.unwrap();
+    plain.let_go().await;
+    seed.stop().await;
+    let never = client_hiding(Encryption::Off).await;
+    let mut seed = never.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let mut hidden = Stranger::come(never.port()).await;
+    hidden.stream.write_all(&[7; 200]).await.unwrap();
+    hidden.let_go().await;
+    assert_eq!(seed.stats().peers, 0);
+    seed.stop().await;
+    for dir in dirs {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 /// How fast a torrent goes between two clients on one machine, where the network is no
 /// limit: what is measured is the clients themselves and the disk.
 /// `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "half a gibibyte written twice"]
 async fn half_a_gibibyte_between_two_clients() {
-    let (seed_dir, leech_dir) = (scratch("fast-seed"), scratch("fast-leech"));
+    let seed_dir = scratch("fast-seed");
     let size = 512 * 1024 * 1024;
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["big.bin"], bytes(size, 5))];
     let torrent = make(&seed_dir.join("files"), "big", &files, 1024 * 1024, &[]);
-    let seeding = client().await;
-    let checking = std::time::Instant::now();
-    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
-    whole(&mut seed).await;
-    let checked = checking.elapsed().as_secs_f64();
-    let leeching = client().await;
-    let began = std::time::Instant::now();
-    let mut leech = leeching
-        .add(Add {
-            peers: vec![([127, 0, 0, 1], seeding.port()).into()],
-            ..adding(&torrent, &leech_dir, Start::Journal)
-        })
-        .await
-        .unwrap();
-    whole(&mut leech).await;
-    let arrived = began.elapsed().as_secs_f64();
-    leech.stop().await;
-    let safe = began.elapsed().as_secs_f64();
-    seed.stop().await;
     let mib = (size / (1024 * 1024)) as f64;
-    println!(
-        "checked at {:.0} MiB/s; arrived at {:.0} MiB/s; safe on the disk at {:.0} MiB/s",
-        mib / checked,
-        mib / arrived,
-        mib / safe
-    );
-    same(&seed_dir.join("files/big"), &leech_dir.join("files/big"), &files);
+    // In the open, and then hidden: what the cipher costs is the difference.
+    for (encryption, how) in [(Encryption::Off, "in the open"), (Encryption::Required, "hidden")] {
+        let leech_dir = scratch("fast-leech");
+        let seeding = client_hiding(encryption).await;
+        let checking = std::time::Instant::now();
+        let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        let checked = checking.elapsed().as_secs_f64();
+        let leeching = client_hiding(encryption).await;
+        let began = std::time::Instant::now();
+        let mut leech = leeching
+            .add(Add {
+                peers: vec![([127, 0, 0, 1], seeding.port()).into()],
+                ..adding(&torrent, &leech_dir, Start::Journal)
+            })
+            .await
+            .unwrap();
+        whole(&mut leech).await;
+        let arrived = began.elapsed().as_secs_f64();
+        leech.stop().await;
+        let safe = began.elapsed().as_secs_f64();
+        seed.stop().await;
+        println!(
+            "{how}: checked at {:.0} MiB/s; arrived at {:.0} MiB/s; safe on the disk at {:.0} MiB/s",
+            mib / checked,
+            mib / arrived,
+            mib / safe
+        );
+        same(&seed_dir.join("files/big"), &leech_dir.join("files/big"), &files);
+        fs::remove_dir_all(leech_dir).unwrap();
+    }
     fs::remove_dir_all(seed_dir).unwrap();
-    fs::remove_dir_all(leech_dir).unwrap();
 }
