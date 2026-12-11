@@ -8,7 +8,9 @@
 //!
 //! Each is counted twice, against the client's limit and the torrent's, and waits the
 //! longer of the two. A limit that changes is felt by those that are waiting already,
-//! and not only by whoever comes next.
+//! and not only by whoever comes next; and what waited for its turn and is let go of
+//! before it came gives the turn back, or a torrent that stops would leave the others
+//! waiting for blocks that are not to go.
 
 use std::{
     future::pending,
@@ -42,20 +44,25 @@ impl SpeedLimits {
 struct Limit {
     began: Instant,
     bucket: Mutex<Bucket>,
-    rate: watch::Sender<Option<Rate>>,
+    /// What it is, and since when: those that wait work out what is left of their
+    /// wait as it was then, and not as it is when they come to hear of it.
+    rate: watch::Sender<(Option<Rate>, Instant)>,
 }
 
-/// What is left of a wait under one limit.
+/// Something counted against one limit, and when its turn is.
 struct Owed {
+    limit: Arc<Limit>,
+    bytes: u32,
     until: Instant,
     /// The limit it was worked out under.
     under: Option<Rate>,
-    changes: watch::Receiver<Option<Rate>>,
+    changes: watch::Receiver<(Option<Rate>, Instant)>,
 }
 
 impl Limit {
-    fn new(rate: Option<Rate>) -> Limit {
-        Limit { began: Instant::now(), bucket: Mutex::new(Bucket::new(rate)), rate: watch::Sender::new(rate) }
+    fn new(rate: Option<Rate>) -> Arc<Limit> {
+        let began = Instant::now();
+        Arc::new(Limit { began, bucket: Mutex::new(Bucket::new(rate)), rate: watch::Sender::new((rate, began)) })
     }
 
     fn bucket(&self) -> MutexGuard<'_, Bucket> {
@@ -70,22 +77,46 @@ impl Limit {
         // Whoever counts meanwhile has either the old limit and is told of the new, or
         // has the new: the two are changed as one.
         let mut bucket = self.bucket();
-        bucket.set(rate, self.at(Instant::now()));
-        self.rate.send_replace(rate);
+        let now = Instant::now();
+        bucket.set(rate, self.at(now));
+        self.rate.send_replace((rate, now));
     }
 
-    fn take(&self, bytes: u32) -> Option<Owed> {
+    fn take(self: &Arc<Self>, bytes: u32) -> Owed {
         let mut bucket = self.bucket();
         let now = Instant::now();
-        let wait = bucket.take(bytes, self.at(now));
-        (!wait.is_zero()).then(|| Owed { until: now + wait, under: bucket.rate(), changes: self.rate.subscribe() })
+        let until = now + bucket.take(bytes, self.at(now));
+        Owed { limit: self.clone(), bytes, until, under: bucket.rate(), changes: self.rate.subscribe() }
+    }
+}
+
+impl Owed {
+    /// The limit changed. What was left of the wait when it did is what it is under
+    /// the new one; and what was counted against no limit at all, and has not gone
+    /// yet for waiting on another, is counted against the one there is now.
+    fn rescale(&mut self) {
+        let (is, since) = *self.changes.borrow_and_update();
+        if self.under.is_none() && is.is_some() {
+            *self = self.limit.take(self.bytes);
+        } else {
+            self.until = since + rescaled(self.until.saturating_duration_since(since), self.under, is);
+            self.under = is;
+        }
+    }
+
+    /// It is not to go after all: its turn is for whoever counts next.
+    fn give_back(&self) {
+        if self.under.is_some() {
+            let mut bucket = self.limit.bucket();
+            bucket.give_back(self.bytes, self.limit.at(Instant::now()));
+        }
     }
 }
 
 /// The limits of the client, or of one torrent: on what comes, and on what goes.
 pub(crate) struct Pair {
-    download: Limit,
-    upload: Limit,
+    download: Arc<Limit>,
+    upload: Arc<Limit>,
 }
 
 impl Pair {
@@ -141,38 +172,48 @@ impl Through {
     }
 }
 
-/// A wait for a turn, under the client's limit and the torrent's.
+/// A wait for a turn, under the client's limit and the torrent's. Dropped before it
+/// is over, it gives the turn back.
 pub(crate) struct Wait {
-    owed: [Option<Owed>; 2],
+    owed: [Owed; 2],
+    over: bool,
 }
 
 impl Wait {
-    fn of(owed: [Option<Owed>; 2]) -> Option<Wait> {
-        owed.iter().any(Option::is_some).then_some(Wait { owed })
+    /// Nothing, where neither limit keeps it waiting: it goes, and there is no more
+    /// to be said of it.
+    fn of(owed: [Owed; 2]) -> Option<Wait> {
+        let now = Instant::now();
+        // Made only where there is a wait: one made and let go of gives its turn back.
+        owed.iter().any(|owed| owed.until > now).then(|| Wait { owed, over: false })
     }
 
     /// Waits it out: the longer of the two, as each stands when its limit changes.
     /// Let go of and taken up again, it goes on from where it was.
     pub(crate) async fn over(&mut self) {
-        /// A limit changed: what was left of the wait is what it is under the new one.
-        async fn changed(owed: &mut Option<Owed>) {
-            let Some(owed) = owed else { return pending().await };
+        async fn changed(owed: &mut Owed) {
             if owed.changes.changed().await.is_err() {
                 // Nobody is left to change it.
                 return pending().await;
             }
-            let (now, is) = (Instant::now(), *owed.changes.borrow_and_update());
-            owed.until = now + rescaled(owed.until.saturating_duration_since(now), owed.under, is);
-            owed.under = is;
+            owed.rescale();
         }
-        loop {
-            let Some(until) = self.owed.iter().flatten().map(|owed| owed.until).max() else { return };
+        while !self.over {
+            let until = self.owed[0].until.max(self.owed[1].until);
             let [first, second] = &mut self.owed;
             tokio::select! {
-                () = sleep_until(until.into()) => return,
+                () = sleep_until(until.into()) => self.over = true,
                 () = changed(first) => {}
                 () = changed(second) => {}
             }
+        }
+    }
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if !self.over {
+            self.owed.iter().for_each(Owed::give_back);
         }
     }
 }
@@ -258,6 +299,19 @@ mod tests {
         through.torrent.set(SpeedLimits::of(0, 10_000));
         wait.over().await;
         assert!(near(began.elapsed(), 1000), "{:?}", began.elapsed());
+        // What waits under one limit is counted against the other when that is set,
+        // though there was none when it came: taken off the first, it waits still.
+        let through =
+            Through { client: Pair::new(SpeedLimits::default()), torrent: Pair::new(SpeedLimits::of(0, 1000)) };
+        assert!(through.going(60_000).is_none());
+        let mut waits = [through.going(5000).expect("a minute"), through.going(5000).expect("and more")];
+        through.client.set(SpeedLimits::of(0, 10_000));
+        through.torrent.set(SpeedLimits::default());
+        let began = Instant::now();
+        for wait in &mut waits {
+            wait.over().await;
+        }
+        assert!(near(began.elapsed(), 500), "{:?}", began.elapsed());
         // And one that was being waited out and was let go of goes on where it was.
         let through =
             Through { client: Pair::new(SpeedLimits::of(0, 10_000)), torrent: Pair::new(SpeedLimits::default()) };
@@ -269,5 +323,27 @@ mod tests {
         wait.over().await;
         wait_again.over().await;
         assert!(near(began.elapsed(), 600), "{:?}", began.elapsed());
+    }
+
+    #[tokio::test]
+    async fn what_waited_for_a_turn_and_is_let_go_of_leaves_nobody_waiting_behind_it() {
+        // A torrent with ten blocks waiting to go stops: each would have been a second
+        // of the client's limit, and another torrent's block goes as if they had not been.
+        let client = Pair::new(SpeedLimits::of(0, 16_000));
+        let stops = Through { client: client.clone(), torrent: Pair::new(SpeedLimits::default()) };
+        let stays = Through { client, torrent: Pair::new(SpeedLimits::default()) };
+        assert!(stops.going(16_000).is_none());
+        let waits: Vec<Wait> = (0..10).map(|_| stops.going(16_000).expect("a turn to wait for")).collect();
+        let mut behind = stays.going(16_000).expect("eleven seconds");
+        assert!(timeout(Duration::from_millis(100), behind.over()).await.is_err());
+        drop(behind);
+        drop(waits);
+        let began = Instant::now();
+        let mut wait = stays.going(16_000).expect("the second that is left of the first block");
+        wait.over().await;
+        assert!(near(began.elapsed(), 900), "{:?}", began.elapsed());
+        // One that was waited out is not given back, whenever it is let go of.
+        drop(wait);
+        assert!(near(taking(&stays, 1, 1, false).await, 1000));
     }
 }

@@ -141,7 +141,12 @@ the order they came. A limit that changes changes how long is waited, by those t
 wait already as by those that come after, and not how much is owed: taken off and
 put back, it gives nothing away. And under a limit on what comes, no more is asked of
 all the peers together than comes in a few seconds at that speed, and a peer whose
-block waits to be read is not taken for late: what keeps it is us.
+block waits to be read is not taken for late, nor for gone: what keeps it is us, for
+as long as everything owing takes to read, which is longer when the limit came down
+on what was asked for already. What a peer that has stopped answering owes takes
+none of that room, or one such peer could hold all there is under a small limit. And
+what was counted and is not to go after all, its turn not having come, gives the
+turn back.
 
 **A hole in a router is made at a third peer's word.** Two peers each behind a router
 reach one another only if each sends to the other at the one moment, and a peer both

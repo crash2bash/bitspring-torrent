@@ -576,7 +576,18 @@ impl Torrent {
     pub fn set_download_limit(&mut self, rate: Option<limit::Rate>, now: Time) {
         let seconds = self.config.tuning.queue_seconds;
         self.owing_at_most = rate.map(|rate| limit::owing_at_most(rate, seconds, BLOCK));
-        let kept = rate.map_or(Duration::ZERO, |rate| limit::kept_waiting(rate, seconds, BLOCK));
+        // More may be owing than the limit now allows, asked for when it allowed more:
+        // all of that is read before a block asked for now. Until it has come down to
+        // what is allowed, nobody is waited for any less long than they were.
+        let owing: usize = self.peers.values().map(|peer| peer.owed.len()).sum();
+        let owing = u32::try_from(owing).unwrap_or(u32::MAX);
+        let kept = match (rate, self.owing_at_most) {
+            (Some(rate), Some(most)) => {
+                let kept = limit::kept_waiting(rate, owing.max(most), BLOCK);
+                if owing > most { kept.max(self.kept_waiting) } else { kept }
+            }
+            _ => Duration::ZERO,
+        };
         if kept != self.kept_waiting {
             self.kept_waiting = kept;
             for peer in self.peers.values_mut() {
@@ -986,7 +997,10 @@ impl Torrent {
             }
             peer.uploaded_since_tick = 0;
             peer.refused = false;
-            if now.since(peer.heard) >= self.config.dead_after {
+            // One that owes a block may have sent it, and whatever it said after, to
+            // wait unread for as long as a limit keeps it: it is not gone for that.
+            let kept = if peer.owed.is_empty() { Duration::ZERO } else { self.kept_waiting };
+            if now.since(peer.heard) >= self.config.dead_after.max(kept) {
                 dead.push(*key);
                 continue;
             }
@@ -1295,7 +1309,10 @@ impl Torrent {
         }
         let mut room = peer.pace.room(now) as usize;
         if let Some(most) = self.owing_at_most {
-            let owing: usize = self.peers.values().map(|peer| peer.owed.len()).sum();
+            // What one that has stopped answering owes is not on its way: it takes no
+            // room from those that answer, or one such peer could hold all there is.
+            let answers = |peer: &&Peer| !peer.pace.silent(now);
+            let owing: usize = self.peers.values().filter(answers).map(|peer| peer.owed.len()).sum();
             room = room.min((most as usize).saturating_sub(owing));
         }
         if room == 0 {
@@ -2053,6 +2070,102 @@ mod tests {
         assert_eq!(asked(&drain(&mut torrent)), [0, 0, 2, 2]);
         torrent.tick(at(9500));
         assert!(!drain(&mut torrent).is_empty());
+    }
+
+    #[test]
+    fn one_that_stops_answering_under_a_limit_does_not_hold_the_little_there_is_room_for() {
+        let mut torrent = empty();
+        // Held to less than a block in the seconds that are looked ahead: one block
+        // may be owing, and the first peer is asked for it.
+        torrent.set_download_limit(limit::Rate::new(5000), at(0));
+        for key in 1..=2 {
+            torrent.peer_connected(PeerKey(key), OLD, at(0));
+            torrent.message(PeerKey(key), &Message::Bitfield(&[0xff]), at(0));
+            torrent.message(PeerKey(key), &Message::Unchoke, at(0));
+        }
+        let asked = |outputs: &[Output]| (1..=2).map(|key| requests(outputs, key).len()).collect::<Vec<_>>();
+        assert_eq!(asked(&drain(&mut torrent)), [1, 0]);
+        // It says now and then that it is there, and sends nothing. For as long as any
+        // peer is waited for, nobody else is asked: the block may be waiting to be read.
+        let mut second = 0;
+        let mut pass = |torrent: &mut Torrent, seconds: u64| {
+            let mut outputs = Vec::new();
+            for _ in 0..seconds {
+                second += 1;
+                if second % 20 == 0 {
+                    torrent.message(PeerKey(1), &Message::KeepAlive, at(second * 1000));
+                    torrent.message(PeerKey(2), &Message::KeepAlive, at(second * 1000));
+                }
+                torrent.tick(at(second * 1000));
+                outputs.extend(drain(torrent));
+            }
+            (outputs, second * 1000)
+        };
+        assert_eq!(pass(&mut torrent, 30).0, []);
+        // Then it has stopped, and what it owes is no longer taken to be on its way:
+        // the other is asked, and asked again for as long as it sends, whatever the
+        // first is still owing or is tried with.
+        let (outputs, mut now) = pass(&mut torrent, 1);
+        assert_eq!(asked(&outputs), [0, 1]);
+        let mut next = requests(&outputs, 2)[0];
+        for _ in 0..20 {
+            now += 3000;
+            give(&mut torrent, 2, next, at(now));
+            let more = requests(&drain(&mut torrent), 2);
+            assert_eq!(more.len(), 1, "at {now}");
+            next = more[0];
+        }
+        assert_eq!(torrent.peer_count(), 2);
+    }
+
+    #[test]
+    fn under_a_limit_one_that_owes_a_block_is_not_gone_for_as_long_as_we_may_be_keeping_it() {
+        let mut torrent = empty();
+        // Sixty-four bytes a second: a block is more than four minutes in the reading,
+        // and whatever its peer says meanwhile waits behind it.
+        torrent.set_download_limit(limit::Rate::new(64), at(0));
+        for key in 1..=2 {
+            torrent.peer_connected(PeerKey(key), OLD, at(0));
+            torrent.message(PeerKey(key), &Message::Bitfield(&[0xff]), at(0));
+            torrent.message(PeerKey(key), &Message::Unchoke, at(0));
+        }
+        drain(&mut torrent);
+        let mut closed = Vec::new();
+        for second in 1..=1100u64 {
+            torrent.tick(at(second * 1000));
+            let gone = drain(&mut torrent).into_iter().filter_map(|output| match output {
+                Output::Close { peer, .. } => Some((peer.0, second)),
+                _ => None,
+            });
+            closed.extend(gone);
+        }
+        // The one that was asked for nothing and said nothing is gone when any is; the
+        // one that owes the block, when the block could have been read twice over.
+        assert_eq!(closed, [(2, 240), (1, 1024)]);
+    }
+
+    #[test]
+    fn what_was_asked_for_before_a_limit_came_down_is_waited_for_as_long_as_it_takes_under_it() {
+        let mut torrent = empty();
+        for key in 1..=4 {
+            torrent.peer_connected(PeerKey(key), OLD, at(0));
+            torrent.message(PeerKey(key), &Message::Bitfield(&[0xff]), at(0));
+            torrent.message(PeerKey(key), &Message::Unchoke, at(0));
+        }
+        // Eight blocks are owing, and what comes is then held to a thousand bytes a
+        // second: the last of them is more than two minutes from being read, and it is
+        // not asked of anybody else for that, nor its peer taken to have stopped.
+        assert_eq!(drain(&mut torrent).len(), 4 + 8);
+        torrent.set_download_limit(limit::Rate::new(1024), at(0));
+        for second in 1..=200u64 {
+            // Told every second how fast it may go, as whoever drives it does.
+            torrent.set_download_limit(limit::Rate::new(1024), at(second * 1000));
+            torrent.tick(at(second * 1000));
+            // Nothing is said to anybody but that we are here still.
+            let still_here = |output: &Output| matches!(output, Output::Send { message: Outgoing::KeepAlive, .. });
+            assert!(drain(&mut torrent).iter().all(still_here), "{second}");
+        }
+        assert_eq!((torrent.asked_twice(), torrent.peer_count()), (0, 4));
     }
 
     #[test]

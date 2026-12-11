@@ -129,12 +129,18 @@ struct Sink<'a, E, W> {
 }
 
 impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
-    async fn take(&mut self, mut bytes: &[u8]) -> Result<(), String> {
+    async fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
         // Counted against what may come before more is read: what is left unread
         // is what tells the server to send no faster, as it tells a peer.
         if let Some(mut turn) = self.limits.coming(bytes.len()) {
             turn.over().await;
         }
+        self.put(bytes).await
+    }
+
+    /// What is put into the blocks without having come from anywhere: the filler
+    /// between files, which no server sends and no limit is for.
+    async fn put(&mut self, mut bytes: &[u8]) -> Result<(), String> {
         while !bytes.is_empty() {
             let Some(block) = self.blocks.front() else { return Err("it sends more than it was asked for".to_owned()) };
             let whole = PIECE_HEADER_LEN + block.length as usize;
@@ -290,7 +296,7 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
         let mut left = part.length;
         while left > 0 {
             let here = left.min(zeros.len() as u64) as usize;
-            sink.take(&zeros[..here]).await?;
+            sink.put(&zeros[..here]).await?;
             left -= here as u64;
         }
         return Ok(());

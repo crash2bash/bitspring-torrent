@@ -174,7 +174,10 @@ connection: what a peer sends faster than that stays unread, the peer finds the
 connection full, and slows, which is the only way there is to say "slower" to a
 peer, over TCP or uTP or to a web server. One that goes is counted before it is
 written, and nothing else waits behind it: what is said to a peer besides blocks is
-little, and some of it is what keeps blocks coming. A torrent is told how fast it
+little, and some of it is what keeps blocks coming. What waits for its turn and is
+let go of before it comes (its peer gone, its torrent stopped) gives the turn back,
+so that nothing is waited for by the torrents that go on; and what waits under one
+limit when the other is set is counted against that one then. A torrent is told how fast it
 may fetch (its own limit, or its part of the client's among the torrents that are
 fetching), and asks for no more than a few seconds of that. It is blocks that are
 counted; the rest of what goes between peers is not, and is a little on top.
@@ -271,7 +274,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- Of limits: counting what is not blocks; giving a torrent that fetches little the
+- Of limits: counting what is not blocks; moving up those that wait behind a turn
+  that was given back (it goes to whoever comes next); giving a torrent that fetches little the
   part of the client's limit that another could use (each has an equal part of what
   is asked for, though what comes is first come, first read); fewer peers uploaded to
   where a limit makes each of them slow; and a limit kept between runs, which is for

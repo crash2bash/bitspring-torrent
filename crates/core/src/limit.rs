@@ -58,6 +58,16 @@ impl Bucket {
         from.since(now)
     }
 
+    /// `bytes` that were counted are not to go after all, and their turn had not come:
+    /// whoever counts next has it. Nothing is made of it beyond what a limit that went
+    /// unused keeps anyway.
+    pub fn give_back(&mut self, bytes: u32, now: Time) {
+        let Some(rate) = self.rate else { return };
+        let cost = cost(u64::from(bytes), rate).as_micros() as u64;
+        let least = now.micros().saturating_sub(SAVED.as_micros() as u64);
+        self.paid = Time::from_micros(self.paid.micros().saturating_sub(cost).max(least.min(self.paid.micros())));
+    }
+
     /// The limit changes. What is owed stays owed, and takes as long as it does at the
     /// new speed: a limit taken off and put back gives nothing away.
     pub fn set(&mut self, rate: Option<Rate>, now: Time) {
@@ -89,10 +99,10 @@ pub fn owing_at_most(rate: Rate, seconds: f64, block: u32) -> u32 {
 }
 
 /// How long a block may be kept from being read under a limit, by the limit and no
-/// fault of whoever sent it: all that may be owing has to be read before it, and it is
-/// itself read no faster than the limit. Twice that, to be past doubt.
-pub fn kept_waiting(rate: Rate, seconds: f64, block: u32) -> Duration {
-    (Duration::from_secs_f64(seconds) + cost(u64::from(block), rate)) * 2
+/// fault of whoever sent it: the `owing` blocks that may be read before it take their
+/// time, and it is itself read no faster than the limit. Twice that, to be past doubt.
+pub fn kept_waiting(rate: Rate, owing: u32, block: u32) -> Duration {
+    cost((u64::from(owing) + 1) * u64::from(block), rate).saturating_mul(2)
 }
 
 #[cfg(test)]
@@ -188,6 +198,31 @@ mod tests {
     }
 
     #[test]
+    fn what_was_counted_and_does_not_go_is_given_back_to_whoever_counts_next() {
+        let mut bucket = Bucket::new(rate(1000));
+        // Three wait their turns, a second apart, and the second of them goes away.
+        assert_eq!(bucket.take(1000, at(0)), Duration::ZERO);
+        assert_eq!((bucket.take(1000, at(0)), bucket.take(1000, at(0))), (1000 * MS, 2000 * MS));
+        bucket.give_back(1000, at(500));
+        // The next to come has the turn that would have been a fourth.
+        assert_eq!(bucket.take(1000, at(500)), 1500 * MS);
+        // Given back long after its turn would have been, it is no more than what a
+        // limit that went unused keeps: nothing is made by counting and not going.
+        let mut bucket = Bucket::new(rate(1000));
+        bucket.take(1000, at(0));
+        for _ in 0..50 {
+            bucket.give_back(1000, at(5000));
+        }
+        assert_eq!((bucket.take(200, at(5000)), bucket.take(1, at(5000))), (Duration::ZERO, Duration::ZERO));
+        assert_eq!(bucket.take(1, at(5000)), MS);
+        // And of no limit there is nothing to give back.
+        let mut bucket = Bucket::new(None);
+        bucket.give_back(1000, at(0));
+        bucket.set(rate(1000), at(0));
+        assert_eq!((bucket.take(200, at(0)), bucket.take(1, at(0))), (Duration::ZERO, 200 * MS));
+    }
+
+    #[test]
     fn no_more_is_owing_under_a_limit_than_a_few_seconds_of_it() {
         let blocks = |bytes: u32| owing_at_most(Rate::new(bytes).unwrap(), 3.0, 16_384);
         assert_eq!((blocks(1), blocks(1000), blocks(16_384), blocks(100 * 1024)), (1, 1, 3, 19));
@@ -195,7 +230,8 @@ mod tests {
         assert_eq!(owing_at_most(Rate::new(1000).unwrap(), 3.0, 0), 3000);
         // And a block is not late under it sooner than all of that could be read, and
         // the block itself: which under a small limit is long.
-        let kept = |bytes: u32| kept_waiting(Rate::new(bytes).unwrap(), 3.0, 16_384);
-        assert_eq!((kept(16_384), kept(1024), kept(u32::MAX)), (8000 * MS, 38_000 * MS, 6000 * MS + 6 * MS / 1000));
+        let kept = |bytes: u32, owing: u32| kept_waiting(Rate::new(bytes).unwrap(), owing, 16_384);
+        assert_eq!((kept(16_384, 3), kept(1024, 1), kept(1024, 10)), (8000 * MS, 64_000 * MS, 352_000 * MS));
+        assert!(kept(1, u32::MAX) > Duration::from_secs(1 << 40));
     }
 }

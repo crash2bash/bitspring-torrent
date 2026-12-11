@@ -231,9 +231,9 @@ impl Pace {
     /// How long it may keep us waiting for a block before it is taken to have stopped
     /// answering: long enough that a peer which is only late is not mistaken for one.
     pub fn gives_up_after(&self) -> Duration {
-        // Never sooner than its block is late: one kept waiting by us for longer than
-        // any peer is waited for has not stopped answering by that.
-        (self.patience() * 3).min(self.tuning.silence).max(self.patience())
+        // Never sooner than we may ourselves have kept its block waiting: one kept so
+        // for longer than any peer is waited for has not stopped answering by that.
+        (self.patience() * 3).min(self.tuning.silence).max(self.kept)
     }
 
     /// Whether it has stopped answering, and not begun again. Such a peer is asked for
@@ -330,6 +330,29 @@ mod tests {
             pace.arrived(at(now), BLOCK);
         }
         now
+    }
+
+    #[test]
+    fn it_is_waited_for_no_longer_than_is_said_unless_it_is_we_that_keep_it_waiting() {
+        // One whose first block took a quarter of a minute is slow, by all that is
+        // known of it: its next is late after longer than anybody is waited for, and
+        // it is taken to have stopped when that long has passed and no later.
+        let mut pace = Pace::new(None, Tuning::default());
+        pace.asked(at(0), 2);
+        pace.arrived(at(15_000), BLOCK);
+        pace.arrived(at(60_000), BLOCK);
+        pace.asked(at(60_000), 1);
+        let silence = Tuning::default().silence;
+        assert!(pace.patience() > silence, "{:?}", pace.patience());
+        assert_eq!(pace.gives_up_after(), silence);
+        // Kept waiting by us for longer than that, it has that long.
+        pace.kept_waiting(silence * 3, at(60_000));
+        assert_eq!((pace.patience(), pace.gives_up_after()), (silence * 3, silence * 3));
+        assert!(!pace.silent(at(60_000) + silence * 3) && pace.silent(at(60_001) + silence * 3));
+        // And when we keep it no more, it is waited for as from then.
+        pace.kept_waiting(Duration::ZERO, at(200_000));
+        assert_eq!(pace.gives_up_after(), silence);
+        assert!(!pace.silent(at(200_000) + silence) && pace.silent(at(200_001) + silence));
     }
 
     #[test]
