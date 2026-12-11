@@ -153,9 +153,11 @@ when more is wanted after all. Those who were told that we want nothing of anybo
 (BEP 21) are told that we do, lest they take us for a seed: in a handshake said
 again, which says it either way, and under the number of its own that clients made
 with libtorrent have for it (`upload_only`), who take nothing back for a second
-handshake; and a peer that says so of itself that way is heard. A block already
-asked for of a piece that is wanted no more is taken if it comes, and asked of
-nobody again.
+handshake; and a peer that says so of itself that way is heard. They are told the
+same when the last of what is wanted comes, which they could not tell from what we
+have. A block already asked for of a piece that is wanted no more is taken if it
+comes, and asked of nobody again; and once none of the rest of such a piece is owed
+by anybody, what is here of it is let go, not kept for as long as the torrent is.
 
 **What is made is read before it is given out.** A torrent made here (`make`) is read
 again by the same reader that reads everybody's, before a byte of the files is

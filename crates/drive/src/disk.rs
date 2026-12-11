@@ -186,14 +186,23 @@ impl Files {
         files.apart = files.said_apart(apart);
         // What was kept apart before: each by its name, if it is as long as it should
         // be. Anything else in the folder is nothing of ours to read.
-        for entry in fs::read_dir(parts).into_iter().flatten().flatten() {
+        // No such folder is nothing kept. One that cannot be read is not that: taken
+        // for it, pieces that are here would be written down as gone, and what is
+        // kept of them thrown away the next time for being of pieces that are not.
+        let kept = match fs::read_dir(parts) {
+            Ok(kept) => Some(kept),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        for entry in kept.into_iter().flatten() {
+            let entry = entry?;
             let name = entry.file_name();
             let named = name.to_str().and_then(|name| name.split_once('.'));
             let Some((Ok(piece), Ok(file))) = named.map(|(piece, file)| (piece.parse(), file.parse())) else {
                 continue;
             };
             let length = files.part_of(piece, file).map(|(_, length)| u64::from(length));
-            if length.is_some() && entry.metadata().ok().map(|meta| meta.len()) == length {
+            if length.is_some() && Some(entry.metadata()?.len()) == length {
                 files.parted.insert((piece, file));
             }
         }
@@ -801,6 +810,14 @@ mod tests {
         // A piece that turns out not to be here has nothing kept of it.
         files.keep_only(&having(3, &[0]));
         assert!(files.parted.is_empty() && !parts.join("1.2").exists() && !parts.join("1.1").exists());
+        // Where they are kept cannot be gone through: that is not nothing kept, and
+        // nothing is believed or written down on the strength of it.
+        drop(files);
+        fs::remove_dir_all(&parts).unwrap();
+        fs::write(&parts, b"in the way").unwrap();
+        assert!(Files::new(&files_in, &info, &parts, &[true, false, true]).is_err());
+        fs::remove_file(&parts).unwrap();
+        assert!(Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap().parted.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 

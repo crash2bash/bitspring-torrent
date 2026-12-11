@@ -573,6 +573,16 @@ impl Picker {
         Some(from)
     }
 
+    /// Pieces begun that are wanted no more, of which nobody owes a block: what is here
+    /// of them waits for the rest, which is not coming.
+    pub fn stranded(&self) -> Vec<u32> {
+        let owed = |slot: &Slot| matches!(slot, Slot::Asked(_) | Slot::AskedTwice(..));
+        let stranded = |piece: u32, partial: &Partial| {
+            self.priority(piece) == SKIP && partial.free > 0 && !partial.slots.iter().any(owed)
+        };
+        self.partials.iter().filter(|(piece, partial)| stranded(**piece, partial)).map(|(piece, _)| *piece).collect()
+    }
+
     /// A piece that was here is not any more: its file was deleted, or a later check
     /// found the disk had spoiled it.
     pub fn piece_lost(&mut self, piece: u32) {

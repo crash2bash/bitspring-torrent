@@ -604,16 +604,43 @@ impl Torrent {
                 self.picker.set_priority(piece, *priority);
             }
         }
+        self.let_go_of_stranded();
         let finished = self.picker.is_finished();
         if finished && !self.said_finished {
             self.out.push_back(Output::Finished);
         }
         self.said_finished = finished;
-        // One that was told we want nothing of anybody is told that we do after all,
-        // and the other way about: it may tell others we are a seed, or let us go for
-        // one when it has all of it itself. It is said as it was said, all of it again
-        // and this either way; and under the number of its own that some have for it,
-        // who take nothing back for a second handshake.
+        self.tell_whether_we_want(now);
+        for key in self.peers.keys().copied().collect::<Vec<_>>() {
+            self.interest(key, now);
+        }
+        self.part_ways();
+        self.fill_all(now);
+    }
+
+    /// What is here of a piece that is wanted no more, with none of the rest of it owed
+    /// by anybody, is let go: kept, it would be kept for as long as the torrent is,
+    /// and so would every other that was begun when what is wanted was changed.
+    fn let_go_of_stranded(&mut self) {
+        for piece in self.picker.stranded() {
+            let here = self.picker.senders(piece);
+            let came = (0u32..).zip(&here).filter(|(_, from)| from.is_some());
+            self.wasted += came.map(|(index, _)| u64::from(self.layout.block_len(Block { piece, index }))).sum::<u64>();
+            self.picker.piece_failed(piece);
+            self.out.push_back(Output::Discard { piece, remember: false });
+        }
+    }
+
+    /// One that was told we want nothing of anybody is told that we do after all, and
+    /// the other way about: it may tell others we are a seed, or let us go for one when
+    /// it has all of it itself. It is said as it was said, all of it again and this
+    /// either way; and under the number of its own that some have for it, who take
+    /// nothing back for a second handshake.
+    fn tell_whether_we_want(&mut self, now: Time) {
+        let finished = self.picker.is_finished();
+        if !self.peers.values().any(|peer| peer.told_upload_only.is_some_and(|told| told != finished)) {
+            return;
+        }
         let ours = self.greeting().encode_again();
         for (key, peer) in &mut self.peers {
             if peer.told_upload_only.is_some_and(|told| told != finished) {
@@ -624,11 +651,12 @@ impl Torrent {
                 }
             }
         }
-        for key in self.peers.keys().copied().collect::<Vec<_>>() {
-            self.interest(key, now);
-        }
-        self.part_ways();
-        self.fill_all(now);
+    }
+
+    /// Where a peer can be gone to, if that is known: where we went to it, or where it
+    /// came from with the port it says it listens on.
+    pub fn listens_at(&self, key: PeerKey) -> Option<SocketAddr> {
+        self.peers.get(&key).and_then(|peer| peer.addr)
     }
 
     /// The pieces something is waiting to play, the most pressing first. While there are
@@ -1022,6 +1050,9 @@ impl Torrent {
                 if self.picker.is_finished() && !self.said_finished {
                     self.said_finished = true;
                     self.out.push_back(Output::Finished);
+                    // By what they are told we have, peers cannot tell that it is all
+                    // we want when it is not all there is: they are told.
+                    self.tell_whether_we_want(now);
                     self.part_ways();
                 }
             }
@@ -1059,6 +1090,9 @@ impl Torrent {
 
     /// Time has passed. To be called about once a second.
     pub fn tick(&mut self, now: Time) {
+        // Of those that were waited for when what is wanted changed: by now they have
+        // come, or will not.
+        self.let_go_of_stranded();
         let passed =
             self.last_tick.replace(now).map(|last| now.since(last).as_secs_f64()).filter(|passed| *passed > 0.0);
         let mut dead = Vec::new();
@@ -2360,6 +2394,67 @@ mod tests {
         assert!(torrent.peers[&PeerKey(2)].upload_only);
         torrent.message(PeerKey(2), &Message::Extended { id: UPLOAD_ONLY_ID, payload: &[0] }, at(now));
         assert!(!torrent.peers[&PeerKey(2)].upload_only);
+    }
+
+    #[test]
+    fn one_that_stays_is_told_when_the_last_of_what_is_wanted_has_come() {
+        use crate::picker::{NORMAL, SKIP};
+        let mut torrent = empty();
+        let mut wanted = [SKIP; PIECES as usize];
+        wanted[2] = NORMAL;
+        torrent.set_priorities(&wanted, at(0));
+        // One with nothing, who stays when we are done: by what it is told we have,
+        // it cannot tell that one piece of eight is all we want.
+        torrent.peer_connected(PeerKey(2), Hello { extended: true, ..OLD }, at(0));
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let mut now = 0;
+        let rest = serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(rest.contains(&Output::Finished) && torrent.peer_count() == 1);
+        let told: Vec<Option<i64>> = said(&rest, 2)
+            .into_iter()
+            .filter_map(|said| match said {
+                Outgoing::Extended { id: 0, payload } => {
+                    let written = crate::bencode::decode(&payload, crate::bencode::Limits::MESSAGE).unwrap();
+                    Some(written.root.get("upload_only").and_then(|is| is.as_int()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told, [None, Some(1)]);
+    }
+
+    #[test]
+    fn what_is_here_of_a_piece_wanted_no_more_is_let_go_once_none_of_the_rest_is_owed() {
+        use crate::picker::{NORMAL, SKIP};
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        let first = asked[0];
+        assert!(asked.iter().filter(|request| request.piece == first.piece).count() > 1);
+        assert!(matches!(give(&mut torrent, 1, first, at(1)), Verdict::Keep(_)));
+        // Wanted no more, with more of it asked for: that may come yet, and with it
+        // the piece may be whole.
+        let mut wanted = [NORMAL; PIECES as usize];
+        wanted[first.piece as usize] = SKIP;
+        torrent.set_priorities(&wanted, at(2));
+        torrent.tick(at(3));
+        let let_go =
+            |torrent: &mut Torrent| drain(torrent).contains(&Output::Discard { piece: first.piece, remember: false });
+        assert!(!let_go(&mut torrent));
+        // It will not: the one that owed it is gone. What came of it came for nothing.
+        torrent.peer_closed(PeerKey(1), at(4));
+        torrent.tick(at(5));
+        assert!(let_go(&mut torrent));
+        assert_eq!(torrent.wasted(), u64::from(first.length));
+        torrent.tick(at(6));
+        assert!(!let_go(&mut torrent));
+        // Wanted again, it is begun again from nothing.
+        wanted[first.piece as usize] = NORMAL;
+        torrent.set_priorities(&wanted, at(7));
+        seed_joins(&mut torrent, 3, OLD, at(7));
+        let mut now = 7;
+        let rest = serve(&mut torrent, &mut now, |_, _| true, |_| None);
+        assert!(rest.contains(&Output::Finished) && torrent.have().all());
     }
 
     #[test]

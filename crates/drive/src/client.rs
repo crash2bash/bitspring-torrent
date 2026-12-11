@@ -954,6 +954,9 @@ struct Conn {
     we_went: bool,
     /// Gone to on a stranger's word alone: no tracker and no user has told of it.
     stranger: bool,
+    /// Where it can be gone to: where we went to it, or, of one that came, where it
+    /// has said it listens, once it has.
+    listens: Option<SocketAddr>,
     /// What is said over it is hidden from whoever is between.
     hidden: bool,
     /// It is over uTP.
@@ -1062,6 +1065,8 @@ struct Tried {
     times: u32,
     /// It was gone to and not reached, the last time: and not parted from.
     unreached: bool,
+    /// It was gone to on a stranger's word alone.
+    stranger: bool,
 }
 
 /// Bytes a second, from what the counters were a second ago, smoothed.
@@ -1450,7 +1455,14 @@ impl Running {
             Event::Peer(key, _) if !self.lines.contains_key(&key) => {}
             Event::Peer(key, FromPeer::Frame(frame)) => match (self.decoder.decode(&frame), &mut self.what) {
                 (Ok(Some((message, _))), What::Here(whole)) => {
-                    if let Verdict::Keep(block) = whole.torrent.message(key, &message, now) {
+                    let verdict = whole.torrent.message(key, &message, now);
+                    // One that came has said, it may be, where it listens.
+                    if matches!(message, torrent_core::wire::Message::Extended { id: 0, .. })
+                        && let Some(conn) = self.lines.get_mut(&key).filter(|conn| !conn.we_went)
+                    {
+                        conn.listens = whole.torrent.listens_at(key);
+                    }
+                    if let Verdict::Keep(block) = verdict {
                         let seed = self.lines.get(&key).and_then(|conn| conn.seed);
                         if let Some(seed) = seed.and_then(|seed| self.seeds.get_mut(seed)) {
                             seed.gave = true;
@@ -1501,8 +1513,8 @@ impl Running {
                     }
                     self.meet(stream, theirs, addr, true, dial.stranger);
                 }
-                (Some(_), Err(unmet)) => {
-                    self.leave_alone(addr, !unmet.reached);
+                (Some(dial), Err(unmet)) => {
+                    self.leave_alone(addr, !unmet.reached, dial.stranger);
                     // It may be behind a router that lets nothing in: one that told
                     // of it may bring us together. Not twice over for the one peer;
                     // and not one that was there and would not have us, which is so
@@ -1640,11 +1652,14 @@ impl Running {
     /// named, as such; one only a stranger told of, as that, if strangers are heard.
     fn go_back(&mut self) {
         let private = matches!(&self.what, What::Here(whole) if whole.info.private);
-        let were: Vec<SocketAddr> =
-            self.tried.iter().filter(|(_, tried)| !tried.unreached).map(|(addr, _)| *addr).collect();
-        for addr in were {
+        let were: Vec<(SocketAddr, bool)> = self
+            .tried
+            .iter()
+            .filter(|(_, tried)| !tried.unreached)
+            .map(|(addr, tried)| (*addr, tried.stranger))
+            .collect();
+        for (addr, stranger) in were {
             self.tried.remove(&addr);
-            let stranger = !self.vouched.contains(&addr);
             if self.no_use_going(addr) || (stranger && private) {
                 continue;
             }
@@ -1870,7 +1885,9 @@ impl Running {
         let (hidden, utp) = (stream.hidden(), stream.over_utp());
         let limits = self.limits.clone();
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, limits, self.events.clone(), wrap);
-        let conn = Conn { line, addr, we_went, stranger, hidden, utp, id: theirs.peer_id, seed: None };
+        // One that came over uTP came from the socket it listens at.
+        let listens = (we_went || utp).then_some(addr);
+        let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id: theirs.peer_id, seed: None };
         self.lines.insert(key, conn);
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
@@ -1890,14 +1907,14 @@ impl Running {
     }
 
     /// A peer is not to be tried again for a while, longer each time.
-    fn leave_alone(&mut self, addr: SocketAddr, unreached: bool) {
+    fn leave_alone(&mut self, addr: SocketAddr, unreached: bool, stranger: bool) {
         let times = self.tried.get(&addr).map_or(0, |tried| tried.times) + 1;
         // Those left alone longest ago have had their rest, whatever it was.
         if self.tried.len() >= MOST_TRIED {
             self.tried.retain(|_, tried| tried.at.elapsed() < LONGEST_REDIAL);
         }
         if self.tried.len() < MOST_TRIED {
-            self.tried.insert(addr, Tried { at: Instant::now(), times, unreached });
+            self.tried.insert(addr, Tried { at: Instant::now(), times, unreached, stranger });
         }
     }
 
@@ -1905,9 +1922,11 @@ impl Running {
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
             self.went(key, &conn);
-            match conn.seed {
-                Some(seed) => self.seed_over(seed, false),
-                None => self.leave_alone(conn.addr, false),
+            match (conn.seed, conn.listens) {
+                (Some(seed), _) => self.seed_over(seed, false),
+                // Where it can be gone to, which is not where one that came came from.
+                (None, Some(listens)) => self.leave_alone(listens, false, conn.stranger),
+                (None, None) => {}
             }
             let now = self.now();
             match &mut self.what {
@@ -1943,7 +1962,9 @@ impl Running {
         if lied {
             self.banned.insert(conn.addr.ip());
         }
-        self.leave_alone(conn.addr, false);
+        if let Some(listens) = conn.listens {
+            self.leave_alone(listens, false, conn.stranger);
+        }
     }
 
     /// Where a peer that is gone was is remembered for a while.
@@ -2027,8 +2048,17 @@ impl Running {
             let mut id = *b"-WS0000-------------";
             id[12..].copy_from_slice(&(key.0 as u64).to_be_bytes());
             let addr = SocketAddr::from(([0, 0, 0, 0], 0));
-            let conn =
-                Conn { line, addr, we_went: true, stranger: false, hidden, utp: false, id: PeerId(id), seed: Some(at) };
+            let conn = Conn {
+                line,
+                addr,
+                we_went: true,
+                stranger: false,
+                listens: None,
+                hidden,
+                utp: false,
+                id: PeerId(id),
+                seed: Some(at),
+            };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
             let hello = Hello { fast: true, extended: false, addr: None, dialed: true, dht: false, utp: false };
@@ -2069,7 +2099,7 @@ impl Running {
                 Output::Save { piece } => {
                     let bytes = u64::from(whole.info.layout.piece_len(piece));
                     whole.missing = whole.missing.saturating_sub(bytes);
-                    let all = whole.torrent.have().all();
+                    let all = whole.missing == 0;
                     // One that came though it is wanted no more was not counted.
                     if whole.torrent.picker().priority(piece) > SKIP {
                         whole.left = whole.left.saturating_sub(bytes);
@@ -2083,6 +2113,9 @@ impl Running {
                     // The last of all of it: a tracker is told that it is complete,
                     // whether or not that piece was one of those wanted.
                     if all {
+                        // With nothing left, said first: it is not told complete
+                        // with what was left a moment ago still said to be left.
+                        self.tell();
                         self.phase.send_if_modified(|phase| {
                             let completed = *phase == Phase::Fetching;
                             if completed {
