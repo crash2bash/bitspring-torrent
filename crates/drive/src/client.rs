@@ -446,16 +446,20 @@ struct Open {
     disk: u32,
     /// The reading of the files is to be given up.
     off: Arc<AtomicBool>,
+    /// Somebody hears how far the reading of the files has come. While a torrent is
+    /// added nobody does, and what was said would lie in the way of what is said
+    /// to it first of all.
+    heard: bool,
 }
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield)> {
-    let Open { swarm, dir, state, start, chosen, events, disk, off } = with;
+    let Open { swarm, dir, state, start, chosen, events, disk, off, heard } = with;
     let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
     let report = move |done| match done {
-        // How far it has come is said to whoever is listening, and not waited with:
-        // while a torrent is added, nobody is.
-        Done::Checking { .. } => drop(events.try_send(Event::Disk(disk, done))),
+        // How far it has come is said to whoever is listening, and not waited with.
+        Done::Checking { .. } if heard => drop(events.try_send(Event::Disk(disk, done))),
+        Done::Checking { .. } => {}
         done => drop(events.blocking_send(Event::Disk(disk, done))),
     };
     let apart = apart(&info, &chosen);
@@ -727,7 +731,7 @@ impl Client {
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
                 let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
-                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off };
+                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false };
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have)| Some((info, disk, have)))
             })
@@ -1895,6 +1899,9 @@ impl Running {
         let opening = tokio::task::spawn_blocking(move || {
             keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, with))
         });
+        // Its files are read from now, if they are to be, and not from when it is
+        // first said how far that has come.
+        self.checking = (self.start == Start::Check).then(|| (0, info.piece_count()));
         self.what = What::Opening(info, opening);
         self.tell_the_network();
         self.tell();
@@ -1911,6 +1918,7 @@ impl Running {
             events: self.events.clone(),
             disk: self.disk,
             off: self.off.clone(),
+            heard: true,
         }
     }
 
@@ -1952,8 +1960,11 @@ impl Running {
             }
         }
         self.go_back();
-        // Whoever reads a file of it reads no more: what it would read may not be there.
+        // Whoever reads a file of it reads no more: what it would read may not be
+        // there. They are forgotten with that, and are in the way of nobody who
+        // reads after.
         self.readers.let_go();
+        self.readers = Readers::default();
         let What::Here(mut whole) = std::mem::replace(&mut self.what, What::Still) else { return };
         self.before.downloaded += whole.torrent.downloaded();
         self.before.uploaded += whole.torrent.uploaded();
@@ -1963,9 +1974,11 @@ impl Running {
         let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check));
         let opened = info.clone();
         let opening = tokio::task::spawn_blocking(move || {
-            // All that was asked of the disk is done, and safe, before the files are read.
+            // All that was asked of the disk is done, and safe, before the files are
+            // read: what could not be made safe may read as if it were, being in the
+            // system's keeping still, and is not to be written down as here for that.
             if let Some(disk) = disk {
-                disk.close();
+                disk.close().map_err(io::Error::other)?;
             }
             open(opened, with)
         });
@@ -2416,6 +2429,11 @@ impl Running {
             last_parting: self.last_parting.clone(),
             trackers: self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
             dht: self.searched,
+            // What it had done before its files were read again, it has done still,
+            // whatever came of the reading.
+            downloaded: self.before.downloaded,
+            uploaded: self.before.uploaded,
+            wasted: self.before.wasted,
             ..Stats::default()
         };
         let before = &self.before;
@@ -2424,15 +2442,7 @@ impl Running {
             // Its files are read again: what it is, is known as it was, and what of
             // it is here is not.
             What::Opening(info, _) if self.again => {
-                stats = Stats {
-                    described: true,
-                    pieces: info.piece_count(),
-                    size: info.layout.size(),
-                    downloaded: before.downloaded,
-                    uploaded: before.uploaded,
-                    wasted: before.wasted,
-                    ..stats
-                };
+                stats = Stats { described: true, pieces: info.piece_count(), size: info.layout.size(), ..stats };
             }
             What::Opening(..) | What::Still => {}
             What::Here(whole) => {
@@ -2467,7 +2477,8 @@ impl Running {
         stats.checking = self.checking;
         // While its files are read again, a tracker is told what it was told before:
         // what is left is not known, and is not said to be nothing or everything.
-        if !self.again {
+        // Nor of one that has come to a stand: what was last so is so still.
+        if !self.again && !matches!(self.what, What::Still) {
             let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: missing };
             self.counters.send_replace(counters);
         }
@@ -2481,6 +2492,9 @@ impl Running {
 
     /// Stops: the trackers are told, the peers let go, and what was written made safe.
     async fn wind_up(mut self) {
+        // Files that are being read to find what is here are read no further, from
+        // now: it may be as long as reading all of them, and nothing is lost by it.
+        self.off.store(true, Ordering::Relaxed);
         let completed = *self.phase.borrow() == Phase::Completed;
         self.phase.send_replace(Phase::Stopped { completed });
         // Told for certain, however much else the node has been told and not yet heard.
@@ -2496,9 +2510,6 @@ impl Running {
         }
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
-        // Not one whose files are still being read to find what is here, which is
-        // given up: it may be as long as reading all of them, and nothing is lost by it.
-        self.off.store(true, Ordering::Relaxed);
         let disk = match std::mem::replace(&mut self.what, What::Still) {
             What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, _)| disk),
             What::Here(mut whole) => {

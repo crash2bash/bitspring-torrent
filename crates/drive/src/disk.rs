@@ -508,7 +508,7 @@ impl Journal {
 /// was asked and made it safe; [`Disk::close`] waits for that.
 pub(crate) struct Disk {
     jobs: Option<mpsc::Sender<Job>>,
-    thread: Option<thread::JoinHandle<()>>,
+    thread: Option<thread::JoinHandle<Result<(), String>>>,
 }
 
 struct Worker {
@@ -586,6 +586,11 @@ impl Disk {
                         have.set(piece, true);
                     }
                 }
+                // Called off while the last of it was read: as if before.
+                if off.load(Ordering::Relaxed) {
+                    let why = "the reading of the torrent's files was called off";
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, why));
+                }
                 have
             }
         };
@@ -618,13 +623,14 @@ impl Disk {
                     Ok(None) => {}
                     Err(error) => {
                         report(Done::Failed(error.to_string()));
-                        return;
+                        return Err(error.to_string());
                     }
                 }
             }
-            if let Err(error) = worker.flush() {
+            worker.flush().map_err(|error| {
                 report(Done::Failed(error.to_string()));
-            }
+                error.to_string()
+            })
         })?;
         Ok((Disk { jobs: Some(jobs), thread: Some(thread) }, have))
     }
@@ -636,11 +642,14 @@ impl Disk {
         }
     }
 
-    /// Waits until everything asked has been done and is safe on the disk.
-    pub fn close(mut self) {
+    /// Waits until everything asked has been done and is safe on the disk; or says
+    /// why it is not.
+    pub fn close(mut self) -> Result<(), String> {
         self.jobs = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        match self.thread.take().map(thread::JoinHandle::join) {
+            Some(Ok(ended)) => ended,
+            Some(Err(_)) => Err("the disk's thread fell over".to_owned()),
+            None => Ok(()),
         }
     }
 }
@@ -800,7 +809,7 @@ mod tests {
         assert!(!journal.exists());
         let (disk, have) = open(false).unwrap();
         assert_eq!(have, having(3, &[0, 1, 2]));
-        disk.close();
+        disk.close().unwrap();
         assert!(journal.exists());
         fs::remove_dir_all(dir).unwrap();
     }
