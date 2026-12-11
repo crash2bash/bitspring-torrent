@@ -83,6 +83,8 @@ struct Peer {
     owed: u32,
     /// It would not give a piece, or took too long: it is not asked again.
     unwilling: bool,
+    /// What it calls itself, if it has said.
+    client: Option<String>,
 }
 
 /// The fetching of one torrent's description.
@@ -149,6 +151,11 @@ impl Fetch {
         self.peers.get(&key).and_then(|peer| peer.listens)
     }
 
+    /// What a peer calls itself, if it has said: its own word, for showing.
+    pub fn client(&self, key: PeerKey) -> Option<&str> {
+        self.peers.get(&key).and_then(|peer| peer.client.as_deref())
+    }
+
     pub fn peer_connected(&mut self, key: PeerKey, hello: Hello, now: Time) {
         if !hello.extended {
             // One that knows no extensions has no way to give a description.
@@ -193,6 +200,9 @@ impl Fetch {
                 // A later handshake may name only what has changed: what it leaves
                 // unsaid stays as it was.
                 peer.greeted = true;
+                if let Some(client) = theirs.client.as_ref().filter(|client| !client.trim().is_empty()) {
+                    peer.client = Some(client.clone());
+                }
                 if let Some(change) = theirs.said_of(UT_METADATA) {
                     peer.their_id = change;
                 }
@@ -677,6 +687,11 @@ mod tests {
         // One that can give and asks us all the same is told we have none to give.
         comes(&mut fetch, 4, 8, 100, at(30));
         assert_eq!(asked(&drain(&mut fetch), 4, 8), [0]);
+        // What it calls itself, once it has said, is kept for showing.
+        assert_eq!(fetch.client(PeerKey(4)), None);
+        let named = ExtendedHandshake { client: Some("Some Client 1.2".to_owned()), ..ExtendedHandshake::default() };
+        fetch.message(PeerKey(4), &Message::Extended { id: 0, payload: &named.encode() }, at(30));
+        assert_eq!((fetch.client(PeerKey(4)), fetch.client(PeerKey(9))), (Some("Some Client 1.2"), None));
         let request = MetadataMessage::Request { piece: 0 }.encode();
         fetch.message(PeerKey(4), &Message::Extended { id: OUR_ID, payload: &request }, at(31));
         let refusal = Outgoing::Extended { id: 8, payload: MetadataMessage::Reject { piece: 0 }.encode() };

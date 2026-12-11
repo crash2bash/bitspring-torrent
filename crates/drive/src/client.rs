@@ -1132,11 +1132,13 @@ impl WebSeed {
     /// again is the one it was, with what it did. Says whether it is new, and the
     /// place it took if that was another's before.
     fn take(seeds: &mut Vec<WebSeed>, url: String) -> Option<Option<usize>> {
-        if let Some(at) = seeds.iter().position(|seed| seed.url == url) {
-            return std::mem::take(&mut seeds[at].away).then_some(None);
-        }
-        if seeds.iter().filter(|seed| !seed.away).count() >= MOST_SEEDS {
+        let known = seeds.iter().position(|seed| seed.url == url);
+        if known.is_some_and(|at| !seeds[at].away) || seeds.iter().filter(|seed| !seed.away).count() >= MOST_SEEDS {
             return None;
+        }
+        if let Some(at) = known {
+            seeds[at].away = false;
+            return Some(None);
         }
         let new = WebSeed { url, asked: false, gave: false, failed: 0, again: None, lied: false, away: false };
         // The place of one that was taken away, and sooner of one that did no wrong:
@@ -2185,7 +2187,12 @@ impl Running {
         let said = |(key, conn): (&PeerKey, &Conn)| {
             let view = torrent.and_then(|torrent| torrent.peer(*key));
             // What it calls itself, sooner than what its id is read as.
-            let client = view.as_ref().and_then(|view| view.client.clone()).or_else(|| conn.id.client());
+            let calls_itself = match (&view, &self.what) {
+                (Some(view), _) => view.client.clone(),
+                (None, What::Asking(fetch)) => fetch.client(*key).map(str::to_owned),
+                (None, _) => None,
+            };
+            let client = calls_itself.or_else(|| conn.id.client());
             let Conn { addr, id, we_went, utp, hidden, .. } = *conn;
             PeerInfo { addr, id, client, we_went, utp, hidden, view }
         };
@@ -2885,12 +2892,15 @@ mod tests {
         assert_eq!(WebSeed::take(&mut seeds, url(3)), Some(None));
         assert_eq!(WebSeed::take(&mut seeds, url(1)), Some(None));
         assert_eq!((seeds[1].state(), seeds.len()), (WebSeedState::Lied, 3));
-        // No more than so many at a time, however many were named.
+        // No more than so many at a time, however many were named: not one that is
+        // new, and not one that was taken away and is given again.
+        (seeds[1].away, seeds[1].lied) = (true, true);
         for n in 4..40 {
             WebSeed::take(&mut seeds, url(n));
         }
         assert_eq!(seeds.iter().filter(|seed| !seed.away).count(), MOST_SEEDS);
         assert_eq!(WebSeed::take(&mut seeds, url(40)), None);
+        assert_eq!((WebSeed::take(&mut seeds, url(1)), seeds[1].away), (None, true));
         // And of those that lied and were taken away, no more are remembered than
         // there is room for: the place of one is taken when there is no other.
         for round in 0..MOST_SEEDS_KEPT {

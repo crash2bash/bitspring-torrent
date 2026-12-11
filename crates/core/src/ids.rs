@@ -131,6 +131,10 @@ impl PeerId {
         // Three numbers, each a digit or a letter standing for more than nine; and a
         // fourth where it is a digit and not nought, which with most is a build.
         let [major, minor, patch, build] = version.map(|c| (c as char).to_digit(36));
+        // Transmission before its fourth wrote a number and two digits after the point.
+        if let (b"TR", Some(major @ 0..=3), Some(tens @ 0..=9), Some(ones @ 0..=9)) = (&[*a, *b], major, minor, patch) {
+            return Some(format!("{name} {major}.{tens}{ones}"));
+        }
         let (Some(major), Some(minor), Some(patch)) = (major, minor, patch) else { return Some(name.to_owned()) };
         let build = build.filter(|build| (1..=9).contains(build)).map(|build| format!(".{build}")).unwrap_or_default();
         Some(format!("{name} {major}.{minor}.{patch}{build}"))
@@ -218,6 +222,8 @@ mod tests {
         let called = |id: &[u8; 20]| PeerId(*id).client();
         assert_eq!(called(b"-qB46A0-abcdefghijkl").as_deref(), Some("qBittorrent 4.6.10"));
         assert_eq!(called(b"-TR4040-abcdefghijkl").as_deref(), Some("Transmission 4.0.4"));
+        assert_eq!(called(b"-TR2940-abcdefghijkl").as_deref(), Some("Transmission 2.94"));
+        assert_eq!(called(b"-TR3000-abcdefghijkl").as_deref(), Some("Transmission 3.00"));
         assert_eq!(called(b"-UT355W-abcdefghijkl").as_deref(), Some("µTorrent 3.5.5"));
         assert_eq!(called(b"-lt0D80-abcdefghijkl").as_deref(), Some("libTorrent 0.13.8"));
         assert_eq!(called(b"-DE2112-abcdefghijkl").as_deref(), Some("Deluge 2.1.1.2"));

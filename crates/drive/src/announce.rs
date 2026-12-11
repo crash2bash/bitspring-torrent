@@ -484,7 +484,8 @@ impl Tier {
                     self.urls.insert(0, answered);
                     return Ok(answer);
                 }
-                Err(_) if at == 0 && !self.listed(&url) => return Err(true),
+                // The first taken away meanwhile, whichever of them was being asked.
+                Err(_) if !self.urls.first().is_some_and(|first| self.listed(first)) => return Err(true),
                 // A stand-in taken away while it was asked: the next is asked as ever.
                 Err(why) => self.note(&url, TrackerState::Failed(why)),
             }
