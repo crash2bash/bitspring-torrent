@@ -53,6 +53,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `utp` | A connection over UDP that gives way to everything else on the line (uTP, BEP 29): the packets, and one end of a connection, which is told what was heard and what time it is and says what datagram to send next. What is lost is sent again; how much is sent at once goes by how long packets stand in a queue on the way (LEDBAT) |
+| `socks` | Going somewhere through a proxy (SOCKS5, RFC 1928 and 1929): where the proxy is and who we are to it, read from an address as it is written; what is said to it, and what is made of what it says. The password is in nothing that is printed |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 | `choice` | How much a piece is wanted, from how much the files with a byte in it are: as much as the most wanted of them; and how much of a file is here |
 | `stream` | Which pieces those that read a file while it comes are waiting for: what each reads now, then what each reads next, turn about, a little way on and never past the end of its file |
@@ -275,7 +276,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked, moving them, trackers and web seeds given and taken away while a torrent runs, and how it stands with each peer. `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, and a proxy everything is gone to through (`socks`). `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

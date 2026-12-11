@@ -31,8 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, SKIP, SpeedLimits,
-    Start, Stats, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, Proxy, SKIP,
+    SpeedLimits, Start, Stats, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1543,6 +1543,169 @@ async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() 
     for dir in [seed_dir, leech_dir] {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+/// A proxy on this machine (SOCKS5) that takes whoever comes to where they ask, if
+/// they come with this name and password where it wants one. Where it was asked to
+/// go is kept, as it was asked: by an address, or by a name.
+async fn socks_proxy(login: Option<(&'static str, &'static str)>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut from, _) = listener.accept().await.unwrap();
+            let asked = kept.clone();
+            tokio::spawn(async move {
+                let mut head = [0; 2];
+                from.read_exact(&mut head).await.ok()?;
+                assert_eq!(head[0], 5, "not SOCKS5");
+                let mut ways = vec![0; usize::from(head[1])];
+                from.read_exact(&mut ways).await.ok()?;
+                let way = if login.is_some() { 2 } else { 0 };
+                if !ways.contains(&way) {
+                    from.write_all(&[5, 0xff]).await.ok()?;
+                    return None;
+                }
+                from.write_all(&[5, way]).await.ok()?;
+                if let Some((name, password)) = login {
+                    let counted = async |from: &mut TcpStream| {
+                        let mut bytes = vec![0; usize::from(from.read_u8().await.ok()?)];
+                        from.read_exact(&mut bytes).await.ok()?;
+                        Some(bytes)
+                    };
+                    assert_eq!(from.read_u8().await.ok()?, 1);
+                    let (theirs, word) = (counted(&mut from).await?, counted(&mut from).await?);
+                    let right = theirs == name.as_bytes() && word == password.as_bytes();
+                    from.write_all(&[1, u8::from(!right)]).await.ok()?;
+                    if !right {
+                        return None;
+                    }
+                }
+                let mut request = [0; 4];
+                from.read_exact(&mut request).await.ok()?;
+                assert_eq!(request[..3], [5, 1, 0], "asked for something other than to be taken somewhere");
+                let host = match request[3] {
+                    1 => Ipv4Addr::from(from.read_u32().await.ok()?).to_string(),
+                    3 => {
+                        let mut name = vec![0; usize::from(from.read_u8().await.ok()?)];
+                        from.read_exact(&mut name).await.ok()?;
+                        String::from_utf8(name).unwrap()
+                    }
+                    other => panic!("an address of kind {other}"),
+                };
+                let to = format!("{host}:{}", from.read_u16().await.ok()?);
+                asked.lock().unwrap().push(to.clone());
+                let Ok(mut there) = TcpStream::connect(&to).await else {
+                    from.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+                    return None;
+                };
+                // Where it went from, said as a name, which is the longest way to say it.
+                from.write_all(&[&[5, 0, 0, 3, 5][..], b"proxy", &[0, 0]].concat()).await.ok()?;
+                let _ = tokio::io::copy_bidirectional(&mut from, &mut there).await;
+                Some(())
+            });
+        }
+    });
+    (port, asked)
+}
+
+async fn client_through(proxy: &str) -> Client {
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    started(Config { listen, torrent, proxy: Some(Proxy::parse(proxy).unwrap()), ..Config::default() }).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_cannot_be_is_not_gone_to() {
+    let (seed_dir, leech_dir, out_dir) = (scratch("proxy-seed"), scratch("proxy-leech"), scratch("proxy-out"));
+    let (over_http, swarms) = http_tracker().await;
+    let (over_udp, others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(500_001, 61))];
+    let torrent = make(
+        &seed_dir.join("files"),
+        "through",
+        &files,
+        32 * 1024,
+        &[std::slice::from_ref(&over_http), std::slice::from_ref(&over_udp)],
+    );
+    // The one that has it tells no tracker: nobody hears of the other from one, and
+    // nobody goes to it but through what it goes through.
+    let seeding = client().await;
+    let alone = Add { trackers: Vec::new(), ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(alone).await.unwrap();
+    whole(&mut seed).await;
+    let where_it_is: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+
+    // The other goes through a proxy that wants a name and a password, and has them.
+    let (port, asked) = socks_proxy(Some(("name", "p@ss:word"))).await;
+    let leeching = client_through(&format!("socks5h://name:p%40ss%3Aword@127.0.0.1:{port}")).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &leech_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
+    let stats = until(&mut leech, |stats| {
+        matches!(stats.trackers[0].state, TrackerState::Answered { .. }) && failed(&stats.trackers[1])
+    })
+    .await;
+    // The proxy was asked to go to the peer and to the tracker over HTTP, and the
+    // tracker saw what came from it; the tracker over UDP was not asked at all, there
+    // being no way to it through the proxy.
+    let tracker_at = over_http.strip_prefix("http://").unwrap().split('/').next().unwrap().to_owned();
+    let went: Vec<String> = asked.lock().unwrap().clone();
+    assert!(went.contains(&where_it_is.to_string()) && went.contains(&tracker_at), "{went:?}");
+    assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port() && told.event == "started"));
+    let why = TrackerState::Failed("a tracker over UDP is not asked through a proxy".to_owned());
+    assert_eq!(stats.trackers[1].state, why);
+    assert!(others.lock().unwrap().told.is_empty());
+    leech.stop().await;
+    same(&seed_dir.join("files/through"), &leech_dir.join("files/through"), &files);
+
+    // One that has not the password goes nowhere: not round the proxy either.
+    let so_far = asked.lock().unwrap().len();
+    let shut_out = client_through(&format!("socks5://name:another@127.0.0.1:{port}")).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &out_dir, Start::Journal) };
+    let mut outside = shut_out.add(from).await.unwrap();
+    let stats = until(&mut outside, |stats| failed(&stats.trackers[0])).await;
+    let TrackerState::Failed(why) = &stats.trackers[0].state else { unreachable!() };
+    assert!(why.contains("would not let us in"), "{why}");
+    // Long enough for the peer it was told of to have been gone to, had it been.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stats = outside.stats();
+    assert_eq!((stats.have, stats.peers, stats.downloaded), (0, 0, 0));
+    assert_eq!(asked.lock().unwrap().len(), so_far);
+    assert!(others.lock().unwrap().told.is_empty());
+    outside.stop().await;
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir, out_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_web_seed_is_asked_through_the_proxy_and_not_by_a_name_of_this_machine() {
+    let dir = scratch("proxy-web");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_000, 62))];
+    let torrent = described("proxied", &files, 32 * 1024, &[], false);
+    let (web, asked_of_it) = web_server(served("proxied", &files), Gives::Parts).await;
+    let (port, asked) = socks_proxy(None).await;
+    // A proxy that looks names up is given them; so a name that looks like this
+    // machine's, or one of a network of somebody's own, is not given it at all.
+    let leeching = client_through(&format!("socks5h://127.0.0.1:{port}")).await;
+    let by_name = Add { web_seeds: vec![format!("http://localhost:{web}/")], ..adding(&torrent, &dir, Start::Check) };
+    let mut leech = leeching.add(by_name).await.unwrap();
+    let stats = until(&mut leech, |stats| matches!(stats.seeds[..], [(_, WebSeedState::NoUse { .. })])).await;
+    assert_eq!((stats.have, asked.lock().unwrap().len(), asked_of_it.lock().unwrap().len()), (0, 0, 0));
+    // By its address, it is this machine, which is believed about itself here: asked
+    // through the proxy, and all of the torrent comes from it.
+    assert_eq!(leech.add_web_seeds(vec![format!("http://127.0.0.1:{web}/")]).await, Ok(1));
+    whole(&mut leech).await;
+    assert_eq!(asked.lock().unwrap().first(), Some(&format!("127.0.0.1:{web}")));
+    assert!(!asked_of_it.lock().unwrap().is_empty());
+    leech.stop().await;
+    assert!(fs::read(dir.join("files/proxied/a.bin")).unwrap() == files[0].1);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

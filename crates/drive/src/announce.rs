@@ -26,8 +26,11 @@ use tokio_rustls::{
 };
 use torrent_core::{
     PeerId,
+    socks::Proxy,
     tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, udp},
 };
+
+use crate::proxy::through_to;
 
 pub(crate) const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
 /// How long a tracker has to answer over HTTP, from reaching it to its last byte.
@@ -128,9 +131,18 @@ pub(crate) async fn secured(
     }
 }
 
-async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>) -> Result<Vec<u8>, String> {
+async fn fetch(
+    url: &HttpUrl<'_>,
+    request: &[u8],
+    tls: Option<&TlsConnector>,
+    proxy: Option<&Proxy>,
+) -> Result<Vec<u8>, String> {
     let said = |error: io::Error| error.to_string();
-    let stream = TcpStream::connect((url.host, url.port)).await.map_err(said)?;
+    let stream = match proxy {
+        Some(proxy) => through_to(proxy, url.host, url.port).await,
+        None => TcpStream::connect((url.host, url.port)).await,
+    };
+    let stream = stream.map_err(said)?;
     if !url.secure {
         return talk(stream, request).await.map_err(said);
     }
@@ -142,13 +154,14 @@ async fn over_http(
     announce: &Announce,
     tracker_id: Option<&[u8]>,
     tls: Option<&TlsConnector>,
+    proxy: Option<&Proxy>,
 ) -> Result<Answer, String> {
     let mut url = url.to_owned();
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
         let parsed = HttpUrl::parse(&url).ok_or("not an address of a tracker")?;
         let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
-        let bytes = fetch(&parsed, &request, tls).await?;
+        let bytes = fetch(&parsed, &request, tls, proxy).await?;
         let scheme = if parsed.secure { "https" } else { "http" };
         match tracker::http_reply(&bytes).map_err(|error| error.to_string())? {
             HttpReply::Body(body) => return tracker::http_answer(&body).map_err(|error| error.to_string()),
@@ -204,11 +217,21 @@ async fn over_udp(url: &str, announce: &Announce) -> Result<Answer, String> {
 }
 
 /// Asks one tracker.
-pub(crate) async fn ask(url: &str, announce: &Announce, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+pub(crate) async fn ask(
+    url: &str,
+    announce: &Announce,
+    tracker_id: Option<&[u8]>,
+    proxy: Option<&Proxy>,
+) -> Result<Answer, String> {
     if tracker::udp_host(url).is_some() {
+        // What is to go through a proxy goes through it or not at all: asked from
+        // here, it would be told where we are, which the proxy is there to keep.
+        if proxy.is_some() {
+            return Err("a tracker over UDP is not asked through a proxy".to_owned());
+        }
         over_udp(url, announce).await
     } else {
-        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None)).await;
+        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None, proxy)).await;
         asked.unwrap_or_else(|_| Err("no answer".to_owned()))
     }
 }
@@ -309,6 +332,8 @@ pub(crate) struct Trackers {
     word: watch::Sender<Word>,
     /// Given the peers a tracker names.
     found: Found,
+    /// Trackers are asked through this proxy, and those that cannot be are not asked.
+    proxy: Option<Arc<Proxy>>,
     tiers: Vec<JoinHandle<()>>,
     /// The number of the next tier.
     next: usize,
@@ -320,6 +345,7 @@ impl Trackers {
         counters: watch::Receiver<Counters>,
         phase: watch::Receiver<Phase>,
         found: impl Fn(Vec<SocketAddr>) + Send + Sync + 'static,
+        proxy: Option<Arc<Proxy>>,
     ) -> Trackers {
         let (states, word) = (Arc::default(), watch::Sender::new(Word::default()));
         Trackers {
@@ -332,6 +358,7 @@ impl Trackers {
             states,
             word,
             found: Arc::new(found),
+            proxy,
             tiers: Vec::new(),
             next: 0,
         }
@@ -375,6 +402,7 @@ impl Trackers {
                 phase: self.phase.clone(),
                 word: self.word.subscribe(),
                 states: self.states.clone(),
+                proxy: self.proxy.clone(),
             };
             self.next += 1;
             let found = self.found.clone();
@@ -437,6 +465,7 @@ struct Tier {
     phase: watch::Receiver<Phase>,
     word: watch::Receiver<Word>,
     states: Arc<Mutex<Vec<Tracker>>>,
+    proxy: Option<Arc<Proxy>>,
 }
 
 impl Tier {
@@ -458,7 +487,7 @@ impl Tier {
         let want = if left == 0 || event == Event::Stopped { 0 } else { WANT };
         let Tier { swarm, peer_id, port, key, .. } = *self;
         let announce = Announce { swarm, peer_id, port, uploaded, downloaded, left, event, want, key };
-        ask(url, &announce, tracker_id).await
+        ask(url, &announce, tracker_id, self.proxy.as_deref()).await
     }
 
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
@@ -786,18 +815,18 @@ mod tests {
         let believing = TlsConnector::from(Arc::new(config));
 
         let url = format!("https://localhost:{port}/announce");
-        let answer = over_http(&url, &told(), None, Some(&believing)).await.unwrap();
+        let answer = over_http(&url, &told(), None, Some(&believing), None).await.unwrap();
         assert_eq!(answer.interval, Duration::from_secs(900));
         assert_eq!(answer.peers, ["10.0.0.1:6881".parse::<SocketAddr>().unwrap()]);
         // Moved within the same place it is followed; moved into the open it is not.
         let here = format!("https://localhost:{port}/here");
-        assert_eq!(over_http(&here, &told(), None, Some(&believing)).await.unwrap().peers.len(), 1);
+        assert_eq!(over_http(&here, &told(), None, Some(&believing), None).await.unwrap().peers.len(), 1);
         let moved = format!("https://localhost:{port}/moved");
-        let refused = over_http(&moved, &told(), None, Some(&believing)).await.unwrap_err();
+        let refused = over_http(&moved, &told(), None, Some(&believing), None).await.unwrap_err();
         assert_eq!(refused, "it has moved to where nothing is secret");
 
         // As the system has it, a certificate nobody signed is nobody's: nothing is asked.
-        let unvouched = ask(&url, &told(), None).await.unwrap_err();
+        let unvouched = ask(&url, &told(), None, None).await.unwrap_err();
         assert!(!unvouched.is_empty() && unvouched != "no answer", "{unvouched}");
     }
 }

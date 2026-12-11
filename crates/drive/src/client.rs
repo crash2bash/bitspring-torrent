@@ -36,6 +36,7 @@ use torrent_core::{
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
     picker::{HIGHEST, NORMAL, Order, PeerKey, SKIP},
+    socks::Proxy,
     time::Time,
     torrent::{Hello, Holdup, Output, PeerView, Torrent, Verdict, Why},
     wire::{Decoder, HANDSHAKE_LEN, Handshake, PIECE_HEADER_LEN, Reserved, normalised},
@@ -84,6 +85,13 @@ pub struct Config {
     /// How fast, at the most, for all the torrents together: [`Client::set_limits`]
     /// changes it. Each torrent may have limits of its own besides ([`Add::limits`]).
     pub limits: SpeedLimits,
+    /// A proxy (SOCKS5) that everything we go to is gone to through: peers, trackers
+    /// over HTTP and HTTPS, web seeds. What cannot go through it is not gone to at
+    /// all: nobody over uTP or through a hole in a router, and no tracker over UDP,
+    /// each of which would be told where we are, which is what a proxy is set to
+    /// keep. What comes to us comes as ever, and the DHT, local discovery and the
+    /// router are asked as ever: whoever sets a proxy to be hidden turns those off.
+    pub proxy: Option<Proxy>,
 }
 
 impl Default for Config {
@@ -100,6 +108,7 @@ impl Default for Config {
             forward: None,
             transport: Transport::default(),
             limits: SpeedLimits::default(),
+            proxy: None,
         }
     }
 }
@@ -568,9 +577,13 @@ impl Client {
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
         let utp = wants_utp && udp.is_some();
         let udp = udp.map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
+        // Through a proxy nobody is gone to over uTP, there being no way through it
+        // for that; nor then through a hole in its router, which is made over uTP.
+        let proxy = config.proxy.clone().map(Arc::new);
         let going = Going {
             tcp: config.transport != Transport::Utp,
-            utp: udp.as_ref().filter(|_| utp).map(utp::Socket::dialer),
+            utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(utp::Socket::dialer),
+            proxy,
         };
         let (commands, node) = match node {
             Some(node) => (Some(node.commands), Some((node.known, node.task))),
@@ -778,7 +791,7 @@ impl Client {
         let ours = (swarm, self.shared.peer_id, self.shared.port, self.shared.key);
         let found = events.clone();
         let found = move |peers| drop(found.try_send(Event::Found(peers)));
-        let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found);
+        let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, self.shared.going.proxy.clone());
         its_trackers.add(trackers);
 
         let decoder = match &what {
@@ -2502,10 +2515,11 @@ impl Running {
             self.next_key += 1;
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
             let nearby = self.shared.config.nearby_web_seeds;
+            let proxy = self.shared.going.proxy.clone();
             let wrap = move |what| Event::Peer(key, what);
             let limits = self.limits.clone();
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,
@@ -2701,7 +2715,7 @@ impl Running {
             return;
         }
         let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
-        let going = Going { tcp: false, utp: Some(utp) };
+        let going = Going { tcp: false, utp: Some(utp), proxy: None };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, going).await;
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;

@@ -28,6 +28,7 @@ pub mod portmap;
 pub mod punch;
 pub mod reach;
 pub mod sim;
+pub mod socks;
 pub mod stream;
 pub mod time;
 pub mod torrent;

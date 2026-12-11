@@ -14,6 +14,7 @@
 
 use std::{
     collections::VecDeque,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -27,6 +28,7 @@ use tokio::{
 use torrent_core::{
     metainfo::Info,
     reach::Trust,
+    socks::{Proxy, To},
     torrent::Outgoing,
     tracker::HttpUrl,
     webseed::{self, Answer, Chunked, Framing, Part},
@@ -37,6 +39,7 @@ use crate::{
     announce::{AGENT, secured},
     limit::Through,
     peer::{FromPeer, Line, ToPeer},
+    proxy::through,
 };
 
 /// How long a server has to be reached in, a secret agreed with it if there is to be one.
@@ -75,6 +78,8 @@ pub(crate) struct Seed {
     pub secret: bool,
     /// How fast what it gives may come.
     pub limits: Through,
+    /// It is asked through this proxy, and no other way.
+    pub proxy: Option<Arc<Proxy>>,
 }
 
 /// The blocks asked for and not begun on.
@@ -165,24 +170,40 @@ impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
 
 /// Goes to a server, if it is where a torrent may send us.
 async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
+    let not_for_us = || "it is not where a torrent may send us".to_owned();
+    let dressed = async |stream: TcpStream| -> Result<Box<dyn Io>, String> {
+        let _ = stream.set_nodelay(true);
+        Ok(if url.secure { Box::new(secured(stream, url.host, None).await?) as Box<dyn Io> } else { Box::new(stream) })
+    };
+    // A proxy that looks names up is given the name, and nobody here is asked whose
+    // it is. Where it leads cannot be looked at then: what can be told of it is told
+    // by how it looks.
+    if let Some(proxy) = seed.proxy.as_deref().filter(|proxy| proxy.names) {
+        let may = match url.host.parse::<IpAddr>() {
+            Ok(ip) => webseed::somewhere_to_ask(ip, seed.nearby, seed.trust),
+            Err(_) => seed.nearby || !webseed::local_by_its_look(url.host),
+        };
+        if !may {
+            return Err(not_for_us());
+        }
+        let stream = through(proxy, To::Name(url.host, url.port)).await.map_err(|error| error.to_string())?;
+        return dressed(stream).await;
+    }
     let found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?;
     let mut why = "its name is nobody's".to_owned();
     // The address gone to is the one that was looked at: a name that is somewhere else
     // the next time it is asked after is looked at again then.
     for addr in found.take(4) {
         if !webseed::somewhere_to_ask(addr.ip(), seed.nearby, seed.trust) {
-            why = "it is not where a torrent may send us".to_owned();
+            why = not_for_us();
             continue;
         }
-        match TcpStream::connect(addr).await {
-            Ok(stream) => {
-                let _ = stream.set_nodelay(true);
-                return Ok(if url.secure {
-                    Box::new(secured(stream, url.host, None).await?)
-                } else {
-                    Box::new(stream)
-                });
-            }
+        let reached = match &seed.proxy {
+            Some(proxy) => through(proxy, To::Addr(addr)).await,
+            None => TcpStream::connect(addr).await,
+        };
+        match reached {
+            Ok(stream) => return dressed(stream).await,
             Err(error) => why = error.to_string(),
         }
     }

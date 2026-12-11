@@ -6,7 +6,7 @@
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
-//!     bst own [the same] [--files 0,2] ...
+//!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
 //!
@@ -38,6 +38,12 @@
 //! `--down` and `--up` say how fast it may come and go at the most, in KiB a second:
 //! nothing, or 0, is as fast as it will.
 //!
+//! `--proxy` names a proxy (SOCKS5) that everything gone to is gone to through: peers,
+//! trackers over HTTP, web seeds. `socks5h://` has the proxy look names up, so that
+//! nobody here is asked whose they are. What cannot go through it is not gone to: no
+//! peer over uTP, no tracker over UDP. The DHT, the network here and the router are
+//! asked as ever, and are for `--no-dht`, `--no-lsd` and `--no-port-forwarding`.
+//!
 //! `--files` names the files to have, by their numbers in the torrent from 0, and no
 //! others are fetched or made: as the `so` of a magnet link does, which is heeded unless
 //! `--files` says otherwise. A number the torrent has no file for chooses nothing.
@@ -68,7 +74,7 @@ use torrent_core::{
     torrent::Holdup,
 };
 use torrent_drive::{
-    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, Making, ROUTERS, Start, Stats,
+    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, Making, Proxy, ROUTERS, Start, Stats,
     TrackerState, Transport, Wanted,
 };
 
@@ -254,6 +260,11 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 only = Some(numbers.context("--files needs the numbers of the files to have, as 0,2")?);
             }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
+            "--proxy" => {
+                let said = args.next().context("--proxy needs a proxy, as socks5://host:port")?;
+                let proxy = Proxy::parse(&said).map_err(|error| anyhow::anyhow!("--proxy: {error}"))?;
+                config.proxy = Some(proxy);
+            }
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
             "--encryption" => {

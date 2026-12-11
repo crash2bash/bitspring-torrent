@@ -270,6 +270,22 @@ is, how fast it gives and takes, how much it has given that was needed and been
 given, how many pieces it has, and what each of us wants of the other. Web servers
 asked as peers are not among them: `Stats::seeds` has those.
 
+**Everything gone to is gone to through a proxy, where one is set.** `Config::proxy`
+(`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy
+(`torrent_core::socks` has what is said to it, `proxy.rs` the socket): peers,
+trackers over HTTP and HTTPS, and web seeds are gone to through it and no other
+way, with a name and a password where it wants them. `socks5h://` has the proxy
+look names up, so that nobody here is asked whose a tracker's name is; a web seed's
+name cannot then be looked at for where it leads, and is kept from a network of
+somebody's own by how it looks (`torrent_core::webseed::local_by_its_look`), an
+address by what it is, as ever. What cannot go through the proxy is not gone to at
+all, since it would be told where we are, which is what the proxy is there to
+keep: no peer over uTP or through a hole in its router, and no tracker over UDP,
+which is said of it (`TrackerState::Failed`). A proxy that cannot be reached, or
+will not let us in, is the same: nothing goes round it. What comes to us comes as
+ever, and the DHT, local discovery and the router are asked as ever: they are
+their own settings, for whoever sets a proxy to be hidden to turn off.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -320,6 +336,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - A torrent taken slowly from one client by another: each says how it stands with
   the other while it comes, who went to whom, what the other is called, how much was
   given and taken; and two that have it all are peers no more.
+- A torrent taken through a proxy on this machine that wants a name and a password:
+  the peer and the tracker over HTTP are gone to through it, the tracker over UDP is
+  not asked at all and it is said why; and with the wrong password nothing is gone
+  to, round the proxy or through it.
+- A web seed asked through a proxy that looks names up: not by a name of this
+  machine, which the proxy is never given; by its address, through the proxy.
 - A torrent nobody has and that names no web server is given one that lies, finds it
   out, and is given one that has the files, from which it takes them all; the one
   that lied, taken away and given again, is not asked again.
@@ -480,6 +502,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
   files, so that each begins a piece; and hashing on more threads than one.
+- Of a proxy: anything over UDP through it (what SOCKS5 calls UDP ASSOCIATE, which
+  few proxies have), and so trackers over UDP, uTP and the DHT through it; a proxy
+  spoken to over HTTP (`CONNECT`); one proxy for peers and another for trackers;
+  and trying it with a real one, which is somebody's to allow.
 - Of peers: which country each is in, and what part of what we asked of it has
   come; and of those that have gone, anything.
 - Of trackers: saying when each is asked next; moving one to another tier, and

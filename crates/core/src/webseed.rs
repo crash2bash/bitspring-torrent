@@ -166,6 +166,17 @@ pub fn somewhere_to_ask(ip: IpAddr, nearby: bool, trust: Trust) -> bool {
     }
 }
 
+/// Whether a name looks like one of a network of somebody's own, or of this machine:
+/// a name with no dot in it, or one that ends as such names do. For when the name is
+/// somebody else's to look up (a proxy's), and where it leads cannot be looked at: a
+/// name can be made to lead anywhere, so this keeps out no one who means to get in,
+/// only what a torrent names in passing.
+pub fn local_by_its_look(name: &str) -> bool {
+    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    const ENDS: [&str; 7] = ["localhost", "local", "lan", "home", "internal", "intranet", "home.arpa"];
+    !name.contains('.') || ENDS.iter().any(|end| name.strip_suffix(end).is_some_and(|rest| rest.ends_with('.')))
+}
+
 /// Some bytes of one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Part {
@@ -495,6 +506,25 @@ impl Chunked {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_of_somebodys_own_network_is_told_by_its_look() {
+        for local in
+            ["localhost", "LOCALHOST.", "nas", "printer.local", "a.b.lan", "router.home", "x.home.arpa", "db.internal"]
+        {
+            assert!(local_by_its_look(local), "{local}");
+        }
+        for not in [
+            "example.com",
+            "local.example.com",
+            "notlocal",
+            "lan.example",
+            "mylocalhost.example",
+            "internal.example.org.",
+        ] {
+            assert_eq!(local_by_its_look(not), !not.contains('.'), "{not}");
+        }
+    }
 
     #[test]
     fn a_file_is_where_the_seed_and_its_name_say() {
