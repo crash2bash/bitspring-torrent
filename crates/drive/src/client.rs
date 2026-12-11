@@ -398,6 +398,9 @@ const MOST_SEEDS: usize = 16;
 /// wrong only once it is all here, which may be after whoever gave it has gone.
 const MOST_GONE: usize = 256;
 const SEEDS_AT_ONCE: usize = 4;
+/// The most web seeds of a torrent that anything is remembered of, with those that
+/// were taken away after they were found to have lied.
+const MOST_SEEDS_KEPT: usize = 4 * MOST_SEEDS;
 /// How long a web seed that was no use is left alone the first time; twice as long each
 /// time after, up to the longest. One that gave anything the torrent kept was of use.
 const SEED_RETRIED: Duration = Duration::from_secs(30);
@@ -1114,23 +1117,27 @@ impl WebSeed {
 
     /// Takes one more among a torrent's, each once and no more than so many: a
     /// torrent may name as many as it likes. One that was taken away and is given
-    /// again is the one it was, with what it did. Gives the place it took, if it is new.
-    fn take(seeds: &mut Vec<WebSeed>, url: String) -> Option<usize> {
+    /// again is the one it was, with what it did. Says whether it is new, and the
+    /// place it took if that was another's before.
+    fn take(seeds: &mut Vec<WebSeed>, url: String) -> Option<Option<usize>> {
         if let Some(at) = seeds.iter().position(|seed| seed.url == url) {
-            return std::mem::take(&mut seeds[at].away).then_some(at);
+            return std::mem::take(&mut seeds[at].away).then_some(None);
         }
         if seeds.iter().filter(|seed| !seed.away).count() >= MOST_SEEDS {
             return None;
         }
         let new = WebSeed { url, asked: false, gave: false, failed: 0, again: None, lied: false, away: false };
-        match seeds.iter().position(|seed| seed.away) {
+        // The place of one that was taken away, and sooner of one that did no wrong:
+        // one found to have lied is known for it while there is room to know it by.
+        let free = |lied: bool| seeds.iter().position(|seed| seed.away && seed.lied == lied);
+        match free(false).or_else(|| free(true).filter(|_| seeds.len() >= MOST_SEEDS_KEPT)) {
             Some(at) => {
                 seeds[at] = new;
-                Some(at)
+                Some(Some(at))
             }
             None => {
                 seeds.push(new);
-                Some(seeds.len() - 1)
+                Some(None)
             }
         }
     }
@@ -2141,9 +2148,11 @@ impl Running {
         }
         let mut new = 0;
         for url in urls {
-            if let Some(at) = WebSeed::take(&mut self.seeds, url) {
+            if let Some(took) = WebSeed::take(&mut self.seeds, url) {
                 // What is remembered of whoever had the place before is not of this one.
-                self.gone.retain(|(_, whence)| !matches!(whence, Whence::Seed(seed) if *seed == at));
+                if let Some(at) = took {
+                    self.gone.retain(|(_, whence)| !matches!(whence, Whence::Seed(seed) if *seed == at));
+                }
                 new += 1;
             }
         }
@@ -2164,10 +2173,14 @@ impl Running {
             were += 1;
             let asked: Vec<PeerKey> =
                 self.lines.iter().filter(|(_, conn)| conn.seed == Some(at)).map(|(key, _)| *key).collect();
+            // Its going is our doing and no failing of its: it is left alone no
+            // longer for it, should it be given again.
+            let (failed, again) = (self.seeds[at].failed, self.seeds[at].again);
             for key in asked {
                 self.part(key);
             }
-            self.seeds[at].away = true;
+            let seed = &mut self.seeds[at];
+            (seed.failed, seed.again, seed.away) = (failed, again, true);
         }
         self.act();
         self.tell();
@@ -2795,6 +2808,46 @@ mod tests {
         assert_eq!(pieces(&Wanted::Only(vec![3])), [SKIP, SKIP, SKIP, NORMAL, NORMAL]);
         assert_eq!(wanted(&info, &Wanted::Only(vec![7, 8])), [SKIP; 5]);
         assert_eq!(wanted(&info, &Wanted::Only(vec![])), [SKIP; 5]);
+    }
+
+    #[test]
+    fn a_web_seed_taken_away_keeps_its_place_until_another_takes_it_and_what_it_did_longer() {
+        let mut seeds = Vec::new();
+        let url = |n: usize| format!("http://{n}.example/");
+        let urls = |seeds: &[WebSeed]| -> Vec<String> { seeds.iter().map(|seed| seed.url.clone()).collect() };
+        // Each once, in a place of its own.
+        assert_eq!(WebSeed::take(&mut seeds, url(0)), Some(None));
+        assert_eq!(WebSeed::take(&mut seeds, url(1)), Some(None));
+        assert_eq!(WebSeed::take(&mut seeds, url(0)), None);
+        // Taken away and given again, it is the one it was, where it was.
+        (seeds[0].away, seeds[0].failed) = (true, 3);
+        assert_eq!(WebSeed::take(&mut seeds, url(0)), Some(None));
+        assert_eq!((seeds[0].away, seeds[0].failed, seeds.len()), (false, 3, 2));
+        // Another takes the place of one taken away, with nothing of what that did.
+        seeds[0].away = true;
+        assert_eq!(WebSeed::take(&mut seeds, url(2)), Some(Some(0)));
+        assert_eq!((urls(&seeds), seeds[0].failed, seeds[0].away), (vec![url(2), url(1)], 0, false));
+        // Not the place of one found to have lied, which is known for it still when
+        // it is given again.
+        (seeds[1].away, seeds[1].lied) = (true, true);
+        assert_eq!(WebSeed::take(&mut seeds, url(3)), Some(None));
+        assert_eq!(WebSeed::take(&mut seeds, url(1)), Some(None));
+        assert_eq!((seeds[1].state(), seeds.len()), (WebSeedState::Lied, 3));
+        // No more than so many at a time, however many were named.
+        for n in 4..40 {
+            WebSeed::take(&mut seeds, url(n));
+        }
+        assert_eq!(seeds.iter().filter(|seed| !seed.away).count(), MOST_SEEDS);
+        assert_eq!(WebSeed::take(&mut seeds, url(40)), None);
+        // And of those that lied and were taken away, no more are remembered than
+        // there is room for: the place of one is taken when there is no other.
+        for round in 0..MOST_SEEDS_KEPT {
+            let at = seeds.iter().position(|seed| !seed.away).unwrap();
+            (seeds[at].away, seeds[at].lied) = (true, true);
+            assert!(WebSeed::take(&mut seeds, url(100 + round)).is_some());
+        }
+        assert_eq!(seeds.len(), MOST_SEEDS_KEPT);
+        assert_eq!(seeds.iter().filter(|seed| !seed.away).count(), MOST_SEEDS);
     }
 
     #[test]

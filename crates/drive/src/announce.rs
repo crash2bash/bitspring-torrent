@@ -462,9 +462,9 @@ impl Tier {
     }
 
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
-    /// on. `None` if none did, or if one was taken away while it was asked: what is
-    /// to be done then is not this round's to say.
-    async fn round(&mut self, event: Event, tracker_id: &mut Option<Vec<u8>>) -> Option<Answer> {
+    /// on. `Err` if none did: with `true`, the first of them was taken away while it
+    /// was asked, and what is to be done then is not this round's to say.
+    async fn round(&mut self, event: Event, tracker_id: &mut Option<Vec<u8>>) -> Result<Answer, bool> {
         for at in 0..self.urls.len() {
             let url = self.urls[at].clone();
             if !self.listed(&url) {
@@ -482,13 +482,14 @@ impl Tier {
                     }
                     let answered = self.urls.remove(at);
                     self.urls.insert(0, answered);
-                    return Some(answer);
+                    return Ok(answer);
                 }
-                Err(_) if !self.listed(&url) => return None,
+                Err(_) if at == 0 && !self.listed(&url) => return Err(true),
+                // A stand-in taken away while it was asked: the next is asked as ever.
                 Err(why) => self.note(&url, TrackerState::Failed(why)),
             }
         }
-        None
+        Err(false)
     }
 
     /// Leaves out the trackers that were taken off the torrent's list. The one that
@@ -556,7 +557,7 @@ impl Tier {
                 () => Event::None,
             };
             let mut due = match self.round(event, &mut tracker_id).await {
-                Some(answer) => {
+                Ok(answer) => {
                     reached = true;
                     failures = 0;
                     // One that first hears of the torrent when it is whole has seen
@@ -565,14 +566,10 @@ impl Tier {
                     found(answer.peers);
                     Due::new(self.asked, Instant::now(), answer.interval, answer.min_interval)
                 }
-                None => {
-                    // Some were taken away while they were asked: the rest are asked
-                    // at once, and it is no failing of theirs.
-                    let were = self.urls.len();
-                    self.leave_out(&mut reached, &mut tracker_id).await;
-                    if self.urls.len() != were {
-                        continue;
-                    }
+                // The first was taken away while it was asked: the rest are asked at
+                // once, and it is no failing of theirs.
+                Err(true) => continue,
+                Err(false) => {
                     failures += 1;
                     let wait = (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY);
                     Due::new(self.asked, Instant::now(), wait, None)
