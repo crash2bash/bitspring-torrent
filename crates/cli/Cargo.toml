@@ -14,6 +14,8 @@ torrent-engine = { path = "../engine" }
 # The engine of our own, for `bst own`.
 torrent-core = { path = "../core" }
 torrent-drive = { path = "../drive" }
+# Where `bst own` keeps journals when not told: a folder of the user's own.
+dirs = "7"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 anyhow = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

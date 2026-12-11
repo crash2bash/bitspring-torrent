@@ -386,6 +386,16 @@ impl Disk {
         report: impl Fn(Done) + Send + 'static,
     ) -> io::Result<(Disk, Bitfield)> {
         let mut files = Files::new(dir, &info)?;
+        // A torrent names its own files, and may name one as the journal is named, or a
+        // folder as the folder the journal is in: it is not let write there.
+        if let Some(kept_in) = journal.parent()
+            && files.paths.iter().flatten().any(|path| path.starts_with(kept_in))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the torrent has a file where the journals are kept: they are to be kept somewhere else",
+            ));
+        }
         let pieces = info.piece_count();
         let have = match start {
             Start::Journal => {

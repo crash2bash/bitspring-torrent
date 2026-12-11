@@ -723,7 +723,7 @@ impl Torrent {
                 }
             }
             Message::Extended { id: exchange::OUR_ID, payload } if self.config.exchange => {
-                let addrs = peer.told.heard(payload, now);
+                let addrs = peer.told.heard(payload, peer.from.map(|from| from.ip()), now);
                 if !addrs.is_empty() {
                     self.out.push_back(Output::Peers { from: key, addrs });
                 }

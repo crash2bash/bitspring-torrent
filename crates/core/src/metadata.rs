@@ -44,8 +44,8 @@ pub enum Output {
         peer: PeerKey,
         message: Outgoing,
     },
-    /// Close the connection: the peer gave pieces of something that was not the
-    /// description. It is forgotten here already.
+    /// Close the connection: the peer gave, all by itself, something that was not the
+    /// description. It is forgotten here already, and is not one to go back to.
     Lied {
         peer: PeerKey,
     },
@@ -84,6 +84,12 @@ pub struct Fetch {
     size: Option<u32>,
     slots: Vec<Slot>,
     pieces: Vec<Vec<u8>>,
+    /// What several peers gave between them was not the description, and which of them
+    /// it was there was no saying: from then on it is taken from one peer at a time,
+    /// and whoever gives a wrong one then is known.
+    one_at_a_time: bool,
+    /// The one it is being taken from, when it is one at a time.
+    sole: Option<PeerKey>,
     out: VecDeque<Output>,
     done: bool,
 }
@@ -104,6 +110,8 @@ impl Fetch {
             size: None,
             slots: Vec::new(),
             pieces: Vec::new(),
+            one_at_a_time: false,
+            sole: None,
             out: VecDeque::new(),
             done: false,
         }
@@ -248,16 +256,21 @@ impl Fetch {
             self.out.push_back(Output::Done(bytes));
             return;
         }
-        // Which of them it was there is no saying, and no need: there are other peers.
         let mut gave: Vec<PeerKey> =
             self.slots.iter().filter_map(|slot| if let Slot::Here(of) = slot { Some(*of) } else { None }).collect();
         gave.sort();
         gave.dedup();
         self.size = None;
         self.slots.clear();
-        for key in gave {
-            self.peers.remove(&key);
-            self.out.push_back(Output::Lied { peer: key });
+        self.sole = None;
+        if let [alone] = gave[..] {
+            // All of it was this one's: it lied.
+            self.peers.remove(&alone);
+            self.out.push_back(Output::Lied { peer: alone });
+        } else {
+            // One of them lied and the rest did not, and nobody is to be shut out for
+            // having been asked beside a liar: it is found out by asking each alone.
+            self.one_at_a_time = true;
         }
         for peer in self.peers.values_mut() {
             peer.owed = 0;
@@ -299,10 +312,24 @@ impl Fetch {
             self.slots = vec![Slot::Missing; pieces_of(size) as usize];
             self.pieces = vec![Vec::new(); pieces_of(size) as usize];
         }
+        if self.one_at_a_time {
+            let still = |key: &PeerKey| self.peers.get(key).is_some_and(|peer| able(peer) && peer.size == self.size);
+            if !self.sole.as_ref().is_some_and(still) {
+                // Another's turn, from the beginning: what one gave is not put with
+                // what the next gives.
+                let next = self.peers.iter().find(|(_, peer)| able(peer) && peer.size == self.size);
+                self.sole = next.map(|(key, _)| *key);
+                self.slots.fill(Slot::Missing);
+                self.pieces.iter_mut().for_each(Vec::clear);
+                for peer in self.peers.values_mut() {
+                    peer.owed = 0;
+                }
+            }
+        }
         let mut missing = (0..self.slots.len()).filter(|at| self.slots[*at] == Slot::Missing).collect::<VecDeque<_>>();
         for (key, peer) in &mut self.peers {
             let Some(id) = peer.their_id else { continue };
-            if peer.unwilling || peer.size != self.size {
+            if peer.unwilling || peer.size != self.size || (self.one_at_a_time && self.sole != Some(*key)) {
                 continue;
             }
             while peer.owed < AT_ONCE
@@ -443,6 +470,52 @@ mod tests {
         gives(&mut fetch, 2, &info, 0, at(3));
         gives(&mut fetch, 2, &info, 1, at(3));
         assert_eq!(drain(&mut fetch), [Output::Done(info)]);
+    }
+
+    #[test]
+    fn of_two_that_gave_what_was_not_it_the_one_that_lied_is_found_and_the_other_kept() {
+        let info = description(4 * PIECE as usize);
+        let wrong = description(4 * PIECE as usize + 1)[1..].to_vec();
+        for liar in [1, 2] {
+            let honest = 3 - liar;
+            let mut fetch = fetch_of(&info);
+            comes(&mut fetch, 1, 3, info.len() as u32, at(0));
+            comes(&mut fetch, 2, 3, info.len() as u32, at(0));
+            let outputs = drain(&mut fetch);
+            assert_eq!((asked(&outputs, 1, 3), asked(&outputs, 2, 3)), (vec![0, 1], vec![2, 3]));
+            let of = |peer: u32| if peer == liar { &wrong } else { &info };
+            for (peer, piece) in [(1, 0), (1, 1), (2, 2), (2, 3)] {
+                gives(&mut fetch, peer, of(peer), piece, at(1));
+            }
+            // It is not the description, and neither is shut out for it: each is asked alone.
+            let mut outputs = drain(&mut fetch);
+            assert!(!fetch.is_done() && outputs.iter().all(|output| matches!(output, Output::Send { .. })));
+            let mut shut_out = Vec::new();
+            for round in 0..8 {
+                let asked_of = |peer: u32| asked(&outputs, peer, 3);
+                assert!(asked_of(1).is_empty() || asked_of(2).is_empty(), "one at a time");
+                let turns: Vec<(u32, u32)> = [1, 2]
+                    .into_iter()
+                    .flat_map(|peer| asked_of(peer).into_iter().map(move |piece| (peer, piece)))
+                    .collect();
+                for (peer, piece) in turns {
+                    gives(&mut fetch, peer, of(peer), piece, at(2 + round));
+                }
+                outputs = drain(&mut fetch);
+                shut_out.extend(outputs.iter().filter_map(|output| match output {
+                    Output::Lied { peer } => Some(peer.0),
+                    _ => None,
+                }));
+                if fetch.is_done() {
+                    break;
+                }
+            }
+            assert!(fetch.is_done(), "liar {liar}");
+            assert_eq!(outputs.last(), Some(&Output::Done(info.clone())));
+            // The honest one is never shut out; the liar is, if its turn came before the end.
+            assert!(!shut_out.contains(&honest), "liar {liar}: {shut_out:?}");
+            assert_eq!(shut_out, if liar < honest { vec![liar] } else { vec![] });
+        }
     }
 
     #[test]

@@ -11,11 +11,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
 use crate::{
+    reach,
     time::Time,
     wire::{PexFlags, PexMessage},
 };
@@ -84,16 +85,16 @@ impl Told {
     }
 
     /// The peer told us of peers: those it added, if it has not spoken too soon and what
-    /// it sent is a list at all. Addresses nobody could be at are left out.
-    pub fn heard(&mut self, payload: &[u8], now: Time) -> Vec<SocketAddr> {
+    /// it sent is a list at all. `from` is where the peer itself is: what it tells of is
+    /// kept only if anybody could go there, or the peer is from the same kind of place
+    /// ([`reach::worth_going`]).
+    pub fn heard(&mut self, payload: &[u8], from: Option<IpAddr>, now: Time) -> Vec<SocketAddr> {
         if self.heard.is_some_and(|heard| now.since(heard) < NOT_SOONER) {
             return Vec::new();
         }
         let Ok(message) = PexMessage::decode(payload) else { return Vec::new() };
         self.heard = Some(now);
-        let somewhere =
-            |addr: &SocketAddr| addr.port() != 0 && !addr.ip().is_unspecified() && !addr.ip().is_multicast();
-        message.added.into_iter().map(|(addr, _)| addr).filter(somewhere).collect()
+        message.added.into_iter().map(|(addr, _)| addr).filter(|addr| reach::worth_going(*addr, from)).collect()
     }
 }
 
@@ -165,15 +166,21 @@ mod tests {
         let nowhere: SocketAddr = ([0, 0, 0, 0], 6881).into();
         let no_port: SocketAddr = ([10, 0, 0, 9], 0).into();
         let to_all: SocketAddr = ([224, 0, 0, 1], 6881).into();
+        let this_machine: SocketAddr = ([127, 0, 0, 1], 6881).into();
+        let abroad: SocketAddr = ([8, 8, 4, 4], 6881).into();
         let said = PexMessage {
-            added: [addr(1), nowhere, no_port, to_all, addr(2)].map(|addr| (addr, PexFlags(0))).to_vec(),
+            added: [addr(1), nowhere, no_port, to_all, this_machine, abroad].map(|addr| (addr, PexFlags(0))).to_vec(),
             dropped: vec![addr(5)],
         };
-        assert_eq!(told.heard(&said.encode(), at(0)), [addr(1), addr(2)]);
+        // From one on a network of somebody's own: its neighbours, and whoever is abroad.
+        let neighbour = Some(IpAddr::from([10, 0, 0, 77]));
+        assert_eq!(told.heard(&said.encode(), neighbour, at(0)), [addr(1), abroad]);
         // Again at once, and it is not listened to; what is no list does not count as speaking.
-        assert_eq!(told.heard(&said.encode(), at(29)), []);
-        assert_eq!(told.heard(&said.encode(), at(30)), [addr(1), addr(2)]);
-        assert_eq!(told.heard(b"not a list", at(100)), []);
-        assert_eq!(told.heard(&said.encode(), at(101)), [addr(1), addr(2)]);
+        assert_eq!(told.heard(&said.encode(), neighbour, at(29)), []);
+        assert_eq!(told.heard(&said.encode(), neighbour, at(30)), [addr(1), abroad]);
+        assert_eq!(told.heard(b"not a list", neighbour, at(100)), []);
+        // From one abroad, or from nobody knows where: only who is abroad.
+        assert_eq!(told.heard(&said.encode(), Some(IpAddr::from([8, 8, 8, 8])), at(101)), [abroad]);
+        assert_eq!(told.heard(&said.encode(), None, at(200)), [abroad]);
     }
 }

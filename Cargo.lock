@@ -5794,6 +5794,7 @@ name = "torrent-cli"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "dirs",
  "tokio",
  "torrent-core",
  "torrent-drive",

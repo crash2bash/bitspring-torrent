@@ -18,6 +18,7 @@ pub mod metadata;
 pub mod metainfo;
 pub mod pace;
 pub mod picker;
+pub mod reach;
 pub mod sim;
 pub mod time;
 pub mod torrent;

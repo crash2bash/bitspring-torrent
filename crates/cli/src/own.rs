@@ -8,7 +8,7 @@
 //! it is, is kept in `--state`, and is asked for once.
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
-//! goes in `--state`, or `.bst-own` there), printing how it stands every second, and goes
+//! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
 //! on seeding it until Ctrl-C, when its trackers are told it is leaving. `--check` reads
 //! what is in the folder already and takes what is right, where otherwise only the journal
 //! in `--state` is believed. `--peer` names a peer to go to besides those trackers give.
@@ -91,7 +91,15 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         }
     }
     let file = file.context("bst own needs a .torrent file or a magnet link")?;
-    let state = state.unwrap_or_else(|| downloads.join(".bst-own"));
+    // Not among the downloads: a torrent names its own files, and what is kept about it is
+    // not to be something it can name.
+    let state = match state {
+        Some(state) => state,
+        None => dirs::data_local_dir()
+            .context("no folder of the user's to keep journals in: name one with --state")?
+            .join("bitspring")
+            .join("own"),
+    };
     let (files, state) = (std::path::absolute(&downloads)?, std::path::absolute(state)?);
     // A file that is there is a file, whatever it is called; what is not is a link, or a hash.
     let mut add = if std::path::Path::new(&file).is_file() {
