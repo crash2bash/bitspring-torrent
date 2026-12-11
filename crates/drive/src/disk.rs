@@ -61,6 +61,9 @@ pub(crate) enum Job {
     /// Which files are wanted has changed: `apart` says of each whether it is not.
     /// `answer` hears when what was kept apart of those wanted now is in them.
     Choose { apart: Vec<bool>, answer: oneshot::Sender<Result<(), String>> },
+    /// The torrent's files are to be kept in another folder from now on, and those
+    /// there are, taken there. [`Done::Moved`] says how it went.
+    Move { to: PathBuf, answer: oneshot::Sender<Result<(), String>> },
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
@@ -83,8 +86,24 @@ pub(crate) enum Done {
         done: u32,
         of: u32,
     },
+    /// The torrent's files were taken to another folder, or were not and are where
+    /// they were: `answer` is to hear which, once whoever has the torrent knows.
+    Moved {
+        to: PathBuf,
+        result: Result<(), String>,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
     /// The disk would not: nothing more is to be asked of it.
     Failed(String),
+}
+
+/// Why a torrent's files were not taken to another folder.
+enum NotMoved {
+    /// And every one of them is where it was.
+    Refused(io::Error),
+    /// And they could not all be put back: some are in the one folder and some in
+    /// the other, and nothing more can be made of them as they are.
+    Torn(io::Error),
 }
 
 /// How often it is said how far the reading of a torrent's files has come.
@@ -153,6 +172,8 @@ fn read_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()>
 /// the piece is read. When the file is wanted after all, it is put where it belongs.
 struct Files {
     layout: Arc<Layout>,
+    /// The folder they are kept in.
+    dir: PathBuf,
     /// Where each file is; nowhere for the filler between files, which is never written.
     paths: Vec<Option<PathBuf>>,
     open: HashMap<usize, File>,
@@ -167,7 +188,8 @@ struct Files {
 }
 
 impl Files {
-    fn new(dir: &Path, info: &Info, parts: &Path, apart: &[bool]) -> io::Result<Files> {
+    /// Where each file of a torrent is, kept in a folder.
+    fn places(dir: &Path, info: &Info) -> io::Result<Vec<Option<PathBuf>>> {
         let root = if info.single_file { dir.to_owned() } else { dir.join(metainfo::sanitise(&info.name)) };
         let mut paths = Vec::with_capacity(info.files.len());
         for file in &info.files {
@@ -187,9 +209,14 @@ impl Files {
         if paths.len() != info.layout.files().len() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "the torrent's files and its pieces disagree"));
         }
+        Ok(paths)
+    }
+
+    fn new(dir: &Path, info: &Info, parts: &Path, apart: &[bool]) -> io::Result<Files> {
         let mut files = Files {
             layout: Arc::new(info.layout.clone()),
-            paths,
+            dir: dir.to_owned(),
+            paths: Files::places(dir, info)?,
             open: HashMap::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
@@ -368,6 +395,84 @@ impl Files {
         Ok(())
     }
 
+    /// Takes the files there are to another folder, where they are kept from now on;
+    /// those there are not yet are made there when they are. Nothing that is there
+    /// already is written over: with something in the way, nothing is moved. Each is
+    /// given its new name where that can be, which is at once; to another disk it is
+    /// written anew and made safe, and taken away from where it was only when all
+    /// of them are there. Should one fail, those that went before it are put back.
+    ///
+    /// `renamed` gives a file another name, as the system does.
+    fn move_to(
+        &mut self,
+        info: &Info,
+        to: &Path,
+        renamed: impl Fn(&Path, &Path) -> io::Result<()>,
+    ) -> Result<(), NotMoved> {
+        let places = Files::places(to, info).map_err(NotMoved::Refused)?;
+        // What was written is made safe where it is, and nothing is held open by
+        // the name it is about to lose.
+        self.sync().map_err(NotMoved::Refused)?;
+        self.open.clear();
+        let there = |path: &Path| fs::symlink_metadata(path).is_ok();
+        let both = self.paths.iter().zip(&places).filter_map(|(old, new)| old.as_ref().zip(new.as_ref()));
+        let moves: Vec<(&PathBuf, &PathBuf)> = both.filter(|(old, new)| old != new && there(old)).collect();
+        if let Some((_, new)) = moves.iter().find(|(_, new)| there(new)) {
+            let what = format!("{} is in the way", new.display());
+            return Err(NotMoved::Refused(io::Error::new(io::ErrorKind::AlreadyExists, what)));
+        }
+        // Those that are there, and whether each was written anew.
+        let mut gone: Vec<(&PathBuf, &PathBuf, bool)> = Vec::new();
+        let mut failed = None;
+        for (old, new) in &moves {
+            let made = new.parent().map_or(Ok(()), fs::create_dir_all);
+            let taken = made.and_then(|()| match renamed(old, new) {
+                Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                    let copied = fs::copy(old, new).and_then(|_| File::open(new)?.sync_all());
+                    // Half of it there is nothing there.
+                    copied.map(|()| true).inspect_err(|_| drop(fs::remove_file(new)))
+                }
+                renamed => renamed.map(|()| false),
+            });
+            match taken {
+                Ok(anew) => gone.push((old, new, anew)),
+                Err(error) => {
+                    failed =
+                        Some(io::Error::new(error.kind(), format!("{} to {}: {error}", old.display(), new.display())));
+                    break;
+                }
+            }
+        }
+        if let Some(failed) = failed {
+            // Put back, the last first: one written anew is still where it was.
+            for (old, new, anew) in gone.into_iter().rev() {
+                let back = if anew { fs::remove_file(new) } else { renamed(new, old) };
+                if let Err(error) = back {
+                    let what = format!("{failed}; and {} could not be put back: {error}", old.display());
+                    return Err(NotMoved::Torn(io::Error::new(error.kind(), what)));
+                }
+            }
+            return Err(NotMoved::Refused(failed));
+        }
+        // All of them are there. What is left where they were is taken away: the
+        // files that were written anew, and the folders with nothing in them now,
+        // up to the folder the torrent was kept in and not that.
+        for (old, _, anew) in &gone {
+            if *anew {
+                let _ = fs::remove_file(old);
+            }
+            let mut folder = old.parent();
+            while let Some(empty) = folder.filter(|folder| *folder != self.dir && folder.starts_with(&self.dir)) {
+                if fs::remove_dir(empty).is_err() {
+                    break;
+                }
+                folder = empty.parent();
+            }
+        }
+        (self.dir, self.paths) = (to.to_owned(), places);
+        Ok(())
+    }
+
     /// Files of nothing are files all the same, and no piece will ever make them.
     fn make_empty(&mut self) -> io::Result<()> {
         for index in 0..self.paths.len() {
@@ -515,6 +620,8 @@ struct Worker {
     info: Arc<Info>,
     files: Files,
     journal: Journal,
+    /// The folder the journal is kept in.
+    beside: Option<PathBuf>,
     /// Pieces that were hashed and wait to be written or let go of.
     held: HashMap<u32, Vec<Held>>,
     /// For a piece that was wrong and nobody yet to blame: what each block of it was.
@@ -597,11 +704,13 @@ impl Disk {
         files.keep_only(&have);
         // What was kept apart of a file that is wanted now goes where it belongs.
         files.choose(apart)?;
+        let beside = journal.parent().map(Path::to_owned);
         let journal = Journal::begin(journal, &id, &have)?;
         let mut worker = Worker {
             info,
             files,
             journal,
+            beside,
             held: HashMap::new(),
             remembered: HashMap::new(),
             whole: Vec::new(),
@@ -705,6 +814,33 @@ impl Worker {
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
             }
+            Job::Move { to, answer } => {
+                // The journals are not kept anywhere under where a torrent writes:
+                // there no more than where it was.
+                let kept_under = |to: &Path| -> io::Result<bool> {
+                    fs::create_dir_all(to)?;
+                    let Some(beside) = &self.beside else { return Ok(false) };
+                    Ok(fs::canonicalize(beside)?.starts_with(fs::canonicalize(to)?))
+                };
+                let moved = match kept_under(&to) {
+                    Ok(false) => self.files.move_to(&self.info, &to, |old, new| fs::rename(old, new)),
+                    Ok(true) => Err(NotMoved::Refused(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "journals are kept inside the folder the torrent's files would go in",
+                    ))),
+                    Err(error) => Err(NotMoved::Refused(error)),
+                };
+                match moved {
+                    Ok(()) => Ok(Some(Done::Moved { to, result: Ok(()), answer })),
+                    Err(NotMoved::Refused(error)) => {
+                        Ok(Some(Done::Moved { to, result: Err(error.to_string()), answer }))
+                    }
+                    Err(NotMoved::Torn(error)) => {
+                        let _ = answer.send(Err(error.to_string()));
+                        Err(error)
+                    }
+                }
+            }
             Job::Choose { apart, answer } => {
                 let chosen = self.files.choose(&apart);
                 let _ = answer.send(chosen.as_ref().map(|_| ()).map_err(|error| error.to_string()));
@@ -789,6 +925,74 @@ mod tests {
             ("pieces", Item::from(&pieces[..])),
         ]);
         (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn files_are_taken_to_another_folder_whole_or_not_at_all() {
+        let dir = scratch("move");
+        let (info, all) = three_files();
+        let (old, new, parts) = (dir.join("old"), dir.join("new"), dir.join("state/three.parts"));
+        // The last of the three is not wanted, and is not there to take.
+        let mut files = Files::new(&old, &info, &parts, &[false, false, true]).unwrap();
+        files.write(0, &all[..16]).unwrap();
+        files.write(1, &all[16..32]).unwrap();
+        let rename = |old: &Path, new: &Path| fs::rename(old, new);
+        let at = |dir: &Path, name: &str| dir.join("three").join(name);
+        let read = |files: &mut Files, piece: u32, begin: u32, length: usize| {
+            let mut out = vec![0; length];
+            files.read(piece, begin, &mut out).map(|()| out)
+        };
+
+        // Something is in the way of one of them: none is moved, and it is not touched.
+        fs::create_dir_all(new.join("three")).unwrap();
+        fs::write(at(&new, "b"), b"somebody's").unwrap();
+        let in_the_way = files.move_to(&info, &new, rename);
+        assert!(matches!(in_the_way, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::AlreadyExists));
+        assert!(at(&old, "a").exists() && !at(&new, "a").exists());
+        assert_eq!(fs::read(at(&new, "b")).unwrap(), b"somebody's");
+        assert_eq!(read(&mut files, 0, 0, 16).unwrap(), all[..16]);
+        fs::remove_file(at(&new, "b")).unwrap();
+
+        // The second will not go: the first is put back, and they are read as before.
+        let not_the_second = |old: &Path, new: &Path| match old.ends_with("b") {
+            true => Err(io::Error::other("it will not go")),
+            false => fs::rename(old, new),
+        };
+        assert!(matches!(files.move_to(&info, &new, not_the_second), Err(NotMoved::Refused(_))));
+        assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists());
+        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+
+        // To another disk, where a file cannot be given a name: written anew, and
+        // taken away from where it was, with the folder that has nothing in it now.
+        let another_disk = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
+        assert!(files.move_to(&info, &new, another_disk).is_ok());
+        assert_eq!(
+            (fs::read(at(&new, "a")).unwrap(), fs::read(at(&new, "b")).unwrap()),
+            (all[..10].to_vec(), all[10..30].to_vec())
+        );
+        assert!(old.exists() && !old.join("three").exists() && !at(&new, "c").exists());
+        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        // What is wanted after all is made where the others are now, of what was
+        // kept of it and of what comes.
+        files.choose(&[false, false, false]).unwrap();
+        files.write(2, &all[32..]).unwrap();
+        files.sync().unwrap();
+        assert_eq!(fs::read(at(&new, "c")).unwrap(), all[30..]);
+
+        // Back, by their names; and to where they are, which is nothing to do.
+        assert!(files.move_to(&info, &old, rename).is_ok() && files.move_to(&info, &old, rename).is_ok());
+        assert!(at(&old, "c").exists() && !new.join("three").exists());
+        assert_eq!(read(&mut files, 2, 0, 8).unwrap(), all[32..]);
+
+        // One will not go, and the one before it will not come back: they are in two
+        // places, and that is said for what it is.
+        let went = std::cell::Cell::new(0);
+        let once = |old: &Path, new: &Path| {
+            went.set(went.get() + 1);
+            if went.get() == 1 { fs::rename(old, new) } else { Err(io::Error::other("it will not go")) }
+        };
+        assert!(matches!(files.move_to(&info, &new, once), Err(NotMoved::Torn(_))));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

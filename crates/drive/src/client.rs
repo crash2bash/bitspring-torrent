@@ -276,6 +276,11 @@ pub(crate) enum Event {
     Files(Choice),
     /// Whoever has the torrent wants its files read again.
     Recheck(oneshot::Sender<Result<(), String>>),
+    /// Whoever has the torrent wants its files kept in another folder.
+    Move {
+        to: PathBuf,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
     Stop,
 }
 
@@ -822,6 +827,7 @@ impl Client {
             off,
             checking: None,
             again: false,
+            moving: false,
             before: Before::default(),
             stats: stats_out,
             phase: phase_out,
@@ -949,6 +955,18 @@ impl Handle {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
         self.events.send(Event::Recheck(answer)).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
+    }
+
+    /// Keeps the torrent's files in another folder from now on, and takes those there
+    /// are there: at once where that is on the same disk, and by writing them anew
+    /// where it is not, which is as long as that takes. Nothing that is there already
+    /// is written over: with something in the way, or anything else amiss, they stay
+    /// where they are, all of them, and this says why. The torrent goes on meanwhile.
+    pub async fn move_to(&self, dir: impl Into<PathBuf>) -> Result<(), String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Move { to: dir.into(), answer }).await.map_err(|_| stopped())?;
         answered.await.map_err(|_| stopped())?
     }
 
@@ -1298,6 +1316,8 @@ struct Running {
     checking: Option<(u32, u32)>,
     /// Its files are being read again, having been open already.
     again: bool,
+    /// Its files are being taken to another folder.
+    moving: bool,
     /// What it had done before its files were last read again.
     before: Before,
     stats: watch::Sender<Stats>,
@@ -1578,7 +1598,19 @@ impl Running {
                 }
             }
             // Nothing can be kept and nothing given: the torrent stands still, and says why.
-            Event::Disk(_, Done::Failed(why)) => self.stand_still(why),
+            Event::Disk(_, Done::Moved { to, result, answer }) => {
+                self.moving = false;
+                // Where its files are kept from now on: where they are read again
+                // from, should that be asked.
+                if result.is_ok() {
+                    self.dir = to;
+                }
+                let _ = answer.send(result);
+            }
+            Event::Disk(_, Done::Failed(why)) => {
+                self.moving = false;
+                self.stand_still(why)
+            }
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
             // One that was called off meanwhile is not taken up, though it got through.
             Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
@@ -1625,6 +1657,7 @@ impl Running {
             Event::Stream(ask) => self.reading(ask),
             Event::Files(choice) => self.choosing(choice),
             Event::Recheck(answer) => self.recheck(answer),
+            Event::Move { to, answer } => self.move_to(to, answer),
             Event::Stop => return false,
         }
         true
@@ -1934,6 +1967,8 @@ impl Running {
         self.act();
         let cannot = match (&self.what, &self.error) {
             (_, Some(error)) => Some(error.clone()),
+            // Where they are is where they would be read: that is known first.
+            (What::Here(_), None) if self.moving => Some("the torrent's files are being moved".to_owned()),
             (What::Here(whole), None) if whole.disk.is_some() => None,
             (What::Opening(..), None) => Some("the torrent's files are being read already".to_owned()),
             (What::Asking(_), None) => Some("what the torrent is, is not known yet".to_owned()),
@@ -1965,6 +2000,10 @@ impl Running {
         // reads after.
         self.readers.let_go();
         self.readers = Readers::default();
+        // How it stands is said, and a tracker told, with all it has fetched and
+        // given until now: from here it is what it was that is said, until it is
+        // known anew.
+        self.tell();
         let What::Here(mut whole) = std::mem::replace(&mut self.what, What::Still) else { return };
         self.before.downloaded += whole.torrent.downloaded();
         self.before.uploaded += whole.torrent.uploaded();
@@ -1987,6 +2026,31 @@ impl Running {
         self.tell_the_network();
         self.tell();
         let _ = answer.send(Ok(()));
+    }
+
+    /// The torrent's files are kept in another folder from now on, and those there are,
+    /// taken there. It goes on as it was meanwhile: what comes while they are taken
+    /// is written when they are there.
+    fn move_to(&mut self, to: PathBuf, answer: oneshot::Sender<Result<(), String>>) {
+        let cannot = match (&self.what, &self.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (What::Here(_), None) if self.moving => Some("the torrent's files are being moved already".to_owned()),
+            (What::Here(whole), None) if whole.disk.is_some() => None,
+            // Nothing of it is anywhere yet: it is where it will be.
+            (What::Asking(_), None) => {
+                self.dir = to;
+                return drop(answer.send(Ok(())));
+            }
+            (What::Opening(..), None) => Some("the torrent's files are being read".to_owned()),
+            (What::Here(_) | What::Still, None) => Some("the torrent was stopped".to_owned()),
+        };
+        if let Some(cannot) = cannot {
+            return drop(answer.send(Err(cannot)));
+        }
+        if let Some(disk) = self.whole().and_then(|whole| whole.disk.as_ref()) {
+            disk.ask(Job::Move { to, answer });
+            self.moving = true;
+        }
     }
 
     /// The disk is open: the torrent is one like any other from here.

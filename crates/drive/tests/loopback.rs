@@ -1608,6 +1608,61 @@ async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_files_of_a_torrent_are_taken_to_another_folder_and_given_and_read_again_from_there() {
+    let (seed_dir, leech_dir) = (scratch("move-seed"), scratch("move-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> =
+        vec![(&["one.bin"], bytes(300_000, 91)), (&["sub", "two.bin"], bytes(200_001, 92))];
+    let torrent = make(&seed_dir.join("files"), "moved", &files, 32_768, &[]);
+    let with = async || {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, ..Config::default() }).await
+    };
+    let seeding = with().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let pieces = seed.stats().pieces;
+
+    // Not to where something is in the way, which is not written over; nor to where
+    // its journal would be among its files. It stays where it is, all of it.
+    let (was, other) = (seed_dir.join("files/moved"), seed_dir.join("other"));
+    fs::create_dir_all(other.join("moved/sub")).unwrap();
+    fs::write(other.join("moved/sub/two.bin"), b"somebody's").unwrap();
+    let in_the_way = seed.move_to(&other).await.unwrap_err();
+    assert!(in_the_way.contains("in the way"), "{in_the_way}");
+    assert!(seed.move_to(&seed_dir).await.unwrap_err().contains("journals"));
+    assert!(was.join("one.bin").exists() && !other.join("moved/one.bin").exists());
+    assert_eq!(fs::read(other.join("moved/sub/two.bin")).unwrap(), b"somebody's");
+    fs::remove_dir_all(&other).unwrap();
+
+    // To where nothing is: they are there, and not where they were.
+    seed.move_to(&other).await.unwrap();
+    assert!(!was.exists() && seed_dir.join("files").exists());
+    same(&other.join("moved"), &other.join("moved"), &files);
+
+    // It is given from where it is now, and read again from there when that is asked.
+    let leeching = with().await;
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+    seed.recheck().await.unwrap();
+    timeout(LONG, seed.checked()).await.expect("in a minute").expect("no stop");
+    let stats = until(&mut seed, |stats| stats.finished).await;
+    assert_eq!((stats.have, stats.error), (pieces, None));
+    assert!(!was.exists());
+
+    // One that is coming is moved as well, and what comes after is written there.
+    leech.stop().await;
+    seed.stop().await;
+    same(&other.join("moved"), &leech_dir.join("files/moved"), &files);
+    leeching.close().await;
+    seeding.close().await;
+    for dir in [seed_dir, leech_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// The files of a torrent as a web server has them: each by where it is asked for.
 fn served(name: &str, files: &[(&[&str], Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     files.iter().map(|(path, content)| (format!("/{name}/{}", path.join("/")), content.clone())).collect()

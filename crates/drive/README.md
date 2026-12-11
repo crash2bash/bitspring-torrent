@@ -212,6 +212,18 @@ not written, is not taken to be here. A torrent that is stopped while its files 
 read does not wait for the reading, which is given up with nothing written down of
 it: it stands as it stood before.
 
+**The files are taken to another folder, whole or not at all.** `Handle::move_to`
+keeps a torrent's files in another folder from now on, and takes those there are
+there; the torrent goes on meanwhile, and what comes is written where they are now.
+Nothing that is there already is written over: with something in the way of any of
+them, none is moved. Each is given its new name where that can be, which is at once;
+to another disk it is written anew and made safe, and taken away from where it was
+only when all of them are there. Should one fail, those that went before it are put
+back, and it is said why; should they not all go back, the torrent stops, saying
+that its files are in two places. The folders that are left with nothing in them
+are taken away, but never the folder the torrent was kept in. The journal stays
+where it is, which is not among the files: a folder the journal is under is refused.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -343,6 +355,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   folder on the way to a file is looked at for being no link, and the file is opened
   as itself; a folder made a link of between the looking and the opening is gone
   through.
+- Of moving the files: saying how far it has come, to another disk; and holding
+  peers back meanwhile, which is for when the disk is behind at all: what comes
+  while files are written anew waits in memory for as long as that takes.
 - Of reading the files again: reading only some of them; going on, the next time,
   from where a reading that was given up had come to; and hashing on more threads
   than one.
