@@ -2,7 +2,9 @@
 //!
 //! What is asked and how the answer reads is `torrent_core::tracker`'s; here are the
 //! sockets, and the keeping of a tier: its trackers are asked in turn until one answers,
-//! that one is asked first from then on, and none is asked sooner than it said.
+//! that one is asked first from then on, and none is asked sooner than it said. And a
+//! torrent's tiers together ([`Trackers`]): trackers are added and taken away while it
+//! runs, and asked by hand, which is no sooner than a tracker lets itself be asked.
 
 use std::{
     io,
@@ -15,7 +17,8 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpStream, UdpSocket, lookup_host},
     sync::watch,
-    time::{Instant, sleep, timeout, timeout_at},
+    task::JoinHandle,
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -40,6 +43,9 @@ const FIRST_RETRY: Duration = Duration::from_secs(30);
 const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
 /// How many peers a tracker is asked for.
 const WANT: u32 = 100;
+/// How soon after it was last asked a tracker is asked by hand, if it did not say how
+/// soon it may be.
+const BY_HAND_AFTER: Duration = Duration::from_secs(60);
 
 /// A number nobody could guess: for transactions, keys and the order of a tier.
 pub(crate) fn chance() -> u64 {
@@ -211,6 +217,9 @@ pub(crate) async fn ask(url: &str, announce: &Announce, tracker_id: Option<&[u8]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tracker {
     pub url: String,
+    /// Which of the torrent's tiers it is in: those of one tier are each other's
+    /// stand-ins. Counted from 0 in the order the tiers came, with no number used twice.
+    pub tier: usize,
     pub state: TrackerState,
 }
 
@@ -253,41 +262,211 @@ pub(crate) enum Phase {
     },
 }
 
-/// One tier of a torrent's trackers, kept until the torrent stops.
-pub(crate) struct Tier {
-    /// The trackers, and where each one's state is kept in `states`.
-    pub urls: Vec<(String, usize)>,
-    pub swarm: [u8; 20],
-    pub peer_id: PeerId,
-    pub port: u16,
-    pub key: u32,
-    pub counters: watch::Receiver<Counters>,
-    pub phase: watch::Receiver<Phase>,
-    pub states: Arc<Mutex<Vec<Tracker>>>,
+/// What the tiers of a torrent are told besides where the torrent is: each number is
+/// one more every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Word {
+    /// The trackers are to be asked now, by hand.
+    asked: u64,
+    /// Some were taken off the list.
+    list: u64,
+}
+
+/// When a tier is asked next, and how soon it may be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Due {
+    at: Instant,
+    soonest: Instant,
+}
+
+impl Due {
+    /// Of a tier asked at `asked`, to be asked again `wait` from `now`; and by hand no
+    /// sooner than `least` after it was asked, or a minute if the tracker did not say.
+    fn new(asked: Instant, now: Instant, wait: Duration, least: Option<Duration>) -> Due {
+        Due { at: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER) }
+    }
+
+    /// It is asked for by hand: when it is asked, then. Never later for that.
+    fn by_hand(&mut self, now: Instant) -> Instant {
+        self.at = self.at.min(self.soonest.max(now));
+        self.at
+    }
+}
+
+type Found = Arc<dyn Fn(Vec<SocketAddr>) + Send + Sync>;
+
+/// A torrent's trackers: its tiers, each kept by itself (the trackers of one are each
+/// other's stand-ins, and those of another are another way to the swarm), and what is
+/// known of each tracker.
+pub(crate) struct Trackers {
+    swarm: [u8; 20],
+    peer_id: PeerId,
+    port: u16,
+    key: u32,
+    counters: watch::Receiver<Counters>,
+    phase: watch::Receiver<Phase>,
+    states: Arc<Mutex<Vec<Tracker>>>,
+    word: watch::Sender<Word>,
+    /// Given the peers a tracker names.
+    found: Found,
+    tiers: Vec<JoinHandle<()>>,
+    /// The number of the next tier.
+    next: usize,
+}
+
+impl Trackers {
+    pub fn new(
+        (swarm, peer_id, port, key): ([u8; 20], PeerId, u16, u32),
+        counters: watch::Receiver<Counters>,
+        phase: watch::Receiver<Phase>,
+        found: impl Fn(Vec<SocketAddr>) + Send + Sync + 'static,
+    ) -> Trackers {
+        let (states, word) = (Arc::default(), watch::Sender::new(Word::default()));
+        Trackers {
+            swarm,
+            peer_id,
+            port,
+            key,
+            counters,
+            phase,
+            states,
+            word,
+            found: Arc::new(found),
+            tiers: Vec::new(),
+            next: 0,
+        }
+    }
+
+    /// Whether this is something a tracker can be asked at.
+    pub fn is_one(url: &str) -> bool {
+        tracker::udp_host(url).is_some() || HttpUrl::parse(url).is_some()
+    }
+
+    /// Takes on tiers of trackers, each asked from now until the torrent stops or it is
+    /// taken away. A tracker the torrent has already is not taken twice. Gives how many
+    /// were new.
+    pub fn add(&mut self, tiers: Vec<Vec<String>>) -> usize {
+        self.tiers.retain(|tier| !tier.is_finished());
+        let mut new = 0;
+        for tier in tiers {
+            let mut urls = Vec::new();
+            {
+                let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                for url in tier {
+                    if states.iter().all(|tracker| tracker.url != url) {
+                        states.push(Tracker { url: url.clone(), tier: self.next, state: TrackerState::NotAsked });
+                        urls.push(url);
+                    }
+                }
+            }
+            if urls.is_empty() {
+                continue;
+            }
+            new += urls.len();
+            self.next += 1;
+            let tier = Tier {
+                urls,
+                swarm: self.swarm,
+                peer_id: self.peer_id,
+                port: self.port,
+                key: self.key,
+                counters: self.counters.clone(),
+                phase: self.phase.clone(),
+                word: self.word.subscribe(),
+                states: self.states.clone(),
+            };
+            let found = self.found.clone();
+            self.tiers.push(tokio::spawn(tier.keep(move |peers| found(peers))));
+        }
+        new
+    }
+
+    /// Takes trackers away: they are asked no more, and one that knew of us is told we
+    /// are leaving it. Gives how many there were of them.
+    pub fn remove(&mut self, urls: &[String]) -> usize {
+        let gone = {
+            let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let were = states.len();
+            states.retain(|tracker| !urls.contains(&tracker.url));
+            were - states.len()
+        };
+        if gone > 0 {
+            self.word.send_modify(|word| word.list += 1);
+        }
+        gone
+    }
+
+    /// The trackers are asked by hand: now, or as soon as each may be. Not if there is
+    /// none to ask.
+    pub fn announce(&self) -> bool {
+        let any = !self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_empty();
+        if any {
+            self.word.send_modify(|word| word.asked += 1);
+        }
+        any
+    }
+
+    /// How it stands with each, in the order they came.
+    pub fn list(&self) -> Vec<Tracker> {
+        self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+
+    /// Waits for the tiers to have said what they say last, the torrent having stopped.
+    pub async fn part(&mut self) {
+        for tier in self.tiers.drain(..) {
+            let _ = tier.await;
+        }
+    }
+}
+
+/// One tier of a torrent's trackers, kept until the torrent stops or none of it is left.
+struct Tier {
+    urls: Vec<String>,
+    swarm: [u8; 20],
+    peer_id: PeerId,
+    port: u16,
+    key: u32,
+    counters: watch::Receiver<Counters>,
+    phase: watch::Receiver<Phase>,
+    word: watch::Receiver<Word>,
+    states: Arc<Mutex<Vec<Tracker>>>,
 }
 
 impl Tier {
-    fn note(&self, at: usize, state: TrackerState) {
-        if let Some(tracker) = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(at) {
+    fn note(&self, url: &str, state: TrackerState) {
+        let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tracker) = states.iter_mut().find(|tracker| tracker.url == url) {
             tracker.state = state;
         }
+    }
+
+    /// Whether the tracker is still one of the torrent's.
+    fn listed(&self, url: &str) -> bool {
+        self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().any(|tracker| tracker.url == url)
+    }
+
+    async fn tell(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+        let Counters { uploaded, downloaded, left } = *self.counters.borrow();
+        let want = if left == 0 || event == Event::Stopped { 0 } else { WANT };
+        let Tier { swarm, peer_id, port, key, .. } = *self;
+        let announce = Announce { swarm, peer_id, port, uploaded, downloaded, left, event, want, key };
+        ask(url, &announce, tracker_id).await
     }
 
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
     /// on. `None` if none did.
     async fn round(&mut self, event: Event, tracker_id: &mut Option<Vec<u8>>) -> Option<Answer> {
-        let Counters { uploaded, downloaded, left } = *self.counters.borrow();
-        let want = if left == 0 || event == Event::Stopped { 0 } else { WANT };
-        let Tier { swarm, peer_id, port, key, .. } = *self;
-        let announce = Announce { swarm, peer_id, port, uploaded, downloaded, left, event, want, key };
         for at in 0..self.urls.len() {
-            let (url, state) = self.urls[at].clone();
-            self.note(state, TrackerState::Asking);
-            match ask(&url, &announce, tracker_id.as_deref()).await {
+            let url = self.urls[at].clone();
+            if !self.listed(&url) {
+                continue;
+            }
+            self.note(&url, TrackerState::Asking);
+            match self.tell(&url, event, tracker_id.as_deref()).await {
                 Ok(answer) => {
                     let Answer { seeders, leechers, .. } = answer;
                     let (peers, warning) = (answer.peers.len(), answer.warning.clone());
-                    self.note(state, TrackerState::Answered { peers, seeders, leechers, warning });
+                    self.note(&url, TrackerState::Answered { peers, seeders, leechers, warning });
                     if answer.tracker_id.is_some() {
                         tracker_id.clone_from(&answer.tracker_id);
                     }
@@ -295,29 +474,47 @@ impl Tier {
                     self.urls.insert(0, answered);
                     return Some(answer);
                 }
-                Err(why) => self.note(state, TrackerState::Failed(why)),
+                Err(why) => self.note(&url, TrackerState::Failed(why)),
             }
         }
         None
     }
 
+    /// Leaves out the trackers that were taken off the torrent's list. The one that
+    /// knows of us, if it is one of them, is told we are leaving it, and not waited
+    /// for long: the next to answer is told the torrent has started, as the first was.
+    /// Says whether it was.
+    async fn leave_out(&mut self, reached: &mut bool, tracker_id: &mut Option<Vec<u8>>) -> bool {
+        let first_went = *reached && self.urls.first().is_some_and(|first| !self.listed(first));
+        if first_went {
+            let first = self.urls.remove(0);
+            let _ = timeout(PARTING_WITHIN, self.tell(&first, Event::Stopped, tracker_id.as_deref())).await;
+            (*reached, *tracker_id) = (false, None);
+        }
+        let listed: Vec<bool> = self.urls.iter().map(|url| self.listed(url)).collect();
+        let mut listed = listed.into_iter();
+        self.urls.retain(|_| listed.next() == Some(true));
+        first_went
+    }
+
     /// Keeps the tier until the torrent stops: tells it the torrent has started, then the
     /// regular word as often as it asks for, that the torrent is whole when it becomes so,
     /// and that it is leaving. The peers it names are given to `found`.
-    pub async fn keep(mut self, found: impl Fn(Vec<SocketAddr>)) {
+    async fn keep(mut self, found: impl Fn(Vec<SocketAddr>)) {
         // The trackers of a tier are tried in an order of chance (BEP 12).
         for at in (1..self.urls.len()).rev() {
             self.urls.swap(at, (chance() % (at as u64 + 1)) as usize);
         }
         let mut tracker_id = None;
         let (mut reached, mut said_completed, mut failures) = (false, false, 0u32);
+        let mut heard = *self.word.borrow_and_update();
         loop {
             let phase = *self.phase.borrow_and_update();
             if let Phase::Stopped { completed } = phase {
                 // Only a tracker that knows of us is told we are going, and not waited for
                 // long. If the torrent became whole and stopped before that was said, it
                 // is said first: a tracker counts who completed.
-                if reached {
+                if reached && self.urls.first().is_some_and(|first| self.listed(first)) {
                     self.urls.truncate(1);
                     if completed && !said_completed {
                         let _ = timeout(PARTING_WITHIN, self.round(Event::Completed, &mut tracker_id)).await;
@@ -326,26 +523,37 @@ impl Tier {
                 }
                 return;
             }
+            // Those taken off the list while the others were asked; with none left,
+            // there is no tier to keep.
+            heard.list = self.word.borrow_and_update().list;
+            self.leave_out(&mut reached, &mut tracker_id).await;
+            if self.urls.is_empty() {
+                return;
+            }
             let completing = phase == Phase::Completed && !said_completed;
             let event = match () {
                 () if !reached => Event::Started,
                 () if completing => Event::Completed,
                 () => Event::None,
             };
-            let wait = match self.round(event, &mut tracker_id).await {
+            let asked = Instant::now();
+            let mut due = match self.round(event, &mut tracker_id).await {
                 Some(answer) => {
                     reached = true;
                     failures = 0;
                     said_completed |= event == Event::Completed;
                     found(answer.peers);
-                    answer.interval
+                    Due::new(asked, Instant::now(), answer.interval, answer.min_interval)
                 }
                 None => {
                     failures += 1;
-                    (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY)
+                    let wait = (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY);
+                    Due::new(asked, Instant::now(), wait, None)
                 }
             };
-            let waited = sleep(wait);
+            // What was asked for by hand while it was being asked is answered by that.
+            heard.asked = self.word.borrow().asked;
+            let waited = sleep_until(due.at);
             tokio::pin!(waited);
             loop {
                 tokio::select! {
@@ -359,6 +567,22 @@ impl Tier {
                         // that does not is left its time all the same.
                         let stopped = matches!(phase, Phase::Stopped { .. });
                         if stopped || (phase == Phase::Completed && !said_completed && reached) {
+                            break;
+                        }
+                    }
+                    changed = self.word.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        let word = *self.word.borrow_and_update();
+                        if word.asked != heard.asked {
+                            waited.as_mut().reset(due.by_hand(Instant::now()));
+                        }
+                        let fewer = word.list != heard.list;
+                        heard = word;
+                        // With the one that knew of us gone, the next is asked at once;
+                        // a stand-in gone changes nothing of when.
+                        if fewer && (self.leave_out(&mut reached, &mut tracker_id).await || self.urls.is_empty()) {
                             break;
                         }
                     }
@@ -487,6 +711,40 @@ mod tests {
             }
         });
         (port, vouched_for)
+    }
+
+    #[test]
+    fn a_tracker_asked_by_hand_is_asked_no_sooner_than_it_may_be_and_never_later_for_it() {
+        let asked = Instant::now();
+        let (second, minute) = (Duration::from_secs(1), Duration::from_secs(60));
+        // It answered after a second, and is asked again in half an hour: by hand, a
+        // minute after it was asked, it having said nothing of how soon.
+        let mut due = Due::new(asked, asked + second, 30 * minute, None);
+        assert_eq!(due.at, asked + second + 30 * minute);
+        assert_eq!(due.by_hand(asked + 10 * second), asked + minute);
+        // Asked for again, it is when it was; and after the minute, at once.
+        assert_eq!(due.by_hand(asked + 20 * second), asked + minute);
+        let mut due = Due::new(asked, asked + second, 30 * minute, None);
+        assert_eq!(due.by_hand(asked + 5 * minute), asked + 5 * minute);
+        // One that said how soon it may be is asked then.
+        let mut due = Due::new(asked, asked + second, 30 * minute, Some(10 * minute));
+        assert_eq!(due.by_hand(asked + 2 * minute), asked + 10 * minute);
+        // One that did not answer is tried again in half a minute, which asking by
+        // hand does not make later.
+        let mut due = Due::new(asked, asked + second, minute / 2, None);
+        assert_eq!(due.by_hand(asked + 2 * second), asked + second + minute / 2);
+    }
+
+    #[test]
+    fn what_is_no_address_of_a_tracker_is_told_from_what_is() {
+        for one in
+            ["http://tracker.example/announce", "https://[2001:db8::1]:8443/a?key=1", "udp://tracker.example:6969"]
+        {
+            assert!(Trackers::is_one(one), "{one}");
+        }
+        for none in ["", "tracker.example", "udp://tracker.example", "wss://tracker.example/announce", "http://a b/"] {
+            assert!(!Trackers::is_one(none), "{none}");
+        }
     }
 
     #[tokio::test]

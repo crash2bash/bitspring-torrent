@@ -42,7 +42,7 @@ use torrent_core::{
 };
 
 use crate::{
-    announce::{Counters, Phase, Tier, Tracker, TrackerState, chance},
+    announce::{Counters, Phase, Tracker, Trackers, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Disk, Done, Held, Job, Start},
     limit::{Pair, SpeedLimits, Through},
@@ -276,6 +276,9 @@ pub(crate) enum Event {
     Files(Choice),
     /// Whoever has the torrent wants its files read again.
     Recheck(oneshot::Sender<Result<(), String>>),
+    /// Whoever has the torrent has trackers for it, or wants some of its own asked no
+    /// more, or all of them asked now.
+    Trackers(OfTrackers, oneshot::Sender<Result<usize, String>>),
     /// Whoever has the torrent wants its files kept in another folder.
     Move {
         to: PathBuf,
@@ -766,30 +769,11 @@ impl Client {
         let (phase_out, phase_in) = watch::channel(if whole { Phase::Whole } else { Phase::Fetching });
         let (stats_out, stats_in) = watch::channel(Stats::default());
 
-        // Each tier is kept by itself: the trackers of one are each other's stand-ins, and
-        // those of another are another way to the swarm.
-        let states = Arc::new(Mutex::new(Vec::new()));
-        let mut tiers = Vec::new();
-        for tier in trackers {
-            let mut urls = Vec::new();
-            for url in tier {
-                let mut states = states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                urls.push((url.clone(), states.len()));
-                states.push(Tracker { url, state: TrackerState::NotAsked });
-            }
-            let tier = Tier {
-                urls,
-                swarm,
-                peer_id: self.shared.peer_id,
-                port: self.shared.port,
-                key: self.shared.key,
-                counters: counters_in.clone(),
-                phase: phase_in.clone(),
-                states: states.clone(),
-            };
-            let events = events.clone();
-            tiers.push(tokio::spawn(tier.keep(move |peers| drop(events.try_send(Event::Found(peers))))));
-        }
+        let ours = (swarm, self.shared.peer_id, self.shared.port, self.shared.key);
+        let found = events.clone();
+        let found = move |peers| drop(found.try_send(Event::Found(peers)));
+        let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found);
+        its_trackers.add(trackers);
 
         let decoder = match &what {
             What::Here(whole) => Decoder::for_pieces(whole.info.piece_count()),
@@ -832,8 +816,7 @@ impl Client {
             stats: stats_out,
             phase: phase_out,
             counters: counters_out,
-            states,
-            tiers,
+            trackers: its_trackers,
             came_forward: VecDeque::new(),
             readers: Readers::default(),
             seeds,
@@ -864,6 +847,13 @@ impl Drop for Client {
             task.abort();
         }
     }
+}
+
+/// What is wanted of a torrent's trackers.
+pub(crate) enum OfTrackers {
+    Add(Vec<Vec<String>>),
+    Remove(Vec<String>),
+    Now,
 }
 
 /// A torrent that is running.
@@ -955,6 +945,36 @@ impl Handle {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
         self.events.send(Event::Recheck(answer)).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
+    }
+
+    /// Gives the torrent more trackers while it runs, in tiers: the trackers of a tier
+    /// are each other's stand-ins, and each tier is asked by itself, from now. One the
+    /// torrent has already is not taken twice. Says how many were new; and takes none
+    /// of them if one is not the address of a tracker.
+    pub async fn add_trackers(&self, tiers: Vec<Vec<String>>) -> Result<usize, String> {
+        self.of_trackers(OfTrackers::Add(tiers)).await
+    }
+
+    /// Takes trackers away from the torrent, by their addresses as [`Stats::trackers`]
+    /// has them: they are asked no more, and one that knew of us is told we are
+    /// leaving it. Says how many of them the torrent had.
+    pub async fn remove_trackers(&self, urls: Vec<String>) -> Result<usize, String> {
+        self.of_trackers(OfTrackers::Remove(urls)).await
+    }
+
+    /// Asks the torrent's trackers now, each tier the one it uses or the next that
+    /// answers: for more peers when there are too few. A tracker is not asked sooner
+    /// than it said it may be, or than a minute after it was last asked if it did not
+    /// say: it is asked then. Says how many trackers the torrent has.
+    pub async fn announce(&self) -> Result<usize, String> {
+        self.of_trackers(OfTrackers::Now).await
+    }
+
+    async fn of_trackers(&self, ask: OfTrackers) -> Result<usize, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Trackers(ask, answer)).await.map_err(|_| stopped())?;
         answered.await.map_err(|_| stopped())?
     }
 
@@ -1326,8 +1346,7 @@ struct Running {
     stats: watch::Sender<Stats>,
     phase: watch::Sender<Phase>,
     counters: watch::Sender<Counters>,
-    states: Arc<Mutex<Vec<Tracker>>>,
-    tiers: Vec<JoinHandle<()>>,
+    trackers: Trackers,
     /// Peers that said themselves, to the network this machine is on, that they have
     /// this torrent: gone to first, and gone to though everything is here already, since
     /// what they want of us they cannot say until somebody has gone to somebody.
@@ -1661,6 +1680,7 @@ impl Running {
             Event::Files(choice) => self.choosing(choice),
             Event::Recheck(answer) => self.recheck(answer),
             Event::Move { to, answer } => self.move_to(to, answer),
+            Event::Trackers(ask, answer) => drop(answer.send(self.ask_trackers(ask))),
             Event::Stop => return false,
         }
         true
@@ -2029,6 +2049,23 @@ impl Running {
         self.tell_the_network();
         self.tell();
         let _ = answer.send(Ok(()));
+    }
+
+    /// What whoever has the torrent wants of its trackers: how many it was done with.
+    fn ask_trackers(&mut self, ask: OfTrackers) -> Result<usize, String> {
+        let done = match ask {
+            OfTrackers::Add(tiers) => {
+                if let Some(none) = tiers.iter().flatten().find(|url| !Trackers::is_one(url)) {
+                    return Err(format!("{none} is not the address of a tracker"));
+                }
+                self.trackers.add(tiers)
+            }
+            OfTrackers::Remove(urls) => self.trackers.remove(&urls),
+            OfTrackers::Now if self.trackers.announce() => self.trackers.list().len(),
+            OfTrackers::Now => return Err("the torrent has no trackers".to_owned()),
+        };
+        self.tell();
+        Ok(done)
     }
 
     /// The torrent's files are kept in another folder from now on, and those there are,
@@ -2491,7 +2528,7 @@ impl Running {
             known: self.known.len() + self.hearsay.len() + self.came_forward.len(),
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),
-            trackers: self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone(),
+            trackers: self.trackers.list(),
             dht: self.searched,
             // What it had done before its files were read again, it has done still,
             // whatever came of the reading.
@@ -2569,9 +2606,7 @@ impl Running {
             let _ = lsd.send(lsd::Command::Remove(self.swarm)).await;
         }
         self.lines.clear();
-        for tier in self.tiers.drain(..) {
-            let _ = tier.await;
-        }
+        self.trackers.part().await;
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
         let disk = match std::mem::replace(&mut self.what, What::Still) {

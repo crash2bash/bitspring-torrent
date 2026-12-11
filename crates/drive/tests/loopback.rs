@@ -32,7 +32,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, SKIP, SpeedLimits,
-    Start, Stats, TrackerState, Transport, Wanted,
+    Start, Stats, Tracker, TrackerState, Transport, Wanted,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1542,6 +1542,84 @@ async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() 
     seeding.close().await;
     for dir in [seed_dir, leech_dir] {
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_that_finds_nobody_is_given_a_tracker_while_it_runs_and_finds_them_through_it() {
+    let (seed_dir, leech_dir) = (scratch("trackers-seed"), scratch("trackers-leech"));
+    let (first, swarms) = http_tracker().await;
+    let (second, others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(300_001, 7))];
+    // The torrent names no tracker: the one that has it says itself to one all the same.
+    let torrent = make(&seed_dir.join("files"), "found", &files, 32 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!(seed.announce().await, Err("the torrent has no trackers".to_owned()));
+    assert_eq!(seed.add_trackers(vec![vec![first.clone()]]).await, Ok(1));
+    until(&mut seed, |stats| {
+        matches!(stats.trackers[..], [Tracker { tier: 0, state: TrackerState::Answered { .. }, .. }])
+    })
+    .await;
+
+    // The other knows of nobody, and nothing comes of it.
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    assert!(leech.stats().trackers.is_empty());
+    // What is no address of a tracker is not taken, nor anything named with it.
+    let not_one = leech.add_trackers(vec![vec![second.clone()], vec!["tracker.example".to_owned()]]).await;
+    assert_eq!(not_one, Err("tracker.example is not the address of a tracker".to_owned()));
+    assert!(leech.stats().trackers.is_empty());
+    // Given two tiers, it asks both, finds the first through one of them and takes it
+    // all. One it has already is not taken twice.
+    assert_eq!(leech.add_trackers(vec![vec![second.clone()], vec![first.clone()]]).await, Ok(2));
+    assert_eq!(leech.add_trackers(vec![vec![first.clone(), second.clone()]]).await, Ok(0));
+    whole(&mut leech).await;
+    let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
+    let stats = until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
+    let tiers: Vec<(&str, usize)> = stats.trackers.iter().map(|tracker| (tracker.url.as_str(), tracker.tier)).collect();
+    assert_eq!(tiers, [(second.as_str(), 0), (first.as_str(), 1)]);
+    // Asked by hand, they are asked when they may be, which is not yet: nothing more
+    // is said to either for it.
+    let said = |swarms: &Arc<Mutex<Swarms>>, port: u16| -> Vec<String> {
+        let told = swarms.lock().unwrap().told.clone();
+        told.into_iter().filter(|told| told.port == port).map(|told| told.event).collect()
+    };
+    // Both were told it started, and that it was whole when it became so.
+    let both_know = async {
+        let whole = ["started".to_owned(), "completed".to_owned()];
+        while said(&swarms, leeching.port()) != whole || said(&others, leeching.port()) != whole {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, both_know).await.expect("in a minute");
+    let before = (said(&swarms, leeching.port()), said(&others, leeching.port()));
+    assert_eq!(leech.announce().await, Ok(2));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((said(&swarms, leeching.port()), said(&others, leeching.port())), before);
+
+    // One taken away is told the torrent is leaving it, and is asked no more; the
+    // other is not told so until the torrent stops.
+    assert_eq!(leech.remove_trackers(vec![first.clone(), "http://nobody.example/".to_owned()]).await, Ok(1));
+    let stats = leech.stats();
+    assert_eq!(stats.trackers.iter().map(|tracker| tracker.url.as_str()).collect::<Vec<_>>(), [second.as_str()]);
+    let gone = async {
+        while said(&swarms, leeching.port()).last().map(String::as_str) != Some("stopped") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, gone).await.expect("in a minute");
+    assert_ne!(said(&others, leeching.port()).last().map(String::as_str), Some("stopped"));
+    let port = leeching.port();
+    leech.stop().await;
+    assert_eq!(said(&others, port).last().map(String::as_str), Some("stopped"));
+    assert_eq!(said(&swarms, port).iter().filter(|event| *event == "stopped").count(), 1);
+    // What was written is all in the files once the torrent has stopped.
+    same(&seed_dir.join("files/found"), &leech_dir.join("files/found"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

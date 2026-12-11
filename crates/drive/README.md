@@ -16,7 +16,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `limit` | How fast, at the most, for the client and for each torrent: the waiting that the core's `limit` says how long is, by every connection that a block comes or goes by |
 | `make` | A torrent made of a file or a folder on the disk (`make`, `Making`): the folder gone through and the files read, for the core's `make` to hash |
 | `stream` | A file of a torrent read while the torrent comes (`FileStream`: `AsyncRead` and `AsyncSeek`): what is here is read by the torrent's disk thread, what is not is waited for and fetched first |
-| `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said |
+| `announce` | Trackers over HTTP, HTTPS and UDP, a task for each tier: its trackers asked in turn until one answers, none sooner than it said; and a torrent's tiers together, given, taken away and asked by hand while it runs |
 | `dht` | The client's node of the DHT: the UDP socket at the port peers come to, and one task that owns the core's `Dht`. It hands the peers it finds to the torrents they are of, and keeps the nodes it knows in a file between runs |
 
 **A piece is never read back to be checked.** Its blocks stay in memory, each in the
@@ -235,6 +235,20 @@ never the folder the torrent was kept in. The journal stays where it is, which i
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
 
+**Trackers are given and taken away while a torrent runs.** `Handle::add_trackers`
+gives a torrent more of them, in tiers: the trackers of a tier are each other's
+stand-ins, and each tier given is asked by itself from then on, as those the torrent
+came with are. One the torrent has already is not taken twice, and what is no
+address of a tracker is refused, with all that was named with it.
+`Handle::remove_trackers` takes some away: they are asked no more, the one of them
+that knew of us is told we are leaving it, and its tier goes on with the next, which
+is told the torrent has started as the first was; a tier with none left is no tier.
+`Handle::announce` asks them all now, for more peers when there are too few: each
+tier at once if it may be, and otherwise when it may, which is as soon as its
+tracker said, or a minute after it was last asked if it said nothing. Asking twice
+is asking once. `Stats::trackers` says how it stands with each and which tier it is
+in.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -282,6 +296,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   byte fetched for nothing. Taken up again it is all there by the journal's word. With a
   file cut short, the 33 pieces past its new end are fetched again and no others.
 - A tracker that is not there, in a tier before one over UDP that is, keeps nothing waiting.
+- A torrent that names no tracker and finds nobody is given two while it runs, finds
+  the one that has it through them and takes it all; asked by hand, they are not asked
+  sooner than they may be; one taken away is told the torrent is leaving it, and the
+  other only when the torrent stops.
 - Strangers written by hand: rubbish for a handshake, another torrent's hash, a message
   two gibibytes long, a choke with something in it, a bitfield of the wrong length. Each
   is let go, and a client that came for the torrent is not disturbed. One that asks as the
@@ -435,6 +453,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
   files, so that each begins a piece; and hashing on more threads than one.
+- Of trackers: saying when each is asked next; moving one to another tier, and
+  asking all of a tier or only the first tier with one that answers, which are
+  the user's to choose in the engine we have now; and telling apart, of one that
+  will not answer, the address that could not be found from the tracker that said
+  no.
 - Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
   wants say; remembering what was chosen from one run to the next, which is for
   whoever adds the torrent to say again; and taking away what is here of a file that
