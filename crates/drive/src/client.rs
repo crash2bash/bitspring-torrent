@@ -232,6 +232,8 @@ pub struct Stats {
     pub utp: usize,
     /// Web servers the torrent's files are being asked of.
     pub web_seeds: usize,
+    /// The web servers the torrent has, and how it stands with each.
+    pub seeds: Vec<(String, WebSeedState)>,
     /// Peers heard of and not connected to.
     pub known: usize,
     pub finished: bool,
@@ -279,6 +281,9 @@ pub(crate) enum Event {
     /// Whoever has the torrent has trackers for it, or wants some of its own asked no
     /// more, or all of them asked now.
     Trackers(OfTrackers, oneshot::Sender<Result<usize, String>>),
+    /// Whoever has the torrent has web seeds for it (`true`), or wants some of its own
+    /// asked no more.
+    Seeds(bool, Vec<String>, oneshot::Sender<Result<usize, String>>),
     /// Whoever has the torrent wants its files kept in another folder.
     Move {
         to: PathBuf,
@@ -709,12 +714,8 @@ impl Client {
         // torrent may name as many as it likes.
         let mut seeds: Vec<WebSeed> = Vec::new();
         for url in web_seeds {
-            let known = seeds.iter().any(|seed| seed.url == url);
-            // One that would never be asked takes no place among them.
-            let open = !url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
-            let never = open && self.shared.config.encryption == Encryption::Required;
-            if !known && !never && seeds.len() < MOST_SEEDS && torrent_core::webseed::usable(&url) {
-                seeds.push(WebSeed { url, asked: false, gave: false, failed: 0, again: None, lied: false });
+            if WebSeed::is_one(&url, &self.shared.config) {
+                WebSeed::take(&mut seeds, url);
             }
         }
         let Some(swarm) = info_hash.v1().map(|v1| v1.0) else { return Err(Error::OnlyV2) };
@@ -971,6 +972,27 @@ impl Handle {
         self.of_trackers(OfTrackers::Now).await
     }
 
+    /// Gives the torrent more web seeds (BEP 19) while it runs, asked from now as
+    /// those it came with are. One it has already is not taken twice, and no more
+    /// are kept than of those it came with. Says how many were new; and takes none
+    /// of them if one is not an address a web seed is asked at.
+    pub async fn add_web_seeds(&self, urls: Vec<String>) -> Result<usize, String> {
+        self.of_seeds(true, urls).await
+    }
+
+    /// Takes web seeds away from the torrent, by their addresses as [`Stats::seeds`]
+    /// has them: they are asked no more. Says how many of them the torrent had.
+    pub async fn remove_web_seeds(&self, urls: Vec<String>) -> Result<usize, String> {
+        self.of_seeds(false, urls).await
+    }
+
+    async fn of_seeds(&self, add: bool, urls: Vec<String>) -> Result<usize, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Seeds(add, urls, answer)).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
+    }
+
     async fn of_trackers(&self, ask: OfTrackers) -> Result<usize, String> {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
@@ -1055,7 +1077,6 @@ struct Conn {
     seed: Option<usize>,
 }
 
-/// A web server that has the torrent's files, and how it has gone with it.
 /// Where a peer that has gone was.
 #[derive(Clone, Copy)]
 enum Whence {
@@ -1064,6 +1085,7 @@ enum Whence {
     Seed(usize),
 }
 
+/// A web server that has the torrent's files, and how it has gone with it.
 struct WebSeed {
     url: String,
     /// It is being asked now.
@@ -1076,6 +1098,64 @@ struct WebSeed {
     again: Option<Instant>,
     /// It gave what was not the torrent's: it is not asked again.
     lied: bool,
+    /// It was taken away. Its place is kept, peers and what is remembered of them
+    /// being told from each other by their places, until another takes it.
+    away: bool,
+}
+
+impl WebSeed {
+    /// Whether a web server can be asked at this, by a client set up so: one that
+    /// would never be asked takes no place among a torrent's.
+    fn is_one(url: &str, config: &Config) -> bool {
+        let open = !url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+        let never = open && config.encryption == Encryption::Required;
+        !never && torrent_core::webseed::usable(url)
+    }
+
+    /// Takes one more among a torrent's, each once and no more than so many: a
+    /// torrent may name as many as it likes. One that was taken away and is given
+    /// again is the one it was, with what it did. Gives the place it took, if it is new.
+    fn take(seeds: &mut Vec<WebSeed>, url: String) -> Option<usize> {
+        if let Some(at) = seeds.iter().position(|seed| seed.url == url) {
+            return std::mem::take(&mut seeds[at].away).then_some(at);
+        }
+        if seeds.iter().filter(|seed| !seed.away).count() >= MOST_SEEDS {
+            return None;
+        }
+        let new = WebSeed { url, asked: false, gave: false, failed: 0, again: None, lied: false, away: false };
+        match seeds.iter().position(|seed| seed.away) {
+            Some(at) => {
+                seeds[at] = new;
+                Some(at)
+            }
+            None => {
+                seeds.push(new);
+                Some(seeds.len() - 1)
+            }
+        }
+    }
+
+    fn state(&self) -> WebSeedState {
+        match () {
+            () if self.lied => WebSeedState::Lied,
+            () if self.asked => WebSeedState::Asked,
+            () if self.failed > 0 => WebSeedState::NoUse { times: self.failed },
+            () => WebSeedState::Waiting,
+        }
+    }
+}
+
+/// How it stands with a web seed of a torrent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebSeedState {
+    /// Its turn has not come, or the torrent wants nothing of anybody.
+    Waiting,
+    /// It is being asked for pieces.
+    Asked,
+    /// It was no use, so many times in a row, and is left alone for longer each time.
+    NoUse { times: u32 },
+    /// It gave what is not the torrent's, and is not asked again.
+    Lied,
 }
 
 /// Local discovery as it can be for a client whose peers come to it at `listen`: to the
@@ -1681,6 +1761,8 @@ impl Running {
             Event::Recheck(answer) => self.recheck(answer),
             Event::Move { to, answer } => self.move_to(to, answer),
             Event::Trackers(ask, answer) => drop(answer.send(self.ask_trackers(ask))),
+            Event::Seeds(true, urls, answer) => drop(answer.send(self.add_seeds(urls))),
+            Event::Seeds(false, urls, answer) => drop(answer.send(Ok(self.remove_seeds(&urls)))),
             Event::Stop => return false,
         }
         true
@@ -2051,6 +2133,47 @@ impl Running {
         let _ = answer.send(Ok(()));
     }
 
+    /// Takes on web seeds, asked from now as those the torrent came with are. Says how
+    /// many were new.
+    fn add_seeds(&mut self, urls: Vec<String>) -> Result<usize, String> {
+        if let Some(none) = urls.iter().find(|url| !WebSeed::is_one(url, &self.shared.config)) {
+            return Err(format!("{none} is not an address a web seed is asked at"));
+        }
+        let mut new = 0;
+        for url in urls {
+            if let Some(at) = WebSeed::take(&mut self.seeds, url) {
+                // What is remembered of whoever had the place before is not of this one.
+                self.gone.retain(|(_, whence)| !matches!(whence, Whence::Seed(seed) if *seed == at));
+                new += 1;
+            }
+        }
+        self.ask_seeds();
+        self.act();
+        self.tell();
+        Ok(new)
+    }
+
+    /// Takes web seeds away: they are asked no more, from now. Says how many there
+    /// were of them.
+    fn remove_seeds(&mut self, urls: &[String]) -> usize {
+        let mut were = 0;
+        for at in 0..self.seeds.len() {
+            if self.seeds[at].away || !urls.contains(&self.seeds[at].url) {
+                continue;
+            }
+            were += 1;
+            let asked: Vec<PeerKey> =
+                self.lines.iter().filter(|(_, conn)| conn.seed == Some(at)).map(|(key, _)| *key).collect();
+            for key in asked {
+                self.part(key);
+            }
+            self.seeds[at].away = true;
+        }
+        self.act();
+        self.tell();
+        were
+    }
+
     /// What whoever has the torrent wants of its trackers: how many it was done with.
     fn ask_trackers(&mut self, ask: OfTrackers) -> Result<usize, String> {
         let done = match ask {
@@ -2299,7 +2422,7 @@ impl Running {
             // Where everything between peers and us is to be hidden, a server is not
             // asked in the open either: what is asked of it says which torrent this is.
             let secret = self.shared.config.encryption == Encryption::Required;
-            if seed.asked || seed.lied || !rested || (secret && !hidden) {
+            if seed.asked || seed.lied || seed.away || !rested || (secret && !hidden) {
                 continue;
             }
             let What::Here(whole) = &mut self.what else { return };
@@ -2525,6 +2648,7 @@ impl Running {
             hidden: self.lines.values().filter(|conn| conn.hidden && conn.seed.is_none()).count(),
             utp: self.lines.values().filter(|conn| conn.utp).count(),
             web_seeds: self.lines.values().filter(|conn| conn.seed.is_some()).count(),
+            seeds: self.seeds.iter().filter(|seed| !seed.away).map(|seed| (seed.url.clone(), seed.state())).collect(),
             known: self.known.len() + self.hearsay.len() + self.came_forward.len(),
             error: self.error.clone(),
             last_parting: self.last_parting.clone(),

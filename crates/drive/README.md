@@ -247,7 +247,19 @@ is told the torrent has started as the first was; a tier with none left is no ti
 tier at once if it may be, and otherwise when it may, which is as soon as its
 tracker said, or a minute after it was last asked if it said nothing. Asking twice
 is asking once. `Stats::trackers` says how it stands with each and which tier it is
-in.
+in. A tracker that first hears of the torrent when it is whole is not told that it
+completed, then or later: it saw nobody complete. One taken away and given again is
+in a tier of its own, and nothing of the tier it was in is said to it any more.
+
+**Web seeds are given and taken away while a torrent runs.** `Handle::add_web_seeds`
+gives a torrent more of them, asked from then on as those it came with are, by the
+same rules: each once, no more than sixteen at a time, none in the open where
+everything is to be hidden, and what no web seed is asked at refused with all that
+was named with it. `Handle::remove_web_seeds` takes some away, and what was being
+asked of them is asked of somebody else. One that was taken away and is given again
+is the one it was: one that gave what was not the torrent's is not asked again for
+having been given twice. `Stats::seeds` says how it stands with each: waiting, being
+asked, no use so many times in a row, or found to have lied.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
@@ -296,6 +308,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   byte fetched for nothing. Taken up again it is all there by the journal's word. With a
   file cut short, the 33 pieces past its new end are fetched again and no others.
 - A tracker that is not there, in a tier before one over UDP that is, keeps nothing waiting.
+- A torrent nobody has and that names no web server is given one that lies, finds it
+  out, and is given one that has the files, from which it takes them all; the one
+  that lied, taken away and given again, is not asked again.
 - A torrent that names no tracker and finds nobody is given two while it runs, finds
   the one that has it through them and takes it all; asked by hand, they are not asked
   sooner than they may be; one taken away is told the torrent is leaving it, and the

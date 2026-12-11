@@ -32,7 +32,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, SKIP, SpeedLimits,
-    Start, Stats, Tracker, TrackerState, Transport, Wanted,
+    Start, Stats, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1571,9 +1571,12 @@ async fn a_torrent_that_finds_nobody_is_given_a_tracker_while_it_runs_and_finds_
     let not_one = leech.add_trackers(vec![vec![second.clone()], vec!["tracker.example".to_owned()]]).await;
     assert_eq!(not_one, Err("tracker.example is not the address of a tracker".to_owned()));
     assert!(leech.stats().trackers.is_empty());
-    // Given two tiers, it asks both, finds the first through one of them and takes it
-    // all. One it has already is not taken twice.
-    assert_eq!(leech.add_trackers(vec![vec![second.clone()], vec![first.clone()]]).await, Ok(2));
+    // Given one that knows of nobody, it says itself to it; given the other, in a tier
+    // of its own, it finds the first client through it and takes it all. One it has
+    // already is not taken twice.
+    assert_eq!(leech.add_trackers(vec![vec![second.clone()]]).await, Ok(1));
+    until(&mut leech, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { peers: 0, .. })).await;
+    assert_eq!(leech.add_trackers(vec![vec![second.clone()], vec![first.clone()]]).await, Ok(1));
     assert_eq!(leech.add_trackers(vec![vec![first.clone(), second.clone()]]).await, Ok(0));
     whole(&mut leech).await;
     let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
@@ -1906,6 +1909,49 @@ async fn a_torrent_nobody_has_comes_from_a_web_server_that_has_its_files() {
         assert_eq!(asked.lock().unwrap().as_slice(), [("/small/small.bin?key=1".to_owned(), 0, 9_999)], "{name}");
         fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_nobody_has_is_given_a_web_server_while_it_runs_and_one_taken_away_is_asked_no_more() {
+    let dir = scratch("web-given");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(400_000, 51))];
+    let torrent = described("given", &files, 32 * 1024, &[], false);
+    let (lying, asked_of_the_liar) = web_server(served("given", &files), Gives::Lies).await;
+    let (true_one, asked) = web_server(served("given", &files), Gives::Parts).await;
+    let (liar, good) = (format!("http://127.0.0.1:{lying}/"), format!("http://127.0.0.1:{true_one}/"));
+
+    // It names no server and knows of nobody: nothing comes of it.
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    assert!(leech.stats().seeds.is_empty());
+    // What no web seed is asked at is not taken, nor what was named with it.
+    let not_one = leech.add_web_seeds(vec![good.clone(), "ftp://127.0.0.1/".to_owned()]).await;
+    assert_eq!(not_one, Err("ftp://127.0.0.1/ is not an address a web seed is asked at".to_owned()));
+    assert!(leech.stats().seeds.is_empty());
+
+    // Given one that lies, it finds that out, and has nothing.
+    assert_eq!(leech.add_web_seeds(vec![liar.clone()]).await, Ok(1));
+    let stats = until(&mut leech, |stats| stats.seeds == [(liar.clone(), WebSeedState::Lied)]).await;
+    assert_eq!((stats.have, stats.web_seeds), (0, 0));
+    // Taken away, it is not among them; given again, it is the one it was, and one
+    // that lied is not asked again for having been given twice.
+    assert_eq!(leech.remove_web_seeds(vec![liar.clone(), good.clone()]).await, Ok(1));
+    assert!(leech.stats().seeds.is_empty());
+    assert_eq!(leech.remove_web_seeds(vec![liar.clone()]).await, Ok(0));
+    let so_far = asked_of_the_liar.lock().unwrap().len();
+    assert!(so_far > 0);
+    assert_eq!(leech.add_web_seeds(vec![liar.clone(), liar.clone()]).await, Ok(1));
+    assert_eq!(leech.stats().seeds, [(liar.clone(), WebSeedState::Lied)]);
+
+    // Given one that has the files, it takes them all from it.
+    assert_eq!(leech.add_web_seeds(vec![good.clone(), liar.clone()]).await, Ok(1));
+    assert_eq!(leech.stats().seeds.iter().map(|(url, _)| url.as_str()).collect::<Vec<_>>(), [&liar, &good]);
+    whole(&mut leech).await;
+    assert_eq!(asked_of_the_liar.lock().unwrap().len(), so_far);
+    assert!(!asked.lock().unwrap().is_empty());
+    leech.stop().await;
+    assert!(fs::read(dir.join("files/given/a.bin")).unwrap() == files[0].1);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -20,7 +20,7 @@ mod utp;
 mod webseed;
 
 pub use announce::{Tracker, TrackerState};
-pub use client::{Add, Client, Config, Error, FileState, Handle, Stats, Wanted};
+pub use client::{Add, Client, Config, Error, FileState, Handle, Stats, Wanted, WebSeedState};
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::Start;
 pub use limit::SpeedLimits;

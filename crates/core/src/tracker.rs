@@ -131,7 +131,8 @@ fn host_and_port(authority: &str, usual: u16) -> Option<(&str, u16)> {
     let (host, port) = match authority.strip_prefix('[') {
         Some(rest) => {
             let (host, after) = rest.split_once(']')?;
-            (host, after.strip_prefix(':'))
+            // After the bracket, a port or nothing: anything else is not an address.
+            (host, if after.is_empty() { None } else { Some(after.strip_prefix(':')?) })
         }
         None => match authority.rsplit_once(':') {
             Some((host, port)) => (host, Some(port)),
@@ -508,6 +509,8 @@ mod tests {
             "http://tracker.example\r\n/announce",
             "http://tracker.example?x=1",
             "http://[::1/announce",
+            "http://[::1]junk/announce",
+            "http://[::1]8080/announce",
         ] {
             assert_eq!(HttpUrl::parse(not_one), None, "{not_one:?}");
         }

@@ -363,9 +363,10 @@ impl Trackers {
                 continue;
             }
             new += urls.len();
-            self.next += 1;
             let tier = Tier {
                 urls,
+                tier: self.next,
+                asked: Instant::now(),
                 swarm: self.swarm,
                 peer_id: self.peer_id,
                 port: self.port,
@@ -375,6 +376,7 @@ impl Trackers {
                 word: self.word.subscribe(),
                 states: self.states.clone(),
             };
+            self.next += 1;
             let found = self.found.clone();
             self.tiers.push(tokio::spawn(tier.keep(move |peers| found(peers))));
         }
@@ -422,6 +424,11 @@ impl Trackers {
 /// One tier of a torrent's trackers, kept until the torrent stops or none of it is left.
 struct Tier {
     urls: Vec<String>,
+    /// Which of the torrent's tiers it is: a tracker taken away and given again is in
+    /// another, and is not this one's any more.
+    tier: usize,
+    /// When a tracker was last asked.
+    asked: Instant,
     swarm: [u8; 20],
     peer_id: PeerId,
     port: u16,
@@ -435,14 +442,15 @@ struct Tier {
 impl Tier {
     fn note(&self, url: &str, state: TrackerState) {
         let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tracker) = states.iter_mut().find(|tracker| tracker.url == url) {
+        if let Some(tracker) = states.iter_mut().find(|tracker| tracker.tier == self.tier && tracker.url == url) {
             tracker.state = state;
         }
     }
 
-    /// Whether the tracker is still one of the torrent's.
+    /// Whether the tracker is still one of the torrent's, and of this tier.
     fn listed(&self, url: &str) -> bool {
-        self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().any(|tracker| tracker.url == url)
+        let states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        states.iter().any(|tracker| tracker.tier == self.tier && tracker.url == url)
     }
 
     async fn tell(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
@@ -454,7 +462,8 @@ impl Tier {
     }
 
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
-    /// on. `None` if none did.
+    /// on. `None` if none did, or if one was taken away while it was asked: what is
+    /// to be done then is not this round's to say.
     async fn round(&mut self, event: Event, tracker_id: &mut Option<Vec<u8>>) -> Option<Answer> {
         for at in 0..self.urls.len() {
             let url = self.urls[at].clone();
@@ -462,6 +471,7 @@ impl Tier {
                 continue;
             }
             self.note(&url, TrackerState::Asking);
+            self.asked = Instant::now();
             match self.tell(&url, event, tracker_id.as_deref()).await {
                 Ok(answer) => {
                     let Answer { seeders, leechers, .. } = answer;
@@ -474,6 +484,7 @@ impl Tier {
                     self.urls.insert(0, answered);
                     return Some(answer);
                 }
+                Err(_) if !self.listed(&url) => return None,
                 Err(why) => self.note(&url, TrackerState::Failed(why)),
             }
         }
@@ -514,12 +525,20 @@ impl Tier {
                 // Only a tracker that knows of us is told we are going, and not waited for
                 // long. If the torrent became whole and stopped before that was said, it
                 // is said first: a tracker counts who completed.
-                if reached && self.urls.first().is_some_and(|first| self.listed(first)) {
-                    self.urls.truncate(1);
-                    if completed && !said_completed {
-                        let _ = timeout(PARTING_WITHIN, self.round(Event::Completed, &mut tracker_id)).await;
+                self.urls.truncate(1);
+                match self.urls.first().cloned() {
+                    Some(first) if reached && self.listed(&first) => {
+                        if completed && !said_completed {
+                            let _ = timeout(PARTING_WITHIN, self.round(Event::Completed, &mut tracker_id)).await;
+                        }
+                        let _ = timeout(PARTING_WITHIN, self.round(Event::Stopped, &mut tracker_id)).await;
                     }
-                    let _ = timeout(PARTING_WITHIN, self.round(Event::Stopped, &mut tracker_id)).await;
+                    // Taken away a moment ago and not told yet: it knows of us still.
+                    Some(first) if reached => {
+                        let going = self.tell(&first, Event::Stopped, tracker_id.as_deref());
+                        let _ = timeout(PARTING_WITHIN, going).await;
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -536,19 +555,27 @@ impl Tier {
                 () if completing => Event::Completed,
                 () => Event::None,
             };
-            let asked = Instant::now();
             let mut due = match self.round(event, &mut tracker_id).await {
                 Some(answer) => {
                     reached = true;
                     failures = 0;
-                    said_completed |= event == Event::Completed;
+                    // One that first hears of the torrent when it is whole has seen
+                    // nobody complete: it is not told so, then or later.
+                    said_completed |= event == Event::Completed || phase == Phase::Completed;
                     found(answer.peers);
-                    Due::new(asked, Instant::now(), answer.interval, answer.min_interval)
+                    Due::new(self.asked, Instant::now(), answer.interval, answer.min_interval)
                 }
                 None => {
+                    // Some were taken away while they were asked: the rest are asked
+                    // at once, and it is no failing of theirs.
+                    let were = self.urls.len();
+                    self.leave_out(&mut reached, &mut tracker_id).await;
+                    if self.urls.len() != were {
+                        continue;
+                    }
                     failures += 1;
                     let wait = (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY);
-                    Due::new(asked, Instant::now(), wait, None)
+                    Due::new(self.asked, Instant::now(), wait, None)
                 }
             };
             // What was asked for by hand while it was being asked is answered by that.
