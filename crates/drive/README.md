@@ -133,9 +133,11 @@ own, and is a peer that came only once it shows the answer reached it: of those 
 have not there are at most 256, and the one that has waited longest gives way to the
 next. What shows it is a number of sixteen bits, which is all uTP has, and one who
 cannot see the answer can guess: so one that is waited for says a wrong number three
-times and no more, and from one address eight are begun in ten seconds and no more,
-at which the number is guessed for an address once in some hours and not once in a
-second. A packet that is for no connection is answered so that whoever sent it stops,
+times and no more, and from one address eight that have not shown it are begun in
+ten seconds and no more, at which the number is guessed for an address once in some
+hours and not once in a second. (One who says they are at another's address can by
+this keep that other from coming over uTP while they go on; it comes over TCP, and
+is gone to, all the same.) A packet that is for no connection is answered so that whoever sent it stops,
 fifty times a second at the most. A connection let go of is kept ten seconds at the
 most for what was written to it to get there, and then the other end is told there
 is none. uTP is at the same port as peers come to over TCP, over UDP: the router is

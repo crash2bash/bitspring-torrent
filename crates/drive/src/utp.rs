@@ -19,10 +19,14 @@
 //!
 //! What shows it is a number of sixteen bits out of the answer, which is all uTP has:
 //! one who cannot see the answer can guess. So a connection waited for is told a wrong
-//! number three times and no more, and from one address a few are begun in ten seconds
-//! and no more: at that, the number is guessed for an address once in some hours, where
-//! it would be once in a second, and what is sent to somebody who never asked, at the
-//! word of somebody who says they are them, is next to nothing.
+//! number three times and no more, and from one address a few that have not shown it
+//! are begun in ten seconds and no more: at that, the number is guessed for an address
+//! once in some hours, where it would be once in a second, and what is sent to somebody
+//! who never asked, at the word of somebody who says they are them, is next to nothing.
+//! One that shows the answer reached it is not counted: so many may come from one
+//! address as will. What somebody who says they are at another's address can do by
+//! this is keep that other from coming over uTP for as long as they go on, and no more:
+//! it comes over TCP, and is gone to, all the same.
 
 use std::{
     cmp::Reverse,
@@ -58,7 +62,8 @@ const MOST_UNMET: usize = 256;
 /// How many times one that came may say something that does not show the answer
 /// reached it, before it is waited for no longer.
 const MOST_WRONG: u8 = 3;
-/// How many connections may be asked for from one address in so long. Addresses are
+/// How many connections that have not shown the answer reached them may be asked for
+/// from one address in so long. Addresses are
 /// counted in so many places, each in the one a number nobody outside knows puts it in:
 /// two addresses in one place are counted as one, which is seldom and does no harm
 /// that lasts, and no number of addresses asks for more room than this.
@@ -350,6 +355,9 @@ struct Conn {
     /// said what does not show that the answer reached it.
     coming: bool,
     wrong: u8,
+    /// Where it is counted among those asked for from its address, and since when
+    /// they are counted there.
+    counted: Option<(usize, Time)>,
     /// Nobody has it any more, and it is kept until then for what was written to it
     /// to get there.
     left: Option<Time>,
@@ -537,11 +545,12 @@ impl Mux {
             IpAddr::V4(ip) => u128::from(u32::from(ip)),
             IpAddr::V6(ip) => u128::from(ip) >> 64 << 64 | 1,
         };
-        let place = &mut places[places_by.hash_one(whence) as usize % PLACES];
-        if *place >= FROM_ONE {
+        let place = places_by.hash_one(whence) as usize % PLACES;
+        if places[place] >= FROM_ONE {
             return;
         }
-        *place += 1;
+        places[place] += 1;
+        let counted = Some((place, *since));
         let Ok(chance) = unguessable() else { return };
         let Some(core) = Connection::from(syn, u16::from_be_bytes([chance[0], chance[1]]), now) else { return };
         let key = (from, core.id());
@@ -552,7 +561,7 @@ impl Mux {
             }
         }
         self.unmet.push_back(key);
-        let conn = Conn { shared: Shared::new(core), scheduled: None, coming: true, wrong: 0, left: None };
+        let conn = Conn { shared: Shared::new(core), scheduled: None, coming: true, wrong: 0, counted, left: None };
         self.conns.insert(key, conn);
         self.flush(key).await;
     }
@@ -600,7 +609,7 @@ impl Mux {
         let seq = u16::from_be_bytes([chance[2], chance[3]]);
         let key = (addr, id);
         let shared = Shared::new(Connection::to(id, seq, self.now()));
-        let conn = Conn { shared: shared.clone(), scheduled: None, coming: false, wrong: 0, left: None };
+        let conn = Conn { shared: shared.clone(), scheduled: None, coming: false, wrong: 0, counted: None, left: None };
         self.conns.insert(key, conn);
         self.flush(key).await;
         Ok(Stream { handle: Arc::new(Handle { shared, key, prods: self.prods.clone() }) })
@@ -715,6 +724,12 @@ impl Mux {
             if met {
                 conn.coming = false;
                 self.unmet.retain(|unmet| *unmet != key);
+                // It is where it said: it is not one of those that may not be.
+                if let Some((place, since)) = conn.counted.take()
+                    && since == self.asked.0
+                {
+                    self.asked.1[place] = self.asked.1[place].saturating_sub(1);
+                }
                 let handle = Handle { shared: shared.clone(), key, prods: self.prods.clone() };
                 // With nobody to take it, it is dropped, and comes back as one nobody has.
                 let _ = self.came.try_send((Stream { handle: Arc::new(handle) }, key.0));
@@ -971,9 +986,10 @@ mod tests {
         let ended = tokio::time::timeout(LONG, held.read(&mut more)).await.unwrap();
         assert_eq!(ended.map_err(|error| error.kind()), Err(io::ErrorKind::NotConnected));
         taken.stop().await;
-        // And from one address so many are begun in ten seconds, and no more: two
-        // were, above, by the stranger and by the one nobody took.
-        let mut begun = 2;
+        // And from one address so many that do not show the answer reached them are
+        // begun in ten seconds, and no more: one was, above, by the stranger. The one
+        // nobody took showed it, and is not counted.
+        let mut begun = 1;
         for conn in 100..120 {
             let mut syn = Vec::new();
             Packet { kind: Kind::Syn, conn, ..packet }.write(&mut syn);
