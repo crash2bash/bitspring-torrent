@@ -220,7 +220,7 @@ pub(crate) enum Event {
         addr: SocketAddr,
         /// Through a hole in its router ([`Running::punch`]).
         punched: bool,
-        result: io::Result<(Sock, Handshake)>,
+        result: Result<(Sock, Handshake), peer::Unmet>,
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
@@ -248,6 +248,9 @@ struct Shared {
     lsd: Option<mpsc::Sender<lsd::Command>>,
     /// By what peers are gone to.
     going: Going,
+    /// Where peers were gone to through holes, by any torrent: they all go by the one
+    /// socket, and it is the place that is not to be sent to at every peer's word.
+    holes: Mutex<Holes>,
 }
 
 impl Shared {
@@ -462,6 +465,7 @@ impl Client {
             dht_answers,
             lsd: to_the_network,
             going,
+            holes: Mutex::default(),
         });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
@@ -659,7 +663,6 @@ impl Client {
             hearsay: VecDeque::new(),
             queued: HashSet::new(),
             tried: HashMap::new(),
-            holes: Holes::default(),
             banned: HashSet::new(),
             gone: VecDeque::new(),
             ourselves: HashSet::new(),
@@ -975,7 +978,6 @@ struct Running {
     queued: HashSet<SocketAddr>,
     /// Peers that were tried, and when: they are left alone for a while.
     tried: HashMap<SocketAddr, Tried>,
-    holes: Holes,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
     /// The last peers to have gone, and where each was.
@@ -1258,12 +1260,14 @@ impl Running {
                     }
                     self.meet(stream, theirs, addr, true, dial.stranger);
                 }
-                (Some(_), Err(_)) => {
-                    self.leave_alone(addr, true);
+                (Some(_), Err(unmet)) => {
+                    self.leave_alone(addr, !unmet.reached);
                     // It may be behind a router that lets nothing in: one that told
-                    // of it may bring us together. Not twice over for the one peer.
+                    // of it may bring us together. Not twice over for the one peer;
+                    // and not one that was there and would not have us, which is so
+                    // by whatever way it is gone to.
                     let now = self.now();
-                    if let Some(whole) = self.whole().filter(|_| !punched) {
+                    if let Some(whole) = self.whole().filter(|_| !punched && !unmet.reached) {
                         whole.torrent.unreachable(addr, now);
                     }
                 }
@@ -1757,10 +1761,16 @@ impl Running {
             || self.ourselves.contains(&addr)
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
-            || self.lines.len() + self.dialing.len() >= config.most_peers
+            // One being gone to in the common way has its place among the peers
+            // already: this is the same peer, and one of the two is kept.
+            || (self.lines.len() + self.dialing.len() >= config.most_peers
+                && !self.dialing.contains_key(&(addr, false)))
             || self.dialing.keys().filter(|(_, punched)| *punched).count() >= HOLES_AT_ONCE
-            || !self.holes.may(addr, Instant::now())
         {
+            return;
+        }
+        let holes = &self.shared.holes;
+        if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
         }
         let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);

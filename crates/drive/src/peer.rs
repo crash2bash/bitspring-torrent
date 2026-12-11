@@ -21,6 +21,7 @@ use std::{
     io,
     net::SocketAddr,
     pin::Pin,
+    sync::atomic::{AtomicBool, Ordering},
     task::{Context, Poll},
     time::Duration,
 };
@@ -319,6 +320,14 @@ async fn agree(stream: &mut Stream, ours: &Handshake, ways: Ways) -> io::Result<
     }
 }
 
+/// A peer that was gone to and is not met.
+#[derive(Debug)]
+pub(crate) struct Unmet {
+    /// It was there, and what came of it was not a peer of this torrent's that will
+    /// have us: which no other way of going to it would change.
+    pub reached: bool,
+}
+
 /// Reaches a peer and shakes hands: ours first, as the one who came. Hidden if it may be
 /// and the peer will; in the open if it may be and the peer will not.
 pub(crate) async fn dial(
@@ -326,12 +335,25 @@ pub(crate) async fn dial(
     ours: Handshake,
     encryption: Encryption,
     going: Going,
+) -> Result<(Sock, Handshake), Unmet> {
+    let reached = AtomicBool::new(false);
+    let met = shaken(addr, ours, encryption, going, &reached).await;
+    met.map_err(|_| Unmet { reached: reached.load(Ordering::Relaxed) })
+}
+
+async fn shaken(
+    addr: SocketAddr,
+    ours: Handshake,
+    encryption: Encryption,
+    going: Going,
+    reached: &AtomicBool,
 ) -> io::Result<(Sock, Handshake)> {
     let same_torrent = |theirs: Handshake| {
         if theirs.info_hash == ours.info_hash { Ok(theirs) } else { Err(other("it answered for another torrent")) }
     };
     if encryption != Encryption::Off {
         let mut stream = timeout(HANDSHAKE_WITHIN, reach(addr, &going)).await.map_err(too_late)??;
+        reached.store(true, Ordering::Relaxed);
         // Through the cipher only, if nothing is to be in the open; else as the peer likes.
         let ways = Ways { rc4: true, open: encryption == Encryption::Preferred };
         match timeout(HANDSHAKE_WITHIN, agree(&mut stream, &ours, ways)).await {
@@ -349,6 +371,7 @@ pub(crate) async fn dial(
     }
     let shake = async {
         let mut stream = reach(addr, &going).await?;
+        reached.store(true, Ordering::Relaxed);
         let mut bytes = Vec::with_capacity(HANDSHAKE_LEN);
         ours.encode(&mut bytes);
         stream.write_all(&bytes).await?;
@@ -554,6 +577,8 @@ mod tests {
         sync::mpsc,
     };
 
+    use torrent_core::{ids::PeerId, wire::Reserved};
+
     use super::*;
 
     #[tokio::test]
@@ -585,7 +610,24 @@ mod tests {
         assert!(matches!(reach(there, &utp).await.unwrap(), Stream::Utp(_)));
         let neither = Going { tcp: false, utp: None };
         assert_eq!(reach(there, &neither).await.err().map(|error| error.kind()), Some(io::ErrorKind::Unsupported));
-        drop(listener);
+        // One that is there and says nothing a peer would say was reached, and one
+        // nobody is at was not: which is what whoever went is told of each.
+        let ours = Handshake { reserved: Reserved([0; 8]), info_hash: [7; 20], peer_id: PeerId([1; 20]) };
+        let closes = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        for encryption in [Encryption::Off, Encryption::Preferred, Encryption::Required] {
+            let unmet = dial(there, ours, encryption, tcp.clone()).await.err().expect("nobody to meet");
+            assert!(unmet.reached, "{encryption:?}");
+        }
+        closes.abort();
+        let _ = closes.await;
+        for encryption in [Encryption::Off, Encryption::Required] {
+            let unmet = dial(there, ours, encryption, tcp.clone()).await.err().expect("nobody there");
+            assert!(!unmet.reached, "{encryption:?}");
+        }
         asking.stop().await;
         answering.stop().await;
     }

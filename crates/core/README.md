@@ -145,9 +145,12 @@ there is a few packets that ask for a connection. In the middle, two are told to
 one another only if both are connected here and both know how, neither is told of
 what is on a network the other is not on, and one peer is heard ten times a minute;
 one that may not be told of is, to whoever asks, not there, whatever else is so of
-it. A peer that came over uTP is where it was seen to come from, in this and in what
-peers are told of one another: it has one socket for that, and where it says it
-listens may be the far side of a router that sends nothing on. A torrent that is its
+it. A peer that came over uTP is, for this, where it was seen to come from: it has
+one socket for that, and where it says it listens is for those that go to it over
+TCP, and is what other peers are told (where it came from, if it does not say). So
+the one that asked may be told to go to another port than it asked for, and that is
+its answer all the same. Peers are told of a peer once it has said what it knows:
+how it is reached is part of what is told, and is told once. A torrent that is its
 tracker's affair alone takes no part: this tells peers of peers.
 
 **A connection over UDP is anybody's to speak into.** There is no handshake under uTP

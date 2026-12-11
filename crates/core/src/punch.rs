@@ -126,12 +126,19 @@ impl Punch {
     }
 
     /// A peer says to go to `addr` now. Whether that is what was asked of it, a while
-    /// ago at the most: it is so once.
+    /// ago at the most: it is so once. The one asked for may be at another port than
+    /// the one it was asked for at, which is where it listens: the peer in the middle
+    /// says where it was seen, and that is the far side of its router.
     pub fn told(&mut self, addr: SocketAddr, from: PeerKey, now: Time) -> bool {
-        let Some(asked) = self.asked.get_mut(&addr) else { return false };
-        let ours = asked.of == from && !asked.answered && now.since(asked.at) < ANSWERED_WITHIN;
-        asked.answered |= ours;
-        ours
+        let ours = |asked: &Asked| asked.of == from && !asked.answered && now.since(asked.at) < ANSWERED_WITHIN;
+        let asked = match self.asked.get(&addr) {
+            Some(asked) => ours(asked).then_some(addr),
+            None => self.asked.iter().find(|(at, asked)| at.ip() == addr.ip() && ours(asked)).map(|(at, _)| *at),
+        };
+        if let Some(asked) = asked.and_then(|at| self.asked.get_mut(&at)) {
+            asked.answered = true;
+        }
+        asked.is_some()
     }
 
     /// The peer in the middle says it cannot bring us and `addr` together. Another
@@ -193,6 +200,14 @@ mod tests {
         assert_eq!(punch.unreachable(addr(1), at(599), all), None);
         assert_eq!(punch.unreachable(addr(1), at(600), all), Some(PeerKey(7)));
         assert!(!punch.told(addr(1), PeerKey(7), at(630)));
+        // At another port of the one asked for, it is what was asked all the same:
+        // once, and from the one that was asked.
+        let elsewhere = SocketAddr::new(addr(7).ip(), 40_000);
+        punch.heard_of(addr(7), PeerKey(8));
+        assert_eq!(punch.unreachable(addr(7), at(640), all), Some(PeerKey(8)));
+        assert!(!punch.told(elsewhere, PeerKey(7), at(641)));
+        assert!(punch.told(elsewhere, PeerKey(8), at(641)));
+        assert!(!punch.told(elsewhere, PeerKey(8), at(641)) && !punch.told(addr(7), PeerKey(8), at(641)));
 
         // One that says it cannot is not asked again, and another is at once.
         punch.heard_of(addr(2), PeerKey(7));

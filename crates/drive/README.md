@@ -156,10 +156,11 @@ gets through the other's router as the answer to what the other sent
 (`torrent_core::punch` says whose word is taken for what). It waits no turn among the
 peers being gone to, a hole being there for a moment, and there are eight such at once
 and no more, and none to the one place twice in a minute, however many peers say to
-go there. It goes so whether or not it is going there in the common way as well,
+go there and of however many torrents. It goes so whether or not it is going there in the common way as well,
 which may be waiting on TCP with nothing going over UDP: whichever gets there is
-kept, and the other let go. And one that was not reached before anybody that could
-help had told of it is asked for when somebody does. The same is done for others: two peers of ours that both know how are
+kept, and the other let go. One that was not reached before anybody that could
+help had told of it is asked for when somebody does; one that was there, and was
+not a peer that would have us, is not asked for at all. The same is done for others: two peers of ours that both know how are
 told to go to one another when one asks. Where the two then each have a connection to
 the other, one is kept, as below.
 

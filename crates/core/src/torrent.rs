@@ -342,8 +342,12 @@ struct Peer {
     said: Time,
     connected: Time,
     /// Where it can be reached: where we went to it, or where it came from and the port
-    /// it says it listens on.
+    /// it says it listens on; or just where it came from, if that was over uTP and it
+    /// has not said.
     addr: Option<SocketAddr>,
+    /// It has said what it knows beyond the first protocol, or will not be saying:
+    /// until then others are not told of it, who would be told the half of it.
+    greeted: bool,
     from: Option<SocketAddr>,
     dialed: bool,
     /// The connection with it is over uTP.
@@ -587,9 +591,10 @@ impl Torrent {
             heard: now,
             said: now,
             connected: now,
-            // One that came over uTP came from where it listens: there is one socket
-            // for both, and where it was seen is more than its word for where it is.
+            // One that came over uTP came from the socket it listens at over UDP:
+            // that is where it is, unless and until it says where else it listens.
             addr: hello.addr.filter(|_| hello.dialed || hello.utp),
+            greeted: !hello.extended,
             from: hello.addr,
             dialed: hello.dialed,
             utp: hello.utp,
@@ -779,8 +784,8 @@ impl Torrent {
                     if let Some(change) = theirs.said_of(UT_METADATA) {
                         peer.metadata_id = change;
                     }
+                    peer.greeted = true;
                     if !peer.dialed
-                        && !peer.utp
                         && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
                     {
                         peer.addr = Some(SocketAddr::new(from.ip(), port));
@@ -1002,7 +1007,7 @@ impl Torrent {
             return;
         }
         let mut there = BTreeMap::new();
-        for peer in self.peers.values() {
+        for peer in self.peers.values().filter(|peer| peer.greeted) {
             if let Some(addr) = peer.addr {
                 let seed = if peer.seed || peer.upload_only { PexFlags::SEED } else { 0 };
                 let reachable = if peer.dialed { PexFlags::REACHABLE } else { 0 };
@@ -1050,9 +1055,13 @@ impl Torrent {
     /// here and both know how, each is told to go to the other now; if not, the one
     /// that asked is told why not.
     fn bring_together(&mut self, asking: PeerKey, target: SocketAddr, now: Time) {
+        // Where a peer can be gone to over uTP: where it came from, if it came so,
+        // whatever port it says it listens on, which is for those that go over TCP;
+        // and else where it is known to listen.
+        let reached = |peer: &Peer| if !peer.dialed && peer.utp { peer.from } else { peer.addr };
         let Some(asker) = self.peers.get(&asking) else { return };
         let Some(asker_id) = asker.holepunch_id else { return };
-        let (asker_at, asker_from) = (asker.addr, asker.from.map(|from| from.ip()));
+        let (asker_at, asker_from) = (reached(asker), asker.from.map(|from| from.ip()));
         let trust = self.config.trust;
         let found = self
             .peers
@@ -1069,7 +1078,7 @@ impl Torrent {
                     // Neither is told of what is on a network the other is not on: and
                     // one that may not be told of is not here, whatever else is so of
                     // it, for whoever asks.
-                    let shown = other.addr.filter(|other_at| trust.worth_telling(*other_at, asker_from));
+                    let shown = reached(other).filter(|other_at| trust.worth_telling(*other_at, asker_from));
                     match (shown, other.holepunch_id, asker_at) {
                         (None, ..) => Err(HolepunchMessage::NOT_CONNECTED),
                         (Some(_), None, _) => Err(HolepunchMessage::NO_SUPPORT),
@@ -1837,12 +1846,14 @@ mod tests {
         let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
         let addr = |last: u8, port: u16| SocketAddr::from(([10, 0, 0, last], port));
         // One we went to, one that came and says where it listens, one that came and
-        // does not, and one that came over uTP and says it listens somewhere else than
-        // where it came from.
+        // does not; two that came over uTP, of which one says where it listens and the
+        // other does not; and one we went to that has yet to say anything of itself.
         torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1, 6881)), dialed: true, ..FAST }, at(0));
         torrent.peer_connected(PeerKey(2), Hello { addr: Some(addr(2, 50_000)), ..FAST }, at(0));
         torrent.peer_connected(PeerKey(3), Hello { addr: Some(addr(3, 50_001)), ..FAST }, at(0));
         torrent.peer_connected(PeerKey(5), Hello { addr: Some(addr(5, 50_005)), utp: true, ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(6), Hello { addr: Some(addr(6, 50_006)), utp: true, ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(7), Hello { addr: Some(addr(7, 6881)), dialed: true, ..FAST }, at(0));
         // And one from abroad, who is not on the network the others are on.
         let abroad = SocketAddr::from(([8, 8, 8, 8], 50_002));
         torrent.peer_connected(PeerKey(4), Hello { addr: Some(abroad), ..FAST }, at(0));
@@ -1855,7 +1866,7 @@ mod tests {
             upload_only: port == Some(7000),
             ..ExtendedHandshake::default()
         };
-        for (key, port) in [(1, None), (2, Some(7000)), (3, None), (4, None), (5, Some(7005))] {
+        for (key, port) in [(1, None), (2, Some(7000)), (3, None), (4, None), (5, Some(7005)), (6, None)] {
             torrent.message(PeerKey(key), &Message::Extended { id: 0, payload: &takes(port).encode() }, at(1));
         }
         // A later handshake that names only what has changed leaves the rest as it was.
@@ -1872,16 +1883,18 @@ mod tests {
         };
         // Each of the others where it can be reached, and how, and never itself; the
         // one nobody knows how to reach is told to nobody. One that came over uTP is
-        // where it was seen to come from, which is the one socket it has for that:
-        // what it says of where it listens is its word, and may be the far side of a
-        // router that sends nothing on.
+        // where it says it listens, and where it came from if it does not say, that
+        // being the socket it listens at over UDP. And one that has yet to say what it
+        // knows is told of when it has: how it is reached is part of what is told.
         let first = (addr(1, 6881), PexFlags(PexFlags::REACHABLE));
         let second = (addr(2, 7000), PexFlags(PexFlags::SEED));
-        let fifth = (addr(5, 50_005), PexFlags(PexFlags::SUPPORTS_UTP));
-        assert_eq!(told(1), [vec![second, fifth]]);
-        assert_eq!(told(2), [vec![first, fifth]]);
-        assert_eq!(told(3), [vec![first, second, fifth]]);
-        assert_eq!(told(5), [vec![first, second]]);
+        let fifth = (addr(5, 7005), PexFlags(PexFlags::SUPPORTS_UTP));
+        let sixth = (addr(6, 50_006), PexFlags(PexFlags::SUPPORTS_UTP));
+        assert_eq!(told(1), [vec![second, fifth, sixth]]);
+        assert_eq!(told(2), [vec![first, fifth, sixth]]);
+        assert_eq!(told(3), [vec![first, second, fifth, sixth]]);
+        assert_eq!(told(5), [vec![first, second, sixth]]);
+        assert_eq!(told(6), [vec![first, second, fifth]]);
         // What is on a network of the user's own is not told to one outside it.
         assert_eq!(told(4), Vec::<Vec<(SocketAddr, PexFlags)>>::new());
         // Nothing has changed a minute on; then one goes.
