@@ -99,6 +99,20 @@ that gave nothing the torrent kept is left alone for half a minute, and twice as
 each time after.
 Four are asked at once, of sixteen at most; `Stats::web_seeds`.
 
+**The router is asked to let peers in.** A machine behind a router goes to peers, and
+none can come to it unless the router sends on what comes to a port of its own. With
+`Config::forward` the router is asked for the port peers come to, and for the same
+port over UDP where there is a node of the DHT: by NAT-PMP at the first address of the
+network this machine is on, which is where a router usually is; and where nothing
+answers there, by UPnP, searching the network for a gateway, fetching what it says of
+itself and writing to it (`torrent_core::portmap` says which answers are believed). No
+other port than the one asked for will do, since that one is what trackers and peers
+are told of: another is given back. The router is asked again when half the time it
+gave has gone, a gateway that gives ports only for ever being asked so; one that
+would not is asked again in ten minutes; and `Client::close` tells it we are done.
+`Client::forwarded` is whether peers are let in, how, and the address the router says
+the world knows it by. `bst own` asks unless `--no-port-forwarding`.
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -138,6 +152,13 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   own bytes are among what was seen; in the open where one of them will not hide, by a
   second connection, and then both are. One that will have nothing in the open takes
   nobody who comes so, and one that will have nothing hidden nobody who comes hidden.
+- A router on this machine that knows NAT-PMP lets a client in, for peers and for its
+  node of the DHT, and is told when the client closes; one that gives another port
+  than was asked for is given it back; and a client that does not believe this
+  machine about itself asks neither it nor anybody. Where nothing answers NAT-PMP, a
+  gateway on this machine is found by searching, would give no port for a while, gives
+  both for ever, and is told when the client closes; what says the gateway is at
+  another address than it answers from is not gone to.
 - A torrent of three files that nobody has, one of them called what cannot be a file's
   name everywhere, comes whole from a web server on this machine: one that gives
   parts, one that gives them in chunks, one that says the files are at another server
@@ -160,7 +181,15 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 ## Not here yet
 
-- The rest of step 3 of the core's list: port forwarding, uTP, limits of speed.
+- The rest of step 3 of the core's list: uTP, limits of speed.
+- Of port forwarding: PCP, which routers after NAT-PMP speak; a way in over IPv6,
+  where a router lets nothing in either; reading where the router is from the system,
+  where it is not at the first address of the network (UPnP finds it all the same);
+  telling trackers of another port than ours, where the router gives another; a
+  router behind a router; several networks at once; on Android, the lock an app must
+  hold for the search to be answered; and telling the router we are done when a
+  client is dropped and not closed. And a real router: it was tried against two on
+  this machine, and nothing was asked of any other.
 - Of web seeds: those over FTP, and those of the other, older kind (`httpseeds`,
   BEP 17); asking a server for more than a piece or so at once, since pieces are asked
   of it in the order the torrent picks them, which is not one after another; a

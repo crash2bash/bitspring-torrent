@@ -5,6 +5,7 @@
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
+//!     bst own [the same] [--no-port-forwarding] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -25,6 +26,9 @@
 //! somebody's own only with `--nearby-web-seeds`, and with `--encryption required` only
 //! one that is asked over `https`.
 //!
+//! The router is asked to let peers in at the port they come to, by NAT-PMP or UPnP,
+//! unless `--no-port-forwarding`; it is told when we are done.
+//!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
 //!
@@ -43,7 +47,9 @@ use torrent_core::{
     metainfo::{Limits, Metainfo},
     torrent::Holdup,
 };
-use torrent_drive::{Add, Client, Config, DhtConfig, Encryption, LsdConfig, ROUTERS, Start, Stats, TrackerState};
+use torrent_drive::{
+    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, ROUTERS, Start, Stats, TrackerState,
+};
 
 fn why(holdup: Holdup) -> String {
     match holdup {
@@ -97,6 +103,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let (mut start, mut peers, mut file) = (Start::Journal, Vec::<SocketAddr>::new(), None);
     let (mut dht, mut routers) = (true, Vec::new());
     config.lsd = Some(LsdConfig::default());
+    config.forward = Some(ForwardConfig::default());
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--downloads" => downloads = PathBuf::from(args.next().context("--downloads needs a folder")?),
@@ -109,6 +116,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--check" => start = Start::Check,
             "--no-dht" => dht = false,
             "--no-lsd" => config.lsd = None,
+            "--no-port-forwarding" => config.forward = None,
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
@@ -177,6 +185,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut trackers = Vec::new();
     let mut searched = None;
     let (mut was_described, mut was_whole) = (false, handle.stats().finished);
+    let mut let_in = None;
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -184,6 +193,17 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             _ = second.tick() => {}
         }
         let stats = handle.stats();
+        if client.forwarded() != let_in {
+            let_in = client.forwarded();
+            match let_in {
+                Some(forwarded) => {
+                    let how = if forwarded.by == By::NatPmp { "NAT-PMP" } else { "UPnP" };
+                    let at = forwarded.address.map_or("its own address".to_owned(), |address| address.to_string());
+                    println!("the router lets peers in ({how}): they come to {at}, port {}", forwarded.port);
+                }
+                None => println!("the router no longer lets peers in"),
+            }
+        }
         if let Some(error) = &stats.error {
             println!("stopped: {error}");
             break;

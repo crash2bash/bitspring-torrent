@@ -44,6 +44,7 @@ use crate::{
     disk::{Disk, Done, Held, Job, Start},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Line, Sock, ToPeer},
+    portmap::{self, ForwardConfig, Forwarded, Forwarding},
     webseed,
 };
 
@@ -69,6 +70,9 @@ pub struct Config {
     /// to write, and names what it likes as a seed of its: on such a network are things
     /// that do as they are asked without asking who asks. So not unless it is said.
     pub nearby_web_seeds: bool,
+    /// Whether the router is asked to let peers in, and how: at the port they come to,
+    /// and for the node of the DHT, if there is one, at the same port over UDP.
+    pub forward: Option<ForwardConfig>,
 }
 
 impl Default for Config {
@@ -82,6 +86,7 @@ impl Default for Config {
             encryption: Encryption::default(),
             lsd: None,
             nearby_web_seeds: false,
+            forward: None,
         }
     }
 }
@@ -258,6 +263,7 @@ pub struct Client {
     accepting: JoinHandle<()>,
     dht: Option<(watch::Receiver<usize>, JoinHandle<()>)>,
     lsd: Option<JoinHandle<()>>,
+    forward: Option<Forwarding>,
 }
 
 /// How many peers that came may be saying who they are at once. More are not let in:
@@ -393,6 +399,10 @@ impl Client {
             lsd::start(lsd, config.torrent.trust, port, found).ok()
         });
         let (to_the_network, local) = local.unzip();
+        // The router is asked to let in what comes to the port: peers, and over UDP
+        // whoever asks the node of the DHT.
+        let forward =
+            config.forward.map(|forward| portmap::start(forward, config.torrent.trust, port, config.dht.is_some()));
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -430,7 +440,7 @@ impl Client {
                 }
             }
         });
-        Ok(Client { shared, accepting, dht: node, lsd: local })
+        Ok(Client { shared, accepting, dht: node, lsd: local, forward })
     }
 
     /// Whether the network this machine is on is told of the torrents here and listened
@@ -439,14 +449,24 @@ impl Client {
         self.lsd.is_some()
     }
 
+    /// Whether the router lets peers in, and what it says of itself: nothing while it
+    /// is being asked, where it would not, and where it was not asked.
+    pub fn forwarded(&self) -> Option<Forwarded> {
+        self.forward.as_ref().and_then(|forward| *forward.state.borrow())
+    }
+
     /// The nodes of the DHT that are known, if there is a node here.
     pub fn dht_nodes(&self) -> Option<usize> {
         self.dht.as_ref().map(|(known, _)| *known.borrow())
     }
 
-    /// Closes the port, and writes down the nodes of the DHT that are known for another
-    /// time. Dropping a client closes the port and writes nothing.
+    /// Closes the port, tells the router that let peers in that we are done, and writes
+    /// down the nodes of the DHT that are known for another time. Dropping a client
+    /// closes the port, and tells and writes nothing.
     pub async fn close(mut self) {
+        if let Some(forward) = self.forward.take() {
+            forward.stop().await;
+        }
         if let (Some(commands), Some((_, task))) = (&self.shared.dht, self.dht.take()) {
             let _ = commands.send(Command::Stop).await;
             let _ = task.await;

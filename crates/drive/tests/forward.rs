@@ -1,0 +1,310 @@
+//! The router is asked to let peers in: by routers that are this machine and nobody else,
+//! so that nothing here is said to any network there is.
+
+use std::{
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+    time::timeout,
+};
+use torrent_core::{
+    portmap::{self, NatPmp, Protocol},
+    reach::Trust,
+};
+use torrent_drive::{By, Client, Config, DhtConfig, ForwardConfig, Forwarded};
+
+const LONG: Duration = Duration::from_secs(30);
+const HERE: Ipv4Addr = Ipv4Addr::LOCALHOST;
+
+/// A client on this machine that asks its router, with a node of the DHT so that the
+/// port is asked for both ways, and with nobody for the node to begin from.
+async fn asking(forward: ForwardConfig, this_machine: bool) -> Client {
+    for _ in 0..20 {
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine }, ..Default::default() };
+        let dht = Some(DhtConfig { one_per_address: false, ..DhtConfig::default() });
+        let listen = SocketAddr::from((HERE, 0));
+        match Client::start(Config { listen, torrent, dht, forward: Some(forward), ..Config::default() }).await {
+            Ok(client) => return client,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("nowhere is free to listen at")
+}
+
+async fn let_in(client: &Client) -> Forwarded {
+    let waiting = async {
+        loop {
+            if let Some(forwarded) = client.forwarded() {
+                return forwarded;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, waiting).await.expect("in half a minute")
+}
+
+/// A group to search for gateways in that is this machine alone, at a port nobody else
+/// listens at, and one that listens there.
+async fn a_network_of_this_machine() -> (SocketAddrV4, UdpSocket) {
+    use socket2::{Domain, Socket, Type};
+    for _ in 0..20 {
+        let port = UdpSocket::bind((HERE, 0)).await.unwrap().local_addr().unwrap().port();
+        let group = SocketAddrV4::new(*portmap::SSDP.ip(), port);
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(socket2::Protocol::UDP)).unwrap();
+        socket.set_reuse_address(true).unwrap();
+        #[cfg(unix)]
+        socket.set_reuse_port(true).unwrap();
+        if socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port).into()).is_err() {
+            continue;
+        }
+        socket.join_multicast_v4(group.ip(), &HERE).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        return (group, UdpSocket::from_std(socket.into()).unwrap());
+    }
+    panic!("nowhere is free to listen at")
+}
+
+/// A router that knows NAT-PMP, on this machine. What it was asked is kept. It gives the
+/// port asked for, or with `another` the one after it.
+async fn nat_pmp_router(another: bool) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let socket = UdpSocket::bind((HERE, 0)).await.unwrap();
+    let at = SocketAddrV4::new(HERE, socket.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        let mut packet = [0; 64];
+        while let Ok((length, from)) = socket.recv_from(&mut packet).await {
+            let request = packet[..length].to_vec();
+            asked.lock().unwrap().push(request.clone());
+            let answer = match request[..] {
+                [0, 0] => vec![0, 128, 0, 0, 0, 0, 0, 9, 203, 0, 113, 7],
+                [0, op @ (1 | 2), 0, 0, i0, i1, e0, e1, l0, l1, l2, l3] => {
+                    let external = u16::from_be_bytes([e0, e1]);
+                    let given =
+                        if another && external != 0 { external.wrapping_add(1) } else { external }.to_be_bytes();
+                    vec![0, op + 128, 0, 0, 0, 0, 0, 9, i0, i1, given[0], given[1], l0, l1, l2, l3]
+                }
+                _ => continue,
+            };
+            socket.send_to(&answer, from).await.unwrap();
+        }
+    });
+    (at, kept)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_asked_by_nat_pmp_lets_peers_in_and_is_told_when_we_are_done() {
+    let (router, asked) = nat_pmp_router(false).await;
+    let (group, _nobody) = a_network_of_this_machine().await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let port = client.port();
+    let forwarded = let_in(&client).await;
+    assert_eq!(forwarded, Forwarded { by: By::NatPmp, address: Some(Ipv4Addr::new(203, 0, 113, 7)), port });
+    // The port peers come to, for peers and for the node of the DHT, and then the address.
+    let map = |protocol, external, lifetime| portmap::natpmp_map(protocol, port, external, lifetime).to_vec();
+    let so_far = asked.lock().unwrap().clone();
+    assert_eq!(so_far, [map(Protocol::Tcp, port, 7200), map(Protocol::Udp, port, 7200), vec![0, 0]]);
+    // And when the client is closed, the router is told that both are done with.
+    client.close().await;
+    let after = asked.lock().unwrap()[so_far.len()..].to_vec();
+    assert_eq!(after, [map(Protocol::Tcp, 0, 0), map(Protocol::Udp, 0, 0)]);
+    assert!(matches!(
+        portmap::natpmp_answer(&[0, 130, 0, 0, 0, 0, 0, 9, 0, 1, 0, 1, 0, 0, 0, 1]),
+        Ok(NatPmp::Mapped { .. })
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_port_that_is_not_the_one_peers_come_to_is_given_back_and_a_router_is_asked_only_from_its_own_network() {
+    // The router gives the port after the one asked for: peers are told of the one
+    // asked for, so the other is no use, and the router is told so. Then gateways are
+    // searched for, and there are none.
+    let (router, asked) = nat_pmp_router(true).await;
+    let (group, searched) = a_network_of_this_machine().await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let port = client.port();
+    let mut packet = [0; 2048];
+    let (length, _) = timeout(LONG, searched.recv_from(&mut packet)).await.expect("a search").unwrap();
+    assert!(packet[..length].starts_with(b"M-SEARCH * HTTP/1.1\r\n"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(client.forwarded(), None);
+    let map = |external, lifetime| portmap::natpmp_map(Protocol::Tcp, port, external, lifetime).to_vec();
+    assert_eq!(asked.lock().unwrap().clone(), [map(port, 7200), map(0, 0)]);
+    client.close().await;
+    assert_eq!(asked.lock().unwrap().len(), 2);
+
+    // A client that does not believe this machine about itself has no router on it to
+    // ask: nothing is said to the one there, and nobody is searched for.
+    let (router, asked) = nat_pmp_router(false).await;
+    let (group, searched) = a_network_of_this_machine().await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let wary = asking(forward, false).await;
+    assert!(timeout(Duration::from_secs(2), searched.recv_from(&mut packet)).await.is_err());
+    assert_eq!((wary.forwarded(), asked.lock().unwrap().len()), (None, 0));
+    wary.close().await;
+}
+
+/// What a gateway of these tests was written: the action, and the body of the letter.
+type Letters = Arc<Mutex<Vec<(String, String)>>>;
+
+/// A gateway that knows UPnP, on this machine: it answers searches of `group`, says of
+/// itself what a gateway says, and lets ports through for ever and not for a while.
+async fn upnp_gateway(searched: UdpSocket) -> Letters {
+    let listener = TcpListener::bind((HERE, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut packet = [0; 2048];
+        while let Ok((length, from)) = searched.recv_from(&mut packet).await {
+            let text = String::from_utf8_lossy(&packet[..length]).into_owned();
+            let Some(what) = text.lines().find_map(|line| line.strip_prefix("ST: ")) else { continue };
+            let answer = |location: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=120\r\nEXT:\r\nST: {what}\r\nLOCATION: {location}\r\n\r\n"
+                )
+            };
+            // First a word of somewhere else, which is nobody's to give: another
+            // address of this machine, where nothing is.
+            let elsewhere = answer(&format!("http://127.0.0.2:{port}/desc.xml"));
+            searched.send_to(elsewhere.as_bytes(), from).await.unwrap();
+            searched.send_to(answer(&format!("http://127.0.0.1:{port}/desc.xml")).as_bytes(), from).await.unwrap();
+        }
+    });
+    let letters = Letters::default();
+    let kept = letters.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let letters = letters.clone();
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut some = [0; 4096];
+                let (head, mut body) = loop {
+                    if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let body = bytes.split_off(end + 4);
+                        break (String::from_utf8(bytes).unwrap(), body);
+                    }
+                    match stream.read(&mut some).await {
+                        Ok(read) if read > 0 => bytes.extend_from_slice(&some[..read]),
+                        _ => return,
+                    }
+                };
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("Content-Length: "))
+                    .map_or(0, |n| n.parse().unwrap());
+                while body.len() < length {
+                    let read = stream.read(&mut some).await.unwrap();
+                    body.extend_from_slice(&some[..read]);
+                }
+                let body = String::from_utf8(body).unwrap();
+                let kind = "urn:schemas-upnp-org:service:WANIPConnection:1";
+                let (status, answer) = if head.starts_with("GET /desc.xml ") {
+                    let said = format!(
+                        "<?xml version=\"1.0\"?><root><device><deviceList><device><serviceList><service>\
+                         <serviceType>{kind}</serviceType><controlURL>/ctl/IPConn</controlURL>\
+                         </service></serviceList></device></deviceList></device></root>"
+                    );
+                    ("200 OK", said)
+                } else if head.starts_with("POST /ctl/IPConn ") {
+                    let action = head.lines().find_map(|line| line.strip_prefix("SOAPAction: ")).unwrap();
+                    let action = action.trim_matches('"').strip_prefix(&format!("{kind}#")).unwrap().to_owned();
+                    letters.lock().unwrap().push((action.clone(), body.clone()));
+                    let for_a_while = !body.contains("<NewLeaseDuration>0</NewLeaseDuration>");
+                    match action.as_str() {
+                        "AddPortMapping" if for_a_while => (
+                            "500 Internal Server Error",
+                            "<s:Envelope><s:Body><s:Fault><detail><UPnPError><errorCode>725</errorCode>\
+                             </UPnPError></detail></s:Fault></s:Body></s:Envelope>"
+                                .to_owned(),
+                        ),
+                        "GetExternalIPAddress" => (
+                            "200 OK",
+                            "<s:Envelope><s:Body><u:GetExternalIPAddressResponse><NewExternalIPAddress>203.0.113.8\
+                             </NewExternalIPAddress></u:GetExternalIPAddressResponse></s:Body></s:Envelope>"
+                                .to_owned(),
+                        ),
+                        _ => ("200 OK", "<s:Envelope><s:Body></s:Body></s:Envelope>".to_owned()),
+                    }
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                // What it says of itself comes in chunks, and the rest with its length said.
+                let answer = if head.starts_with("GET ") {
+                    let (first, second) = answer.split_at(answer.len() / 2);
+                    format!(
+                        "HTTP/1.1 {status}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{first}\r\n{:x}\r\n{second}\r\n0\r\n\r\n",
+                        first.len(),
+                        second.len()
+                    )
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                        answer.len()
+                    )
+                };
+                let _ = stream.write_all(answer.as_bytes()).await;
+            });
+        }
+    });
+    kept
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_no_router_answers_a_gateway_is_searched_for_and_written_to() {
+    // Nobody is where the router would be asked by NAT-PMP: a port taken and let go.
+    let nobody = UdpSocket::bind((HERE, 0)).await.unwrap().local_addr().unwrap().port();
+    let (group, searched) = a_network_of_this_machine().await;
+    let letters = upnp_gateway(searched).await;
+    let forward = ForwardConfig { natpmp: Some(SocketAddrV4::new(HERE, nobody)), ssdp: group, interface: Some(HERE) };
+    let client = asking(forward, true).await;
+    let port = client.port();
+    let forwarded = let_in(&client).await;
+    assert_eq!(forwarded, Forwarded { by: By::Upnp, address: Some(Ipv4Addr::new(203, 0, 113, 8)), port });
+
+    // Asked for a while, it would not; asked for ever, it did, and was asked so for the
+    // node of the DHT as well. Then what the world knows it by.
+    let written = |letters: &Letters| -> Vec<(String, String, String)> {
+        let within = |body: &str, name: &str| {
+            let (open, close) = (format!("<{name}>"), format!("</{name}>"));
+            body.split_once(&open)
+                .and_then(|(_, rest)| rest.split_once(&close))
+                .map_or(String::new(), |(is, _)| is.to_owned())
+        };
+        let letters = letters.lock().unwrap();
+        letters
+            .iter()
+            .map(|(action, body)| (action.clone(), within(body, "NewProtocol"), within(body, "NewLeaseDuration")))
+            .collect()
+    };
+    let said = |action: &str, protocol: &str, lease: &str| (action.to_owned(), protocol.to_owned(), lease.to_owned());
+    let so_far = written(&letters);
+    assert_eq!(
+        so_far,
+        [
+            said("AddPortMapping", "TCP", "3600"),
+            said("AddPortMapping", "TCP", "0"),
+            said("AddPortMapping", "UDP", "0"),
+            said("GetExternalIPAddress", "", ""),
+        ]
+    );
+    let first = letters.lock().unwrap()[1].1.clone();
+    for part in [
+        format!("<NewExternalPort>{port}</NewExternalPort>"),
+        format!("<NewInternalPort>{port}</NewInternalPort>"),
+        "<NewInternalClient>127.0.0.1</NewInternalClient>".to_owned(),
+        "<NewRemoteHost></NewRemoteHost>".to_owned(),
+    ] {
+        assert!(first.contains(&part), "{part} in {first}");
+    }
+    // And when the client is closed, the gateway is told that both are done with.
+    client.close().await;
+    let after = written(&letters)[so_far.len()..].to_vec();
+    assert_eq!(after, [said("DeletePortMapping", "TCP", ""), said("DeletePortMapping", "UDP", "")]);
+}

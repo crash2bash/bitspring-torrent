@@ -44,6 +44,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `lsd` | Who on this network has a torrent, asked of the network itself (Local Service Discovery, BEP 14): what is said to everybody there, how often, and what is made of what they say |
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
+| `portmap` | A port of the router's, asked for so that peers can come: NAT-PMP (RFC 6886) and UPnP, the bytes to send and the reading of what comes back, and whether what answers is somewhere a router of ours could be |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
 | `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
 | `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
@@ -103,6 +104,16 @@ network, and one who sends it is asking which torrents are here, so it is not he
 packet of our own is known by what we put in it; and no more than ten packets a second
 are read at all.
 
+**A router is asked; a gateway is believed about itself alone.** NAT-PMP is said to the
+router, and its answer is the router's if it comes from there. UPnP is said to
+everybody on the network, and anybody on it may answer: so `portmap` takes an answer
+only from a network of somebody's own, only where it says its description is at the
+machine it came from, and only if what the description says to write to is at that
+machine still. What a stranger on the network can then have us do is what it could
+have had anyway: be asked something by the machine beside it. What goes in a letter to
+a gateway is written only if it will be read as it is, a gateway's own name for
+itself included; and what a gateway says is read up to a limit.
+
 **A web server is a stranger the torrent named.** `webseed` asks for a file by the name
 the torrent has for it, byte for byte and each part written as an address has it, and
 not by the name it was made safe to write under here: the server has the files as
@@ -156,7 +167,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
-   discovery (`lsd`), web seeds (`webseed`). Still to come: port forwarding, uTP and
+   discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`). Still to come: uTP and
    holepunching, speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
