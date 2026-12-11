@@ -54,8 +54,9 @@ finds waits with what peers say, behind what trackers and the user gave. Peers t
 a node are told where ours is, unless ours only asks, and theirs is asked whether it is
 there. A torrent marked private is neither looked for nor said to be had, and what a node
 says of who has it is not heard, asked for or not; one that turns out private when its
-description comes forgets what strangers said of it and does not go back to those it
-went to on their word. A torrent that is stopped is no longer looked for or spoken of.
+description comes forgets what strangers said of it, calls off those it was going to on
+their word, and does not go back to those it went to so, unless a tracker or the user
+has told of them since. A torrent that is stopped is no longer looked for or spoken of.
 
 **What goes between peers is hidden where the peer will have it so.** `Config::encryption`
 is `Preferred` unless said otherwise: a peer we go to is asked to hide first

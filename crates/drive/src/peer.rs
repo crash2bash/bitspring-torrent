@@ -148,7 +148,7 @@ async fn agree(stream: &mut TcpStream, ours: &Handshake, ways: Ways) -> io::Resu
     let mut first = Vec::with_capacity(HANDSHAKE_LEN);
     ours.encode(&mut first);
     let mut out = Vec::new();
-    let mut exchange = Initiator::new(ours.info_hash, ways, unguessable(), &first, &mut out);
+    let mut exchange = Initiator::new(ours.info_hash, ways, unguessable()?, &first, &mut out);
     let mut came = [0; 1024];
     loop {
         stream.write_all(&out).await?;
@@ -223,7 +223,7 @@ pub(crate) async fn greeted(
             return Err(other("it came with no handshake"));
         }
         let ways = Ways { rc4: true, open: encryption == Encryption::Preferred };
-        let mut exchange = Responder::new(ways, unguessable());
+        let mut exchange = Responder::new(ways, unguessable()?);
         let (mut out, mut came) = (Vec::new(), [0; 1024]);
         let mut length = start.len();
         came[..length].copy_from_slice(&start);

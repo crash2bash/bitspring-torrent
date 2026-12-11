@@ -48,15 +48,12 @@ pub(crate) fn chance() -> u64 {
 }
 
 /// Twenty bytes nobody could guess, from where the system keeps its own: for what a
-/// secret is made of. (And from the above, were the system to have none to give.)
-pub(crate) fn unguessable() -> [u8; 20] {
+/// secret is made of. Were the system to have none to give, there are none: nothing less
+/// is made do with for a secret.
+pub(crate) fn unguessable() -> io::Result<[u8; 20]> {
     let mut out = [0; 20];
-    if aws_lc_rs::default_provider().secure_random.fill(&mut out).is_err() {
-        for part in out.chunks_mut(8) {
-            part.copy_from_slice(&chance().to_le_bytes()[..part.len()]);
-        }
-    }
-    out
+    let filled = aws_lc_rs::default_provider().secure_random.fill(&mut out);
+    filled.map(|()| out).map_err(|_| io::Error::other("the system has no randomness to give"))
 }
 
 /// Who a server over TLS is believed to be: whoever this system believes, by its own

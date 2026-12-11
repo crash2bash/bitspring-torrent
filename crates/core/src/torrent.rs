@@ -67,8 +67,11 @@ pub struct Config {
     pub exchange: bool,
     /// Whose word is taken for where peers are, of those peers tell of.
     pub trust: Trust,
-    /// The port our node of the DHT is at, if there is one and this torrent may be looked
-    /// for there: peers that have a node are told, and what they tell of theirs is passed on.
+    /// This torrent may be looked for in the DHT, and there is a node to look with: where
+    /// peers say their nodes are is passed on.
+    pub dht: bool,
+    /// The port our node of the DHT is at, if peers that have a node are to be told of it.
+    /// Not of one that only asks and answers nobody.
     pub dht_port: Option<u16>,
     /// What chance starts from: the same number, the same choices.
     pub seed: u64,
@@ -90,6 +93,7 @@ impl Default for Config {
             description: None,
             exchange: false,
             trust: Trust::default(),
+            dht: false,
             dht_port: None,
             seed: 0,
         }
@@ -608,7 +612,7 @@ impl Torrent {
                 // Its node is where the peer is, at the port it says; and that is taken
                 // as any stranger's word for where to go is.
                 let node = peer.from.map(|from| SocketAddr::new(from.ip(), port));
-                if let Some(addr) = node.filter(|_| self.config.dht_port.is_some() && !peer.told_of_node)
+                if let Some(addr) = node.filter(|_| self.config.dht && !peer.told_of_node)
                     && self.config.trust.worth_going(addr, Some(addr.ip()))
                 {
                     peer.told_of_node = true;
@@ -1497,7 +1501,7 @@ mod tests {
 
     #[test]
     fn peers_that_have_a_node_of_the_dht_are_told_of_ours_and_theirs_is_passed_on() {
-        let config = Config { dht_port: Some(6881), ..Config::default() };
+        let config = Config { dht: true, dht_port: Some(6881), ..Config::default() };
         let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
         let from = |last: u8| Some(SocketAddr::from(([10, 0, 0, last], 50_000)));
         torrent.peer_connected(PeerKey(1), Hello { addr: from(1), dht: true, ..FAST }, at(0));
@@ -1513,6 +1517,14 @@ mod tests {
         assert_eq!(drain(&mut torrent), []);
         torrent.message(PeerKey(1), &Message::Port(7000), at(1));
         torrent.message(PeerKey(1), &Message::Port(7001), at(1));
+        assert_eq!(drain(&mut torrent), [Output::Node { addr: SocketAddr::from(([10, 0, 0, 1], 7000)) }]);
+
+        // With a node that only asks, peers are not told of it, and theirs are heard of.
+        let config = Config { dht: true, ..Config::default() };
+        let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
+        torrent.peer_connected(PeerKey(1), Hello { addr: from(1), dht: true, ..FAST }, at(0));
+        assert!(!said(&drain(&mut torrent), 1).iter().any(|message| matches!(message, Outgoing::Port(_))));
+        torrent.message(PeerKey(1), &Message::Port(7000), at(1));
         assert_eq!(drain(&mut torrent), [Output::Node { addr: SocketAddr::from(([10, 0, 0, 1], 7000)) }]);
 
         // A torrent that is not to be looked for there says nothing of a node and hears nothing.
@@ -2305,8 +2317,15 @@ mod tests {
             let open = seed % 2 == 0;
             let description: Option<Arc<[u8]>> = open.then(|| vec![7u8; 40_000].into());
             let dht_port = open.then_some(6881);
-            let config =
-                Config { seed, exchange: open, description, listen_port: Some(6881), dht_port, ..Config::default() };
+            let config = Config {
+                seed,
+                exchange: open,
+                description,
+                listen_port: Some(6881),
+                dht: open,
+                dht_port,
+                ..Config::default()
+            };
             let mut torrent = Torrent::new(layout(), &Bitfield::new(PIECES), config);
             let mut now = 0u64;
             let mut there: BTreeSet<u32> = BTreeSet::new();

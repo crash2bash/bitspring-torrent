@@ -205,6 +205,8 @@ struct Shared {
     key: u32,
     config: Config,
     torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>>,
+    /// The torrents by what one that comes hidden calls them (`mse::named`).
+    named: Mutex<HashMap<[u8; 20], [u8; 20]>>,
     /// The node of the DHT, if there is one.
     dht: Option<mpsc::Sender<Command>>,
     /// Whether the node answers what it is asked: one that does not is no node to tell
@@ -215,6 +217,16 @@ struct Shared {
 impl Shared {
     fn torrents(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], mpsc::Sender<Event>>> {
         self.torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn named(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], [u8; 20]>> {
+        self.named.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A torrent is here no more: nobody is sent to it.
+    fn forget(&self, swarm: &[u8; 20]) {
+        self.torrents().remove(swarm);
+        self.named().remove(&mse::named(swarm));
     }
 }
 
@@ -332,8 +344,16 @@ impl Client {
             None => (None, None),
         };
         let dht_answers = config.dht.as_ref().is_some_and(|dht| !dht.read_only);
-        let shared =
-            Arc::new(Shared { peer_id, port, key: chance() as u32, config, torrents, dht: commands, dht_answers });
+        let shared = Arc::new(Shared {
+            peer_id,
+            port,
+            key: chance() as u32,
+            config,
+            torrents,
+            named: Mutex::default(),
+            dht: commands,
+            dht_answers,
+        });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
             let shared = shared.clone();
@@ -347,11 +367,8 @@ impl Client {
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let shared = shared.clone();
                     tokio::spawn(async move {
-                        // One that comes hidden names its torrent by a hash of its hash:
-                        // which of ours that is, is found by naming each the same way.
-                        let which = |name: &[u8; 20]| {
-                            shared.torrents().keys().find(|swarm| mse::named(swarm) == *name).copied()
-                        };
+                        // One that comes hidden names its torrent by a hash of its hash.
+                        let which = |name: &[u8; 20]| shared.named().get(name).copied();
                         let greeted = peer::greeted(stream, shared.config.encryption, which).await;
                         drop(turn);
                         let Ok((stream, theirs)) = greeted else { return };
@@ -406,6 +423,7 @@ impl Client {
             }
             torrents.insert(swarm, events.clone());
         }
+        self.shared.named().insert(mse::named(&swarm), swarm);
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let opening = {
@@ -424,7 +442,7 @@ impl Client {
             Ok(Some((info, disk, have))) => What::Here(Box::new(Whole::new(&self.shared, info, disk, &have))),
             Ok(None) => What::Asking(Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port))),
             Err(error) => {
-                self.shared.torrents().remove(&swarm);
+                self.shared.forget(&swarm);
                 return Err(error.into());
             }
         };
@@ -489,7 +507,7 @@ impl Client {
             tried: HashMap::new(),
             banned: HashSet::new(),
             ourselves: HashSet::new(),
-            dialing: HashSet::new(),
+            dialing: HashMap::new(),
             error: None,
             last_parting: None,
             rates: Rates::default(),
@@ -498,7 +516,7 @@ impl Client {
             counters: counters_out,
             states,
             tiers,
-            strangers: HashSet::new(),
+            forget_owed: false,
             searched_at: None,
             search_again: None,
             said: false,
@@ -587,9 +605,18 @@ struct Conn {
     /// Where the connection is from: where the peer is, if we went to it.
     addr: SocketAddr,
     we_went: bool,
+    /// Gone to on a stranger's word alone: no tracker and no user has told of it.
+    stranger: bool,
     /// What is said over it is hidden from whoever is between.
     hidden: bool,
     id: PeerId,
+}
+
+/// A peer being gone to.
+struct Dial {
+    task: tokio::task::AbortHandle,
+    /// On a stranger's word alone.
+    stranger: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -645,6 +672,7 @@ impl Whole {
             listen_port: Some(shared.port),
             description: to_give.then(|| Arc::from(info.raw.as_slice())),
             exchange: open,
+            dht: open && shared.dht.is_some(),
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
             ..shared.config.torrent.clone()
         };
@@ -694,7 +722,7 @@ struct Running {
     banned: HashSet<IpAddr>,
     /// Addresses that turned out to be our own.
     ourselves: HashSet<SocketAddr>,
-    dialing: HashSet<SocketAddr>,
+    dialing: HashMap<SocketAddr, Dial>,
     error: Option<String>,
     last_parting: Option<String>,
     rates: Rates,
@@ -703,9 +731,9 @@ struct Running {
     counters: watch::Sender<Counters>,
     states: Arc<Mutex<Vec<Tracker>>>,
     tiers: Vec<JoinHandle<()>>,
-    /// While what the torrent is, is being asked: those gone to on a stranger's word.
-    /// Should it turn out to be its tracker's affair alone, they are not gone back to.
-    strangers: HashSet<SocketAddr>,
+    /// The DHT is still to be told to have no more to do with this torrent: it could
+    /// not be told when it was time.
+    forget_owed: bool,
     /// When the DHT was last searched; when it is to be again though it is not time;
     /// whether the last search was to say that we have the torrent; and how it ended.
     searched_at: Option<Instant>,
@@ -747,7 +775,7 @@ impl Running {
 
     fn ours(&self) -> Handshake {
         let v2 = matches!(&self.what, What::Here(whole) if whole.info.version == Version::Hybrid);
-        let reserved = Reserved::ours(self.in_the_dht() && self.shared.dht_answers, v2);
+        let reserved = Reserved::ours(self.in_the_dht(), v2);
         Handshake { reserved, info_hash: self.swarm, peer_id: self.shared.peer_id }
     }
 
@@ -775,10 +803,11 @@ impl Running {
     }
 
     /// The DHT is to have no more to do with this torrent: what it was asked and has not
-    /// done yet, it does not do.
+    /// done yet, it does not do. If it cannot be told now, it is told as soon as it can.
     fn out_of_the_dht(&mut self) {
         if let Some(dht) = &self.shared.dht {
-            let _ = dht.try_send(Command::Forget(self.swarm));
+            let told = dht.try_send(Command::Forget(self.swarm));
+            self.forget_owed = matches!(told, Err(mpsc::error::TrySendError::Full(_)));
         }
     }
 
@@ -808,6 +837,9 @@ impl Running {
                         What::Asking(fetch) => fetch.tick(now),
                         What::Opening(..) | What::Still => {}
                         What::Here(whole) => whole.torrent.tick(now),
+                    }
+                    if self.forget_owed {
+                        self.out_of_the_dht();
                     }
                     self.search();
                     self.act();
@@ -880,17 +912,13 @@ impl Running {
             }
             // Nothing can be kept and nothing given: the torrent stands still, and says why.
             Event::Disk(Done::Failed(why)) => self.stand_still(why),
-            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false),
-            Event::Dialed { addr, result } => {
-                self.dialing.remove(&addr);
-                match result {
-                    Ok((stream, theirs)) => self.meet(stream, theirs, addr, true),
-                    Err(_) => {
-                        self.strangers.remove(&addr);
-                        self.leave_alone(addr);
-                    }
-                }
-            }
+            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
+            // One that was called off meanwhile is not taken up, though it got through.
+            Event::Dialed { addr, result } => match (self.dialing.remove(&addr), result) {
+                (None, _) => {}
+                (Some(dial), Ok((stream, theirs))) => self.meet(stream, theirs, addr, true, dial.stranger),
+                (Some(_), Err(_)) => self.leave_alone(addr),
+            },
             Event::Found(peers) => self.found(peers, false),
             // What nodes say of who has a torrent is the word of strangers; and of a
             // torrent that is its tracker's affair alone it is not heard at all, whoever
@@ -931,13 +959,29 @@ impl Running {
     fn found(&mut self, peers: Vec<SocketAddr>, hearsay: bool) {
         for addr in peers {
             let addr = normalised(addr);
+            if !hearsay {
+                // Told of by one whose word counts, whoever told of it first and however
+                // far it has been gone to since: it is a stranger's word alone no more.
+                if let Some(dial) = self.dialing.get_mut(&addr) {
+                    dial.stranger = false;
+                }
+                for conn in self.lines.values_mut().filter(|conn| conn.we_went && conn.addr == addr) {
+                    conn.stranger = false;
+                }
+                let waiting = self.queued.contains(&addr).then(|| self.hearsay.iter().position(|known| *known == addr));
+                if let Some(at) = waiting.flatten() {
+                    self.hearsay.remove(at);
+                    self.known.push_back(addr);
+                    continue;
+                }
+            }
             let resting = self.tried.get(&addr).is_some_and(|tried| {
                 let rest = FIRST_REDIAL * 2u32.saturating_pow(tried.times.saturating_sub(1)).min(64);
                 tried.at.elapsed() < rest.min(LONGEST_REDIAL)
             });
             let connected = self.lines.values().any(|conn| conn.addr == addr);
             let not_one = self.banned.contains(&addr.ip()) || self.ourselves.contains(&addr);
-            let taken = resting || connected || self.dialing.contains(&addr) || not_one;
+            let taken = resting || connected || self.dialing.contains_key(&addr) || not_one;
             let (list, most) = if hearsay { (&mut self.hearsay, MOST_HEARSAY) } else { (&mut self.known, MOST_KNOWN) };
             if !taken && list.len() < most && self.queued.insert(addr) {
                 list.push_back(addr);
@@ -964,7 +1008,7 @@ impl Running {
         for (key, conn) in &self.lines {
             if conn.we_went {
                 // Not one that only a stranger told of, if strangers are not to be heard.
-                if !(info.private && self.strangers.contains(&conn.addr)) {
+                if !(info.private && conn.stranger) {
                     were.push(conn.addr);
                 }
             } else if let Some(port) = listens(key) {
@@ -972,13 +1016,19 @@ impl Running {
             }
         }
         self.lines.clear();
-        self.strangers.clear();
         if info.private {
             // Its tracker's affair alone, it turns out: what strangers said of who has
-            // it is forgotten, and they are asked no more.
+            // it is forgotten, those being gone to on their word are called off, and
+            // strangers are asked no more.
             for addr in self.hearsay.drain(..) {
                 self.queued.remove(&addr);
             }
+            self.dialing.retain(|_, dial| {
+                if dial.stranger {
+                    dial.task.abort();
+                }
+                !dial.stranger
+            });
             self.searched = None;
             self.out_of_the_dht();
         }
@@ -1011,20 +1061,18 @@ impl Running {
     }
 
     /// A peer and we have shaken hands, or it has and we are about to.
-    fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool) {
+    fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
         let addr = normalised(addr);
         if theirs.peer_id == self.shared.peer_id {
             // Ourselves, by an address a tracker gave us: not one to go to again. The
             // address and not all of where it is: others may be behind it with us.
             self.ourselves.insert(addr);
-            self.strangers.remove(&addr);
             return;
         }
         let twice = self.lines.values().any(|conn| conn.id == theirs.peer_id);
         let full = self.lines.len() >= self.shared.config.most_peers;
         let opening = matches!(self.what, What::Opening(..));
         if twice || full || opening || self.error.is_some() || self.banned.contains(&addr.ip()) {
-            self.strangers.remove(&addr);
             return;
         }
         let key = PeerKey(self.next_key);
@@ -1037,7 +1085,7 @@ impl Running {
         let wrap = move |what| Event::Peer(key, what);
         let hidden = stream.hidden();
         let line = peer::run(stream, greeting, self.decoder, TO_WRITE, self.events.clone(), wrap);
-        self.lines.insert(key, Conn { line, addr, we_went, hidden, id: theirs.peer_id });
+        self.lines.insert(key, Conn { line, addr, we_went, stranger, hidden, id: theirs.peer_id });
         // What we know is in our handshake always; what both know is what the peer's adds.
         let hello = Hello {
             fast: theirs.reserved.fast(),
@@ -1069,7 +1117,6 @@ impl Running {
     /// A connection is over, by the peer's doing or the socket's.
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
-            self.strangers.remove(&conn.addr);
             self.leave_alone(conn.addr);
             let now = self.now();
             match &mut self.what {
@@ -1183,15 +1230,12 @@ impl Running {
             if self.banned.contains(&addr.ip()) || self.lines.values().any(|conn| conn.addr == addr) {
                 continue;
             }
-            if vouched.is_none() && matches!(self.what, What::Asking(_)) {
-                self.strangers.insert(addr);
-            }
-            self.dialing.insert(addr);
             let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let result = peer::dial(addr, ours, encryption).await;
                 let _ = events.send(Event::Dialed { addr, result }).await;
             });
+            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger: vouched.is_none() });
         }
     }
 
@@ -1249,7 +1293,10 @@ impl Running {
     async fn wind_up(mut self) {
         let completed = *self.phase.borrow() == Phase::Completed;
         self.phase.send_replace(Phase::Stopped { completed });
-        self.out_of_the_dht();
+        // Told for certain, however much else the node has been told and not yet heard.
+        if let Some(dht) = &self.shared.dht {
+            let _ = dht.send(Command::Forget(self.swarm)).await;
+        }
         self.lines.clear();
         for tier in self.tiers.drain(..) {
             let _ = tier.await;
@@ -1268,7 +1315,7 @@ impl Running {
         if let Some(disk) = disk {
             let _ = tokio::task::spawn_blocking(move || disk.close()).await;
         }
-        self.shared.torrents().remove(&self.swarm);
+        self.shared.forget(&self.swarm);
         self.tell();
     }
 }

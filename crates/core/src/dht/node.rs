@@ -362,6 +362,9 @@ impl Dht {
     /// is not said yet is not said. Nothing comes out for it.
     pub fn give_up(&mut self, info_hash: &NodeId) {
         self.searches.retain(|_, search| search.target != *info_hash || search.kind == Kind::Nodes);
+        // Those told already and not heard from yet are waited for no longer: what they
+        // say is nothing to a torrent that is gone, or to one that has come again since.
+        self.tellings.retain(|_, telling| telling.info_hash != *info_hash);
     }
 
     fn look(&mut self, target: NodeId, kind: Kind, now: Time) -> bool {
@@ -538,10 +541,11 @@ impl Dht {
 
     fn answered(&mut self, asked: Asked, reply: Reply, now: Time) {
         let from = asked.to;
+        // One that says it is us is no node to know, and what it says is not heard: not
+        // of others, and not that it heard us.
         if let Why::Announce(number) = asked.why {
-            self.told(number, true);
+            self.told(number, reply.id != *self.table.own());
         }
-        // One that says it is us is no node to know, and what it says of others is not heard.
         if reply.id == *self.table.own() {
             if let Why::Search(number) = asked.why
                 && let Some(mut search) = self.searches.remove(&number)
@@ -848,6 +852,11 @@ mod tests {
         sent
     }
 
+    /// Whether all a node has to say is packets to send: nothing found, nothing ended.
+    fn sent_or_nothing(dht: &mut Dht) -> bool {
+        std::iter::from_fn(|| dht.poll()).all(|output| matches!(output, Output::Send { .. }))
+    }
+
     /// Asks a node something as one at `from` would, and gives back what it says.
     fn ask(dht: &mut Dht, from: u8, query: &Query, now: Time) -> Option<Body> {
         dht.packet(addr(from), &krpc::question(b"tx", &[from; 20], query, true), now);
@@ -1148,7 +1157,7 @@ mod tests {
         );
         assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 2, told: 1 }));
         // And when it never says so, or says no: none told.
-        for refuses in [false, true] {
+        for how in ["silent", "refuses", "says it is us", "given up"] {
             let mut dht = node(1);
             introduce(&mut dht, 2, at(0));
             assert!(dht.search(hash, Some(7000), at(1)));
@@ -1158,12 +1167,22 @@ mod tests {
             dht.packet(addr(2), &krpc::answer(&asked, &knows, addr(1), true), at(2));
             let (_, packet) = sent(&mut dht).pop().unwrap();
             let asked = krpc::decode(&packet).unwrap().transaction.to_vec();
-            if refuses {
-                dht.packet(addr(2), &krpc::error(&asked, krpc::PROTOCOL, "no"), at(3));
-            } else {
-                dht.tick(at(6000));
+            let heard = |id: u8| krpc::answer(&asked, &Reply { id: [id; 20], ..Reply::default() }, addr(1), false);
+            match how {
+                "refuses" => dht.packet(addr(2), &krpc::error(&asked, krpc::PROTOCOL, "no"), at(3)),
+                "says it is us" => dht.packet(addr(2), &heard(1), at(3)),
+                "given up" => {
+                    // The torrent is gone before the node has said it heard: what it
+                    // says then, or that it says nothing, comes to nothing.
+                    dht.give_up(&hash);
+                    dht.packet(addr(2), &heard(2), at(3));
+                    dht.tick(at(6000));
+                    assert!(sent_or_nothing(&mut dht), "{how}");
+                    continue;
+                }
+                _ => dht.tick(at(6000)),
             }
-            assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 1, told: 0 }), "{refuses}");
+            assert_eq!(dht.poll(), Some(Output::Searched { info_hash: hash, asked: 1, told: 0 }), "{how}");
         }
 
         // With nobody known and nowhere to begin, a search is over as it starts. What we

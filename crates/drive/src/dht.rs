@@ -134,12 +134,9 @@ fn keep(path: &Path, id: &NodeId, nodes: &[(NodeId, SocketAddrV4)]) -> io::Resul
         path.file_name().ok_or_else(|| io::Error::other("no file is named to keep the nodes in"))?.to_owned();
     name.push(format!(".{}-{:016x}.new", std::process::id(), chance()));
     let fresh = path.with_file_name(name);
-    let written = (|| {
-        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        fs::rename(&fresh, path)
-    })();
+    // Made here, or not at all: only a file this made is this one's to take away again.
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
+    let written = file.write_all(&bytes).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&fresh, path));
     if written.is_err() {
         let _ = fs::remove_file(&fresh);
     }
@@ -160,6 +157,9 @@ pub(crate) async fn start(
     trust: Trust,
     found: impl Fn([u8; 20], Found) + Send + 'static,
 ) -> io::Result<Node> {
+    // The number the node goes by if it has none from another time, and what its tokens
+    // and transactions are made from: with no chance to be had, there is no node.
+    let made = (unguessable()?, unguessable()?);
     let socket = UdpSocket::bind(listen).await?;
     let (commands, coming) = mpsc::channel(1024);
     let (known_out, known) = watch::channel(0);
@@ -187,7 +187,7 @@ pub(crate) async fn start(
             }
         }
     });
-    let task = tokio::spawn(run(socket, config, trust, coming, known_out, found));
+    let task = tokio::spawn(run(socket, config, trust, made, coming, known_out, found));
     Ok(Node { commands, known, task })
 }
 
@@ -195,6 +195,7 @@ async fn run(
     socket: UdpSocket,
     config: DhtConfig,
     trust: Trust,
+    (fresh, secret): (NodeId, [u8; 20]),
     mut coming: mpsc::Receiver<Command>,
     known: watch::Sender<usize>,
     found: impl Fn([u8; 20], Found),
@@ -205,9 +206,9 @@ async fn run(
         let path = config.state.clone();
         tokio::task::spawn_blocking(move || path.as_deref().and_then(kept)).await.ok().flatten()
     };
-    let (id, nodes) = was.unwrap_or_else(|| (unguessable(), Vec::new()));
+    let (id, nodes) = was.unwrap_or_else(|| (fresh, Vec::new()));
     let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
-    let mut dht = Dht::new(id, unguessable(), core, now());
+    let mut dht = Dht::new(id, secret, core, now());
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {
         dht.add_node(node, now());
@@ -317,7 +318,7 @@ mod tests {
         }
         fs::write(&path, vec![b'x'; 70_000]).unwrap();
         assert_eq!(kept(&path), None);
-        assert_ne!(unguessable(), unguessable());
+        assert_ne!(unguessable().unwrap(), unguessable().unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 }
