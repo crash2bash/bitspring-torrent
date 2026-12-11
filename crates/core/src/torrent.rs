@@ -197,6 +197,12 @@ pub enum Output {
         peer: PeerKey,
         why: Why,
     },
+    /// A peer that has gone already gave what was not the torrent's: it was found out
+    /// only now. There is no connection to close, but whoever drives this may know where
+    /// the peer was, and not have it back.
+    Lied {
+        peer: PeerKey,
+    },
     /// A peer told of these peers: somewhere to try, on its word.
     Peers {
         from: PeerKey,
@@ -957,6 +963,8 @@ impl Torrent {
     fn close(&mut self, key: PeerKey, why: Why) {
         if self.forget(key) {
             self.out.push_back(Output::Close { peer: key, why });
+        } else if why == Why::Lied {
+            self.out.push_back(Output::Lied { peer: key });
         }
     }
 
@@ -1931,6 +1939,34 @@ mod tests {
         let mut miser = wanted_by(3, Config { upload_slots: 0, ..Config::default() });
         miser.tick(at(1000));
         assert_eq!(unchoked(&miser), []);
+    }
+
+    #[test]
+    fn one_that_gave_a_wrong_piece_and_left_before_it_was_looked_at_is_named_all_the_same() {
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, OLD, at(0));
+        let mut now = 0;
+        let mut after = Vec::new();
+        'serving: for _ in 0..1000 {
+            for output in drain(&mut torrent) {
+                match output {
+                    Output::Send { peer, message: Outgoing::Request(request) } => {
+                        now += 10;
+                        give(&mut torrent, peer.0, request, at(now));
+                    }
+                    // The piece is all here, and the peer goes before it is looked at.
+                    Output::Check { piece } => {
+                        torrent.peer_closed(PeerKey(1), at(now));
+                        torrent.checked(piece, Checked::Bad, at(now));
+                        after = drain(&mut torrent);
+                        break 'serving;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(after.contains(&Output::Lied { peer: PeerKey(1) }), "{after:?}");
+        assert!(!after.iter().any(|output| matches!(output, Output::Close { .. })), "{after:?}");
     }
 
     #[test]

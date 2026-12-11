@@ -66,6 +66,10 @@ pub struct Config {
     /// Local discovery, if there is to be any: the network this machine is on is told
     /// which torrents are here, and listened to for who else has them.
     pub lsd: Option<LsdConfig>,
+    /// Whether a web seed is asked on a network of somebody's own. A torrent is anybody's
+    /// to write, and names what it likes as a seed of its: on such a network are things
+    /// that do as they are asked without asking who asks. So not unless it is said.
+    pub nearby_web_seeds: bool,
 }
 
 impl Default for Config {
@@ -78,6 +82,7 @@ impl Default for Config {
             dht: None,
             encryption: Encryption::default(),
             lsd: None,
+            nearby_web_seeds: false,
         }
     }
 }
@@ -277,6 +282,9 @@ const MOST_TRIED: usize = 20_000;
 const MOST_HEARSAY: usize = 1000;
 /// The most web seeds of a torrent that are kept, and that are asked at once.
 const MOST_SEEDS: usize = 16;
+/// How many peers that have gone are remembered, and where each was: a piece is found
+/// wrong only once it is all here, which may be after whoever gave it has gone.
+const MOST_GONE: usize = 256;
 const SEEDS_AT_ONCE: usize = 4;
 /// How long a web seed that was no use is left alone the first time; twice as long each
 /// time after, up to the longest. One that gave for this long was of use.
@@ -565,6 +573,7 @@ impl Client {
             queued: HashSet::new(),
             tried: HashMap::new(),
             banned: HashSet::new(),
+            gone: VecDeque::new(),
             ourselves: HashSet::new(),
             dialing: HashMap::new(),
             error: None,
@@ -681,6 +690,14 @@ struct Conn {
 }
 
 /// A web server that has the torrent's files, and how it has gone with it.
+/// Where a peer that has gone was.
+#[derive(Clone, Copy)]
+enum Whence {
+    Addr(IpAddr),
+    /// A web seed, by its place among the torrent's.
+    Seed(usize),
+}
+
 struct WebSeed {
     url: String,
     /// It is being asked now.
@@ -814,6 +831,8 @@ struct Running {
     tried: HashMap<SocketAddr, Tried>,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
+    /// The last peers to have gone, and where each was.
+    gone: VecDeque<(PeerKey, Whence)>,
     /// Addresses that turned out to be our own.
     ourselves: HashSet<SocketAddr>,
     dialing: HashMap<SocketAddr, Dial>,
@@ -1302,9 +1321,18 @@ impl Running {
     /// A connection is over, by the peer's doing or the socket's.
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
+            if self.gone.len() >= MOST_GONE {
+                self.gone.pop_front();
+            }
             match conn.seed {
-                Some(seed) => self.seed_over(seed, false),
-                None => self.leave_alone(conn.addr),
+                Some(seed) => {
+                    self.gone.push_back((key, Whence::Seed(seed)));
+                    self.seed_over(seed, false);
+                }
+                None => {
+                    self.gone.push_back((key, Whence::Addr(conn.addr.ip())));
+                    self.leave_alone(conn.addr);
+                }
             }
             let now = self.now();
             match &mut self.what {
@@ -1337,6 +1365,28 @@ impl Running {
         }
     }
 
+    /// One that has gone already turns out to have lied: nothing from where it was is
+    /// taken again, as if it had been found out while it was here.
+    fn lied_and_left(&mut self, peer: PeerKey) {
+        match self.gone.iter().find(|(key, _)| *key == peer).map(|(_, whence)| *whence) {
+            Some(Whence::Addr(ip)) => {
+                self.banned.insert(ip);
+            }
+            Some(Whence::Seed(seed)) => {
+                if let Some(seed) = self.seeds.get_mut(seed) {
+                    seed.lied = true;
+                }
+                // And if it is being asked again by now, it is asked no more.
+                let asked: Vec<PeerKey> =
+                    self.lines.iter().filter(|(_, conn)| conn.seed == Some(seed)).map(|(key, _)| *key).collect();
+                for key in asked {
+                    self.part(key);
+                }
+            }
+            None => {}
+        }
+    }
+
     /// A web seed is asked no more for now: not again, if it gave what was not the
     /// torrent's; later, and each time later still, if it was no use; soon, if it was.
     fn seed_over(&mut self, seed: usize, lied: bool) {
@@ -1362,17 +1412,21 @@ impl Running {
             if asking >= SEEDS_AT_ONCE || self.lines.len() >= self.shared.config.most_peers {
                 break;
             }
-            if seed.asked.is_some() || seed.lied || !rested {
+            let hidden = seed.url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+            // Where everything between peers and us is to be hidden, a server is not
+            // asked in the open either: what is asked of it says which torrent this is.
+            let secret = self.shared.config.encryption == Encryption::Required;
+            if seed.asked.is_some() || seed.lied || !rested || (secret && !hidden) {
                 continue;
             }
             let What::Here(whole) = &mut self.what else { return };
             let key = PeerKey(self.next_key);
             self.next_key += 1;
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
-            let hidden = url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"));
+            let nearby = self.shared.config.nearby_web_seeds;
             let wrap = move |what| Event::Peer(key, what);
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,
@@ -1437,6 +1491,7 @@ impl Running {
                     }
                 }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied),
+                Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
                 Output::Node { addr } => {
                     if let Some(dht) = &self.shared.dht {

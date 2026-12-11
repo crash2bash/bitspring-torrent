@@ -50,6 +50,8 @@ const MOST_AT_ONCE: u64 = 4 * 1024 * 1024;
 const MOST_MOVES: usize = 3;
 /// How often it is said to be there still, while nothing is asked of it.
 const STILL_THERE: Duration = Duration::from_secs(60);
+/// How many times a server may say something before its answer (`103 Early Hints`).
+const MOST_BEFORE: usize = 8;
 /// How much is read at once.
 const READ_AT_ONCE: usize = 64 * 1024;
 /// How much may follow the last byte asked for, of a body in chunks, before the
@@ -65,6 +67,11 @@ pub(crate) struct Seed {
     pub url: String,
     pub info: Arc<Info>,
     pub trust: Trust,
+    /// Whether it is asked on a network of somebody's own, where things are that do as
+    /// they are asked.
+    pub nearby: bool,
+    /// Whether it is asked only where nobody between can read what is asked and given.
+    pub secret: bool,
 }
 
 /// The blocks asked for and not begun on.
@@ -99,7 +106,8 @@ impl Asked {
     }
 }
 
-/// A server that was asked something, and may be asked again.
+/// A server that was asked something, and may be asked again: whether it may be was
+/// seen by its address when it was gone to, and is so for whatever it is asked.
 struct Server {
     secure: bool,
     host: String,
@@ -141,14 +149,13 @@ impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
 }
 
 /// Goes to a server, if it is where a torrent may send us.
-async fn reach(url: &HttpUrl<'_>, trust: Trust) -> Result<Box<dyn Io>, String> {
-    let asks = url.path.contains('?');
+async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
     let found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?;
     let mut why = "its name is nobody's".to_owned();
     // The address gone to is the one that was looked at: a name that is somewhere else
     // the next time it is asked after is looked at again then.
     for addr in found.take(4) {
-        if !webseed::somewhere_to_ask(addr.ip(), asks, trust) {
+        if !webseed::somewhere_to_ask(addr.ip(), seed.nearby, seed.trust) {
             why = "it is not where a torrent may send us".to_owned();
             continue;
         }
@@ -175,8 +182,18 @@ async fn ask(stream: &mut Box<dyn Io>, request: &[u8]) -> Result<(webseed::Head,
     stream.flush().await.map_err(said)?;
     let mut bytes = Vec::new();
     let mut some = [0; 4096];
+    let mut before = 0;
     loop {
         if let Some((head, length)) = webseed::head(&bytes).map_err(|error| error.to_string())? {
+            // Something said before the answer, which is still to come.
+            if matches!(head.status, 100 | 102..=199) {
+                before += 1;
+                if before > MOST_BEFORE {
+                    return Err("it never comes to its answer".to_owned());
+                }
+                bytes.drain(..length);
+                continue;
+            }
             return Ok((head, bytes.split_off(length)));
         }
         match stream.read(&mut some).await.map_err(said)? {
@@ -187,12 +204,14 @@ async fn ask(stream: &mut Box<dyn Io>, request: &[u8]) -> Result<(webseed::Head,
 }
 
 /// Reads a body's first `wanted` bytes into the sink. Whether the connection is then
-/// where another asking can begin: nothing of this one is left on it.
+/// where another asking can begin: nothing of this one is left on it. A body that is
+/// the `whole` file goes on past what was wanted, and the rest of it is not read.
 async fn body<E, W: Fn(FromPeer) -> E>(
     stream: &mut Box<dyn Io>,
     mut bytes: Vec<u8>,
     framing: Framing,
     wanted: u64,
+    whole: bool,
     sink: &mut Sink<'_, E, W>,
 ) -> Result<bool, String> {
     let (mut left, mut after) = (wanted, 0);
@@ -200,10 +219,15 @@ async fn body<E, W: Fn(FromPeer) -> E>(
     let mut plain = Vec::new();
     loop {
         if framing == Framing::Chunked {
+            let had_all = left == 0;
             plain.clear();
             let taken = chunked.feed(&bytes, &mut plain).map_err(|error| error.to_string())?;
             if plain.len() as u64 > left {
-                return Err("it sends more than it was asked for".to_owned());
+                if !whole {
+                    return Err("it sends more than it was asked for".to_owned());
+                }
+                sink.take(&plain[..left as usize]).await?;
+                return Ok(false);
             }
             left -= plain.len() as u64;
             sink.take(&plain).await?;
@@ -214,8 +238,11 @@ async fn body<E, W: Fn(FromPeer) -> E>(
                     Err("it sends less than it was asked for".to_owned())
                 };
             }
-            // All of it has come but not the word that ends it: a little is waited for.
-            if left == 0 {
+            if left == 0 && whole {
+                return Ok(false);
+            }
+            // All of it had come but not the word that ends it: a little is waited for.
+            if had_all {
                 after += bytes.len();
                 if after > MOST_AFTER {
                     return Ok(false);
@@ -261,11 +288,14 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
     }
     // By the names the torrent has, not by those made safe to write here: the server
     // has the files as whoever made the torrent had them.
-    let mut url = webseed::address(&seed.url, seed.info.name_as_written(), seed.info.single_file, file.as_written())
+    let mut url = webseed::address(&seed.url, seed.info.name_as_written(), seed.info.single_file, &file.as_written())
         .ok_or("the file has no address there")?;
     let (first, last) = (part.offset, part.offset + part.length - 1);
     for _ in 0..=MOST_MOVES {
         let parsed = HttpUrl::parse(&url).ok_or("not an address of a web server")?;
+        if seed.secret && !parsed.secure {
+            return Err("it would be asked where anybody between can read".to_owned());
+        }
         let request = webseed::request(&parsed, first, last, AGENT);
         let mut kept = server.take().filter(|server| {
             server.secure == parsed.secure
@@ -277,7 +307,7 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
             let mut at = match kept.take() {
                 Some(server) => server,
                 None => {
-                    let reached = timeout(REACHED_WITHIN, reach(&parsed, seed.trust)).await;
+                    let reached = timeout(REACHED_WITHIN, reach(&parsed, seed)).await;
                     let stream = reached.map_err(|_| "it cannot be reached".to_owned())??;
                     Server { secure: parsed.secure, host: parsed.host.to_owned(), port: parsed.port, stream }
                 }
@@ -292,23 +322,22 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
             }
         };
         match webseed::answer(&head, first, last).map_err(|error| error.to_string())? {
-            Answer::Body { framing, over } => {
-                let clean = body(&mut at.stream, came, framing, part.length, sink).await?;
+            Answer::Body { framing, over, whole } => {
+                let clean = body(&mut at.stream, came, framing, part.length, whole, sink).await?;
                 if clean && !over {
                     *server = Some(at);
                 }
                 return Ok(());
             }
-            Answer::Moved(to) if to.starts_with('/') => {
-                let scheme = if parsed.secure { "https" } else { "http" };
-                url = format!("{scheme}://{}{to}", parsed.host_line());
+            Answer::Moved(to) => {
+                let to = webseed::moved(&url, &to).ok_or("it has moved to nowhere a web server is")?;
+                // What was asked where nobody between could read it is not asked again
+                // where anybody can.
+                if parsed.secure && !HttpUrl::parse(&to).is_some_and(|to| to.secure) {
+                    return Err("it has moved to where nothing is secret".to_owned());
+                }
+                url = to;
             }
-            // What was asked where nobody between could read it is not asked again
-            // where anybody can.
-            Answer::Moved(to) if parsed.secure && !HttpUrl::parse(&to).is_some_and(|to| to.secure) => {
-                return Err("it has moved to where nothing is secret".to_owned());
-            }
-            Answer::Moved(to) => url = to,
         }
     }
     Err("it has moved too many times".to_owned())

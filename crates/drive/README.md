@@ -87,11 +87,16 @@ for, how many at once, what to do when it is slow and what to make of a piece of
 that has not the hash it should are then the torrent's already, as for any peer. Blocks
 asked for one after another are asked of the server as one run of bytes, over a
 connection kept from one asking to the next; a file that has moved is followed, three
-times and not from `https` to `http`; padding between files is not asked for. A server
-is gone to only where a torrent may send us (`torrent_core::webseed::somewhere_to_ask`),
-by the address that was looked at. One that gave what was not the torrent's is not
-asked again; one that was no use is left alone for half a minute, and twice as long
-each time after. Four are asked at once, of sixteen at most; `Stats::web_seeds`.
+times and not from `https` to `http`; what a server says before its answer is passed
+over; padding between files is not asked for. A server is gone to only where a torrent
+may send us (`torrent_core::webseed::somewhere_to_ask`), by the address that was looked
+at: one on a network of somebody's own only with `Config::nearby_web_seeds`
+(`--nearby-web-seeds`). Where everything between peers and us is to be hidden
+(`Encryption::Required`), only a server asked over `https` is asked: what is asked of
+one says which torrent this is. One that gave what was not the torrent's is not asked
+again, though it was found out after it had gone, which goes for a peer as well; one
+that was no use is left alone for half a minute, and twice as long each time after.
+Four are asked at once, of sixteen at most; `Stats::web_seeds`.
 
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
@@ -133,11 +138,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   second connection, and then both are. One that will have nothing in the open takes
   nobody who comes so, and one that will have nothing hidden nobody who comes hidden.
 - A torrent of three files that nobody has, one of them called what cannot be a file's
-  name here, comes whole from a web server on this machine: one that gives parts, one
-  that gives them in chunks, one that says the files are at another server. One that
-  gives the whole file whatever is asked gives a small torrent. One that gives what
-  is not the torrent's gives nothing, and is not asked again while a peer gives all of
-  it; and a client that does not believe this machine about itself asks no server on it.
+  name everywhere, comes whole from a web server on this machine: one that gives
+  parts, one that gives them in chunks, one that says the files are at another server
+  and leaves out of where what is the same. One that gives the whole of a longer file
+  whatever is asked, after a word that is not its answer, plainly or in chunks, gives
+  a small torrent, asked with the word its seed asks with. One that gives what is not
+  the torrent's gives nothing, and is not asked again while a peer gives all of it; a
+  client that does not believe this machine about itself asks no server on it; and
+  one that hides everything asks none in the open.
 - Three clients on a network that is this machine alone, with no tracker and nobody
   told of anybody: one with only a link says nothing and, hearing one that has the
   torrent, has it too; one that comes later is gone to by the one that has everything.

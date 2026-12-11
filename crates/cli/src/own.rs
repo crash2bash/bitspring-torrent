@@ -4,7 +4,7 @@
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
-//!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] ...
+//!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -21,7 +21,9 @@
 //! (`required`: a peer that will not is no peer), or never (`off`).
 //!
 //! A torrent's web seeds, the web servers its file or link says have its files, are asked
-//! for them as peers are, and believed no more than peers are.
+//! for them as peers are, and believed no more than peers are: one on a network of
+//! somebody's own only with `--nearby-web-seeds`, and with `--encryption required` only
+//! one that is asked over `https`.
 //!
 //! The network this machine is on is told that the torrent is here, and listened to for
 //! who else on it has the torrent, unless `--no-lsd` or the torrent is private.
@@ -107,6 +109,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--check" => start = Start::Check,
             "--no-dht" => dht = false,
             "--no-lsd" => config.lsd = None,
+            "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
             "--encryption" => {

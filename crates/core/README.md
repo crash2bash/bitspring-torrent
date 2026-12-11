@@ -104,16 +104,20 @@ packet of our own is known by what we put in it; and no more than ten packets a 
 are read at all.
 
 **A web server is a stranger the torrent named.** `webseed` asks for a file by the name
-the torrent has for it, each part written as an address has it, and not by the name it
-was made safe to write under here: the server has the files as whoever made the torrent
-had them, so `metainfo` keeps the one beside the other where they differ. What the
-server says before the body is read up to sixteen kibibytes and no further; the body is
-the part asked for only if the server says so, or the whole file where its start was
-what was asked for; a body in chunks is put together with a limit on every line of it.
-And since a torrent is anybody's to write and its seed is asked with whatever path the
-torrent likes, `somewhere_to_ask` says where that may be: a server anybody can reach;
-one on somebody's own network for a file but not with a `?`; this machine only where
-it is believed about itself; the wire, never.
+the torrent has for it, byte for byte and each part written as an address has it, and
+not by the name it was made safe to write under here: the server has the files as
+whoever made the torrent had them, so `metainfo` keeps the one beside the other where
+they differ. What a seed asks with, a word that lets one in, is asked with for every
+file. What the server says before the body is read up to sixteen kibibytes and no
+further, and need not be text where it is not looked at; the body is the part asked for
+only if the server says so, or the start of the whole file where its start was what was
+asked for; a body in chunks is put together with a limit on every line of it. A file
+that has moved is where the server says, from where it was asked (`moved`), if that is
+a web server at all. And since a torrent is anybody's to write and its seed is asked
+with whatever path the torrent likes, `somewhere_to_ask` says where that may be: a
+server anybody can reach; one on somebody's own network, where things are that do as
+they are asked, only where whoever drives this said so; this machine only where it is
+believed about itself; the wire, never.
 
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
 peers and minutes long, in a tenth of a second together, and the same way every time. What

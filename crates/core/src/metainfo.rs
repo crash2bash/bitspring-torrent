@@ -200,9 +200,9 @@ pub struct Info {
     pub raw: Vec<u8>,
     /// The name, made safe: of the file if there is one, of the folder if there are many.
     pub name: String,
-    /// The name as the torrent has it, where that is not `name`. See
+    /// The name as the torrent has it, byte for byte, where that is not `name`. See
     /// [`Info::name_as_written`].
-    pub written_name: Option<String>,
+    pub written_name: Option<Vec<u8>>,
     pub piece_length: u32,
     /// Whether peers may be looked for only where the torrent says, at its trackers.
     pub private: bool,
@@ -230,9 +230,9 @@ pub struct File {
     /// Where it goes inside the torrent's folder, every part made safe and no two files in
     /// one place. For a torrent of a single file, the name alone.
     pub path: Vec<String>,
-    /// The path as the torrent has it, where that is not `path`. See
+    /// The path as the torrent has it, byte for byte, where that is not `path`. See
     /// [`File::as_written`].
-    pub written: Option<Vec<String>>,
+    pub written: Option<Vec<Vec<u8>>>,
     pub length: u64,
     /// Not a file at all but filler, there to make the next file start a piece. It has its
     /// place among the pieces and is never written to disk. Its path is as the torrent has
@@ -254,15 +254,18 @@ impl File {
     /// The path as the torrent has it: what somebody else who has the torrent's files
     /// knows this one by, a web server for one. It is a stranger's word and is nowhere
     /// to write: nothing in it has been made safe, and two files may have the one.
-    pub fn as_written(&self) -> &[String] {
-        self.written.as_deref().unwrap_or(&self.path)
+    pub fn as_written(&self) -> Vec<&[u8]> {
+        match &self.written {
+            Some(written) => written.iter().map(Vec::as_slice).collect(),
+            None => self.path.iter().map(String::as_bytes).collect(),
+        }
     }
 }
 
 impl Info {
     /// The torrent's name as the torrent has it: see [`File::as_written`].
-    pub fn name_as_written(&self) -> &str {
-        self.written_name.as_deref().unwrap_or(&self.name)
+    pub fn name_as_written(&self) -> &[u8] {
+        self.written_name.as_deref().unwrap_or(self.name.as_bytes())
     }
 }
 
@@ -393,9 +396,11 @@ impl Info {
         let mut names = Names::default();
         let files = entries.into_iter().map(|entry| entry.into_file(&mut names)).collect();
         let safe = sanitise(&name);
+        let written =
+            node.bytes("name.utf-8").or_else(|| node.bytes("name")).filter(|written| *written != safe.as_bytes());
         let info = Info {
             raw: raw.to_vec(),
-            written_name: (safe != name).then(|| name.clone()),
+            written_name: written.map(<[u8]>::to_vec),
             name: safe,
             piece_length,
             private: node.int("private") == Some(1),
@@ -434,6 +439,8 @@ fn within(size: usize, limits: &Limits) -> Result<(), Error> {
 /// A file as the torrent has it, its names not yet made safe.
 struct Entry {
     path: Vec<String>,
+    /// The path byte for byte, where it is not text and `path` is what was made of it.
+    raw: Option<Vec<Vec<u8>>>,
     length: u64,
     padding: bool,
     executable: bool,
@@ -472,7 +479,7 @@ impl Entry {
         let padding =
             listed && (attr.contains(&b'p') || path.last().is_some_and(|last| last.starts_with(BITCOMET_PADDING)));
         let (executable, hidden) = (attr.contains(&b'x'), attr.contains(&b'h'));
-        Ok(Entry { path, length, padding, executable, hidden, symlink, pieces_root: None })
+        Ok(Entry { path, raw: None, length, padding, executable, hidden, symlink, pieces_root: None })
     }
 
     fn into_file(self, names: &mut Names) -> File {
@@ -482,8 +489,12 @@ impl Entry {
         if !self.padding {
             names.place(&mut path);
         }
+        let written = match self.raw {
+            Some(raw) => Some(raw),
+            None => (path != self.path).then(|| self.path.into_iter().map(String::into_bytes).collect()),
+        };
         File {
-            written: (path != self.path).then_some(self.path),
+            written,
             path,
             length: self.length,
             padding: self.padding,
@@ -500,7 +511,12 @@ fn listed_files(info: &Node<'_>, name: &str, limits: &Limits) -> Result<(Vec<Ent
     match (info.get("length"), info.get("files")) {
         (Some(_), Some(_)) => Err(Error::LengthAndFiles),
         (None, None) => Err(Error::NoFiles),
-        (Some(_), None) => Ok((vec![Entry::read(info, vec![name.to_owned()], 0, true)?], true)),
+        (Some(_), None) => {
+            let mut only = Entry::read(info, vec![name.to_owned()], 0, true)?;
+            let raw = info.bytes("name.utf-8").or_else(|| info.bytes("name"));
+            only.raw = raw.filter(|raw| *raw != name.as_bytes()).map(|raw| vec![raw.to_vec()]);
+            Ok((vec![only], true))
+        }
         (None, Some(files)) => {
             let files = files.as_list().ok_or(Error::NoFiles)?;
             if files.is_empty() {
@@ -509,9 +525,15 @@ fn listed_files(info: &Node<'_>, name: &str, limits: &Limits) -> Result<(Vec<Ent
             if files.len() > limits.max_files {
                 return Err(Error::TooManyFiles { limit: limits.max_files });
             }
-            let entry = |(index, file): (usize, &Node<'_>)| {
+            let entry = |(index, file): (usize, &Node<'_>)| -> Result<Entry, Error> {
                 let path = strings(file, "path.utf-8", "path").ok_or(Error::NoPath { file: index })?;
-                Entry::read(file, path, index, true)
+                // What is not text is kept as it is beside what was made of it: it is
+                // what somebody else who has the file knows it by.
+                let raw = as_they_are(file, "path.utf-8", "path")
+                    .filter(|raw| !raw.iter().map(|part| &**part).eq(path.iter().map(String::as_bytes)));
+                let mut entry = Entry::read(file, path, index, true)?;
+                entry.raw = raw.map(|raw| raw.iter().map(|part| part.to_vec()).collect());
+                Ok(entry)
             };
             Ok((files.iter().enumerate().map(entry).collect::<Result<_, _>>()?, false))
         }
@@ -696,6 +718,15 @@ fn strings(dict: &Node<'_>, utf8: &str, key: &str) -> Option<Vec<String>> {
     let list = |key: &str| {
         let parts = dict.get(key)?.as_list().filter(|parts| !parts.is_empty())?;
         parts.iter().map(|part| part.as_bytes().map(text)).collect::<Option<Vec<_>>>()
+    };
+    list(utf8).or_else(|| list(key))
+}
+
+/// The list [`strings`] reads, byte for byte.
+fn as_they_are<'a>(dict: &Node<'a>, utf8: &str, key: &str) -> Option<Vec<&'a [u8]>> {
+    let list = |key: &str| {
+        let parts = dict.get(key)?.as_list().filter(|parts| !parts.is_empty())?;
+        parts.iter().map(|part| part.as_bytes()).collect::<Option<Vec<_>>>()
     };
     list(utf8).or_else(|| list(key))
 }
@@ -1899,16 +1930,30 @@ mod tests {
         // What was written is kept beside what is safe, where the two are not the same:
         // it is what somebody else who has the files knows them by.
         let info = bare(&folder("a: b", vec![file("x/y?.txt", 1), file("x/z.txt", 1), file("x/Z.TXT", 1)])).unwrap();
-        assert_eq!((info.name.as_str(), info.name_as_written()), ("a_ b", "a: b"));
+        let written = |file: &File| file.as_written().join(&b'/');
+        assert_eq!((info.name.as_str(), info.name_as_written()), ("a_ b", &b"a: b"[..]));
         assert_eq!(
-            (info.files[0].path.join("/"), info.files[0].as_written().join("/")),
-            ("x/y_.txt".into(), "x/y?.txt".into())
+            (info.files[0].path.join("/").as_str(), written(&info.files[0])),
+            ("x/y_.txt", b"x/y?.txt".to_vec())
         );
-        assert_eq!((info.files[1].written.as_ref(), info.files[1].as_written().join("/")), (None, "x/z.txt".into()));
-        assert_ne!(info.files[2].path, info.files[2].as_written());
-        assert_eq!(info.files[2].as_written().join("/"), "x/Z.TXT");
+        assert_eq!((info.files[1].written.as_ref(), written(&info.files[1])), (None, b"x/z.txt".to_vec()));
+        assert_ne!(info.files[2].path.join("/"), "x/Z.TXT");
+        assert_eq!(written(&info.files[2]), b"x/Z.TXT");
         let info = bare(&single("plain.bin", 100)).unwrap();
         assert_eq!((info.written_name.as_ref(), info.files[0].written.as_ref()), (None, None));
+        // Byte for byte, where what was written is not text at all.
+        let old = Item::dict([
+            ("path", Item::list([Item::from(&b"r\xe9p"[..]), Item::from(&b"\xfcber.txt"[..])])),
+            ("length", int(1)),
+        ]);
+        let info = bare(&folder("caf\u{e9}", vec![old])).unwrap();
+        assert_eq!(
+            (info.files[0].path.join("/").as_str(), written(&info.files[0])),
+            ("r_p/_ber.txt", b"r\xe9p/\xfcber.txt".to_vec())
+        );
+        let info = bare(&with(single("x", 100), "name", &b"caf\xe9.txt"[..])).unwrap();
+        assert_eq!((info.name.as_str(), info.name_as_written()), ("caf_.txt", &b"caf\xe9.txt"[..]));
+        assert_eq!(written(&info.files[0]), b"caf\xe9.txt");
 
         let named = |name: &str| bare(&single(name, 100)).unwrap().name;
         assert_eq!(named(".."), "_");

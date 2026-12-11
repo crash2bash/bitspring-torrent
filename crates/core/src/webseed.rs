@@ -24,8 +24,8 @@ const LONGEST_CHUNK_LINE: usize = 256;
 const LONGEST_TRAILER: usize = 4096;
 
 /// A name as it goes in an address: all but letters, digits and four marks by number.
-fn written(name: &str, to: &mut String) {
-    for byte in name.bytes() {
+fn written(name: &[u8], to: &mut String) {
+    for &byte in name {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             to.push(char::from(byte));
         } else {
@@ -36,26 +36,35 @@ fn written(name: &str, to: &mut String) {
     }
 }
 
-/// Where a file of a torrent is at a web seed. `name` is the torrent's; `path` is the
-/// file's inside the torrent's folder, or the name alone for a torrent of one file.
+/// Where a file of a torrent is at a web seed. `name` is the torrent's and `path` the
+/// file's inside the torrent's folder (the name alone, for a torrent of one file): both
+/// as the torrent has them, byte for byte, and not as they were made safe to write.
 ///
 /// A seed that ends in `/` is a folder the torrent is in; one that does not is the
-/// file itself, of a torrent of one file. One that asks with something (`?`) is the file
-/// itself or nothing: there is no saying where in it a name would go.
-pub fn address(seed: &str, name: &str, single_file: bool, path: &[String]) -> Option<String> {
+/// file itself, of a torrent of one file. What a seed asks with (`?` and after: a word
+/// that lets one in, often) is asked with for every file, after the file's own address.
+pub fn address(seed: &str, name: &[u8], single_file: bool, path: &[&[u8]]) -> Option<String> {
     let seed = seed.split('#').next().unwrap_or(seed);
-    HttpUrl::parse(seed)?;
-    let asks = seed.contains('?');
-    let mut address = seed.to_owned();
+    let (folder, asks) = match seed.find('?') {
+        Some(at) => seed.split_at(at),
+        None => (seed, ""),
+    };
+    HttpUrl::parse(folder)?;
+    // With no path at all, the seed is the server's own folder.
+    let bare = folder.split_once("://").is_some_and(|(_, rest)| !rest.contains('/'));
+    let mut address = folder.to_owned();
     if single_file {
-        if !asks && seed.ends_with('/') {
+        if bare {
+            address.push('/');
+        }
+        if address.ends_with('/') {
             written(name, &mut address);
         }
     } else {
-        if asks || path.is_empty() {
+        if path.is_empty() {
             return None;
         }
-        if !seed.ends_with('/') {
+        if !address.ends_with('/') {
             address.push('/');
         }
         written(name, &mut address);
@@ -64,19 +73,60 @@ pub fn address(seed: &str, name: &str, single_file: bool, path: &[String]) -> Op
             written(part, &mut address);
         }
     }
+    address.push_str(asks);
     HttpUrl::parse(&address).is_some().then_some(address)
+}
+
+/// Where a file is, a server having said it is at `to` when asked for it at `from`: an
+/// address whole, or one that leaves out what is the same as where it was asked.
+pub fn moved(from: &str, to: &str) -> Option<String> {
+    let from = HttpUrl::parse(from)?;
+    let scheme = if from.secure { "https" } else { "http" };
+    let to = to.split('#').next().unwrap_or(to);
+    // What begins as the name of a way to ask does is an address whole, of a web server
+    // or not: `javascript:` is not a file in the folder that was asked in.
+    let named = to.find([':', '/', '?']).filter(|at| to[*at..].starts_with(':')).is_some_and(|at| {
+        at > 0 && to[..at].bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    });
+    let whole = if named {
+        to.to_owned()
+    } else if to.starts_with("//") {
+        format!("{scheme}:{to}")
+    } else {
+        // In the folder it was asked in, unless it says from the top; and `.` and `..`
+        // mean what they mean in a folder, but nothing is above the top.
+        let (path, asks) = match to.find('?') {
+            Some(at) => to.split_at(at),
+            None => (to, ""),
+        };
+        let folder = from.path.split('?').next().unwrap_or("/");
+        let folder = &folder[..folder.rfind('/').map_or(0, |at| at + 1)];
+        let joined = if path.starts_with('/') { path.to_owned() } else { format!("{folder}{path}") };
+        let mut parts: Vec<&str> = Vec::new();
+        for part in joined.split('/').skip(1) {
+            match part {
+                "." => {}
+                ".." => drop(parts.pop()),
+                part => parts.push(part),
+            }
+        }
+        let ends = joined.ends_with('/') || joined.ends_with("/.") || joined.ends_with("/..");
+        let ending = if ends && parts.last().is_some_and(|last| !last.is_empty()) { "/" } else { "" };
+        format!("{scheme}://{}/{}{ending}{asks}", from.host_line(), parts.join("/"))
+    };
+    HttpUrl::parse(&whole).is_some().then_some(whole)
 }
 
 /// Whether a server at this address is one to ask, the torrent having said to. A torrent
 /// is anybody's to write, and what it names as a seed is asked with whatever path it
-/// likes: so a server anybody can reach may be asked anything; one on a network of
-/// somebody's own, where things are that do as they are asked without asking who asks,
-/// only for a file and not with something (`asks`: the address has a `?` in it); this
-/// machine, only where it is believed about itself; and the wire, or nowhere, never.
-pub fn somewhere_to_ask(ip: IpAddr, asks: bool, trust: Trust) -> bool {
+/// likes: so a server anybody can reach may be asked; one on a network of somebody's
+/// own, where things are that do as they are asked without asking who asks, only where
+/// whoever drives this has said so (`nearby`); this machine, only where it is believed
+/// about itself; and the wire, or nowhere, never.
+pub fn somewhere_to_ask(ip: IpAddr, nearby: bool, trust: Trust) -> bool {
     match reach(ip) {
         Reach::World => true,
-        Reach::Private => !asks,
+        Reach::Private => nearby,
         Reach::Here => trust.this_machine,
         Reach::Link | Reach::Nowhere => false,
     }
@@ -140,6 +190,8 @@ pub enum Error {
     MovedNowhere,
     #[error("the body is not in the chunks the server said it would be")]
     Chunks,
+    #[error("the server has not answered yet")]
+    NotYet,
 }
 
 /// What a server says before the body.
@@ -176,7 +228,9 @@ pub fn head(bytes: &[u8]) -> Result<Option<(Head, usize)>, Error> {
         }
         return if bytes.len() >= LONGEST_HEAD { Err(Error::TooLong) } else { Ok(None) };
     };
-    let text = std::str::from_utf8(&seen[..end]).map_err(|_| Error::NotHttp)?;
+    // What is not text in it is in what is not read here: a name somebody gave a file
+    // in an encoding of their own, say. It is read as whatever, and not looked at.
+    let text = String::from_utf8_lossy(&seen[..end]);
     let mut lines = text.split("\r\n");
     let mut first = lines.next().unwrap_or_default().splitn(3, ' ');
     let version = first.next().unwrap_or_default();
@@ -242,8 +296,9 @@ pub enum Framing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     /// The bytes asked for are the first of the body, told from the rest as `framing`
-    /// says. With `over`, the connection is no use for anything after them.
-    Body { framing: Framing, over: bool },
+    /// says. With `over`, the connection is no use for anything after them. With
+    /// `whole`, the body is the whole file, and goes on past what was asked for.
+    Body { framing: Framing, over: bool, whole: bool },
     /// The file is elsewhere, the server says: there.
     Moved(String),
 }
@@ -263,7 +318,7 @@ pub fn answer(head: &Head, first: u64, last: u64) -> Result<Answer, Error> {
             {
                 return Err(Error::AnotherPart);
             }
-            Ok(Answer::Body { framing, over: head.close || framing == Framing::ToTheEnd })
+            Ok(Answer::Body { framing, over: head.close || framing == Framing::ToTheEnd, whole: false })
         }
         // The whole file, from a server that does not give parts: which is what was
         // asked for, if it was asked for from the start. What is past the part asked
@@ -273,9 +328,11 @@ pub fn answer(head: &Head, first: u64, last: u64) -> Result<Answer, Error> {
                 return Err(Error::AnotherPart);
             }
             let all = framing == Framing::Length && head.length == Some(wanted);
-            Ok(Answer::Body { framing, over: head.close || !all })
+            Ok(Answer::Body { framing, over: head.close || !all, whole: !all })
         }
         200 => Err(Error::NoRanges),
+        // Something said before the answer: whoever reads is to read on.
+        100 | 102..=199 => Err(Error::NotYet),
         301 | 302 | 303 | 307 | 308 => head.moved.clone().map(Answer::Moved).ok_or(Error::MovedNowhere),
         status => Err(Error::Status(status)),
     }
@@ -402,20 +459,25 @@ impl Chunked {
 mod tests {
     use super::*;
 
-    fn path(parts: &[&str]) -> Vec<String> {
-        parts.iter().map(|part| (*part).to_owned()).collect()
-    }
-
     #[test]
     fn a_file_is_where_the_seed_and_its_name_say() {
-        let one = |seed: &str| address(seed, "a film.mkv", true, &path(&["a film.mkv"]));
+        let one = |seed: &str| address(seed, b"a film.mkv", true, &[b"a film.mkv"]);
         // A folder the file is in, or the file itself.
         assert_eq!(one("https://seed.example/films/").as_deref(), Some("https://seed.example/films/a%20film.mkv"));
         assert_eq!(one("http://seed.example/films/it.mkv").as_deref(), Some("http://seed.example/films/it.mkv"));
-        assert_eq!(one("http://seed.example").as_deref(), Some("http://seed.example"));
+        assert_eq!(one("http://seed.example").as_deref(), Some("http://seed.example/a%20film.mkv"));
         assert_eq!(one("http://seed.example/get?it=1#here").as_deref(), Some("http://seed.example/get?it=1"));
+        // What the seed asks with is asked with after the file's own address.
+        assert_eq!(
+            one("http://seed.example/f/?key=1&b=2").as_deref(),
+            Some("http://seed.example/f/a%20film.mkv?key=1&b=2")
+        );
+        assert_eq!(one("http://seed.example?key=1").as_deref(), Some("http://seed.example/a%20film.mkv?key=1"));
         // A torrent of many: its folder at the seed, and the file in that.
-        let many = |seed: &str, parts: &[&str]| address(seed, "Тихий час", false, &path(parts));
+        let many = |seed: &str, parts: &[&str]| {
+            let parts: Vec<&[u8]> = parts.iter().map(|part| part.as_bytes()).collect();
+            address(seed, "Тихий час".as_bytes(), false, &parts)
+        };
         assert_eq!(
             many("http://seed.example:8080/pub", &["disc 1", "01 – a&b?.flac"]).as_deref(),
             Some(
@@ -423,8 +485,16 @@ mod tests {
             )
         );
         assert_eq!(many("http://seed.example/pub/", &["a"]).as_deref().map(|at| at.ends_with("/a")), Some(true));
-        // Nothing where there is no saying, or nothing to ask a web server at.
-        assert_eq!(many("http://seed.example/get?it=1", &["a"]), None);
+        assert_eq!(
+            many("http://seed.example/pub?key=1", &["a"]).as_deref().map(|at| at.ends_with("/a?key=1")),
+            Some(true)
+        );
+        // A name that is not text is asked for byte for byte.
+        assert_eq!(
+            address("http://seed.example/", b"caf\xe9", false, &[b"\xfcber.txt"]).as_deref(),
+            Some("http://seed.example/caf%E9/%FCber.txt")
+        );
+        // Nothing where there is nothing to ask a web server at.
         assert_eq!(many("http://seed.example/", &[]), None);
         for seed in
             ["ftp://seed.example/pub/", "seed.example/pub/", "http://user:secret@seed.example/", "http:///pub/", ""]
@@ -436,21 +506,43 @@ mod tests {
     }
 
     #[test]
-    fn a_seed_is_asked_where_a_stranger_may_send_us() {
-        let ask = |ip: &str, asks, this_machine| somewhere_to_ask(ip.parse().unwrap(), asks, Trust { this_machine });
-        for anybody in ["93.184.216.34", "2606:2800:220:1::1"] {
-            assert!(ask(anybody, false, false) && ask(anybody, true, false), "{anybody}");
+    fn a_file_that_has_moved_is_where_the_server_says_from_where_it_was_asked() {
+        let from = "https://seed.example:8443/pub/films/a.mkv?key=1";
+        let to = |to: &str| moved(from, to);
+        assert_eq!(to("http://other.example/a.mkv").as_deref(), Some("http://other.example/a.mkv"));
+        assert_eq!(to("//cdn.example/x/a.mkv").as_deref(), Some("https://cdn.example/x/a.mkv"));
+        assert_eq!(to("/mirror/a.mkv?k=2#part").as_deref(), Some("https://seed.example:8443/mirror/a.mkv?k=2"));
+        assert_eq!(to("b.mkv").as_deref(), Some("https://seed.example:8443/pub/films/b.mkv"));
+        assert_eq!(to("../mirror/./a.mkv").as_deref(), Some("https://seed.example:8443/pub/mirror/a.mkv"));
+        assert_eq!(to("../../../../a.mkv").as_deref(), Some("https://seed.example:8443/a.mkv"));
+        assert_eq!(to("../other/").as_deref(), Some("https://seed.example:8443/pub/other/"));
+        assert_eq!(to("..").as_deref(), Some("https://seed.example:8443/pub/"));
+        assert_eq!(moved("http://seed.example", "a").as_deref(), Some("http://seed.example/a"));
+        // Nowhere a web server is, or nothing that is an address.
+        for nowhere in ["ftp://other.example/a.mkv", "javascript:alert(1)//", "http://", "a b", "//user@cdn.example/a"]
+        {
+            assert_eq!(to(nowhere), None, "{nowhere}");
         }
-        // On somebody's own network: for a file, and not with something.
+        assert_eq!(moved("not an address", "/a"), None);
+    }
+
+    #[test]
+    fn a_seed_is_asked_where_a_stranger_may_send_us() {
+        let ask =
+            |ip: &str, nearby, this_machine| somewhere_to_ask(ip.parse().unwrap(), nearby, Trust { this_machine });
+        for anybody in ["93.184.216.34", "2606:2800:220:1::1"] {
+            assert!(ask(anybody, false, false), "{anybody}");
+        }
+        // On somebody's own network: only where whoever drives this said so.
         for near in ["192.168.1.1", "10.0.0.7", "fd00::7", "::ffff:192.168.1.1"] {
-            assert!(ask(near, false, false) && !ask(near, true, false), "{near}");
+            assert!(!ask(near, false, false) && !ask(near, false, true) && ask(near, true, false), "{near}");
         }
         // This machine: only where everything is tried on one.
         for here in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
-            assert!(!ask(here, false, false) && ask(here, false, true) && ask(here, true, true), "{here}");
+            assert!(!ask(here, false, false) && !ask(here, true, false) && ask(here, false, true), "{here}");
         }
         for never in ["169.254.169.254", "fe80::1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
-            assert!(!ask(never, false, true), "{never}");
+            assert!(!ask(never, true, true), "{never}");
         }
     }
 
@@ -528,6 +620,9 @@ mod tests {
             assert_eq!(said(bad), Err(Error::NotHttp), "{bad}");
         }
         assert_eq!(said("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n"), Err(Error::TwoLengths));
+        // What is not text in it is in what nobody reads.
+        let named = b"HTTP/1.1 206 OK\r\nContent-Disposition: attachment; filename=\"caf\xe9\"\r\nContent-Range: bytes 0-0/1\r\n\r\n";
+        assert_eq!(super::head(named).unwrap().unwrap().0.part, Some((0, 0)));
         assert!(said("HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n").is_ok());
         assert_eq!(said("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n\r\n"), Err(Error::Encoded));
         assert_eq!(said("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"), Err(Error::Encoded));
@@ -540,7 +635,8 @@ mod tests {
     #[test]
     fn what_was_asked_for_is_what_is_taken() {
         let head = |status, length, part| Head { status, length, part, ..Head::default() };
-        let body = |framing, over| Ok(Answer::Body { framing, over });
+        let body = |framing, over| Ok(Answer::Body { framing, over, whole: false });
+        let all_of_it = |framing| Ok(Answer::Body { framing, over: true, whole: true });
         // The part asked for, said to be so.
         assert_eq!(answer(&head(206, Some(100), Some((200, 299))), 200, 299), body(Framing::Length, false));
         assert_eq!(answer(&head(206, None, Some((200, 299))), 200, 299), body(Framing::ToTheEnd, true));
@@ -555,17 +651,23 @@ mod tests {
             assert_eq!(answer(&other, 200, 299), Err(Error::AnotherPart));
         }
         // The whole file: the start of it is what was asked for, if the start was.
-        assert_eq!(answer(&head(200, Some(1000), None), 0, 99), body(Framing::Length, true));
+        assert_eq!(answer(&head(200, Some(1000), None), 0, 99), all_of_it(Framing::Length));
         assert_eq!(answer(&head(200, Some(100), None), 0, 99), body(Framing::Length, false));
-        assert_eq!(answer(&head(200, None, None), 0, 99), body(Framing::ToTheEnd, true));
+        assert_eq!(answer(&head(200, None, None), 0, 99), all_of_it(Framing::ToTheEnd));
+        let chunked = Head { chunked: true, ..head(200, None, None) };
+        assert_eq!(answer(&chunked, 0, 99), all_of_it(Framing::Chunked));
         assert_eq!(answer(&head(200, Some(50), None), 0, 99), Err(Error::AnotherPart));
         assert_eq!(answer(&head(200, Some(1000), None), 100, 199), Err(Error::NoRanges));
         // Elsewhere, or not at all.
         let moved = Head { moved: Some("/b".to_owned()), ..head(307, None, None) };
         assert_eq!(answer(&moved, 0, 9), Ok(Answer::Moved("/b".to_owned())));
         assert_eq!(answer(&head(301, None, None), 0, 9), Err(Error::MovedNowhere));
-        for status in [404, 416, 500, 304, 204, 100] {
+        for status in [404, 416, 500, 304, 204, 101] {
             assert_eq!(answer(&head(status, Some(10), Some((0, 9))), 0, 9), Err(Error::Status(status)));
+        }
+        // Something said before the answer is not the answer.
+        for status in [100, 102, 103] {
+            assert_eq!(answer(&head(status, None, None), 0, 9), Err(Error::NotYet));
         }
     }
 

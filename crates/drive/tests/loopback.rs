@@ -65,12 +65,26 @@ fn make_as(
     trackers: &[&[String]],
     private: bool,
 ) -> Vec<u8> {
-    let mut all = Vec::new();
-    let mut listed = Vec::new();
     for (path, content) in files {
         let at = path.iter().fold(dir.join(name), |at, part| at.join(part));
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         fs::write(at, content).unwrap();
+    }
+    described(name, files, piece_length, trackers, private)
+}
+
+/// The `.torrent` of some files, with nothing written anywhere: for files that somebody
+/// else has, under names that are not every machine's to write.
+fn described(
+    name: &str,
+    files: &[(&[&str], Vec<u8>)],
+    piece_length: usize,
+    trackers: &[&[String]],
+    private: bool,
+) -> Vec<u8> {
+    let mut all = Vec::new();
+    let mut listed = Vec::new();
+    for (path, content) in files {
         all.extend_from_slice(content);
         listed.push(Item::dict([
             ("length", Item::from(content.len() as i64)),
@@ -228,18 +242,32 @@ async fn client() -> Client {
     client_with(None).await
 }
 
+/// Starts a client where there is room for one. With a node of the DHT it listens at
+/// one port twice over, for peers and for nodes, and the second of the two may be
+/// somebody else's by the time it is asked for: so many tests run at once here.
+async fn started(config: Config) -> Client {
+    for _ in 0..20 {
+        match Client::start(config.clone()).await {
+            Ok(client) => return client,
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+            Err(error) => panic!("{error}"),
+        }
+    }
+    panic!("nowhere is free to listen at")
+}
+
 async fn client_with(dht: Option<DhtConfig>) -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
     // Everything here is on one machine, and is believed about it as nothing outside would be.
     let trust = Trust { this_machine: true };
     let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
-    Client::start(Config { listen, torrent, dht, ..Config::default() }).await.unwrap()
+    started(Config { listen, torrent, dht, ..Config::default() }).await
 }
 
 async fn client_hiding(encryption: Encryption) -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
     let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
-    Client::start(Config { listen, torrent, encryption, ..Config::default() }).await.unwrap()
+    started(Config { listen, torrent, encryption, ..Config::default() }).await
 }
 
 /// A client that tells the network of its torrents and listens to it: the network being
@@ -249,25 +277,43 @@ async fn client_on(network: LsdConfig) -> Client {
     let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
     // In the open, so that one gone to can be told from another by its greeting.
     let config = Config { listen, torrent, lsd: Some(network), encryption: Encryption::Off, ..Config::default() };
-    let client = Client::start(config).await.unwrap();
+    let client = started(config).await;
     assert!(client.local_discovery());
     client
 }
 
 /// Listens where the clients of a network do, as one more of them.
 fn on_the_network(network: &LsdConfig) -> UdpSocket {
+    listening_on(network).unwrap()
+}
+
+/// A network that is this machine alone: what is said goes out by the address a machine
+/// has for itself, and to a port taken for this and let go, where nobody else listens.
+/// And one that listens on it already, which shows that nobody else does.
+async fn a_network_of_this_machine() -> (LsdConfig, UdpSocket) {
+    for _ in 0..20 {
+        let port = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let network = LsdConfig { group: SocketAddrV4::new(*lsd::GROUP.ip(), port), interface: Ipv4Addr::LOCALHOST };
+        if let Ok(listening) = listening_on(&network) {
+            return (network, listening);
+        }
+    }
+    panic!("nowhere is free to listen at")
+}
+
+fn listening_on(network: &LsdConfig) -> std::io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket.set_reuse_address(true).unwrap();
     #[cfg(unix)]
     socket.set_reuse_port(true).unwrap();
-    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, network.group.port()).into()).unwrap();
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, network.group.port()).into())?;
     socket.join_multicast_v4(network.group.ip(), &network.interface).unwrap();
     socket.set_multicast_if_v4(&network.interface).unwrap();
     socket.set_multicast_loop_v4(true).unwrap();
     socket.set_multicast_ttl_v4(1).unwrap();
     socket.set_nonblocking(true).unwrap();
-    UdpSocket::from_std(socket.into()).unwrap()
+    Ok(UdpSocket::from_std(socket.into()).unwrap())
 }
 
 /// Stands between whoever comes and a port on this machine: what each says is passed on
@@ -942,24 +988,44 @@ enum Gives {
     Parts,
     /// The part asked for, in chunks.
     Chunks,
-    /// The whole file, whatever part was asked for.
+    /// The whole file, whatever part was asked for, after a word that is not the answer.
     Whole,
+    /// The same, in chunks.
+    WholeInChunks,
     /// The part asked for, and not as the file has it.
     Lies,
     /// Nothing: the file is at another server, at this port.
     Elsewhere(u16),
 }
 
-/// A web server on this machine that has the files under `root`. What it was asked is
-/// kept: the path as it was asked, and the bytes, the first and the last.
-async fn web_server(root: PathBuf, gives: Gives) -> (u16, Arc<Mutex<Vec<(String, u64, u64)>>>) {
+/// The files of a torrent as a web server has them: each by where it is asked for.
+fn served(name: &str, files: &[(&[&str], Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
+    files.iter().map(|(path, content)| (format!("/{name}/{}", path.join("/")), content.clone())).collect()
+}
+
+fn in_chunks(body: &[u8]) -> Vec<u8> {
+    let mut chunks = Vec::new();
+    for chunk in body.chunks(1000) {
+        chunks.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        chunks.extend_from_slice(chunk);
+        chunks.extend_from_slice(b"\r\n");
+    }
+    chunks.extend_from_slice(b"0\r\n\r\n");
+    chunks
+}
+
+/// A web server on this machine that has these files, in memory: their names need not
+/// be ones this machine can write. What it was asked is kept: the path as it was asked,
+/// and the bytes, the first and the last.
+async fn web_server(files: Vec<(String, Vec<u8>)>, gives: Gives) -> (u16, Arc<Mutex<Vec<(String, u64, u64)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let kept = asked.clone();
+    let files = Arc::new(files);
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let (root, asked) = (root.clone(), asked.clone());
+            let (files, asked) = (files.clone(), asked.clone());
             tokio::spawn(async move {
                 let mut bytes = Vec::new();
                 // One asking after another on the one connection, for as long as it is kept.
@@ -980,33 +1046,33 @@ async fn web_server(root: PathBuf, gives: Gives) -> (u16, Arc<Mutex<Vec<(String,
                     let (first, last) = range.split_once('-').unwrap();
                     let (first, last): (u64, u64) = (first.parse().unwrap(), last.parse().unwrap());
                     asked.lock().unwrap().push((path.clone(), first, last));
-                    let at = String::from_utf8(unpercent(path.trim_start_matches('/'))).unwrap();
-                    let Ok(file) = fs::read(root.join(at)) else {
+                    let at = unpercent(path.split('?').next().unwrap());
+                    let Some((_, file)) = files.iter().find(|(name, _)| name.as_bytes() == at) else {
                         stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await.unwrap();
                         continue;
                     };
                     let mut part = file[first as usize..=last as usize].to_vec();
                     let said = format!("Content-Range: bytes {first}-{last}/{}\r\n", file.len());
                     let answer = match gives {
+                        // Not the whole of where it is, but what is not the same as
+                        // where it was asked: the server, and the path from the top.
                         Gives::Elsewhere(port) => format!(
-                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}{path}\r\nContent-Length: 0\r\n\r\n"
+                            "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:{port}{path}\r\nContent-Length: 0\r\n\r\n"
                         )
                         .into_bytes(),
                         Gives::Whole => {
-                            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
-                            [head.into_bytes(), file].concat()
+                            let early = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n";
+                            let head = format!("{early}HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", file.len());
+                            [head.into_bytes(), file.clone()].concat()
+                        }
+                        Gives::WholeInChunks => {
+                            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+                            [head, in_chunks(file)].concat()
                         }
                         Gives::Chunks => {
-                            let mut answer =
-                                format!("HTTP/1.1 206 Partial Content\r\n{said}Transfer-Encoding: chunked\r\n\r\n")
-                                    .into_bytes();
-                            for chunk in part.chunks(1000) {
-                                answer.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-                                answer.extend_from_slice(chunk);
-                                answer.extend_from_slice(b"\r\n");
-                            }
-                            answer.extend_from_slice(b"0\r\n\r\n");
-                            answer
+                            let head =
+                                format!("HTTP/1.1 206 Partial Content\r\n{said}Transfer-Encoding: chunked\r\n\r\n");
+                            [head.into_bytes(), in_chunks(&part)].concat()
                         }
                         Gives::Parts | Gives::Lies => {
                             if gives == Gives::Lies {
@@ -1029,24 +1095,25 @@ async fn web_server(root: PathBuf, gives: Gives) -> (u16, Arc<Mutex<Vec<(String,
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_nobody_has_comes_from_a_web_server_that_has_its_files() {
-    let made_dir = scratch("web-made");
+    // One of the files is called what not every machine can call a file: the server has
+    // it by that name all the same, and it is written here by one that is safe.
     let files: Vec<(&[&str], Vec<u8>)> = vec![
         (&["disc 1", "01 – a&b?.bin"], bytes(700_001, 31)),
         (&["nothing.txt"], Vec::new()),
         (&["читай меня.txt"], bytes(90_000, 32)),
     ];
-    let torrent = make(&made_dir.join("files"), "Тихий час", &files, 32 * 1024, &[]);
+    let torrent = described("Тихий час", &files, 32 * 1024, &[], false);
     let blocks = (790_001 / 16_384) + 1;
 
     // A server that gives parts, one that gives them in chunks, and one that says the
     // files are at another: the torrent is all there each time, from nobody else, with
     // nothing asked for twice, and in fewer askings than blocks.
-    let (parts, _) = web_server(made_dir.join("files"), Gives::Parts).await;
+    let (parts, _) = web_server(served("Тихий час", &files), Gives::Parts).await;
     for (gives, name) in
         [(Gives::Parts, "web-parts"), (Gives::Chunks, "web-chunks"), (Gives::Elsewhere(parts), "web-moved")]
     {
         let dir = scratch(name);
-        let (port, asked) = web_server(made_dir.join("files"), gives).await;
+        let (port, asked) = web_server(served("Тихий час", &files), gives).await;
         let leeching = client().await;
         let from = Add { web_seeds: vec![format!("http://127.0.0.1:{port}")], ..adding(&torrent, &dir, Start::Check) };
         let mut leech = leeching.add(from).await.unwrap();
@@ -1073,34 +1140,36 @@ async fn a_torrent_nobody_has_comes_from_a_web_server_that_has_its_files() {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    // A server that gives the whole file whatever is asked: of use for a file asked
-    // for from its start, which a small one is.
-    let (small_dir, dir) = (scratch("web-small-made"), scratch("web-small"));
-    let small: Vec<(&[&str], Vec<u8>)> = vec![(&["small.bin"], bytes(20_000, 33))];
-    let torrent = make(&small_dir.join("files"), "small", &small, 32 * 1024, &[]);
-    let (port, asked) = web_server(small_dir.join("files"), Gives::Whole).await;
-    let leeching = client().await;
-    let from = Add { web_seeds: vec![format!("http://127.0.0.1:{port}/")], ..adding(&torrent, &dir, Start::Check) };
-    let mut leech = leeching.add(from).await.unwrap();
-    whole(&mut leech).await;
-    leech.stop().await;
-    assert!(fs::read(dir.join("files/small/small.bin")).unwrap() == small[0].1);
-    assert_eq!(asked.lock().unwrap().as_slice(), [("/small/small.bin".to_owned(), 0, 19_999)]);
-
-    for dir in [made_dir, small_dir, dir] {
+    // A server that gives the whole of what it has whatever is asked, which is of use
+    // for what is asked for from the start: and what it has goes on past the torrent's
+    // file, so that the start is all that is taken of it. Its seed is one that asks with
+    // a word of its own, which is asked with after the file's address.
+    let small: Vec<(&[&str], Vec<u8>)> = vec![(&["small.bin"], bytes(10_000, 33))];
+    let torrent = described("small", &small, 32 * 1024, &[], false);
+    let longer = vec![("/small/small.bin".to_owned(), [small[0].1.clone(), bytes(9_000, 34)].concat())];
+    for (gives, name) in [(Gives::Whole, "web-whole"), (Gives::WholeInChunks, "web-whole-chunks")] {
+        let dir = scratch(name);
+        let (port, asked) = web_server(longer.clone(), gives).await;
+        let leeching = client().await;
+        let seed = format!("http://127.0.0.1:{port}/?key=1");
+        let mut leech =
+            leeching.add(Add { web_seeds: vec![seed], ..adding(&torrent, &dir, Start::Check) }).await.unwrap();
+        whole(&mut leech).await;
+        leech.stop().await;
+        assert!(fs::read(dir.join("files/small/small.bin")).unwrap() == small[0].1, "{name}");
+        assert_eq!(asked.lock().unwrap().as_slice(), [("/small/small.bin?key=1".to_owned(), 0, 9_999)], "{name}");
         fs::remove_dir_all(dir).unwrap();
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_web_server_is_believed_no_more_than_a_peer_and_asked_only_where_a_torrent_may_send_us() {
-    let (seed_dir, lied_dir, leech_dir, far_dir) =
-        (scratch("web-true"), scratch("web-lied"), scratch("web-lied-to"), scratch("web-far"));
+    let (seed_dir, leech_dir, far_dir, open_dir) =
+        (scratch("web-true"), scratch("web-lied-to"), scratch("web-far"), scratch("web-open"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(600_000, 41))];
     let torrent = make(&seed_dir.join("files"), "told", &files, 32 * 1024, &[]);
     // What the lying server has is the files; what it gives is not what they are.
-    make(&lied_dir.join("files"), "told", &files, 32 * 1024, &[]);
-    let (port, asked) = web_server(lied_dir.join("files"), Gives::Lies).await;
+    let (port, asked) = web_server(served("told", &files), Gives::Lies).await;
     let seed = format!("http://127.0.0.1:{port}/");
 
     // With nobody else to ask, nothing of the torrent is had: what the server gives has
@@ -1118,16 +1187,16 @@ async fn a_web_server_is_believed_no_more_than_a_peer_and_asked_only_where_a_tor
     whole(&mut true_seed).await;
     leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
     whole(&mut leech).await;
-    same(&seed_dir.join("files/told"), &leech_dir.join("files/told"), &files);
     assert_eq!(asked.lock().unwrap().len(), so_far);
     leech.stop().await;
     true_seed.stop().await;
+    same(&seed_dir.join("files/told"), &leech_dir.join("files/told"), &files);
 
     // A client that does not believe this machine about itself asks no server on it,
     // whatever a torrent says: the server hears nothing.
-    let (port, asked) = web_server(seed_dir.join("files"), Gives::Parts).await;
+    let (port, asked) = web_server(served("told", &files), Gives::Parts).await;
     let listen = "127.0.0.1:0".parse().unwrap();
-    let wary = Client::start(Config { listen, ..Config::default() }).await.unwrap();
+    let wary = started(Config { listen, ..Config::default() }).await;
     let from = Add { web_seeds: vec![format!("http://127.0.0.1:{port}/")], ..adding(&torrent, &far_dir, Start::Check) };
     let mut kept_out = wary.add(from).await.unwrap();
     let stats = until(&mut kept_out, |stats| stats.last_parting.is_some() && stats.web_seeds == 0).await;
@@ -1136,7 +1205,18 @@ async fn a_web_server_is_believed_no_more_than_a_peer_and_asked_only_where_a_tor
     assert_eq!((kept_out.stats().have, asked.lock().unwrap().len()), (0, 0));
     kept_out.stop().await;
 
-    for dir in [seed_dir, lied_dir, leech_dir, far_dir] {
+    // And one that hides everything between peers and itself asks no server in the
+    // open: what is asked of a server says which torrent this is as well as a peer does.
+    let hiding = client_hiding(Encryption::Required).await;
+    let from =
+        Add { web_seeds: vec![format!("http://127.0.0.1:{port}/")], ..adding(&torrent, &open_dir, Start::Check) };
+    let in_the_open = hiding.add(from).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stats = in_the_open.stats();
+    assert_eq!((stats.have, stats.web_seeds, asked.lock().unwrap().len()), (0, 0, 0));
+    in_the_open.stop().await;
+
+    for dir in [seed_dir, leech_dir, far_dir, open_dir] {
         fs::remove_dir_all(dir).unwrap();
     }
 }
@@ -1201,12 +1281,9 @@ async fn those_on_one_network_find_one_another_by_saying_what_they_have_and_say_
     let private = make_as(&seed_dir.join("files"), "close", &kept, 32 * 1024, &[], true);
     let close = Metainfo::from_bytes(&private, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
 
-    // The network is this machine alone: what is said goes out by the address a machine
-    // has for itself, and to a port taken for this and let go, where nobody else listens.
-    let port = UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
-    let network = LsdConfig { group: SocketAddrV4::new(*lsd::GROUP.ip(), port), interface: Ipv4Addr::LOCALHOST };
+    // The network is this machine alone.
     // All that is said on it is kept: which port said it has which torrent.
-    let listening = on_the_network(&network);
+    let (network, listening) = a_network_of_this_machine().await;
     let said = Arc::new(Mutex::new(Vec::<(u16, [u8; 20])>::new()));
     tokio::spawn({
         let said = said.clone();
@@ -1246,6 +1323,18 @@ async fn those_on_one_network_find_one_another_by_saying_what_they_have_and_say_
     let mut leech = leeching.add(adding(&torrent, leech_dir, Start::Check)).await.unwrap();
     whole(&mut leech).await;
     assert_eq!(said_by(leeching.port()), [open]);
+    // All of it is had before the last of it is written: so it is waited for.
+    for dir in [&leech_dir, &link_dir] {
+        let written = async {
+            while !files.iter().all(|(path, content)| {
+                let at = path.iter().fold(dir.join("files/near"), |at, part| at.join(part));
+                fs::read(at).is_ok_and(|here| here == *content)
+            }) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        timeout(LONG, written).await.expect("in a minute");
+    }
     same(&seed_dir.join("files/near"), &leech_dir.join("files/near"), &files);
     same(&seed_dir.join("files/near"), &link_dir.join("files/near"), &files);
 
