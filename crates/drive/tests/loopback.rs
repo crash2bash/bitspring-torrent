@@ -247,7 +247,9 @@ async fn client_hiding(encryption: Encryption) -> Client {
 async fn client_on(network: LsdConfig) -> Client {
     let listen = "127.0.0.1:0".parse().unwrap();
     let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
-    let client = Client::start(Config { listen, torrent, lsd: Some(network), ..Config::default() }).await.unwrap();
+    // In the open, so that one gone to can be told from another by its greeting.
+    let config = Config { listen, torrent, lsd: Some(network), encryption: Encryption::Off, ..Config::default() };
+    let client = Client::start(config).await.unwrap();
     assert!(client.local_discovery());
     client
 }
@@ -1048,8 +1050,18 @@ async fn those_on_one_network_find_one_another_by_saying_what_they_have_and_say_
     let telling = on_the_network(&network);
     let tell = |hash: [u8; 20], at: u16| lsd::say(network.group, at, &[hash], "a stranger");
     telling.send_to(&tell(open, at), network.group).await.unwrap();
-    for _ in [&seeding, &linked, &leeching] {
-        timeout(LONG, stranger.accept()).await.expect("in a minute").unwrap();
+    let mut came = Vec::new();
+    while came.len() < 3 {
+        let (mut stream, _) = timeout(LONG, stranger.accept()).await.expect("in a minute").unwrap();
+        let mut greeting = [0; 68];
+        timeout(LONG, stream.read_exact(&mut greeting)).await.expect("a greeting").unwrap();
+        let who = Handshake::decode(&greeting).unwrap().unwrap().peer_id;
+        if !came.contains(&who) {
+            came.push(who);
+        }
+    }
+    for client in [&seeding, &linked, &leeching] {
+        assert!(came.contains(&client.peer_id()));
     }
 
     // ...and not for a torrent that is its tracker's affair alone: of that one nothing
@@ -1058,8 +1070,6 @@ async fn those_on_one_network_find_one_another_by_saying_what_they_have_and_say_
     whole(&mut own).await;
     let wanting = client_on(network).await;
     let wanted = wanting.add(adding(&private, private_dir, Start::Check)).await.unwrap();
-    // (Said from another port: those that came to the first come again, in the open,
-    // having been let go when they came hidden.)
     let another = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = another.local_addr().unwrap().port();
     telling.send_to(&tell(close, at), network.group).await.unwrap();

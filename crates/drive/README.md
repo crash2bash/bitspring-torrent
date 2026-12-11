@@ -73,7 +73,10 @@ the port every client there listens at, shared with whoever else on this machine
 One that says it has a torrent of ours is gone to before anybody else, and gone to though
 all of the torrent is here: having everything, we could not otherwise know that somebody
 a wire away wants it. A torrent known only by its hash is listened for and not spoken
-of until it is known not to be private; a private one is neither. Where the socket
+of until it is known not to be private; a private one is neither. The socket that
+listens is at the address everybody is spoken to at, where the system lets one be, so
+that what is sent to this machine alone does not come to it; and a client whose peers
+come to it at one address speaks to that address's network and no other. Where the socket
 cannot be had there is no local discovery (`Client::local_discovery`) and everything else
 goes on; `bst own` has it unless `--no-lsd`.
 
@@ -131,7 +134,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 
 - The rest of step 3 of the core's list: web seeds, port forwarding, uTP, limits of
   speed.
-- Of local discovery: the address everybody listens at over IPv6; more than the one
+- Of local discovery: a network whose machines have addresses anybody can reach (a
+  campus, a host with no router before it), since which networks this machine is on is
+  not asked of the system and such a packet could be from anywhere; the address
+  everybody listens at over IPv6; more than the one
   network the system would choose (a machine on a wire and on Wi-Fi tells one of them);
   on Android, the lock an app must hold for what is sent to everybody to reach it at
   all, which is the app's to take. And a real network: it was tried on this machine

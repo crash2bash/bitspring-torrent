@@ -360,7 +360,7 @@ impl Client {
         // Local discovery is one more way to hear of peers: where its socket cannot be
         // had (no network, a system that will not share the port), there is none, and
         // the client is a client all the same.
-        let local = config.lsd.and_then(|lsd| {
+        let local = config.lsd.and_then(|lsd| by_the_way_peers_come(lsd, config.listen.ip())).and_then(|lsd| {
             let torrents = torrents.clone();
             let found = move |swarm: [u8; 20], peer: SocketAddr| {
                 let torrent = torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&swarm).cloned();
@@ -552,6 +552,8 @@ impl Client {
             tiers,
             came_forward: VecDeque::new(),
             forget_owed: false,
+            network_owed: false,
+            vouched: HashSet::new(),
             searched_at: None,
             search_again: None,
             said: false,
@@ -648,6 +650,19 @@ struct Conn {
     /// What is said over it is hidden from whoever is between.
     hidden: bool,
     id: PeerId,
+}
+
+/// Local discovery as it can be for a client whose peers come to it at `listen`: to the
+/// network that address is on, where it is one address and none was asked for; as asked,
+/// where peers come by any; and not at all where what would be said is a port on one
+/// network to those on another, who could not come to it.
+fn by_the_way_peers_come(lsd: LsdConfig, listen: IpAddr) -> Option<LsdConfig> {
+    match listen {
+        IpAddr::V4(at) if at.is_unspecified() || at == lsd.interface => Some(lsd),
+        IpAddr::V4(at) if lsd.interface.is_unspecified() => Some(LsdConfig { interface: at, ..lsd }),
+        IpAddr::V6(at) if at.is_unspecified() => Some(lsd),
+        _ => None,
+    }
 }
 
 /// A peer being gone to.
@@ -776,6 +791,12 @@ struct Running {
     /// The DHT is still to be told to have no more to do with this torrent: it could
     /// not be told when it was time.
     forget_owed: bool,
+    /// Local discovery is still to be told how this torrent stands.
+    network_owed: bool,
+    /// While what the torrent is, is being asked: those a tracker or the user told of,
+    /// whoever else told of them and in whatever order. Should the torrent turn out to
+    /// be its tracker's affair alone, these are the ones it keeps.
+    vouched: HashSet<SocketAddr>,
     /// When the DHT was last searched; when it is to be again though it is not time;
     /// whether the last search was to say that we have the torrent; and how it ended.
     searched_at: Option<Instant>,
@@ -823,13 +844,15 @@ impl Running {
     /// Has local discovery do for this torrent what it may: say that it is here once it
     /// is known to be anybody's to know of, only listen for it until then, and neither
     /// for one that is its tracker's affair alone or can go no further.
-    fn to_the_network(&self) {
+    fn tell_the_network(&mut self) {
         let Some(lsd) = &self.shared.lsd else { return };
         let said = matches!(self.what, What::Here(_));
         let gone = self.kept_close() || self.error.is_some() || matches!(self.what, What::Still);
         let command =
             if gone { lsd::Command::Remove(self.swarm) } else { lsd::Command::Add { swarm: self.swarm, said } };
-        let _ = lsd.try_send(command);
+        // How the torrent stands is what is told, and not something that happened once:
+        // if it cannot be told now, it is told, as it stands then, when it can be.
+        self.network_owed = matches!(lsd.try_send(command), Err(mpsc::error::TrySendError::Full(_)));
     }
 
     /// Whether there is no use in going to a peer just heard of: it is being gone to,
@@ -903,7 +926,7 @@ impl Running {
         let mut second = tokio::time::interval(Duration::from_secs(1));
         second.set_missed_tick_behavior(MissedTickBehavior::Skip);
         self.tell();
-        self.to_the_network();
+        self.tell_the_network();
         'running: loop {
             tokio::select! {
                 event = coming.recv() => {
@@ -929,6 +952,9 @@ impl Running {
                     }
                     if self.forget_owed {
                         self.out_of_the_dht();
+                    }
+                    if self.network_owed {
+                        self.tell_the_network();
                     }
                     self.search();
                     self.act();
@@ -1042,7 +1068,7 @@ impl Running {
         if let Some(whole) = self.whole() {
             whole.disk = None;
         }
-        self.to_the_network();
+        self.tell_the_network();
         self.tell();
     }
 
@@ -1053,6 +1079,9 @@ impl Running {
             if !hearsay {
                 // Told of by one whose word counts, whoever told of it first and however
                 // far it has been gone to since: it is a stranger's word alone no more.
+                if matches!(self.what, What::Asking(_)) && self.vouched.len() < MOST_KNOWN {
+                    self.vouched.insert(addr);
+                }
                 if let Some(dial) = self.dialing.get_mut(&addr) {
                     dial.stranger = false;
                 }
@@ -1101,12 +1130,21 @@ impl Running {
             }
         }
         self.lines.clear();
+        let vouched = std::mem::take(&mut self.vouched);
         if info.private {
             // Its tracker's affair alone, it turns out: what strangers said of who has
             // it is forgotten, those being gone to on their word are called off, and
-            // strangers are asked no more.
-            for addr in self.hearsay.drain(..).chain(self.came_forward.drain(..)) {
+            // strangers are asked no more. One that came forward and that the tracker
+            // told of as well is the tracker's still.
+            for addr in self.hearsay.drain(..) {
                 self.queued.remove(&addr);
+            }
+            for addr in std::mem::take(&mut self.came_forward) {
+                if vouched.contains(&addr) {
+                    self.known.push_back(addr);
+                } else {
+                    self.queued.remove(&addr);
+                }
             }
             self.dialing.retain(|_, dial| {
                 if dial.stranger {
@@ -1129,7 +1167,7 @@ impl Running {
             keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, swarm, dir, state, start, events))
         });
         self.what = What::Opening(info, opening);
-        self.to_the_network();
+        self.tell_the_network();
         self.tell();
     }
 
@@ -1143,7 +1181,7 @@ impl Running {
         self.what = What::Here(Box::new(whole));
         // Now it may be said that we have it: at once, not when it is next time to look.
         (self.searched_at, self.search_again) = (None, None);
-        self.to_the_network();
+        self.tell_the_network();
         self.tell();
     }
 
@@ -1342,7 +1380,8 @@ impl Running {
                 let result = peer::dial(addr, ours, encryption).await;
                 let _ = events.send(Event::Dialed { addr, result }).await;
             });
-            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger: vouched.is_none() });
+            let stranger = vouched.is_none() && !self.vouched.contains(&addr);
+            self.dialing.insert(addr, Dial { task: task.abort_handle(), stranger });
         }
     }
 
@@ -1427,5 +1466,34 @@ impl Running {
         }
         self.shared.forget(&self.swarm);
         self.tell();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    #[test]
+    fn the_network_spoken_to_is_the_one_peers_come_by() {
+        let asked = |interface: [u8; 4]| LsdConfig { interface: interface.into(), ..LsdConfig::default() };
+        let any = asked([0, 0, 0, 0]);
+        let at = |listen: [u8; 4]| IpAddr::from(listen);
+        // Peers come by any network: what was asked for, whatever it was.
+        assert_eq!(by_the_way_peers_come(any, at([0, 0, 0, 0])), Some(any));
+        assert_eq!(by_the_way_peers_come(asked([10, 0, 0, 5]), at([0, 0, 0, 0])), Some(asked([10, 0, 0, 5])));
+        assert_eq!(by_the_way_peers_come(any, IpAddr::V6(Ipv6Addr::UNSPECIFIED)), Some(any));
+        // They come at one address: that one's network, asked for or not. A client that
+        // listens on this machine alone says nothing to the network outside.
+        assert_eq!(by_the_way_peers_come(any, at([127, 0, 0, 1])), Some(asked([127, 0, 0, 1])));
+        assert_eq!(
+            by_the_way_peers_come(any, at([10, 0, 0, 5])).map(|lsd| lsd.interface),
+            Some(Ipv4Addr::new(10, 0, 0, 5))
+        );
+        assert_eq!(by_the_way_peers_come(asked([10, 0, 0, 5]), at([10, 0, 0, 5])), Some(asked([10, 0, 0, 5])));
+        // And nothing is said of a port on one network to those on another.
+        assert_eq!(by_the_way_peers_come(asked([10, 0, 0, 5]), at([127, 0, 0, 1])), None);
+        assert_eq!(by_the_way_peers_come(any, IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
     }
 }

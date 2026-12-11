@@ -23,7 +23,11 @@ use std::{
     time::Duration,
 };
 
-use crate::{ids, reach::Trust, time::Time};
+use crate::{
+    ids,
+    reach::{Reach, Trust, reach},
+    time::Time,
+};
 
 /// Where everybody listens, over IPv4.
 pub const GROUP: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(239, 192, 152, 143), 6771);
@@ -38,6 +42,9 @@ const APART: Duration = Duration::from_secs(60);
 /// The packets heard in a second, and at once.
 const HEARD_A_SECOND: u64 = 10;
 const HEARD_AT_ONCE: u64 = 20;
+/// One packet, in what the allowance is counted in: a millionth of one for each
+/// microsecond, at one packet a second.
+const WHOLE: u64 = 1_000_000;
 
 /// What one says: the port it is come to at, and the torrents it has.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +106,8 @@ pub struct Local {
     /// is only listened for.
     torrents: BTreeMap<[u8; 20], Option<Time>>,
     sent: Option<Time>,
-    /// What may still be heard for now, in thousandths of a packet.
+    /// What may still be heard for now, in millionths of a packet: time is counted as
+    /// finely as it is told, or packets a moment apart would each add nothing.
     allowance: u64,
     allowed: Time,
 }
@@ -110,7 +118,7 @@ impl Local {
     pub fn new(trust: Trust, group: SocketAddrV4, port: u16, cookie: String, now: Time) -> Local {
         let cookie = cookie.chars().filter(char::is_ascii_alphanumeric).take(32).collect();
         let torrents = BTreeMap::new();
-        Local { trust, group, port, cookie, torrents, sent: None, allowance: HEARD_AT_ONCE * 1000, allowed: now }
+        Local { trust, group, port, cookie, torrents, sent: None, allowance: HEARD_AT_ONCE * WHOLE, allowed: now }
     }
 
     /// A torrent is here. With `said`, the network is told so, soon and then now and
@@ -155,19 +163,25 @@ impl Local {
     /// A packet came, from there. Who it says has a torrent of ours, and where: itself,
     /// at the port it names, if that is somewhere to go on its word.
     pub fn packet(&mut self, from: SocketAddr, bytes: &[u8], now: Time) -> Vec<([u8; 20], SocketAddr)> {
-        let passed = now.since(self.allowed).as_millis() as u64;
-        self.allowance = (self.allowance + passed.saturating_mul(HEARD_A_SECOND)).min(HEARD_AT_ONCE * 1000);
+        let passed = now.since(self.allowed).as_micros() as u64;
+        self.allowance =
+            (self.allowance.saturating_add(passed.saturating_mul(HEARD_A_SECOND))).min(HEARD_AT_ONCE * WHOLE);
         self.allowed = now;
-        if self.allowance < 1000 {
+        if self.allowance < WHOLE {
             return Vec::new();
         }
-        self.allowance -= 1000;
+        self.allowance -= WHOLE;
         let Some(said) = hear(bytes) else { return Vec::new() };
         if said.cookie == Some(self.cookie.as_str()) {
             return Vec::new();
         }
+        // What is said to a network comes from that network. The socket it comes to is
+        // anybody's to send to, though: one far off that says it has a torrent would be
+        // gone to, and would know by that which torrents are here. So nothing is taken
+        // from an address that is anybody's to reach, as nothing sent to everybody on a
+        // network of somebody's own could have come from one.
         let peer = SocketAddr::new(from.ip(), said.port);
-        if !self.trust.worth_going(peer, Some(from.ip())) {
+        if reach(from.ip()) == Reach::World || !self.trust.worth_going(peer, Some(from.ip())) {
             return Vec::new();
         }
         let mut found: Vec<([u8; 20], SocketAddr)> =
@@ -307,8 +321,10 @@ mod tests {
         let ours = say(GROUP, 6881, &[[1; 20]], "ours");
         assert_eq!(local.packet(neighbour, &ours, at(2)), []);
         // From somewhere there is no going on anybody's word: this machine, the wire
-        // itself, a port only the system's own programs have.
-        for from in ["127.0.0.1:6771", "169.254.3.4:6771", "[fe80::1]:6771"] {
+        // itself, a port only the system's own programs have. And from far off, where
+        // nothing said to this network comes from: one there that asks is asking which
+        // torrents are here.
+        for from in ["127.0.0.1:6771", "169.254.3.4:6771", "[fe80::1]:6771", "8.8.8.8:6771", "[2001:4860::1]:6771"] {
             assert_eq!(local.packet(from.parse().unwrap(), &theirs, at(3)), [], "{from}");
         }
         assert_eq!(local.packet(neighbour, &say(GROUP, 80, &[[1; 20]], "theirs"), at(4)), []);
@@ -330,5 +346,13 @@ mod tests {
             more += local.packet(neighbour, &theirs, at(1005)).len() / 2;
         }
         assert_eq!(more as u64, HEARD_A_SECOND);
+        // Packets that come thick, each a moment after the last, are heard at the same
+        // rate: the moments between them add up. (Three seconds of them, from when
+        // nothing more could be heard.)
+        let (mut thick, from) = (0, 1_005_000);
+        for moment in 0..10_000u64 {
+            thick += local.packet(neighbour, &theirs, Time::from_micros(from + moment * 300)).len() / 2;
+        }
+        assert_eq!(thick as u64, 3 * HEARD_A_SECOND);
     }
 }

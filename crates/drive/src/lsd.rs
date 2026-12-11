@@ -1,10 +1,10 @@
 //! Local discovery (BEP 14) as a client has it: one UDP socket at the address every
 //! client on the network listens at, and one task that owns a `torrent_core::lsd::Local`.
 //!
-//! The socket is shared: every client on a machine binds the one port, which the system
-//! lets them do when each says it does not mind. What is sent goes to the network this
-//! machine is on and no further (it is not passed on by a router), and comes back to
-//! the other clients on this machine too.
+//! The socket that listens is shared: every client on a machine binds the one port,
+//! which the system lets them do when each says it does not mind. What is sent, from a
+//! socket of its own, goes to the network this machine is on and no further (it is not
+//! passed on by a router), and comes back to the other clients on this machine too.
 //!
 //! It is one more way to hear of peers and nothing is lost without it: where the socket
 //! cannot be had, there is no local discovery and everything else goes on.
@@ -54,16 +54,33 @@ pub(crate) enum Command {
 /// How long a packet is waited with for the socket to take it.
 const SENT_WITHIN: Duration = Duration::from_millis(50);
 
-fn open(config: &LsdConfig) -> io::Result<UdpSocket> {
+/// The socket that hears what is said to everybody.
+fn hearing(config: &LsdConfig) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     // The port is everybody's: whoever else on this machine has it keeps it, and so do we.
     socket.set_reuse_address(true)?;
     #[cfg(unix)]
     socket.set_reuse_port(true)?;
-    socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, config.group.port()).into())?;
+    // At the address everybody is spoken to at, where the system lets a socket be: then
+    // what is sent to this machine alone, from wherever, does not come to it. Where it
+    // does not (Windows), the socket is at the port and hears whatever is sent there;
+    // what `Local` makes of a packet from far off is then all that keeps those out.
+    #[cfg(unix)]
+    let at = *config.group.ip();
+    #[cfg(not(unix))]
+    let at = Ipv4Addr::UNSPECIFIED;
+    socket.bind(&SocketAddrV4::new(at, config.group.port()).into())?;
     socket.join_multicast_v4(config.group.ip(), &config.interface)?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// The socket that says: out by the network asked for, to the others on this machine as
+/// well, and to nobody past this network.
+fn saying(config: &LsdConfig) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.bind(&SocketAddrV4::new(config.interface, 0).into())?;
     socket.set_multicast_if_v4(&config.interface)?;
-    // To the others on this machine as well, and to nobody past this network.
     socket.set_multicast_loop_v4(true)?;
     socket.set_multicast_ttl_v4(1)?;
     socket.set_nonblocking(true)?;
@@ -78,7 +95,7 @@ pub(crate) fn start(
     port: u16,
     found: impl Fn([u8; 20], SocketAddr) + Send + 'static,
 ) -> io::Result<(mpsc::Sender<Command>, JoinHandle<()>)> {
-    let socket = open(&config)?;
+    let (socket, out) = (hearing(&config)?, saying(&config)?);
     let (commands, mut coming) = mpsc::channel(1024);
     let task = tokio::spawn(async move {
         let began = Instant::now();
@@ -90,14 +107,19 @@ pub(crate) fn start(
         let mut packet = vec![0u8; LONGEST_PACKET + 1];
         loop {
             tokio::select! {
-                received = socket.recv_from(&mut packet) => match received {
-                    Ok((length, from)) => {
-                        for (swarm, peer) in local.packet(from, &packet[..length], now()) {
-                            found(swarm, peer);
+                received = socket.recv_from(&mut packet) => {
+                    match received {
+                        Ok((length, from)) => {
+                            for (swarm, peer) in local.packet(from, &packet[..length], now()) {
+                                found(swarm, peer);
+                            }
                         }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
                     }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
-                },
+                    // What there is to say does not change by what is heard: however
+                    // much comes, it is looked at when time passes and no oftener.
+                    continue;
+                }
                 _ = second.tick() => {}
                 command = coming.recv() => match command {
                     None => break,
@@ -106,7 +128,7 @@ pub(crate) fn start(
                 },
             }
             if let Some(said) = local.tick(now()) {
-                drop(tokio::time::timeout(SENT_WITHIN, socket.send_to(&said, config.group)).await);
+                drop(tokio::time::timeout(SENT_WITHIN, out.send_to(&said, config.group)).await);
             }
         }
     });

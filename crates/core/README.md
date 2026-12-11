@@ -97,7 +97,8 @@ minutes, and no packet sooner than a minute after the last, however many torrent
 are. What is heard there is anybody's to say, so it is taken for this much: that whoever
 sent it, where it came from and at the port it names, has those of the torrents named
 that are here too. An address written in the packet is not read; a port of the system's
-is not gone to; a packet of our own is known by what we put in it; and no more than ten
+is not gone to; a packet from an address anybody could reach is not one from this
+network, and one who sends it is asking which torrents are here, so it is not heard; a packet of our own is known by what we put in it; and no more than ten
 packets a second are read at all.
 
 `tests/swarm.rs` lives through whole swarms in `sim`: ten of them, of up to twenty-one
