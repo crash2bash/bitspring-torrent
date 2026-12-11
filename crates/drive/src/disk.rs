@@ -15,7 +15,11 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -73,9 +77,18 @@ pub(crate) enum Done {
         request: BlockRequest,
         data: Vec<u8>,
     },
+    /// The files are being read to find what of the torrent is here: so many pieces
+    /// have been, of so many.
+    Checking {
+        done: u32,
+        of: u32,
+    },
     /// The disk would not: nothing more is to be asked of it.
     Failed(String),
 }
+
+/// How often it is said how far the reading of a torrent's files has come.
+const TOLD_EVERY: Duration = Duration::from_millis(250);
 
 /// How a torrent's files are taken when it is added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -519,7 +532,9 @@ impl Disk {
     /// journal ([`Job::Choose`] says so later).
     ///
     /// This reads the disk, and with [`Start::Check`] all of it: not for a thread that
-    /// has anything else to do.
+    /// has anything else to do. That reading is given up when `off` says so, with
+    /// nothing found out and nothing written down of it.
+    #[allow(clippy::too_many_arguments)]
     pub fn open(
         dir: &Path,
         journal: &Path,
@@ -527,6 +542,7 @@ impl Disk {
         id: [u8; 20],
         start: Start,
         apart: &[bool],
+        off: &AtomicBool,
         report: impl Fn(Done) + Send + 'static,
     ) -> io::Result<(Disk, Bitfield)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart)?;
@@ -554,7 +570,16 @@ impl Disk {
             Start::Check => {
                 let mut have = Bitfield::new(pieces);
                 let mut piece_bytes = Vec::new();
+                let mut told = Instant::now();
                 for piece in 0..pieces {
+                    if off.load(Ordering::Relaxed) {
+                        let why = "the reading of the torrent's files was called off";
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, why));
+                    }
+                    if told.elapsed() >= TOLD_EVERY {
+                        told = Instant::now();
+                        report(Done::Checking { done: piece, of: pieces });
+                    }
                     piece_bytes.resize(info.layout.piece_len(piece) as usize, 0);
                     let read = files.read(piece, 0, &mut piece_bytes).is_ok();
                     if read && info.piece_hash_v1(piece) == Some(hash::sha1(&piece_bytes)) {
@@ -755,6 +780,29 @@ mod tests {
             ("pieces", Item::from(&pieces[..])),
         ]);
         (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn a_reading_of_the_files_that_is_called_off_finds_nothing_and_writes_nothing_down() {
+        let dir = scratch("off");
+        let (info, all) = three_files();
+        let (files_in, journal) = (dir.join("files"), dir.join("state/three.journal"));
+        fs::create_dir_all(files_in.join("three")).unwrap();
+        for (name, bytes) in [("a", &all[..10]), ("b", &all[10..30]), ("c", &all[30..])] {
+            fs::write(files_in.join("three").join(name), bytes).unwrap();
+        }
+        let info = Arc::new(info);
+        let open = |off: bool| {
+            let off = AtomicBool::new(off);
+            Disk::open(&files_in, &journal, info.clone(), [7; 20], Start::Check, &[false; 3], &off, |_| {})
+        };
+        assert_eq!(open(true).map(|_| ()).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(!journal.exists());
+        let (disk, have) = open(false).unwrap();
+        assert_eq!(have, having(3, &[0, 1, 2]));
+        disk.close();
+        assert!(journal.exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -207,6 +207,9 @@ pub struct Stats {
     /// While its description is being asked of peers: the pieces of it that have come,
     /// and how many there are.
     pub describing: Option<(u32, u32)>,
+    /// While its files are being read to find what of it is here: the pieces that have
+    /// been, and how many there are ([`Handle::recheck`]).
+    pub checking: Option<(u32, u32)>,
     pub pieces: u32,
     pub have: u32,
     /// Bytes of all its pieces; of the pieces that are wanted, which is all of them
@@ -246,7 +249,8 @@ pub struct Stats {
 
 pub(crate) enum Event {
     Peer(PeerKey, FromPeer),
-    Disk(Done),
+    /// What a disk of the torrent did, and which of its disks.
+    Disk(u32, Done),
     /// A peer came to us, and has said who it is.
     Came {
         stream: Sock,
@@ -270,6 +274,8 @@ pub(crate) enum Event {
     Stream(Ask),
     /// Whoever has the torrent says which of its files it wants, or asks about them.
     Files(Choice),
+    /// Whoever has the torrent wants its files read again.
+    Recheck(oneshot::Sender<Result<(), String>>),
     Stop,
 }
 
@@ -427,20 +433,33 @@ fn keep_description(state: &Path, swarm: &[u8; 20], bytes: &[u8]) -> io::Result<
     std::fs::rename(&fresh, &path)
 }
 
-/// Opens the disk of a torrent, on a thread that may wait.
-fn open(
-    info: Arc<Info>,
+/// What the disk of a torrent is opened with.
+struct Open {
     swarm: [u8; 20],
     dir: PathBuf,
     state: PathBuf,
     start: Start,
     chosen: Wanted,
     events: mpsc::Sender<Event>,
-) -> io::Result<(Disk, Bitfield)> {
+    /// Which of the torrent's disks this is: it has another after its files are read
+    /// again, and what the one before says after that is not heard.
+    disk: u32,
+    /// The reading of the files is to be given up.
+    off: Arc<AtomicBool>,
+}
+
+/// Opens the disk of a torrent, on a thread that may wait.
+fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield)> {
+    let Open { swarm, dir, state, start, chosen, events, disk, off } = with;
     let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
-    let report = move |done| drop(events.blocking_send(Event::Disk(done)));
+    let report = move |done| match done {
+        // How far it has come is said to whoever is listening, and not waited with:
+        // while a torrent is added, nobody is.
+        Done::Checking { .. } => drop(events.try_send(Event::Disk(disk, done))),
+        done => drop(events.blocking_send(Event::Disk(disk, done))),
+    };
     let apart = apart(&info, &chosen);
-    Disk::open(&dir, &journal, info, swarm, start, &apart, report)
+    Disk::open(&dir, &journal, info, swarm, start, &apart, &off, report)
 }
 
 /// How much each file of a torrent is wanted, from what was said of them. The filler
@@ -701,12 +720,15 @@ impl Client {
         self.shared.named().insert(mse::named(&swarm), swarm);
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
+        let off = Arc::new(AtomicBool::new(false));
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
+            let off = off.clone();
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
                 let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
-                let opened = open(info.clone(), swarm, dir, state, start, chosen, events);
+                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off };
+                let opened = open(info.clone(), with);
                 opened.map(|(disk, have)| Some((info, disk, have)))
             })
         };
@@ -792,6 +814,11 @@ impl Client {
             error: None,
             last_parting: None,
             rates: Rates::default(),
+            disk: 0,
+            off,
+            checking: None,
+            again: false,
+            before: Before::default(),
             stats: stats_out,
             phase: phase_out,
             counters: counters_out,
@@ -907,6 +934,23 @@ impl Handle {
     /// is here of a file that is wanted no more stays where it is.
     pub async fn set_files(&self, files: Vec<u8>) -> Result<(), String> {
         self.asked(|answer| Choice::Set { files, answer }).await
+    }
+
+    /// Reads all of the torrent's files again, and takes nothing on trust of what is
+    /// here: for when something else has had its hands on them. This returns when it
+    /// has begun: [`Stats::checking`] says how far it has come, and [`Handle::checked`]
+    /// waits for it. Until it is done nobody is connected, and whoever reads a file of
+    /// the torrent ([`Handle::stream`]) reads no more of it.
+    pub async fn recheck(&self) -> Result<(), String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        self.events.send(Event::Recheck(answer)).await.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
+    }
+
+    /// Waits until the torrent's files are not being read to find what of it is here.
+    pub async fn checked(&mut self) -> Result<(), String> {
+        self.until(|stats| stats.checking.is_none()).await
     }
 
     /// How pieces that are wanted alike are chosen among: the rarest first, unless said
@@ -1091,6 +1135,16 @@ impl Rates {
     }
 }
 
+/// Bytes that came and were kept, that were sent, and that came for nothing, before a
+/// torrent's files were read again: it is counted from nothing after, and these are
+/// what it had counted until then.
+#[derive(Default)]
+struct Before {
+    downloaded: u64,
+    uploaded: u64,
+    wasted: u64,
+}
+
 /// A torrent that is known, and its disk.
 struct Whole {
     info: Arc<Info>,
@@ -1232,6 +1286,16 @@ struct Running {
     error: Option<String>,
     last_parting: Option<String>,
     rates: Rates,
+    /// Which of its disks the torrent has: one more each time its files are read again.
+    disk: u32,
+    /// The reading of its files is to be given up: it is being stopped.
+    off: Arc<AtomicBool>,
+    /// While its files are read to find what of it is here: how far that has come.
+    checking: Option<(u32, u32)>,
+    /// Its files are being read again, having been open already.
+    again: bool,
+    /// What it had done before its files were last read again.
+    before: Before,
     stats: watch::Sender<Stats>,
     phase: watch::Sender<Phase>,
     counters: watch::Sender<Counters>,
@@ -1436,6 +1500,7 @@ impl Running {
                         (Err(error), _) => {
                             // Not to be waited on again: it has said all it will.
                             self.what = What::Still;
+                            (self.checking, self.again) = (None, false);
                             self.stand_still(error.to_string());
                         }
                         (Ok(_), _) => {}
@@ -1486,12 +1551,20 @@ impl Running {
                 self.last_parting = Some(why);
                 self.part(key);
             }
-            Event::Disk(Done::Checked { piece, result }) => {
+            // A disk the torrent has no more: what it found is of files that have been
+            // read again since, or are being.
+            Event::Disk(disk, _) if disk != self.disk => {}
+            Event::Disk(_, Done::Checking { done, of }) => {
+                if matches!(self.what, What::Opening(..)) {
+                    self.checking = Some((done, of));
+                }
+            }
+            Event::Disk(_, Done::Checked { piece, result }) => {
                 if let Some(whole) = self.whole() {
                     whole.torrent.checked(piece, result, now);
                 }
             }
-            Event::Disk(Done::Read { peer, request, data }) => {
+            Event::Disk(_, Done::Read { peer, request, data }) => {
                 let full = self
                     .lines
                     .get(&peer)
@@ -1501,7 +1574,7 @@ impl Running {
                 }
             }
             // Nothing can be kept and nothing given: the torrent stands still, and says why.
-            Event::Disk(Done::Failed(why)) => self.stand_still(why),
+            Event::Disk(_, Done::Failed(why)) => self.stand_still(why),
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
             // One that was called off meanwhile is not taken up, though it got through.
             Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
@@ -1547,6 +1620,7 @@ impl Running {
             }
             Event::Stream(ask) => self.reading(ask),
             Event::Files(choice) => self.choosing(choice),
+            Event::Recheck(answer) => self.recheck(answer),
             Event::Stop => return false,
         }
         true
@@ -1817,15 +1891,89 @@ impl Running {
             }
         }
         self.name = Some(info.name.clone());
-        let (swarm, dir, state, start) = (self.swarm, self.dir.clone(), self.state.clone(), self.start);
-        let (events, opened, chosen) = (self.events.clone(), info.clone(), self.chosen.clone());
+        let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
         let opening = tokio::task::spawn_blocking(move || {
-            keep_description(&state, &swarm, &bytes)
-                .and_then(|()| open(opened, swarm, dir, state, start, chosen, events))
+            keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, with))
         });
         self.what = What::Opening(info, opening);
         self.tell_the_network();
         self.tell();
+    }
+
+    /// What the torrent's disk is opened with, now.
+    fn open_with(&self, start: Start) -> Open {
+        Open {
+            swarm: self.swarm,
+            dir: self.dir.clone(),
+            state: self.state.clone(),
+            start,
+            chosen: self.chosen.clone(),
+            events: self.events.clone(),
+            disk: self.disk,
+            off: self.off.clone(),
+        }
+    }
+
+    /// The torrent's files are read again, all of them, and nothing is taken on trust
+    /// of what is here: for when something else has had its hands on them. Until that
+    /// is done nobody is connected, there being nothing that is known to be here to
+    /// give, and nowhere that what came would be known to belong. Those that were
+    /// here are gone back to after.
+    fn recheck(&mut self, answer: oneshot::Sender<Result<(), String>>) {
+        // Whatever the torrent has said and has not been done yet is done first: a
+        // piece it has just found right is asked to be written before the disk is
+        // closed, and is there to be found when the files are read.
+        self.act();
+        let cannot = match (&self.what, &self.error) {
+            (_, Some(error)) => Some(error.clone()),
+            (What::Here(whole), None) if whole.disk.is_some() => None,
+            (What::Opening(..), None) => Some("the torrent's files are being read already".to_owned()),
+            (What::Asking(_), None) => Some("what the torrent is, is not known yet".to_owned()),
+            (What::Here(_) | What::Still, None) => Some("the torrent was stopped".to_owned()),
+        };
+        if let Some(cannot) = cannot {
+            return drop(answer.send(Err(cannot)));
+        }
+        // A web server that is let go for this is not held to have failed.
+        let seeds: Vec<(u32, Option<Instant>)> = self.seeds.iter().map(|seed| (seed.failed, seed.again)).collect();
+        for key in self.lines.keys().copied().collect::<Vec<_>>() {
+            self.part(key);
+        }
+        for (seed, (failed, again)) in self.seeds.iter_mut().zip(seeds) {
+            (seed.failed, seed.again) = (failed, again);
+        }
+        // Those being gone to are called off, and gone to when this is done; as are
+        // those that were here, who went for no fault of theirs.
+        for ((addr, _), dial) in std::mem::take(&mut self.dialing) {
+            dial.task.abort();
+            let list = if dial.stranger { &mut self.hearsay } else { &mut self.known };
+            if self.queued.insert(addr) {
+                list.push_back(addr);
+            }
+        }
+        self.go_back();
+        // Whoever reads a file of it reads no more: what it would read may not be there.
+        self.readers.let_go();
+        let What::Here(mut whole) = std::mem::replace(&mut self.what, What::Still) else { return };
+        self.before.downloaded += whole.torrent.downloaded();
+        self.before.uploaded += whole.torrent.uploaded();
+        self.before.wasted += whole.torrent.wasted();
+        // What the disk it had says from here on is of a torrent that is no more.
+        self.disk += 1;
+        let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check));
+        let opened = info.clone();
+        let opening = tokio::task::spawn_blocking(move || {
+            // All that was asked of the disk is done, and safe, before the files are read.
+            if let Some(disk) = disk {
+                disk.close();
+            }
+            open(opened, with)
+        });
+        (self.checking, self.again) = (Some((0, info.piece_count())), true);
+        self.what = What::Opening(info, opening);
+        self.tell_the_network();
+        self.tell();
+        let _ = answer.send(Ok(()));
     }
 
     /// The disk is open: the torrent is one like any other from here.
@@ -1834,8 +1982,17 @@ impl Running {
         let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen);
         whole.torrent.set_order(self.order);
         if whole.torrent.have().all() {
-            self.phase.send_replace(Phase::Whole);
+            // Found whole, and not made so by us. One that was made whole while it
+            // ran, and is found whole when its files are read again, was that still.
+            self.phase.send_if_modified(|phase| {
+                let found = *phase == Phase::Fetching;
+                if found {
+                    *phase = Phase::Whole;
+                }
+                found
+            });
         }
+        (self.checking, self.again) = (None, false);
         self.what = What::Here(Box::new(whole));
         // Now it may be said that we have it: at once, not when it is next time to look.
         (self.searched_at, self.search_again) = (None, None);
@@ -2261,12 +2418,27 @@ impl Running {
             dht: self.searched,
             ..Stats::default()
         };
+        let before = &self.before;
         match &self.what {
             What::Asking(fetch) => stats.describing = fetch.progress(),
+            // Its files are read again: what it is, is known as it was, and what of
+            // it is here is not.
+            What::Opening(info, _) if self.again => {
+                stats = Stats {
+                    described: true,
+                    pieces: info.piece_count(),
+                    size: info.layout.size(),
+                    downloaded: before.downloaded,
+                    uploaded: before.uploaded,
+                    wasted: before.wasted,
+                    ..stats
+                };
+            }
             What::Opening(..) | What::Still => {}
             What::Here(whole) => {
                 let size = whole.info.layout.size();
-                let (downloaded, uploaded) = (whole.torrent.downloaded(), whole.torrent.uploaded());
+                let downloaded = before.downloaded + whole.torrent.downloaded();
+                let uploaded = before.uploaded + whole.torrent.uploaded();
                 self.rates.measure(downloaded, uploaded);
                 let have: &Bitfield = whole.torrent.have();
                 stats = Stats {
@@ -2278,7 +2450,7 @@ impl Running {
                     left: whole.left,
                     downloaded,
                     uploaded,
-                    wasted: whole.torrent.wasted(),
+                    wasted: before.wasted + whole.torrent.wasted(),
                     down_rate: self.rates.down,
                     up_rate: self.rates.up,
                     finished: whole.torrent.is_finished(),
@@ -2292,8 +2464,13 @@ impl Running {
             What::Here(whole) => whole.missing,
             _ => stats.left,
         };
-        let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: missing };
-        self.counters.send_replace(counters);
+        stats.checking = self.checking;
+        // While its files are read again, a tracker is told what it was told before:
+        // what is left is not known, and is not said to be nothing or everything.
+        if !self.again {
+            let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: missing };
+            self.counters.send_replace(counters);
+        }
         if matches!(self.what, What::Here(_)) {
             self.stats.send_replace(stats);
         } else {
@@ -2319,6 +2496,9 @@ impl Running {
         }
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
+        // Not one whose files are still being read to find what is here, which is
+        // given up: it may be as long as reading all of them, and nothing is lost by it.
+        self.off.store(true, Ordering::Relaxed);
         let disk = match std::mem::replace(&mut self.what, What::Still) {
             What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, _)| disk),
             What::Here(mut whole) => {

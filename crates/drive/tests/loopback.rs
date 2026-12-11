@@ -1545,6 +1545,69 @@ async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() 
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled_is_fetched_again() {
+    let (seed_dir, leech_dir) = (scratch("again-seed"), scratch("again-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(300_000, 81)), (&["two.bin"], bytes(200_001, 82))];
+    let size = 500_001;
+    let torrent = make(&seed_dir.join("files"), "again", &files, 32_768, &[]);
+    let with = async || {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, ..Config::default() }).await
+    };
+    let seeding = with().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = with().await;
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+    let pieces = leech.stats().pieces;
+    assert_eq!((pieces, leech.stats().downloaded), (16, size));
+
+    // Read again with nothing amiss: it is all here still, and what it is, is known
+    // all the while. What it had fetched, it has fetched still.
+    leech.recheck().await.unwrap();
+    assert!(leech.stats().described);
+    timeout(LONG, leech.checked()).await.expect("in a minute").expect("no stop");
+    let stats = until(&mut leech, |stats| stats.finished).await;
+    assert_eq!((stats.have, stats.left, stats.downloaded, stats.peers), (pieces, 0, size, 0));
+    assert!(leech.files().await.unwrap().iter().all(|file| file.here > 0));
+
+    // Something else has had its hands on the files: some bytes in the middle of the
+    // first are others, and the second is gone. Nothing says so until it is asked.
+    let at = |name: &str| leech_dir.join("files/again").join(name);
+    let mut spoiled = fs::read(at("one.bin")).unwrap();
+    spoiled[100_000..100_010].iter_mut().for_each(|byte| *byte = !*byte);
+    fs::write(at("one.bin"), &spoiled).unwrap();
+    fs::remove_file(at("two.bin")).unwrap();
+    assert!(leech.stats().finished);
+    // Asked, it finds the piece those bytes are in not to be here, nor any piece the
+    // second file has a byte of; and goes back for them to the one it had them from.
+    leech.recheck().await.unwrap();
+    timeout(LONG, leech.checked()).await.expect("in a minute").expect("no stop");
+    whole(&mut leech).await;
+    let again = 32_768 + (size - 9 * 32_768);
+    let stats = leech.stats();
+    assert_eq!((stats.have, stats.left, stats.downloaded, stats.wasted), (pieces, 0, size + again, 0));
+    until(&mut seed, |stats| stats.uploaded == size + again).await;
+    leech.stop().await;
+    same(&seed_dir.join("files/again"), &leech_dir.join("files/again"), &files);
+
+    // Taken up again, it is as the last reading left it, and that is believed.
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().downloaded), (pieces, 0));
+    leech.stop().await;
+    seed.stop().await;
+    leeching.close().await;
+    seeding.close().await;
+    for dir in [seed_dir, leech_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 /// The files of a torrent as a web server has them: each by where it is asked for.
 fn served(name: &str, files: &[(&[&str], Vec<u8>)]) -> Vec<(String, Vec<u8>)> {
     files.iter().map(|(path, content)| (format!("/{name}/{}", path.join("/")), content.clone())).collect()

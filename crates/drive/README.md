@@ -198,6 +198,20 @@ is; a tracker is told what is left of all of it, and that it is complete only wh
 all of it is here: one that has some of the files is no seed. `Handle::set_order`
 says whether pieces come rarest first or from the first to the last.
 
+**The files are read again when that is asked.** `Handle::recheck` reads all of a
+torrent's files and takes nothing on trust of what is here: for when something else
+has had its hands on them. Until it is done nobody is connected, there being nothing
+known to be here to give and nowhere that what came would be known to belong; those
+that were here are gone back to after, and what was found not to be here is fetched
+of them. `Stats::checking` says how far the reading has come, as it does when a
+torrent is added to be read (`Start::Check`) by its link, and `Handle::checked`
+waits for it. What the torrent had fetched and given, it has fetched and given
+still; a tracker is not told a second time that it is complete; and what the disk
+it had before says after is not heard, so that a piece it found right, and that was
+not written, is not taken to be here. A torrent that is stopped while its files are
+read does not wait for the reading, which is given up with nothing written down of
+it: it stands as it stood before.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -321,6 +335,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   side (an M4 Max; the network being no limit, this is the clients and the disk).
 
 ## Not here yet
+
+- Of reading the files again: reading only some of them; going on, the next time,
+  from where a reading that was given up had come to; and hashing on more threads
+  than one.
 
 - Of limits: counting what is not blocks; moving up those that wait behind a turn
   that was given back (it goes to whoever comes next); giving a torrent that fetches little the
