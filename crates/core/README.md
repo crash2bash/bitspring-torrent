@@ -49,11 +49,23 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
 | `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
+| `utp` | A connection over UDP that gives way to everything else on the line (uTP, BEP 29): the packets, and one end of a connection, which is told what was heard and what time it is and says what datagram to send next. What is lost is sent again; how much is sent at once goes by how long packets stand in a queue on the way (LEDBAT) |
 | `sim` | A swarm in memory: whole torrents talking over a made-up network, on made-up disks, by a clock that goes as fast as there is work |
 
 On a torrent of a million pieces (`cargo test -p torrent-core --release a_million_pieces --
 --ignored --nocapture`, an M4 Max): a peer's `have` takes 18 ns, choosing sixteen blocks for
 a peer 0.4 µs, a block arriving 36 ns. None of these depends on how many pieces there are.
+
+`utp` is tried on ways made up in its tests, by a clock the test turns: over a line of a
+megabit a second with two seconds of queue, three megabytes take 25.7 s of the 25.2 the
+line needs, and once the line is felt out nothing waits in its queue behind them longer
+than 98 ms (91 ms as a rule: a tenth of a second is what is aimed for); over ways that
+lose one packet in five each way, pass packets by one another and give some twice, what
+arrives is what was sent; one that does not read is sent no more than it has room for
+and knocked at every five seconds; and whatever is said into a connection by one who
+cannot see it changes nothing (`TORRENT_ROUNDS=3000` for three thousand such ways). It
+does not yet ask a way how long a packet it carries (none is over 1232 bytes), wait to
+say several things at once, or allow for a clock that runs fast.
 
 Two sets of tests are of the parts together. `tests/whole.rs` reads a real torrent, downloads
 one from two peers of whom one lies, and makes and checks a v2 torrent. `tests/hostile.rs`
@@ -117,6 +129,18 @@ is called and not by how it is spelt out; that it did as asked is its answer to
 what was asked, not anything said with a `200`; and a port is ours to give back only
 if the gateway says it is sent on to us (`sent_on_to`).
 
+**A connection over UDP is anybody's to speak into.** There is no handshake under uTP
+that only the two ends could have made: whoever knows the two addresses and the
+connection's number can send what looks like the other end's. So `utp` takes word of
+what has arrived only if it is of something that was sent and is not long past, takes
+a packet only if it is near the next one due, and keeps no more of what is ahead or
+unread than it said it had room for. One who can see what the two say can still say
+it for them, as with TCP: what is said over it is checked by the torrent's hashes, and
+hidden by `mse` where it is to be. The first packet of a connection is answered with
+one no longer than it, so nobody is sent more than they sent by giving another's
+address; and the one who answers says nothing of its own until the one who asked is
+heard to have the answer.
+
 **A web server is a stranger the torrent named.** `webseed` asks for a file by the name
 the torrent has for it, byte for byte and each part written as an address has it, and
 not by the name it was made safe to write under here: the server has the files as
@@ -170,7 +194,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
    README says what it does not do yet.
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
-   discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`). Still to come: uTP and
+   discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), and what uTP is
+   (`utp`: nothing sends it yet). Still to come: uTP over the socket and
    holepunching, speed limits, streams, moving files, checking, making torrents. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.

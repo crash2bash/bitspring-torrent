@@ -27,6 +27,7 @@ pub mod sim;
 pub mod time;
 pub mod torrent;
 pub mod tracker;
+pub mod utp;
 pub mod webseed;
 pub mod wire;
 
