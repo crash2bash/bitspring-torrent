@@ -91,6 +91,10 @@ pub struct Config {
     /// each of which would be told where we are, which is what a proxy is set to
     /// keep. What comes to us comes as ever, and the DHT, local discovery and the
     /// router are asked as ever: whoever sets a proxy to be hidden turns those off.
+    /// With [`Transport::Utp`] there would be nobody to go to, and the client is not
+    /// started. A web seed is asked by its name through a proxy that looks names up
+    /// (`socks5h`) only with [`Config::nearby_web_seeds`]: where the name leads, on
+    /// the proxy's side, is not ours to see.
     pub proxy: Option<Proxy>,
 }
 
@@ -530,6 +534,11 @@ fn apart(info: &Info, chosen: &Wanted) -> Vec<bool> {
 
 impl Client {
     pub async fn start(config: Config) -> io::Result<Client> {
+        // Nobody could be gone to at all: said now, and not found out of every peer.
+        if config.proxy.is_some() && config.transport == Transport::Utp {
+            let why = "peers are to be gone to over uTP alone, and through a proxy, which has no way over uTP";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+        }
         let listener = TcpListener::bind(config.listen).await?;
         let port = listener.local_addr()?.port();
         let random = chance().to_le_bytes();

@@ -75,6 +75,11 @@ impl Proxy {
             () => return Err(Error::Address),
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
+        // Nothing after where it is: an `@` there would be taken for the end of the
+        // name and the password, and they given to whoever is named after it.
+        if rest.contains(['/', '?', '#']) {
+            return Err(Error::Address);
+        }
         // The last `@`: a password may have one in it, and a host may not.
         let (login, at) = match rest.rsplit_once('@') {
             Some((login, at)) => (Some(login), at),
@@ -155,14 +160,20 @@ pub fn chosen(proxy: &Proxy, answer: [u8; 2]) -> Result<Way, Error> {
 }
 
 /// The name and the password, for a proxy that chose to be given them. Two bytes
-/// are said back. Nothing, of a proxy that has none.
-pub fn login(proxy: &Proxy) -> Vec<u8> {
-    let Some((name, password)) = &proxy.login else { return Vec::new() };
-    let mut said = vec![1, name.len() as u8];
+/// are said back. Nothing, of a proxy that has none. Each is said with its length
+/// in a byte before it, so neither is longer than that says, whoever made the
+/// [`Proxy`]; a password of nothing is said as it is, as others say it, though the
+/// RFC has it of a byte at least.
+pub fn login(proxy: &Proxy) -> Result<Vec<u8>, Error> {
+    let Some((name, password)) = &proxy.login else { return Ok(Vec::new()) };
+    let (Ok(name_is @ 1..), Ok(password_is)) = (u8::try_from(name.len()), u8::try_from(password.len())) else {
+        return Err(Error::Login);
+    };
+    let mut said = vec![1, name_is];
     said.extend_from_slice(name);
-    said.push(password.len() as u8);
+    said.push(password_is);
     said.extend_from_slice(password);
-    said
+    Ok(said)
 }
 
 pub fn let_in(answer: [u8; 2]) -> Result<(), Error> {
@@ -279,6 +290,10 @@ mod tests {
             "socks5://[::1]1080",
             "socks5://[::1",
             "socks5://proxy.example/path",
+            // The name and the password are before where it is, and nowhere after.
+            "socks5://name:word@proxy.example:1080/at@another.example",
+            "socks5://name:word@proxy.example?at@another.example",
+            "socks5://name:word@proxy.example#@another.example",
         ] {
             assert_eq!(Proxy::parse(not_one), Err(Error::Address), "{not_one:?}");
         }
@@ -306,8 +321,15 @@ mod tests {
         assert_eq!(chosen(&open, *b"HT"), Err(Error::NotSocks));
         assert_eq!(chosen(&open, [4, 0]), Err(Error::NotSocks));
 
-        assert_eq!(login(&named), [&[1, 4][..], b"name", &[4], b"word"].concat());
-        assert!(login(&open).is_empty());
+        assert_eq!(login(&named).unwrap(), [&[1, 4][..], b"name", &[4], b"word"].concat());
+        assert!(login(&open).unwrap().is_empty());
+        // One made by hand, with what no length in a byte can say, is not said at all.
+        for (name, password) in [(256, 4), (4, 256), (0, 4)] {
+            let wrong = Proxy { login: Some((vec![b'n'; name], vec![b'w'; password])), ..named.clone() };
+            assert_eq!(login(&wrong), Err(Error::Login));
+        }
+        let no_password = Proxy { login: Some((b"name".to_vec(), Vec::new())), ..named.clone() };
+        assert_eq!(login(&no_password).unwrap(), [&[1, 4][..], b"name", &[0]].concat());
         assert_eq!(let_in([1, 0]), Ok(()));
         assert_eq!(let_in([1, 1]), Err(Error::NotLetIn));
         assert_eq!(let_in([5, 0]), Err(Error::NotSocks));

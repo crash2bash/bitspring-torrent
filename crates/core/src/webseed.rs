@@ -166,15 +166,17 @@ pub fn somewhere_to_ask(ip: IpAddr, nearby: bool, trust: Trust) -> bool {
     }
 }
 
-/// Whether a name looks like one of a network of somebody's own, or of this machine:
-/// a name with no dot in it, or one that ends as such names do. For when the name is
-/// somebody else's to look up (a proxy's), and where it leads cannot be looked at: a
-/// name can be made to lead anywhere, so this keeps out no one who means to get in,
-/// only what a torrent names in passing.
-pub fn local_by_its_look(name: &str) -> bool {
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
-    const ENDS: [&str; 7] = ["localhost", "local", "lan", "home", "internal", "intranet", "home.arpa"];
-    !name.contains('.') || ENDS.iter().any(|end| name.strip_suffix(end).is_some_and(|rest| rest.ends_with('.')))
+/// Whether a name ends as a number does: its last part all digits, or `0x` and what
+/// may follow that. No name anybody has ends so; but whoever looks names up may read
+/// such a one as an address written short or in another base (`127.1`, `0x7f.0.0.1`,
+/// `017700000001` are all this machine to some), which is not what it was looked at
+/// as here. So one that is no address as we read addresses, and ends so, is nowhere
+/// to send anybody, where the name is another's to look up (a proxy's).
+pub fn ends_in_a_number(name: &str) -> bool {
+    let last = name.trim_end_matches('.').rsplit('.').next().unwrap_or_default();
+    let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+    let digits = !last.is_empty() && last.bytes().all(|byte| byte.is_ascii_digit());
+    digits || hex.is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 /// Some bytes of one file.
@@ -508,21 +510,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_name_of_somebodys_own_network_is_told_by_its_look() {
-        for local in
-            ["localhost", "LOCALHOST.", "nas", "printer.local", "a.b.lan", "router.home", "x.home.arpa", "db.internal"]
+    fn a_name_that_may_be_read_as_an_address_is_told_by_how_it_ends() {
+        for number in
+            ["127.1", "2130706433", "0x7f.0.0.1", "0177.0.0.01", "10.0.0.1.", "example.0x", "a.b.0XfF", "1.2.3.4.5"]
         {
-            assert!(local_by_its_look(local), "{local}");
+            assert!(ends_in_a_number(number), "{number}");
         }
-        for not in [
-            "example.com",
-            "local.example.com",
-            "notlocal",
-            "lan.example",
-            "mylocalhost.example",
-            "internal.example.org.",
-        ] {
-            assert_eq!(local_by_its_look(not), !not.contains('.'), "{not}");
+        for name in ["example.com", "1.example", "0x7f.example", "a1", "x0x1", "1e3.", "127.0.0.1a", ""] {
+            assert!(!ends_in_a_number(name), "{name}");
         }
     }
 

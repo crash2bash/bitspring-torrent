@@ -276,13 +276,18 @@ asked as peers are not among them: `Stats::seeds` has those.
 trackers over HTTP and HTTPS, and web seeds are gone to through it and no other
 way, with a name and a password where it wants them. `socks5h://` has the proxy
 look names up, so that nobody here is asked whose a tracker's name is; a web seed's
-name cannot then be looked at for where it leads, and is kept from a network of
-somebody's own by how it looks (`torrent_core::webseed::local_by_its_look`), an
-address by what it is, as ever. What cannot go through the proxy is not gone to at
+name cannot then be looked at for where it leads, which may be the proxy's own
+network as soon as not: so it is asked by its name only with
+`Config::nearby_web_seeds`, by an address as ever, and never by a name the proxy
+might read as an address where we do not (`127.1`, `0x7f.0.0.1`:
+`torrent_core::webseed::ends_in_a_number`). With `socks5://` a name is looked up
+here, and the address looked at as ever; the next of its addresses is asked of the
+proxy where it could not get to the first. What cannot go through the proxy is not gone to at
 all, since it would be told where we are, which is what the proxy is there to
 keep: no peer over uTP or through a hole in its router, and no tracker over UDP,
 which is said of it (`TrackerState::Failed`). A proxy that cannot be reached, or
-will not let us in, is the same: nothing goes round it. What comes to us comes as
+will not let us in, is the same: nothing goes round it; and a client told to go to
+peers over uTP alone, through a proxy, is not started. What comes to us comes as
 ever, and the DHT, local discovery and the router are asked as ever: they are
 their own settings, for whoever sets a proxy to be hidden to turn off.
 
@@ -340,8 +345,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the peer and the tracker over HTTP are gone to through it, the tracker over UDP is
   not asked at all and it is said why; and with the wrong password nothing is gone
   to, round the proxy or through it.
-- A web seed asked through a proxy that looks names up: not by a name of this
-  machine, which the proxy is never given; by its address, through the proxy.
+- A web seed asked through a proxy that looks names up: not by a name, of this
+  machine or anybody's, nor by one the proxy might read as an address, none of which
+  the proxy is given; by its address, through the proxy; and by its name where
+  servers on a network of somebody's own may be asked.
 - A torrent nobody has and that names no web server is given one that lies, finds it
   out, and is given one that has the files, from which it takes them all; the one
   that lied, taken away and given again, is not asked again.

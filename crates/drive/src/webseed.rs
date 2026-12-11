@@ -176,12 +176,16 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
         Ok(if url.secure { Box::new(secured(stream, url.host, None).await?) as Box<dyn Io> } else { Box::new(stream) })
     };
     // A proxy that looks names up is given the name, and nobody here is asked whose
-    // it is. Where it leads cannot be looked at then: what can be told of it is told
-    // by how it looks.
+    // it is. Where it leads cannot be looked at then, and a name is anybody's to have
+    // lead anywhere: to a network of the proxy's own as soon as not. So a server is
+    // asked by its name only where one on such a network may be asked (`nearby`),
+    // which is whoever drives this saying it of the proxy's side as of ours. One the
+    // proxy might read as an address, where we do not, is not given it even then: it
+    // was not looked at as the address it is.
     if let Some(proxy) = seed.proxy.as_deref().filter(|proxy| proxy.names) {
         let may = match url.host.parse::<IpAddr>() {
             Ok(ip) => webseed::somewhere_to_ask(ip, seed.nearby, seed.trust),
-            Err(_) => seed.nearby || !webseed::local_by_its_look(url.host),
+            Err(_) => seed.nearby && !webseed::ends_in_a_number(url.host),
         };
         if !may {
             return Err(not_for_us());

@@ -181,6 +181,11 @@ writes_to_either!(WriteHalf);
 /// get there or has not in a moment. Whichever gets there is the connection.
 async fn reach(addr: SocketAddr, going: &Going) -> io::Result<Stream> {
     if let Some(proxy) = &going.proxy {
+        // Over TCP, there being no other way through it: nowhere, where TCP is not
+        // to be gone over.
+        if !going.tcp {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "a proxy has no way over uTP"));
+        }
         return through(proxy, To::Addr(addr)).await.map(Stream::Tcp);
     }
     let utp = match (&going.utp, going.tcp) {

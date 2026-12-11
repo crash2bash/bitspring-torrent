@@ -40,7 +40,8 @@
 //!
 //! `--proxy` names a proxy (SOCKS5) that everything gone to is gone to through: peers,
 //! trackers over HTTP, web seeds. `socks5h://` has the proxy look names up, so that
-//! nobody here is asked whose they are. What cannot go through it is not gone to: no
+//! nobody here is asked whose they are; a web seed is then asked by its name only
+//! with `--nearby-web-seeds`, where the name leads being the proxy's to know. What cannot go through it is not gone to: no
 //! peer over uTP, no tracker over UDP. The DHT, the network here and the router are
 //! asked as ever, and are for `--no-dht`, `--no-lsd` and `--no-port-forwarding`.
 //!
