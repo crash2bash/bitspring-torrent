@@ -905,7 +905,7 @@ mod tests {
     }
 
     /// How fast it goes with nothing between: `cargo test --release -p torrent-drive
-    /// --lib how_fast -- --ignored --nocapture`.
+    /// --lib how_fast_it -- --ignored --nocapture`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "a measurement"]
     async fn how_fast_it_goes_on_one_machine() {

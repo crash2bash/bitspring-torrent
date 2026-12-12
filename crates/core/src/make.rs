@@ -17,6 +17,7 @@ use crate::{
     BLOCK,
     bencode::Item,
     hash::PieceHasher,
+    ids::Sha1Digest,
     metainfo::{self, Limits, Metainfo},
     tracker,
 };
@@ -73,6 +74,8 @@ pub enum Error {
     TooMuch { of: u64 },
     #[error("{fed} bytes of the {of} the files were said to have")]
     NotAll { fed: u64, of: u64 },
+    #[error("the hash of a piece of which {0} bytes were fed already")]
+    PartFed(u32),
 }
 
 /// How long pieces are, for so many bytes, when nobody says: the shortest that makes no
@@ -172,6 +175,24 @@ impl Maker {
                 self.pieces.extend(std::mem::take(&mut self.piece).finish().0);
             }
         }
+        Ok(())
+    }
+
+    /// The hash of the piece that comes next, all of whose bytes were hashed somewhere
+    /// else: of as many as its pieces have, or as are left of the files where that is
+    /// fewer. For whoever reads on one thread and hashes on others, which a piece that
+    /// is fed here cannot be; in the order the pieces are in all the same, and not of
+    /// a piece some of which was fed.
+    pub fn hashed(&mut self, piece: Sha1Digest) -> Result<(), Error> {
+        if self.piece.fed() > 0 {
+            return Err(Error::PartFed(self.piece.fed()));
+        }
+        let length = (self.size - self.fed).min(u64::from(self.plan.piece_length));
+        if length == 0 {
+            return Err(Error::TooMuch { of: self.size });
+        }
+        self.pieces.extend(piece.0);
+        self.fed += length;
         Ok(())
     }
 
@@ -337,6 +358,38 @@ mod tests {
         assert_eq!(torrent.web_seeds, ["https://seed.example/"]);
         assert_eq!((torrent.comment.as_deref(), torrent.created_by.as_deref()), (Some("of things"), Some("us")));
         assert_eq!(torrent.creation_date, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn the_hash_of_a_piece_that_was_hashed_elsewhere_is_taken_as_its_bytes_are() {
+        let all = bytes(40_000);
+        let what = || plan(&[(&["a.bin"], 10_000), (&["sub", "b.bin"], 0), (&["sub", "c.bin"], 30_000)]);
+        let begun = || Maker::new(what(), &Limits::default()).unwrap();
+        let mut fed = begun();
+        fed.feed(&all).unwrap();
+        let fed = fed.finish().unwrap();
+        // Every piece of it, the last being as long as what is left.
+        let pieces: Vec<&[u8]> = all.chunks(BLOCK as usize).collect();
+        let mut hashed = begun();
+        for (at, piece) in pieces.iter().enumerate() {
+            hashed.hashed(hash::sha1(piece)).unwrap();
+            assert_eq!(hashed.fed(), [16_384, 32_768, 40_000][at]);
+        }
+        assert_eq!(hashed.hashed(hash::sha1(&[])), Err(Error::TooMuch { of: 40_000 }));
+        assert_eq!(hashed.finish().unwrap(), fed);
+        // And some pieces the one way and some the other.
+        let mut both = begun();
+        both.feed(pieces[0]).unwrap();
+        both.hashed(hash::sha1(pieces[1])).unwrap();
+        both.feed(&pieces[2][..1]).unwrap();
+        // Not of a piece some of which was fed: it is another piece that would be hashed.
+        assert_eq!(both.hashed(hash::sha1(pieces[2])), Err(Error::PartFed(1)));
+        both.feed(&pieces[2][1..]).unwrap();
+        assert_eq!(both.finish().unwrap(), fed);
+        // Fewer than there are is not all of it.
+        let mut some = begun();
+        some.hashed(hash::sha1(pieces[0])).unwrap();
+        assert_eq!(some.finish(), Err(Error::NotAll { fed: u64::from(BLOCK), of: 40_000 }));
     }
 
     #[test]

@@ -13,18 +13,30 @@
 //! reading, stops the making, and nothing of where it led is in any torrent.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    time::Duration,
 };
 
 use torrent_core::{
+    hash,
     make::{Maker, Plan},
     metainfo::{Limits, Metainfo},
 };
 
-/// So much of a file is read at a time.
+use crate::disk::{Made, hashed_elsewhere, hasher_threads};
+
+/// So much is read at a time by a thread that hashes what it reads, and whoever
+/// asked for the torrent is told how far it is no oftener than for so much.
 const AT_ONCE: usize = 1 << 20;
+/// So much of the files is held at the most, read and not hashed yet.
+const IN_THE_AIR: usize = 64 << 20;
+/// How long a piece's hash is waited for before whoever asked for the torrent is
+/// asked whether to go on.
+const ASKED_EVERY: Duration = Duration::from_millis(50);
 
 /// How a torrent is to be made, beyond what is in the files.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -55,13 +67,10 @@ pub struct Making {
 /// `progress` is told how many bytes have been hashed, of how many, a megabyte at a
 /// time, and says whether to go on.
 ///
-/// This reads all of the files: not for a thread that has anything else to do.
-pub fn make(
-    path: &Path,
-    making: Making,
-    mut progress: impl FnMut(u64, u64) -> bool,
-) -> io::Result<(Vec<u8>, Metainfo)> {
-    let bad = |what: String| io::Error::new(io::ErrorKind::InvalidInput, what);
+/// This reads all of the files: not for a thread that has anything else to do. It
+/// reads, and the pieces are hashed by the threads that hash pieces for every torrent
+/// there is, several at once; where pieces are longer than 32 MiB, by this one.
+pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool) -> io::Result<(Vec<u8>, Metainfo)> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name = name.ok_or_else(|| bad(format!("{} has no name a torrent can have", path.display())))?.to_owned();
     // What was named is what is meant, link or not; what is under it is another matter.
@@ -84,39 +93,186 @@ pub fn make(
         created_by: making.created_by,
         creation_date: making.creation_date,
     };
-    let mut maker = Maker::new(plan, &limits).map_err(|error| bad(error.to_string()))?;
-    let mut buffer = vec![0; AT_ONCE];
-    let mut way = if single_file { None } else { Some(Way::from(path)?) };
-    for Found { parts, length } in &found {
-        let at = match single_file {
-            true => path.to_owned(),
-            false => parts.iter().fold(path.to_owned(), |at, part| at.join(part)),
-        };
-        let changed = || changed(&at);
-        let mut file = match &mut way {
-            Some(way) => way.file(parts, &at)?,
-            None => File::open(&at)?,
-        };
-        let mut left = *length;
-        while left > 0 {
-            let want = buffer.len().min(usize::try_from(left).unwrap_or(usize::MAX));
-            let read = file.read(&mut buffer[..want])?;
-            if read == 0 {
-                return Err(changed());
-            }
-            maker.feed(&buffer[..read]).map_err(|error| bad(error.to_string()))?;
-            left -= read as u64;
-            if !progress(maker.fed(), maker.size()) {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "making the torrent was called off"));
-            }
+    let mut maker = Maker::new(plan, &limits).map_err(bad)?;
+    let way = if single_file { None } else { Some(Way::from(path)?) };
+    let mut reading = Reading { path, found: &found, way, next: 0, open: None };
+    // The files with nothing in them that come first, or are all there is.
+    reading.settle()?;
+    let mut told = Told { progress, size: maker.size(), last: 0 };
+    // As many pieces as may be read and not hashed yet: those that hash have twice
+    // as many as they are to take from, and no more is held than a disk reads ahead.
+    let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
+    match ahead < 2 {
+        true => here(&mut maker, &mut reading, &mut told)?,
+        false => elsewhere(&mut maker, &mut reading, &mut told, ahead)?,
+    }
+    maker.finish().map_err(bad)
+}
+
+fn bad(what: impl ToString) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
+}
+
+/// Whoever asked for the torrent: told how far the making is, and asked whether to
+/// go on with it.
+struct Told<P> {
+    progress: P,
+    size: u64,
+    /// How much was hashed when it was last told.
+    last: u64,
+}
+
+impl<P: FnMut(u64, u64) -> bool> Told<P> {
+    /// With `fed` bytes hashed: told when that is a megabyte more than it last heard
+    /// of, or all there is, or `anyway`.
+    fn go_on(&mut self, fed: u64, anyway: bool) -> io::Result<()> {
+        if !anyway && fed != self.size && fed - self.last < AT_ONCE as u64 {
+            return Ok(());
         }
-        // As long as it was when it was listed, and still: the lengths are in the
-        // torrent, and one that is wrong puts every file after it in the wrong place.
-        if file.metadata()?.len() != *length {
-            return Err(changed());
+        self.last = fed;
+        match (self.progress)(fed, self.size) {
+            true => Ok(()),
+            false => Err(io::Error::new(io::ErrorKind::Interrupted, "making the torrent was called off")),
         }
     }
-    maker.finish().map_err(|error| bad(error.to_string()))
+}
+
+/// The files are read and hashed by this thread, a megabyte at a time: where pieces
+/// are so long that two of them are more than is held at once.
+fn here<P>(maker: &mut Maker, reading: &mut Reading, told: &mut Told<P>) -> io::Result<()>
+where
+    P: FnMut(u64, u64) -> bool,
+{
+    let mut buffer = vec![0; AT_ONCE];
+    while maker.fed() < maker.size() {
+        let want = buffer.len().min(usize::try_from(maker.size() - maker.fed()).unwrap_or(usize::MAX));
+        reading.fill(&mut buffer[..want])?;
+        maker.feed(&buffer[..want]).map_err(bad)?;
+        told.go_on(maker.fed(), false)?;
+    }
+    Ok(())
+}
+
+/// The files are read by this thread, a piece at a time and in their order, which is
+/// the order a disk gives them fastest in, and every piece is hashed by the threads
+/// that hash pieces for every torrent there is: `ahead` of them at the most read and
+/// not hashed yet. They are done in whatever order, and the torrent has their hashes
+/// in the order of the pieces.
+fn elsewhere<P>(maker: &mut Maker, reading: &mut Reading, told: &mut Told<P>, ahead: usize) -> io::Result<()>
+where
+    P: FnMut(u64, u64) -> bool,
+{
+    let (size, piece_length) = (maker.size(), u64::from(maker.piece_length()));
+    let (found_out, found) = mpsc::channel::<Made>();
+    // Those hashed before one that comes before them, and which piece is waited for.
+    let (mut done, mut next) = (BTreeMap::new(), 0u32);
+    // One piece more is hashed: what it was read into, for the next to be read into.
+    let mut hashed = || -> io::Result<Vec<u8>> {
+        let (piece, hash, bytes) = loop {
+            match found.recv_timeout(ASKED_EVERY) {
+                Ok(made) => break made,
+                // Those that hash may have much to hash before it, of other
+                // torrents: whoever asked may call it off meanwhile.
+                Err(mpsc::RecvTimeoutError::Timeout) => told.go_on(maker.fed(), true)?,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("nobody hashes any more")),
+            }
+        };
+        done.insert(piece, hash);
+        while let Some(hash) = done.remove(&next) {
+            maker.hashed(hash).map_err(bad)?;
+            next += 1;
+            told.go_on(maker.fed(), false)?;
+        }
+        Ok(bytes)
+    };
+    let mut spare: Vec<Vec<u8>> = Vec::new();
+    let (mut waiting, mut piece, mut at) = (0, 0u32, 0u64);
+    while at < size {
+        while waiting >= ahead {
+            spare.push(hashed()?);
+            waiting -= 1;
+        }
+        let length = (size - at).min(piece_length);
+        let mut bytes = spare.pop().unwrap_or_default();
+        bytes.resize(length as usize, 0);
+        reading.fill(&mut bytes)?;
+        // By this thread, where there is none to do it: and heard of as the others are.
+        if let Err(bytes) = hashed_elsewhere(piece, bytes, &found_out) {
+            let _ = found_out.send((piece, hash::sha1(&bytes), bytes));
+        }
+        (waiting, piece, at) = (waiting + 1, piece + 1, at + length);
+    }
+    for _ in 0..waiting {
+        hashed()?;
+    }
+    Ok(())
+}
+
+/// The files a torrent is made of, as the one run of bytes its pieces are cut from.
+struct Reading<'a> {
+    /// What was named: the file, or the folder the files are under.
+    path: &'a Path,
+    found: &'a [Found],
+    /// The folders gone by on the way to a file, where it is a folder that was named.
+    way: Option<Way>,
+    /// Which of the files is opened next.
+    next: usize,
+    /// The file that is being read: how much of it is yet to be read, how long it was
+    /// when it was listed, and where it is.
+    open: Option<(File, u64, u64, PathBuf)>,
+}
+
+impl Reading<'_> {
+    /// Goes on to the file that has the byte that comes next, if any has. One that is
+    /// read to where it was listed to end is to end there, and still: the lengths are
+    /// in the torrent, and one that is wrong puts every file after it in the wrong
+    /// place. So with one that has nothing in it.
+    fn settle(&mut self) -> io::Result<()> {
+        loop {
+            match &self.open {
+                Some((_, left, _, _)) if *left > 0 => return Ok(()),
+                Some((file, _, length, at)) => {
+                    if file.metadata()?.len() != *length {
+                        return Err(changed(at));
+                    }
+                    self.open = None;
+                }
+                None => {
+                    let Some(Found { parts, length }) = self.found.get(self.next) else {
+                        return Ok(());
+                    };
+                    self.next += 1;
+                    let (at, file) = match &mut self.way {
+                        Some(way) => {
+                            let at = parts.iter().fold(self.path.to_owned(), |at, part| at.join(part));
+                            let file = way.file(parts, &at)?;
+                            (at, file)
+                        }
+                        None => (self.path.to_owned(), File::open(self.path)?),
+                    };
+                    self.open = Some((file, *length, *length, at));
+                }
+            }
+        }
+    }
+
+    /// Fills `into` with the bytes that come next, from as many files as it takes.
+    fn fill(&mut self, mut into: &mut [u8]) -> io::Result<()> {
+        while !into.is_empty() {
+            self.settle()?;
+            let Some((file, left, _, at)) = &mut self.open else {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "no more of the files to read"));
+            };
+            let want = into.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+            let read = file.read(&mut into[..want])?;
+            if read == 0 {
+                return Err(changed(at));
+            }
+            *left -= read as u64;
+            into = &mut std::mem::take(&mut into)[read..];
+        }
+        self.settle()
+    }
 }
 
 /// A file that was found under a folder: where it is in it, and how long it is.
@@ -277,6 +433,106 @@ mod tests {
         dir
     }
 
+    /// How fast a torrent is made: `cargo test --release -p torrent-drive --lib
+    /// how_fast_a_torrent -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement: half a gibibyte written and read"]
+    fn how_fast_a_torrent_is_made() {
+        use std::io::Write;
+        let dir = scratch("how-fast");
+        let much: usize = 512 << 20;
+        let megabyte: Vec<u8> = (0..1usize << 20).map(|at| (at * 31 % 251) as u8).collect();
+        let mut file = File::create(dir.join("much.bin")).unwrap();
+        for _ in 0..much >> 20 {
+            file.write_all(&megabyte).unwrap();
+        }
+        drop(file);
+        for piece_length in [1 << 18, 1 << 22] {
+            let making = Making { piece_length, ..Making::default() };
+            let began = std::time::Instant::now();
+            let (_, torrent) = make(&dir.join("much.bin"), making, |_, _| true).unwrap();
+            let took = began.elapsed();
+            let pieces = torrent.info.piece_count();
+            let fast = (much >> 20) as f64 / took.as_secs_f64();
+            println!("{pieces} pieces of {} KiB in {took:.2?}: {fast:.0} MiB a second", piece_length >> 10);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pieces_hashed_by_other_threads_make_the_torrent_that_one_thread_makes_of_them() {
+        let dir = scratch("threads");
+        let folder = dir.join("much");
+        fs::create_dir_all(&folder).unwrap();
+        let content = |length: usize, seed: usize| (0..length).map(|at| (at * seed % 251) as u8).collect::<Vec<u8>>();
+        // Files that end where no piece does, and some with nothing in them: first,
+        // between the others, and last.
+        let files = [
+            ("0 nothing", Vec::new()),
+            ("a.bin", content(1_500_001, 3)),
+            ("b.bin", content(16_384, 5)),
+            ("c nothing", Vec::new()),
+            ("d.bin", content(2_000_003, 7)),
+            ("e.bin", content(9, 11)),
+            ("z nothing", Vec::new()),
+        ];
+        for (name, bytes) in &files {
+            fs::write(folder.join(name), bytes).unwrap();
+        }
+        let all: Vec<u8> = files.iter().flat_map(|(_, bytes)| bytes.iter().copied()).collect();
+        let size = all.len() as u64;
+        // Short pieces go to the threads that hash, many at once; of pieces so long
+        // that two are more than is held, the one there is here is hashed by this thread.
+        for piece_length in [1usize << 14, 1 << 18, 1 << 26] {
+            let mut told = Vec::new();
+            let making = Making { piece_length: piece_length as u32, ..Making::default() };
+            let (file, torrent) = make(&folder, making, |done, of| {
+                told.push((done, of));
+                true
+            })
+            .unwrap();
+            assert_eq!(Metainfo::from_bytes(&file, &Limits::default()).unwrap(), torrent);
+            let lengths: Vec<u64> = torrent.info.files.iter().map(|file| file.length).collect();
+            assert_eq!(lengths, files.iter().map(|(_, bytes)| bytes.len() as u64).collect::<Vec<u64>>());
+            let hashes: Vec<u8> = all.chunks(piece_length).flat_map(|piece| hash::sha1(piece).0).collect();
+            assert_eq!(torrent.info.v1_pieces.as_deref(), Some(&hashes[..]), "pieces of {piece_length}");
+            // Told a megabyte at a time or more, and of all of it at the last.
+            assert_eq!(told.last(), Some(&(size, size)));
+            let apart = |pair: &[(u64, u64)]| pair[1].0 - pair[0].0 >= AT_ONCE as u64 || pair[1].0 == size;
+            assert!(told.len() >= 3 && told.windows(2).all(apart), "{told:?}");
+            // Called off when some of it is hashed, it stops there.
+            let mut asked = 0;
+            let making = Making { piece_length: piece_length as u32, ..Making::default() };
+            let called_off = make(&folder, making, |_, _| {
+                asked += 1;
+                asked < 2
+            });
+            assert_eq!((called_off.unwrap_err().kind(), asked), (io::ErrorKind::Interrupted, 2));
+        }
+
+        // A file that is not as long as it was when it was listed stops the making,
+        // whether it is shorter or longer, has nothing in it or was to have nothing.
+        let listed = |lengths: [u64; 3]| {
+            let names = ["a.bin", "b.bin", "c nothing"];
+            let found: Vec<Found> = names
+                .iter()
+                .zip(lengths)
+                .map(|(name, length)| Found { parts: vec![name.to_string()], length })
+                .collect();
+            let size: u64 = lengths.iter().sum();
+            let mut reading =
+                Reading { path: &folder, found: &found, way: Some(Way::from(&folder).unwrap()), next: 0, open: None };
+            let mut into = vec![0; size as usize];
+            reading.settle().and_then(|()| reading.fill(&mut into)).map(|()| into)
+        };
+        assert_eq!(listed([1_500_001, 16_384, 0]).unwrap(), all[..1_516_385]);
+        for wrong in [[1_500_002, 16_384, 0], [1_500_000, 16_384, 0], [1_500_001, 16_383, 0], [1_500_001, 16_384, 1]] {
+            let stopped = listed(wrong).unwrap_err();
+            assert!(stopped.to_string().contains("changed"), "{wrong:?}: {stopped}");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_folder_is_made_a_torrent_of_by_the_names_of_its_files_and_what_is_in_them() {
         let dir = scratch("folder");
@@ -319,7 +575,7 @@ mod tests {
         let hashes: Vec<u8> = all.chunks(16_384).flat_map(|piece| hash::sha1(piece).0).collect();
         assert_eq!(torrent.info.v1_pieces.as_deref(), Some(&hashes[..]));
         assert_eq!((torrent.info.name.as_str(), torrent.comment.as_deref()), ("things", Some("of things")));
-        assert_eq!(told, [(20_000, 50_007), (50_000, 50_007), (50_007, 50_007)]);
+        assert_eq!(told, [(50_007, 50_007)]);
 
         // What is hidden as well, if that is asked for; and the same torrent every time.
         let with_hidden = Making { hidden: true, ..making.clone() };

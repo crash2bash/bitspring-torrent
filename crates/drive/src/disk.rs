@@ -29,6 +29,7 @@ use std::{
 use tokio::sync::oneshot;
 use torrent_core::{
     Bitfield, Layout, hash,
+    ids::Sha1Digest,
     metainfo::{self, Info},
     picker::PeerKey,
     torrent::Checked,
@@ -1109,7 +1110,7 @@ const READ_AHEAD: usize = 64 << 20;
 const LOOKED_EVERY: Duration = Duration::from_millis(50);
 
 /// How many threads hash: half as many as the machine runs at once, and four at the most.
-fn hasher_threads() -> usize {
+pub(crate) fn hasher_threads() -> usize {
     thread::available_parallelism().map_or(1, |threads| threads.get() / 2).clamp(1, MOST_HASHERS)
 }
 
@@ -1176,7 +1177,7 @@ fn read_all(
                 let reading = Hashing::Read { piece, bytes, info: info.clone(), found: found_out.clone() };
                 hashers.send(reading).map_err(|mpsc::SendError(unasked)| match unasked {
                     Hashing::Read { bytes, .. } => bytes,
-                    Hashing::Piece { .. } => Vec::new(),
+                    Hashing::Piece { .. } | Hashing::Made { .. } => Vec::new(),
                 })
             }
         };
@@ -1202,6 +1203,26 @@ enum Hashing {
     /// A piece read from the files, and whoever reads them: who has what it was read
     /// into back, to read the next into.
     Read { piece: u32, bytes: Vec<u8>, info: Arc<Info>, found: mpsc::Sender<(u32, bool, Vec<u8>)> },
+    /// A piece of files a torrent is being made of, and whoever makes it.
+    Made { piece: u32, bytes: Vec<u8>, found: mpsc::Sender<Made> },
+}
+
+/// What a piece of files a torrent is being made of came to: which piece, its hash,
+/// and what it was read into back, to read the next into.
+pub(crate) type Made = (u32, Sha1Digest, Vec<u8>);
+
+/// Has a piece of files a torrent is being made of hashed by the threads that hash,
+/// and `found` told what it came to. The bytes are given back where there is nobody
+/// to hash them: that is for whoever has them, then.
+pub(crate) fn hashed_elsewhere(piece: u32, bytes: Vec<u8>, found: &mpsc::Sender<Made>) -> Result<(), Vec<u8>> {
+    let Some(hashers) = hashers() else {
+        return Err(bytes);
+    };
+    let making = Hashing::Made { piece, bytes, found: found.clone() };
+    hashers.send(making).map_err(|mpsc::SendError(unasked)| match unasked {
+        Hashing::Made { bytes, .. } => bytes,
+        Hashing::Piece { .. } | Hashing::Read { .. } => Vec::new(),
+    })
 }
 
 /// The threads that hash pieces, for every torrent there is: half as many as the
@@ -1228,6 +1249,9 @@ fn hashers() -> Option<&'static mpsc::Sender<Hashing>> {
                         Ok(Hashing::Read { piece, bytes, info, found }) => {
                             let right = info.piece_hash_v1(piece) == Some(hash::sha1(&bytes));
                             let _ = found.send((piece, right, bytes));
+                        }
+                        Ok(Hashing::Made { piece, bytes, found }) => {
+                            let _ = found.send((piece, hash::sha1(&bytes), bytes));
                         }
                         Err(_) => break,
                     }

@@ -512,8 +512,14 @@ is not waited on. The making stops at any of these. What begins with a dot is le
 for, being what programs leave about for themselves. A file that is not as long
 when it has been read as when it was listed stops the making: the lengths are in
 the torrent, and one that is wrong puts every file after it in the wrong place. It
-says how far it has got, and can be called off. `bst own make` does it from the
-command line, and writes over nothing that is there.
+says how far it has got, a megabyte at a time, and can be called off. The thread that
+makes it reads, a piece at a time and in the order of the files, which is the order a
+disk gives them fastest in; the pieces are hashed by the threads that hash pieces for
+every torrent there is, several at once, and their hashes put in the order of the
+pieces. As many as twice those threads are read and not hashed yet, and no more than
+64 MiB: of pieces longer than 32 MiB one is read and hashed at a time, by the thread
+that reads. `bst own make` does it from the command line, and writes over nothing that
+is there.
 
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
@@ -690,10 +696,19 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that says no to `paused` is told the regular word each time instead. And one that
   was whole, the last file not wanted, says `paused` when that file is gone and the
   rest are read again.
-- `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
+- `cargo test -p torrent-drive --release --lib how_fast_it -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
   does not pay.
+- `cargo test -p torrent-drive --release --lib how_fast_a_torrent -- --ignored --nocapture`:
+  a torrent made of a file of 512 MiB that the system has in memory, at 10,300 MiB/s
+  with pieces of 256 KiB and of 4 MiB alike (an M4 Max, four threads hashing). One
+  thread reading and hashing made it at 2,700 MiB/s. A disk that reads slower than
+  that is what it waits for, and is not hurried by this.
+- A folder of seven files, three with nothing in them, made a torrent of with pieces
+  of 16 KiB, of 256 KiB and of 64 MiB: the hashes are those of its bytes cut at
+  every such length, whoever hashed them. A file listed a byte longer or shorter
+  than it is stops the making, and so does one listed with nothing in it that has.
 - `cargo test -p torrent-drive --test loopback -- --ignored one_that_wants_more`: one
   that has the one file it wants, and has said so, wants the other, which nobody has,
   and two seconds later wants it no more: the tracker hears nothing, then or when a
@@ -834,7 +849,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that plays faster than it comes, and less far for one that could not use it. A file
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
-  files, so that each begins a piece; and hashing on more threads than one.
+  files, so that each begins a piece; reading on more threads than one, which a disk
+  that answers many at once would give more to; and a turn for a torrent that is
+  fetched before one that is made, the pieces of both being hashed by the same
+  threads in the order they came to them.
 - Of a proxy: a port at the proxy for those that would come to us (a tracker asked
   through the proxy is told the proxy's address, and the port we listen at here,
   which is not there: so nobody comes, and a torrent that is whole is given to those
