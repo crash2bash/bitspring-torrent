@@ -2195,6 +2195,9 @@ impl Engine {
             let (moved_bytes, total_bytes) = stats.moved.unwrap_or_default();
             s.moving = Some(MoveView { moved_bytes, total_bytes });
         }
+        if s.state != TorrentState::Downloading {
+            s.holdup = None;
+        }
         s.in_order = care.in_order;
         (s.uploaded_bytes, s.seeded_secs) = self.counted(&s.id);
         s.seeding = care.seeding;
@@ -2474,7 +2477,22 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         in_order: false,
         check: None,
         moving: None,
+        holdup: holdup_of(state, stats),
     }
+}
+
+/// Why nothing is coming to a torrent, as a person is told: of one that is downloading
+/// and nothing else. That its pieces are being hashed is no holdup to speak of.
+fn holdup_of(state: TorrentState, stats: &torrent_drive::Stats) -> Option<Holdup> {
+    use torrent_core::torrent::Holdup as Core;
+    let (why, count) = match stats.holdup.filter(|_| state == TorrentState::Downloading)? {
+        Core::NoPeers => (HoldupWhy::NoPeers, 0),
+        Core::NobodyHasIt { pieces } => (HoldupWhy::NobodyHasIt, pieces),
+        Core::AllChoking { peers } => (HoldupWhy::AllChoking, peers),
+        Core::PeersSilent { peers } => (HoldupWhy::PeersSilent, peers),
+        Core::Checking { .. } => return None,
+    };
+    Some(Holdup { why, count })
 }
 
 /// The part `done` of `of` of `total`.
@@ -3117,6 +3135,36 @@ mod tests {
         until("it to have seeded enough", || first(&engine) == Some((TorrentState::Completed, false))).await;
         let row = engine.snapshot().torrents.into_iter().next().unwrap();
         assert!(row.seeded_enough && row.error.is_none() && row.progress_bytes == 300_000, "{row:?}");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torrent that is to be fetched, with nobody to fetch it from: that is said of it,
+    /// in the words the apps have theirs by, and of no torrent that is not downloading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn why_nothing_is_coming_to_a_torrent_is_said_of_it() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-holdup", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(source.join("film.mkv"), vec![9; 100_000]).unwrap();
+        let (file, _) = torrent_drive::make(&source, torrent_drive::Making::default(), |_, _| true).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let added = engine.add(AddSource::File(file), AddOptions::default()).await.unwrap();
+        let first = |e: &Engine| e.snapshot().torrents.first().map(|t| (t.state, t.holdup));
+        let nobody = Holdup { why: HoldupWhy::NoPeers, count: 0 };
+        until("it to say that there is nobody", || first(&engine) == Some((TorrentState::Downloading, Some(nobody)))).await;
+        assert_eq!(serde_json::to_value(nobody).unwrap(), serde_json::json!({"why": "no_peers", "count": 0}));
+        engine.pause(&added.id).await.unwrap();
+        assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

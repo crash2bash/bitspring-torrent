@@ -109,7 +109,8 @@ public sealed class TorrentRow(string id) : Observable
             TorrentState.Downloading => Format.Eta(t.EtaSecs, s),
             _ => "",
         };
-        Problem = t.State == TorrentState.Error ? t.Error ?? s.T("state.error") : "";
+        // Of a disk that is away, in the person's words: it is waited for.
+        Problem = t.IsAway ? s.T("state.away") : t.State == TorrentState.Error ? t.Error ?? s.T("state.error") : "";
         Pieces = PieceCells.Of(t.Pieces, t.Fraction, Cells, Tones.Lit(t.State));
     }
 }

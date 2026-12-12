@@ -238,6 +238,15 @@ export interface TorrentSummary {
   check: CheckResult | null;
   /** How far the move of its files has got, while its state is `moving`. */
   moving: MoveView | null;
+  /** The one reason nothing is coming in, when nothing is and its state is `downloading`. */
+  holdup?: Holdup | null;
+}
+
+/** Why nothing is coming to a torrent that is downloading. */
+export interface Holdup {
+  why: "no_peers" | "nobody_has_it" | "all_choking" | "peers_silent";
+  /** The pieces no peer has, or the peers that do not send or answer; 0 of nobody. */
+  count: number;
 }
 
 /** For how long a torrent that has everything goes on giving it to others. */

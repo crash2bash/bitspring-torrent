@@ -322,7 +322,10 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    it is read as nothing or fetched anew to wherever a folder of that name can be
    made, and when its files are there again it is as it was by itself. The driver
    asks the same of each of its files at the moment its disk is opened (`Add::had`),
-   which may be long after it was added, if it waits its turn to be read.
+   which may be long after it was added, if it waits its turn to be read. And why
+   nothing is coming to a torrent, when nothing is, is said in its row (`holdup` in
+   `model.rs`): the apps say it where a speed of nothing would be, and say of a disk
+   that is away that it is not connected, in the person's language.
 
 ## What it is for
 

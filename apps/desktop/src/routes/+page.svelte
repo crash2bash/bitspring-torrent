@@ -1097,7 +1097,11 @@
             <span class="pct figures">{percent(x.progress_bytes, x.total_bytes)}</span>
             {#if x.error}
               <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
-              <span class="problem" title={x.error}>{x.error}</span>
+              <!-- Of a disk that is away, in the person's words: it is waited for. -->
+              <span class="problem" class:waits={x.away} title={x.away ? t("away.waits") : x.error}>{x.away ? t("state.away") : x.error}</span>
+            {:else if x.holdup && x.upload_speed === 0}
+              <!-- Why nothing is coming, where speeds of nothing would be. -->
+              <span class="problem waits" title={t(`holdup.${x.holdup.why}`)}>{t(`holdup.${x.holdup.why}`)}</span>
             {:else}
               <span class="down figures">{speed(x.download_speed)}</span>
               <span class="up figures">{speed(x.upload_speed)}</span>
@@ -1110,7 +1114,7 @@
                 {#if x.download_speed > 0}<span class="down">↓ {speed(x.download_speed)}</span>{/if}
                 {#if x.upload_speed > 0 && x.download_speed === 0}<span class="up">↑ {speed(x.upload_speed)}</span>{/if}
                 {#if x.eta_secs != null}<span>{eta(x.eta_secs)}</span>{/if}
-                {#if x.download_speed === 0 && x.upload_speed === 0}<span>{t(`state.${x.state}`)}</span>{/if}
+                {#if x.download_speed === 0 && x.upload_speed === 0}<span>{x.away ? t("state.away") : x.holdup ? t(`holdup.${x.holdup.why}`) : t(`state.${x.state}`)}</span>{/if}
               </span>
             </span>
           </div>
@@ -1708,6 +1712,10 @@
     white-space: nowrap;
     color: var(--alarm);
     font-size: var(--t-sm);
+  }
+  /* Nothing is wrong that the person has to put right: it waits. */
+  .problem.waits {
+    color: color-mix(in srgb, var(--porcelain) 62%, var(--slate-800));
   }
   .size,
   .pct,

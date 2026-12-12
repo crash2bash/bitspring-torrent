@@ -358,14 +358,14 @@
   <div class="pane" role="tabpanel">
     {#if tab === "overview"}
       {#if s.error}
-        <p class="error"><Icon name="alert" size={18} />{s.error}</p>
+        <p class="error" title={s.away ? s.error : undefined}><Icon name="alert" size={18} />{s.away ? t("away.waits") : s.error}</p>
       {/if}
       <PieceMap pieces={details.pieces} chosen={details.pieces_chosen} {fraction} tone={tone(s.state)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
       <p class="map-note">{t("map.note")}{#if details.pieces_chosen.includes(false)} {t("map.notChosen")}{/if}</p>
       <dl>
         <div>
           <dt>{t("col.status")}</dt>
-          <dd>{t(`state.${s.state}`)}{#if s.eta_secs != null}, {t("details.left", { time: eta(s.eta_secs) })}{/if}</dd>
+          <dd>{s.away ? t("state.away") : t(`state.${s.state}`)}{#if s.eta_secs != null}, {t("details.left", { time: eta(s.eta_secs) })}{/if}{#if s.holdup}. {t(`holdup.${s.holdup.why}`)}{/if}</dd>
         </div>
         <div>
           <dt>{t("details.downloaded")}</dt>

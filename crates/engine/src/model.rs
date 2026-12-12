@@ -230,6 +230,31 @@ pub struct TorrentSummary {
     pub check: Option<CheckResult>,
     /// How far the move of its files has got, while `state` is [`TorrentState::Moving`].
     pub moving: Option<MoveView>,
+    /// The one reason nothing is coming in, when nothing is and `state` is
+    /// [`TorrentState::Downloading`]: what a person is told in place of a speed of zero.
+    pub holdup: Option<Holdup>,
+}
+
+/// Why nothing is coming to a torrent that is downloading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holdup {
+    pub why: HoldupWhy,
+    /// How many: the pieces wanted that no peer has, or the peers that do not let us
+    /// ask or have stopped answering. Nothing of there being nobody.
+    pub count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldupWhy {
+    /// There is nobody to ask.
+    NoPeers,
+    /// Nobody connected has any of what is missing.
+    NobodyHasIt,
+    /// Peers have it and none of them lets us ask.
+    AllChoking,
+    /// It has been asked for, and the peers asked have stopped answering.
+    PeersSilent,
 }
 
 /// What a check of a torrent's files against its hashes found.

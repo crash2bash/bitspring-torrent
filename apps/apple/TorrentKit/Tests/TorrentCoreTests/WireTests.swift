@@ -22,6 +22,34 @@ import Testing
     #expect(snap.session.dhtNodes == 12)
 }
 
+/// What the engine says of a torrent that waits: for its disk, or for somebody to ask. An
+/// engine that says neither is read as before, and a reason not known yet is no error.
+@Test func aTorrentThatWaitsSaysWhatFor() throws {
+    func row(state: String, _ more: String) throws -> TorrentSummary {
+        let json = """
+        {"id":"08ada5a7","order":0,"name":"Sintel","category":null,"tags":[],"state":"\(state)","error":null,
+        "progress_bytes":10,"total_bytes":100,"uploaded_bytes":0,"seeded_secs":0,"seeding":{"rule":"common"},
+        "seed_ratio":null,"seed_minutes":null,"seeded_enough":false,"download_speed":0,"upload_speed":0,"eta_secs":null,
+        "peers_connected":0,"peers_seen":0,"output_folder":"/x","priority":"normal","download_limit":null,"upload_limit":null,
+        "download_share":null,"upload_share":null,"pieces":[],"in_order":false,"check":null,"moving":null\(more)}
+        """
+        return try Wire.decoder().decode(TorrentSummary.self, from: Data(json.utf8))
+    }
+    let held = try row(state: "downloading", #","away":false,"holdup":{"why":"all_choking","count":4}"#)
+    #expect(held.holdup == Holdup(why: "all_choking", count: 4) && !held.isAway)
+    let (en, ru) = (Strings(folder: locales, pick: "en"), Strings(folder: locales, pick: "ru"))
+    for why in ["no_peers", "nobody_has_it", "all_choking", "peers_silent"] {
+        #expect(en.has("holdup.\(why)") && ru.t("holdup.\(why)") != en.t("holdup.\(why)"))
+    }
+    #expect(ru.t("state.away") == "Диск не подключён" && ru.has("away.waits"))
+    let away = try row(state: "error", #","away":true,"holdup":null"#)
+    #expect(away.isAway && away.holdup == nil)
+    #expect(try !row(state: "paused", #","away":true"#).isAway)
+    let before = try row(state: "error", "")
+    #expect(!before.isAway && before.holdup == nil)
+    #expect(try row(state: "downloading", #","holdup":{"why":"something_new","count":0}"#).holdup?.why == "something_new")
+}
+
 @Test func argumentsGoInTheEnginesNames() throws {
     let options = AddOptions(onlyFiles: [0, 2], inOrder: true)
     let json = try #require(String(data: Wire.encoder().encode(options), encoding: .utf8))

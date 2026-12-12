@@ -97,7 +97,8 @@ public sealed class InspectorPanel : Observable
         Private = d?.Private ?? false;
         Tone = Tones.Of(t.State);
         Running = t.State.IsRunning();
-        StateWords = t.State == TorrentState.Downloading && t.InOrder ? s.T("mac.inOrder")
+        StateWords = t.IsAway ? s.T("state.away")
+            : t.State == TorrentState.Downloading && t.InOrder ? s.T("mac.inOrder")
             : t.State == TorrentState.Moving && t.Moving is { } m ? s.T("move.running", ("percent", Format.Percent(m.MovedBytes, m.TotalBytes)), ("moved", Format.Size(m.MovedBytes, s)), ("total", Format.Size(m.TotalBytes, s)))
             : s.T("state." + StateKey(t.State));
         Peers = Running ? s.T("mac.peersOf", ("connected", t.PeersConnected), ("seen", Math.Max(t.PeersSeen, t.PeersConnected))) : "";
@@ -116,7 +117,13 @@ public sealed class InspectorPanel : Observable
 
         PlayFile = d?.PlayFile;
         CanWatch = d is { PlayFile: { } pf } && d.Files.FirstOrDefault(f => f.Index == pf)?.Kind == MediaKind.Video;
-        if (t.State == TorrentState.Error && t.Error != null)
+        if (t.IsAway)
+        {
+            // A disk that is away is waited for: nothing is wrong that is to be put right.
+            Promise = s.T("away.waits");
+            PromiseAlarm = false;
+        }
+        else if (t.State == TorrentState.Error && t.Error != null)
         {
             Promise = t.Error;
             PromiseAlarm = true;
@@ -126,6 +133,8 @@ public sealed class InspectorPanel : Observable
             PromiseAlarm = false;
             Promise = t.InOrder && t.State is TorrentState.Downloading or TorrentState.Paused && d is { PlayFile: { } file } && Ahead(d, file) is > 0.005 and var ahead
                 ? s.T("mac.ahead", ("percent", $"{(int)(ahead * 100)} %"))
+                // Why nothing is coming, if nothing is.
+                : t.Holdup is { } holdup ? s.T("holdup." + holdup.Why)
                 : "";
         }
 

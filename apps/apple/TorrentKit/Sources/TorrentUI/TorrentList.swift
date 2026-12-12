@@ -128,14 +128,14 @@ private struct Row: View {
             PieceStrip(pieces: t.pieces, fraction: t.fraction, cells: cells, lit: PieceTone.lit(t.state))
                 .frame(width: columns[.map], height: 8)
             figure(Format.percent(t.progressBytes, t.totalBytes)).frame(width: Columns.done, alignment: .trailing)
-            if t.state == .error {
-                Text(t.error ?? s.t("state.error"))
-                    .font(Look.font(.regular, 13))
-                    .foregroundStyle(Look.alarm)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(width: columns[.down] + columns[.eta] + 12 + (wide ? columns[.up] + 12 : 0), alignment: .leading)
-                    .help(t.error ?? "")
+            if t.isAway {
+                // A disk that is away is waited for: nothing is wrong that is to be put right.
+                note(s.t("state.away"), Look.mist, help: s.t("away.waits"))
+            } else if t.state == .error {
+                note(t.error ?? s.t("state.error"), Look.alarm, help: t.error ?? "")
+            } else if let holdup = t.holdup, t.uploadSpeed == 0 {
+                // Why nothing is coming, where speeds of nothing would be.
+                note(s.t("holdup.\(holdup.why)"), Look.mistDim, help: s.t("holdup.\(holdup.why)"))
             } else {
                 figure(Format.speed(t.downloadSpeed, s), Look.brass).frame(width: columns[.down], alignment: .trailing)
                 if wide { figure(Format.speed(t.uploadSpeed, s), Look.patina).frame(width: columns[.up], alignment: .trailing) }
@@ -162,6 +162,17 @@ private struct Row: View {
         case .downloading: Format.eta(t.etaSecs, s)
         default: ""
         }
+    }
+
+    /// Words where the speeds would be: what is wrong, or what is waited for.
+    private func note(_ text: String, _ color: Color, help: String) -> some View {
+        Text(text)
+            .font(Look.font(.regular, 13))
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(width: columns[.down] + columns[.eta] + 12 + (wide ? columns[.up] + 12 : 0), alignment: .leading)
+            .help(help)
     }
 
     private func figure(_ text: String, _ color: Color = Look.mist) -> some View {
