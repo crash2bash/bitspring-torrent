@@ -530,8 +530,10 @@ whoever is connected, and, held against the roots once more where nothing waits
 for it, is kept beside its description as its `.torrent` file would have been, so
 that another time it is known with nobody to ask. One whose
 files are each no more than a piece has it all in its description. One given by its
-description alone, without a link, is taken up from there in the same way: the
-rest is asked of its peers, or was kept from when it was. One of both versions
+description alone, without a link, is taken up from there in the same way, if the
+description is that of the hash it is given with: the rest is asked of its peers,
+or was kept from when it was, and one that wants nothing more is as one given
+whole. One of both versions
 that is given so under its longer hash alone is not taken, and one that a link by
 that hash turns out to be stands: see below. Nor is anything asked of a web server for one, whatever it is doing when it
 is given one. A peer that asks what the pieces of a file are to hash to

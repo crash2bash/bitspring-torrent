@@ -160,6 +160,11 @@ pub enum Error {
          that is in the torrent's file, and is asked of peers for one of that version only"
     )]
     OnlyV2,
+    /// A description given with a hash that is not its own: of one of the second
+    /// version only, which is held against nothing else before its peers are asked
+    /// for the rest of it.
+    #[error("the description given is not that of the torrent with the hash given")]
+    NotItsHash,
     #[error("the torrent is here already")]
     AlreadyHere,
 }
@@ -648,11 +653,11 @@ fn torrent_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
 /// torrent's file, and the description against the hash.
 fn kept_torrent(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<Info> {
     let path = torrent_path(state, swarm);
-    // As long as the longest description that is asked for, with thirty-two bytes
-    // for every piece there may be and what it takes to say whose they are: all that
+    // As long as the longest description that is read, with thirty-two bytes for
+    // every piece there may be and what it takes to say whose they are: all that
     // could have been kept is read.
     let mut limits = Limits::default();
-    limits.max_bytes = limits.max_bytes.max(metadata::LONGEST as usize + 80 * limits.max_pieces as usize);
+    limits.max_bytes += 80 * limits.max_pieces as usize;
     // And it is the description one deeper, with two things more for every file
     // whose hashes are with it.
     limits.bencode.depth += 1;
@@ -1099,9 +1104,20 @@ impl Client {
         // One of the second version only that is given by its description, without
         // what its pieces are to hash to: that is asked of its peers, as it is of one
         // known by a link, or was kept from when it was. Of no other kind.
-        let given = info.as_ref().filter(|info| !checked(info, only_v2)).map(|info| info.raw.clone());
-        if given.is_some() && !(only_v2 && info.as_ref().is_some_and(|info| info.layers_wanted().is_some())) {
-            return Err(Error::OnlyV2);
+        // It is the torrent the hash says, or it is not taken: what peers give after
+        // it is held against the roots it has, and against nothing else. One whose
+        // files are each no more than a piece has it all, and is as one given whole.
+        let (mut info, mut given) = (info, None);
+        if let Some(bare) = info.as_ref().filter(|info| !checked(info, only_v2)) {
+            let wanted = bare.layers_wanted().filter(|_| only_v2).ok_or(Error::OnlyV2)?;
+            if info_hash.v2() != Some(hash::sha256(&bare.raw)) {
+                return Err(Error::NotItsHash);
+            }
+            let mut whole = Info::clone(bare);
+            match wanted.is_empty() && whole.take_layers(&BTreeMap::new()) {
+                true => info = Some(Arc::new(whole)),
+                false => given = Some(whole),
+            }
         }
         // A web server is asked for the files as the first version lays them out.
         if only_v2 {
@@ -1121,10 +1137,16 @@ impl Client {
         let off = Arc::new(AtomicBool::new(false));
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
-            let (off, behind) = (off.clone(), limits.disk.clone());
+            let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
             tokio::task::spawn_blocking(move || {
-                let info = info.filter(|info| checked(info, only_v2));
-                let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
+                // Of one given by its description, what was kept with what its
+                // pieces are to hash to is this torrent or nothing: the description
+                // that is here need not be one that would be asked of peers.
+                let kept = || match bare {
+                    true => kept_torrent(&state, &swarm, info_hash),
+                    false => kept_description(&state, &swarm, info_hash),
+                };
+                let info = info.filter(|info| checked(info, only_v2)).or_else(|| kept().map(Arc::new));
                 let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
                 let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
                 let opened = open(info.clone(), with);
@@ -1243,8 +1265,9 @@ impl Client {
         };
         // The description it was given by is all that a link would have had fetched:
         // the rest is asked for from here.
-        if let Some(raw) = given.filter(|_| matches!(running.what, What::Asking(_))) {
-            running.described(raw);
+        if let Some(info) = given.filter(|_| matches!(running.what, What::Asking(_))) {
+            let raw = info.raw.clone();
+            running.described_as(info, raw);
         }
         // How it stands is known from the start, not from the first second on.
         running.tell();
@@ -2704,10 +2727,15 @@ impl Running {
 
     /// The description has come, from peers and with the hash it should have.
     fn described(&mut self, bytes: Vec<u8>) {
-        let mut info = match Info::from_bytes(&bytes, &Limits::default()) {
-            Ok((info, _)) => info,
-            Err(error) => return self.stand_still(format!("the torrent's description cannot be read: {error}")),
-        };
+        match Info::from_bytes(&bytes, &Limits::default()) {
+            Ok((info, _)) => self.described_as(info, bytes),
+            Err(error) => self.stand_still(format!("the torrent's description cannot be read: {error}")),
+        }
+    }
+
+    /// What the torrent is, is known: as peers gave it, or as whoever has the torrent
+    /// did, who read it as it saw fit. `bytes` are the description as it is written.
+    fn described_as(&mut self, mut info: Info, bytes: Vec<u8>) {
         // Whoever is connected was greeted as by one who knows nothing, and has said what
         // it has to one who could not tell what that meant: which was kept, and they are
         // the torrent's peers when its disk is open (`Running::take_up`). Not one that

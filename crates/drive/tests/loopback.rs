@@ -832,6 +832,11 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     let alone = Info::from_bytes(&parsed.info.raw, &Limits::default()).unwrap().0;
     let bare = Add { info: Some(Arc::new(alone)), ..adding(&torrent, &alone_dir, Start::Journal) };
     let describing = client().await;
+    // Not under a hash that is not its own.
+    let other = InfoHash::V2(Sha256Digest([7; 32]));
+    let not_it =
+        Add { info_hash: other, ..Add { info: bare.info.clone(), ..adding(&torrent, &alone_dir, Start::Journal) } };
+    assert!(matches!(describing.add(not_it).await, Err(torrent_drive::Error::NotItsHash)));
     let mut described =
         describing.add(Add { peers: vec![([127, 0, 0, 1], seeding.port()).into()], ..bare }).await.unwrap();
     whole(&mut described).await;
@@ -840,6 +845,24 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     drop(describing);
     same(&seed_dir.join("files/second"), &alone_dir.join("files/second"), &files);
     let _ = fs::remove_dir_all(alone_dir);
+    // One whose files are each no more than a piece has all there is in its
+    // description: given by that alone it is as one given whole, and its files are
+    // read before it is said to be here.
+    let small_dir = scratch("v2-small");
+    let small: Vec<(&[&str], Vec<u8>)> = vec![(&["x.bin"], bytes(20_000, 96)), (&["y.bin"], bytes(32_768, 97))];
+    let of_small = make_v2(&small_dir.join("files"), "small", &small, 32 * 1024, &[]);
+    let alone =
+        Info::from_bytes(&Metainfo::from_bytes(&of_small, &Limits::default()).unwrap().info.raw, &Limits::default());
+    let alone = alone.unwrap().0;
+    assert!(alone.v2_pieces.is_none());
+    let bare = Add { info: Some(Arc::new(alone)), ..adding(&of_small, &small_dir, Start::Check) };
+    let having = client().await;
+    let here = having.add(bare).await.unwrap();
+    let found = here.stats().check.clone().expect("the files were read");
+    assert_eq!((found.good, here.stats().have, here.stats().pieces), (2, 2, 2));
+    here.stop().await;
+    drop(having);
+    let _ = fs::remove_dir_all(small_dir);
     // One of both versions is not taken by its description under the longer hash
     // alone. Known by a link, its description is asked of its
     // peers and then what the pieces of its files are to hash to, of those of more
