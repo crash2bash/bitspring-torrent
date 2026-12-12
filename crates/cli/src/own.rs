@@ -443,14 +443,20 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             println!("stopped: {error}");
             break;
         }
-        if stats.trackers != trackers {
+        // When each is asked next is said with how it went, and is no news by itself.
+        let how_each_went = |trackers: &[torrent_drive::Tracker]| {
+            trackers.iter().map(|tracker| (tracker.url.clone(), tracker.state.clone())).collect::<Vec<_>>()
+        };
+        if how_each_went(&stats.trackers) != how_each_went(&trackers) {
             for tracker in &stats.trackers {
+                let again = tracker.next.map(|next| next.saturating_duration_since(std::time::Instant::now()));
+                let again = again.map_or(String::new(), |again| format!("; asked again in {} s", again.as_secs()));
                 match &tracker.state {
                     TrackerState::NotAsked | TrackerState::Asking => {}
                     TrackerState::Answered { peers, seeders, leechers, warning } => {
                         let count = |count: &Option<u32>| count.map_or("?".to_owned(), |count| count.to_string());
                         println!(
-                            "  {} gave {peers} peers ({} seeding, {} downloading)",
+                            "  {} gave {peers} peers ({} seeding, {} downloading){again}",
                             tracker.url,
                             count(seeders),
                             count(leechers)
@@ -459,7 +465,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                             println!("    and says: {warning}");
                         }
                     }
-                    TrackerState::Failed(why) => println!("  {} did not answer: {why}", tracker.url),
+                    TrackerState::Failed(why) => println!("  {} did not answer: {why}{again}", tracker.url),
                 }
             }
             trackers = stats.trackers.clone();

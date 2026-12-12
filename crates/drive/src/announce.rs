@@ -390,6 +390,12 @@ pub struct Tracker {
     /// stand-ins. Counted from 0 in the order the tiers came, with no number used twice.
     pub tier: usize,
     pub state: TrackerState,
+    /// When it is asked next, if it is known: of one that answered, when it said
+    /// to ask again, and of one that did not, when it is tried again, which is each
+    /// time later. Sooner if it is asked for by hand, or the torrent becomes whole or
+    /// stops; and of one that stands in for another, or stands back for another
+    /// tier, it is not known.
+    pub next: Option<std::time::Instant>,
     /// Which keeping of a tier asks it: one put in a tier, out of it and in it again
     /// is another's to ask, and not still the first's.
     pub(crate) kept: u64,
@@ -579,6 +585,7 @@ impl Trackers {
                             url: url.clone(),
                             tier: self.next,
                             state: TrackerState::NotAsked,
+                            next: None,
                             kept: 0,
                             held_by: Vec::new(),
                         });
@@ -623,7 +630,7 @@ impl Trackers {
             if states[at].tier == tier {
                 return true;
             }
-            let mut tracker = Tracker { tier, state: TrackerState::NotAsked, ..states.remove(at) };
+            let mut tracker = Tracker { tier, state: TrackerState::NotAsked, next: None, ..states.remove(at) };
             // The keeping it leaves has it still, until that one has said so: it may
             // have to tell it we are leaving, and that is to be said before whoever
             // has it next says anything.
@@ -728,7 +735,24 @@ impl Tier {
     fn note(&self, url: &str, state: TrackerState) {
         let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(tracker) = states.iter_mut().find(|tracker| self.mine(tracker, url)) {
-            tracker.state = state;
+            // When it is asked next is for whoever asked it to say, once it is known
+            // how this asking went.
+            (tracker.state, tracker.next) = (state, None);
+        }
+    }
+
+    /// The tier is asked again then: the one that answered, which is its first; or,
+    /// where none did, all that were asked, each of which is tried again.
+    fn asked_next(&self, at: Instant, answered: bool) {
+        let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let first = self.urls.first();
+        for tracker in states.iter_mut().filter(|tracker| tracker.tier == self.tier && tracker.kept == self.place.id) {
+            let asked = match (&tracker.state, answered) {
+                (TrackerState::Answered { .. }, true) => first == Some(&tracker.url),
+                (TrackerState::Failed(_), false) => true,
+                _ => false,
+            };
+            tracker.next = asked.then(|| at.into_std());
         }
     }
 
@@ -960,7 +984,7 @@ impl Tier {
                 () if completing => Event::Completed,
                 () => Event::None,
             };
-            let mut due = match self.round(event, &mut tracker_id).await {
+            let (mut due, answered) = match self.round(event, &mut tracker_id).await {
                 Ok(answer) => {
                     reached = true;
                     failures = 0;
@@ -974,7 +998,7 @@ impl Tier {
                     found(answer.peers);
                     let due = Due::new(self.asked, Instant::now(), answer.interval, answer.min_interval);
                     self.soonest = self.urls.first().map(|first| (first.clone(), due.soonest));
-                    due
+                    (due, true)
                 }
                 // The first was taken away while it was asked: the rest are asked at
                 // once, and it is no failing of theirs. Or the turn of this tier
@@ -986,11 +1010,12 @@ impl Tier {
                     self.place.set(Standing::Down);
                     failures += 1;
                     let wait = (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY);
-                    Due::new(self.asked, Instant::now(), wait, None)
+                    (Due::new(self.asked, Instant::now(), wait, None), false)
                 }
             };
             // What was asked for by hand while it was being asked is answered by that.
             heard.asked = self.word.borrow().asked;
+            self.asked_next(due.at, answered);
             let waited = sleep_until(due.at);
             tokio::pin!(waited);
             loop {
@@ -1030,6 +1055,7 @@ impl Tier {
                         let word = *self.word.borrow_and_update();
                         if word.asked != heard.asked {
                             waited.as_mut().reset(due.by_hand(Instant::now()));
+                            self.asked_next(due.at, answered);
                         }
                         let fewer = word.list != heard.list;
                         heard = word;

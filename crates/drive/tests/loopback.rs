@@ -2030,6 +2030,42 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn when_a_tracker_is_asked_next_is_said_of_one_that_answered_and_of_one_that_did_not() {
+    let dir = scratch("asked-next");
+    let (answers, _) = http_tracker().await;
+    // Nobody listens where the first tier's tracker is said to be.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let gone = format!("http://{nobody}/announce");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(50_000, 5))];
+    let tiers = [&gone, &answers].map(std::slice::from_ref);
+    let torrent = make(&dir.join("files"), "asked", &files, 32 * 1024, &tiers);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    let in_seconds = |tracker: &Tracker| {
+        tracker.next.map(|next| next.saturating_duration_since(std::time::Instant::now()).as_secs())
+    };
+    // The one that is not there is tried again in half a minute; the one that answers
+    // said half an hour, and that is when. Until each has been asked, nothing is said.
+    let stats = until(&mut seed, |stats| match &stats.trackers[..] {
+        [Tracker { state: TrackerState::Failed(_), next: Some(_), .. }, second] => {
+            matches!(second.state, TrackerState::Answered { .. }) && second.next.is_some()
+        }
+        _ => false,
+    })
+    .await;
+    let [first, second] = &stats.trackers[..] else { panic!("{:?}", stats.trackers) };
+    assert!(matches!(in_seconds(first), Some(20..=30)), "{first:?}");
+    assert!(matches!(in_seconds(second), Some(1700..=1800)), "{second:?}");
+    // Asked for by hand, the one that answers is asked no sooner than a minute after
+    // it was last asked, its having said no less: and that is when it is, now.
+    assert_eq!(seed.announce().await, Ok(2));
+    let stats = until(&mut seed, |stats| in_seconds(&stats.trackers[1]).is_some_and(|seconds| seconds <= 60)).await;
+    assert!(matches!(stats.trackers[1].state, TrackerState::Answered { .. }), "{:?}", stats.trackers);
+    seed.stop().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tracker_on_this_machine_is_asked_only_where_it_is_said_that_such_may_be() {
     let (dir, local_dir) = (scratch("local-trackers"), scratch("local-trackers-said"));
     let (over_http, swarms) = http_tracker().await;
