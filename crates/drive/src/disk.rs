@@ -19,7 +19,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -722,6 +722,10 @@ pub enum Folder {
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// Or after this many pieces, whichever comes first.
 const FLUSH_AFTER: usize = 256;
+/// How long a disk that is asked nothing keeps the thread that does its work, and its
+/// files open. It rests after that, with neither, until it is asked something: a
+/// torrent that stands still, as most of many do, costs no thread and no open file.
+const REST_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(5) };
 /// The most files kept open at once.
 const MOST_OPEN: usize = 64;
 
@@ -1238,7 +1242,12 @@ const HEADER: usize = 32;
 /// can leave a file longer than what was written to it, and what fills the rest is
 /// zeros or rubbish and must not read as "piece 0 is here".
 struct Journal {
-    file: File,
+    /// Open to be added to; or not, while the disk rests, and opened again when
+    /// there is something to add.
+    file: Option<File>,
+    path: PathBuf,
+    /// How long it is, as it was left.
+    length: u64,
     salt: u32,
     pending: Vec<u32>,
 }
@@ -1308,7 +1317,7 @@ impl Journal {
         drop(file);
         fs::rename(&fresh, path)?;
         let file = OpenOptions::new().append(true).open(path)?;
-        Ok(Journal { file, salt, pending: Vec::new() })
+        Ok(Journal { file: Some(file), path: path.to_owned(), length: bytes.len() as u64, salt, pending: Vec::new() })
     }
 
     /// Writes down the pieces waiting to be. Their bytes must be safe already.
@@ -1317,22 +1326,183 @@ impl Journal {
             return Ok(());
         }
         let bytes: Vec<u8> = self.pending.drain(..).flat_map(|piece| entry(piece, self.salt)).collect();
-        self.file.write_all(&bytes)?;
-        self.file.sync_data()
+        let file = match &mut self.file {
+            Some(file) => file,
+            // Opened again where it was left, if it is what was left, by what can be
+            // told of it: a file and no link, and as long. Whatever else is in its
+            // place is not added to.
+            closed => {
+                let is = fs::symlink_metadata(&self.path)?;
+                if !is.is_file() || is.len() != self.length {
+                    let why = "the torrent's journal is not as it was left";
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+                }
+                closed.insert(OpenOptions::new().append(true).open(&self.path)?)
+            }
+        };
+        file.write_all(&bytes)?;
+        file.sync_data()?;
+        self.length += bytes.len() as u64;
+        Ok(())
     }
 }
 
 // ---- The thread ----
 
-/// The disk of one torrent. Dropping it stops the thread once it has done everything it
-/// was asked and made it safe; [`Disk::close`] waits for that.
+/// The disk of one torrent. Dropping it has everything it was asked done and made
+/// safe; [`Disk::close`] waits for that.
+///
+/// Its work is done by a thread of its own, for as long as there is any: asked
+/// nothing for a while ([`REST_AFTER`]) it rests, with no thread and no file open,
+/// and has a thread again when it is asked something.
 pub(crate) struct Disk {
-    jobs: Option<mpsc::Sender<Job>>,
-    thread: Option<thread::JoinHandle<Result<(), String>>>,
+    jobs: Option<Jobs>,
+    shared: Arc<Shared>,
     info: Arc<Info>,
     /// How much it has been given and has not written or let go of yet is counted
     /// here, for whoever would give it more; and what it is called there.
     behind: (Arc<Behind>, u64),
+}
+
+/// Where a disk is given its work, by whoever has any for it: which has it done, if
+/// the disk rests.
+#[derive(Clone)]
+struct Jobs {
+    to: mpsc::Sender<Job>,
+    shared: Arc<Shared>,
+}
+
+impl Jobs {
+    fn send(&self, job: Job) -> Result<(), mpsc::SendError<Job>> {
+        self.to.send(job)?;
+        Shared::wake(&self.shared);
+        Ok(())
+    }
+}
+
+/// A disk's work as it stands from one thing it is asked to the next: what the
+/// thread that does it has, and what is put by while it rests.
+struct Resting {
+    worker: Worker,
+    asked: mpsc::Receiver<Job>,
+    report: Box<dyn Fn(Done) + Send>,
+}
+
+impl Drop for Resting {
+    /// However it ends, nobody is held back for a disk that writes no more.
+    fn drop(&mut self) {
+        self.worker.behind.0.ended(self.worker.behind.1);
+    }
+}
+
+/// Who does a disk's work at the moment.
+enum Doing {
+    /// Nobody: it rests. And whether a thread has been sent for.
+    Nobody(Box<Resting>, bool),
+    /// A thread of its own, or whoever closes it.
+    Somebody,
+    /// Nobody, ever again: it ended, so.
+    Ended(Result<(), String>),
+}
+
+struct Shared {
+    doing: Mutex<Doing>,
+    changed: Condvar,
+}
+
+impl Shared {
+    fn doing(&self) -> MutexGuard<'_, Doing> {
+        self.doing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has the work done by a thread, if the disk rests and none is coming.
+    fn wake(shared: &Arc<Shared>) {
+        let mut doing = shared.doing();
+        if let Doing::Nobody(_, coming @ false) = &mut *doing {
+            let shared = shared.clone();
+            let work = move || {
+                let at = {
+                    let mut doing = shared.doing();
+                    match std::mem::replace(&mut *doing, Doing::Somebody) {
+                        Doing::Nobody(at, _) => at,
+                        // Whoever closes it has the work, or it has ended.
+                        other => {
+                            *doing = other;
+                            return;
+                        }
+                    }
+                };
+                shared.work(at, false);
+            };
+            // With no thread to be had, what is asked waits for the next that is.
+            *coming = thread::Builder::new().name("torrent-disk".to_owned()).spawn(work).is_ok();
+        }
+    }
+
+    /// Does what the disk is asked, for as long as it is asked anything: to the end,
+    /// which is when nobody is left to ask, or until it has been asked nothing for a
+    /// while, if it may rest then.
+    fn work(&self, mut at: Box<Resting>, to_the_end: bool) {
+        /// Whoever waits for the end of work that fell over is told so.
+        struct Fell<'a>(&'a Shared, bool);
+        impl Drop for Fell<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    *self.0.doing() = Doing::Ended(Err("the disk's thread fell over".to_owned()));
+                    self.0.changed.notify_all();
+                }
+            }
+        }
+        let mut fell = Fell(self, true);
+        let (mut last_asked, mut next) = (Instant::now(), None);
+        let ended = loop {
+            let job = match next.take() {
+                Some(job) => Some(job),
+                None => match at.asked.recv_timeout(FLUSH_EVERY.min(REST_AFTER)) {
+                    Ok(job) => Some(job),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break at.worker.flush(),
+                },
+            };
+            if job.is_some() {
+                last_asked = Instant::now();
+            }
+            let done = job.map(|job| at.worker.work(job)).unwrap_or(Ok(None));
+            let due = at.worker.journal.pending.len() >= FLUSH_AFTER || at.worker.flushed.elapsed() >= FLUSH_EVERY;
+            let done = done.and_then(|done| if due { at.worker.flush().map(|()| done) } else { Ok(done) });
+            match done {
+                Ok(Some(done)) => (at.report)(done),
+                Ok(None) => {}
+                Err(error) => break Err(error),
+            }
+            if !to_the_end && last_asked.elapsed() >= REST_AFTER && at.worker.journal.pending.is_empty() {
+                // Whoever asks it something says so first and looks who does the
+                // work after: what was asked before this is seen here, and for what
+                // is asked after it a thread is sent for.
+                let mut doing = self.doing();
+                match at.asked.try_recv() {
+                    Ok(job) => next = Some(job),
+                    Err(mpsc::TryRecvError::Disconnected) => {}
+                    Err(mpsc::TryRecvError::Empty) => {
+                        at.worker.rest();
+                        *doing = Doing::Nobody(at, false);
+                        fell.1 = false;
+                        drop(doing);
+                        self.changed.notify_all();
+                        return;
+                    }
+                }
+            }
+        };
+        let ended = ended.map_err(|error| {
+            (at.report)(Done::Failed(error.to_string()));
+            error.to_string()
+        });
+        drop(at);
+        fell.1 = false;
+        *self.doing() = Doing::Ended(ended);
+        self.changed.notify_all();
+    }
 }
 
 /// How many bytes there are in the blocks of a piece.
@@ -1485,7 +1655,7 @@ fn read_all(
 /// Something to be hashed, and who hears whether it is right.
 enum Hashing {
     /// A piece that has come, and its disk.
-    Piece { piece: u32, blocks: Vec<Held>, info: Arc<Info>, jobs: mpsc::Sender<Job> },
+    Piece { piece: u32, blocks: Vec<Held>, info: Arc<Info>, jobs: Jobs },
     /// A piece read from the files, and whoever reads them: who has what it was read
     /// into back, to read the next into.
     Read { piece: u32, bytes: Vec<u8>, info: Arc<Info>, found: mpsc::Sender<(u32, bool, Vec<u8>)> },
@@ -1669,40 +1839,13 @@ impl Disk {
             whole: Vec::new(),
             flushed: Instant::now(),
         };
-        let (jobs, asked) = mpsc::channel();
-        let thread = thread::Builder::new().name("torrent-disk".to_owned()).spawn(move || {
-            // However it ends, nobody is held back for a disk that writes no more.
-            struct Ended(Arc<Behind>, u64);
-            impl Drop for Ended {
-                fn drop(&mut self) {
-                    self.0.ended(self.1);
-                }
-            }
-            let _ended = Ended(worker.behind.0.clone(), worker.behind.1);
-            loop {
-                let job = match asked.recv_timeout(FLUSH_EVERY) {
-                    Ok(job) => Some(job),
-                    Err(mpsc::RecvTimeoutError::Timeout) => None,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                };
-                let done = job.map(|job| worker.work(job)).unwrap_or(Ok(None));
-                let due = worker.journal.pending.len() >= FLUSH_AFTER || worker.flushed.elapsed() >= FLUSH_EVERY;
-                let done = done.and_then(|done| if due { worker.flush().map(|()| done) } else { Ok(done) });
-                match done {
-                    Ok(Some(done)) => report(done),
-                    Ok(None) => {}
-                    Err(error) => {
-                        report(Done::Failed(error.to_string()));
-                        return Err(error.to_string());
-                    }
-                }
-            }
-            worker.flush().map_err(|error| {
-                report(Done::Failed(error.to_string()));
-                error.to_string()
-            })
-        })?;
-        Ok((Disk { jobs: Some(jobs), thread: Some(thread), info, behind }, have, check))
+        // It rests until it is asked something: a torrent that is added and stands
+        // still has no thread at all, and no file open.
+        worker.rest();
+        let (to, asked) = mpsc::channel();
+        let resting = Box::new(Resting { worker, asked, report: Box::new(report) });
+        let shared = Arc::new(Shared { doing: Mutex::new(Doing::Nobody(resting, false)), changed: Condvar::new() });
+        Ok((Disk { jobs: Some(Jobs { to, shared: shared.clone() }), shared, info, behind }, have, check))
     }
 
     pub fn ask(&self, job: Job) {
@@ -1744,11 +1887,30 @@ impl Disk {
     /// why it is not.
     pub fn close(mut self) -> Result<(), String> {
         self.jobs = None;
-        match self.thread.take().map(thread::JoinHandle::join) {
-            Some(Ok(ended)) => ended,
-            Some(Err(_)) => Err("the disk's thread fell over".to_owned()),
-            None => Ok(()),
+        let shared = self.shared.clone();
+        let mut doing = shared.doing();
+        loop {
+            match std::mem::replace(&mut *doing, Doing::Somebody) {
+                // It rests: what is left of its work, which those that hash may have
+                // for it still, is done here.
+                Doing::Nobody(at, _) => {
+                    drop(doing);
+                    shared.work(at, true);
+                    doing = shared.doing();
+                }
+                Doing::Somebody => doing = shared.changed.wait(doing).unwrap_or_else(PoisonError::into_inner),
+                Doing::Ended(ended) => {
+                    *doing = Doing::Ended(ended.clone());
+                    return ended;
+                }
+            }
         }
+    }
+
+    /// Whether nobody does its work at the moment, there being none.
+    #[cfg(test)]
+    fn rests(&self) -> bool {
+        matches!(*self.shared.doing(), Doing::Nobody(..))
     }
 }
 
@@ -1948,6 +2110,14 @@ impl Worker {
     }
 
     /// The files first, and only then the journal that says what is in them.
+    /// Lets go of every file that is open, the journal with them: nothing waits to
+    /// be written down, and what was written through them and is not safe yet is
+    /// made so by their names, when the time comes.
+    fn rest(&mut self) {
+        self.files.open.clear();
+        self.journal.file = None;
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         self.flushed = Instant::now();
         if self.journal.pending.is_empty() {
@@ -2002,6 +2172,80 @@ mod tests {
             ("pieces", Item::from(&pieces[..])),
         ]);
         (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn a_disk_that_is_asked_nothing_rests_and_does_what_it_is_asked_after() {
+        let dir = scratch("rest");
+        let (info, all) = three_files();
+        let info = Arc::new(info);
+        let (said, hears) = mpsc::channel();
+        let (files_in, journal) = (dir.join("files"), dir.join("state/rest.journal"));
+        let off = AtomicBool::new(false);
+        let open = |said: mpsc::Sender<Done>| {
+            let report = move |done| drop(said.send(done));
+            let (apart, behind) = ([false; 3], Behind::new());
+            Disk::open(
+                &files_in,
+                &journal,
+                info.clone(),
+                ID,
+                Start::Journal,
+                Folder::Named,
+                &apart,
+                &off,
+                report,
+                behind,
+            )
+        };
+        // It is opened, and nobody does its work, there being none.
+        let (disk, have, _) = open(said.clone()).unwrap();
+        assert!(have.none() && disk.rests());
+        let rested = |disk: &Disk| {
+            let began = Instant::now();
+            while !disk.rests() {
+                assert!(began.elapsed() < Duration::from_secs(30), "a disk that is asked nothing and does not rest");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        // A piece is hashed and written, and read back, by a thread it has for it.
+        let written = |disk: &Disk, piece: u32| {
+            let bytes = &all[piece as usize * 16..(piece as usize * 16 + 16).min(all.len())];
+            disk.ask(Job::Check { piece, blocks: vec![Held { frame: bytes.to_vec(), at: 0 }] });
+            match hears.recv_timeout(Duration::from_secs(30)) {
+                Ok(Done::Checked { piece: checked, result: Checked::Good { .. } }) => assert_eq!(checked, piece),
+                _ => panic!("nothing of a piece that was to be hashed"),
+            }
+            disk.ask(Job::Save { piece });
+            let (answer, given) = oneshot::channel();
+            disk.ask(Job::Give { piece, begin: 0, length: bytes.len() as u32, answer });
+            assert_eq!(given.blocking_recv().unwrap().unwrap(), bytes);
+        };
+        written(&disk, 0);
+        // Asked nothing more, it rests: with what it wrote safe, and written down.
+        rested(&disk);
+        assert_eq!(Journal::read(&journal, &ID, 3).ones().collect::<Vec<_>>(), [0]);
+        // And asked again, it does as it did, and adds to what is written down.
+        written(&disk, 1);
+        rested(&disk);
+        assert_eq!(Journal::read(&journal, &ID, 3).ones().collect::<Vec<_>>(), [0, 1]);
+        // Closed as it rests, it is closed; and what it had is here the next time.
+        disk.close().unwrap();
+        let (disk, have, _) = open(said.clone()).unwrap();
+        assert_eq!(have.ones().collect::<Vec<_>>(), [0, 1]);
+        // A journal that is not as it was left when the disk rested is not added
+        // to: the disk says so, and does no more.
+        fs::write(&journal, b"something else in its place").unwrap();
+        disk.ask(Job::Check { piece: 2, blocks: vec![Held { frame: all[32..].to_vec(), at: 0 }] });
+        assert!(matches!(hears.recv_timeout(Duration::from_secs(30)), Ok(Done::Checked { piece: 2, .. })));
+        disk.ask(Job::Save { piece: 2 });
+        match hears.recv_timeout(Duration::from_secs(30)) {
+            Ok(Done::Failed(why)) => assert!(why.contains("not as it was left"), "{why}"),
+            _ => panic!("a journal that is something else was added to"),
+        }
+        assert!(disk.close().unwrap_err().contains("not as it was left"));
+        assert_eq!(fs::read(&journal).unwrap(), b"something else in its place");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

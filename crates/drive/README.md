@@ -328,6 +328,16 @@ that is looked at still; to go on it is stopped and added without this, by its
 journal, which is at once. Its trackers are not its own meanwhile: none are listed,
 and nothing is done with them but to say so.
 
+**A torrent that stands still costs no thread and no open file.** The work of a
+torrent's disk is done by a thread of its own for as long as there is any: asked
+nothing for five seconds it rests, with what it wrote safe and written down, its
+files closed and its journal with them, and has a thread again when it is asked
+something. One that is added and asked nothing has none from the first. The journal
+is opened again where it was left only if it is what was left, a file and no link
+and as long: whatever else is in its place is not added to, and the torrent says so
+and stands still. A list of a thousand torrents, most of them stopped or whole and
+asked for by nobody, is the threads and the open files of those that are busy.
+
 **The files are read again when that is asked.** `Handle::recheck` reads all of a
 torrent's files and takes nothing on trust of what is here: for when something else
 has had its hands on them. Until it is done nobody is connected, there being nothing
