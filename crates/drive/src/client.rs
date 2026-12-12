@@ -151,13 +151,13 @@ pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
     /// A torrent with the hash trees of v2, known by those alone, and what its pieces
-    /// are to hash to not known: its description alone, or a link to one that turns
-    /// out to be of both versions. A `.torrent` file has that beside the description,
-    /// and of one of the second version only that is known by a link it is asked of
-    /// peers; a piece cannot be checked without it.
+    /// are to hash to not known nor to be asked for: one of both versions, given by
+    /// its description alone or found at the end of a link. A `.torrent` file has
+    /// that beside the description, and of one of the second version only it is
+    /// asked of peers; a piece cannot be checked without it.
     #[error(
         "a torrent known by the second version alone, of which what its pieces are to hash to is not here: \
-         that is in the torrent's file, and is asked of peers for one of that version only that is known by a link"
+         that is in the torrent's file, and is asked of peers for one of that version only"
     )]
     OnlyV2,
     #[error("the torrent is here already")]
@@ -1096,7 +1096,11 @@ impl Client {
         // Among peers, at trackers and in the DHT one of the second version only goes
         // by the first twenty bytes of its longer hash (BEP 52).
         let (swarm, only_v2) = (info_hash.id(), info_hash.v1().is_none());
-        if info.as_ref().is_some_and(|info| !checked(info, only_v2)) {
+        // One of the second version only that is given by its description, without
+        // what its pieces are to hash to: that is asked of its peers, as it is of one
+        // known by a link, or was kept from when it was. Of no other kind.
+        let given = info.as_ref().filter(|info| !checked(info, only_v2)).map(|info| info.raw.clone());
+        if given.is_some() && !(only_v2 && info.as_ref().is_some_and(|info| info.layers_wanted().is_some())) {
             return Err(Error::OnlyV2);
         }
         // A web server is asked for the files as the first version lays them out.
@@ -1119,6 +1123,7 @@ impl Client {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind) = (off.clone(), limits.disk.clone());
             tokio::task::spawn_blocking(move || {
+                let info = info.filter(|info| checked(info, only_v2));
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
                 let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
                 let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
@@ -1136,7 +1141,10 @@ impl Client {
                 check = found.map(Arc::new);
                 What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files)))
             }
-            Ok(None) => What::Asking(Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port))),
+            Ok(None) => {
+                let fetch = Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port));
+                What::Asking(if given.is_some() { fetch.described() } else { fetch })
+            }
             Err(error) => {
                 self.shared.forget(&swarm);
                 return Err(error.into());
@@ -1233,6 +1241,11 @@ impl Client {
             searched: None,
             search_soon: SEARCHED_OF_NOBODY,
         };
+        // The description it was given by is all that a link would have had fetched:
+        // the rest is asked for from here.
+        if let Some(raw) = given.filter(|_| matches!(running.what, What::Asking(_))) {
+            running.described(raw);
+        }
         // How it stands is known from the start, not from the first second on.
         running.tell();
         let _ = events.try_send(Event::Found(peers));

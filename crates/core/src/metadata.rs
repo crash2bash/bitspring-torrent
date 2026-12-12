@@ -140,6 +140,13 @@ impl Fetch {
         }
     }
 
+    /// The description is here already, from whoever has the torrent: nothing of it is
+    /// asked of anybody, and what comes after it may be ([`Fetch::ask_layers`]).
+    pub fn described(mut self) -> Fetch {
+        self.done = true;
+        self
+    }
+
     /// The description has come and does not say what the pieces of its files are to
     /// hash to: that is asked of whoever is here, and of whoever comes, and given with
     /// [`Output::Layers`]. Those that are here stay as they are, with what they have
@@ -596,6 +603,13 @@ mod tests {
         let tree = FileTree::over_pieces(layer.clone(), 2).unwrap();
         let wanted = || layers::Fetch::new(2 * BLOCK, &[(tree.root(), 5)]).unwrap();
         fetch.ask_layers(wanted(), |_| true, at(0));
+        // Nor is anything asked of anybody where the description is here from the
+        // first: but what comes after it.
+        let mut given = fetch_of(&info).described();
+        comes(&mut given, 1, 3, 100, at(0));
+        assert_eq!((asked(&drain(&mut given), 1, 3), given.is_done()), (vec![], true));
+        given.ask_layers(wanted(), |_| true, at(0));
+        assert!(matches!(drain(&mut given)[..], [Output::Send { message: Outgoing::HashRequest(_), .. }]));
         gives(&mut fetch, 1, &info, 0, at(1));
         assert_eq!(drain(&mut fetch), [Output::Done(info.clone())]);
         // Then it is asked of who is here, with nothing said anew: but not of one that

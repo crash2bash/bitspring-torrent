@@ -826,13 +826,25 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     same(&seed_dir.join("files/second"), &leech_dir.join("files/second"), &files);
 
     // Known by no more than its description, what its pieces are to hash to is not
-    // known: it is not taken so. Known by a link, its description is asked of its
+    // known: it is asked of its peers, as for one known by a link, and the torrent
+    // is fetched.
+    let alone_dir = scratch("v2-alone");
+    let alone = Info::from_bytes(&parsed.info.raw, &Limits::default()).unwrap().0;
+    let bare = Add { info: Some(Arc::new(alone)), ..adding(&torrent, &alone_dir, Start::Journal) };
+    let describing = client().await;
+    let mut described =
+        describing.add(Add { peers: vec![([127, 0, 0, 1], seeding.port()).into()], ..bare }).await.unwrap();
+    whole(&mut described).await;
+    assert_eq!((described.stats().pieces, described.stats().wasted), (9, 0));
+    described.stop().await;
+    drop(describing);
+    same(&seed_dir.join("files/second"), &alone_dir.join("files/second"), &files);
+    let _ = fs::remove_dir_all(alone_dir);
+    // One of both versions is not taken by its description under the longer hash
+    // alone. Known by a link, its description is asked of its
     // peers and then what the pieces of its files are to hash to, of those of more
     // than a piece: and it is fetched like any other.
-    let alone = Info::from_bytes(&parsed.info.raw, &Limits::default()).unwrap().0;
-    let bare = Add { info: Some(Arc::new(alone)), ..adding(&torrent, &link_dir, Start::Journal) };
     let linking = client().await;
-    assert!(matches!(linking.add(bare).await, Err(torrent_drive::Error::OnlyV2)));
     let hex = torrent_core::ids::to_hex(&long.0);
     let magnet = Magnet::parse(&format!("magnet:?xt=urn:btmh:1220{hex}")).unwrap();
     assert_eq!(magnet.info_hash, parsed.info_hash);

@@ -529,10 +529,11 @@ description says there are. With all of them here the torrent is taken up with
 whoever is connected, and, held against the roots once more where nothing waits
 for it, is kept beside its description as its `.torrent` file would have been, so
 that another time it is known with nobody to ask. One whose
-files are each no more than a piece has it all in its description. Known by its
-description alone, without a link, one of the second version is not taken, and one
-that a link by the longer hash alone turns out to be of both versions stands: see
-below. Nor is anything asked of a web server for one, whatever it is doing when it
+files are each no more than a piece has it all in its description. One given by its
+description alone, without a link, is taken up from there in the same way: the
+rest is asked of its peers, or was kept from when it was. One of both versions
+that is given so under its longer hash alone is not taken, and one that a link by
+that hash turns out to be stands: see below. Nor is anything asked of a web server for one, whatever it is doing when it
 is given one. A peer that asks what the pieces of a file are to hash to
 (`hash request`), having no more than the description, is told, with the hashes
 above them that prove it, from a tree over the file's pieces that is made when it is
@@ -760,7 +761,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of nine pieces are here and one piece is fetched. By a link to it, its description
   is fetched from the one that has it and then the hashes of the pieces of the two
   files that are more than a piece, and its files are as they were; with nobody to
-  ask, another time, it is here whole by what was kept. A peer written by hand that asks the one
+  ask, another time, it is here whole by what was kept. Given by its description
+  alone, it is fetched the same. A peer written by hand that asks the one
   that has it for the hashes of the four pieces of the first file is given them,
   and they come to the file's root; asking for the hashes of blocks, it is told no.
 - A folder of seven files, three with nothing in them, made a torrent of with pieces
@@ -900,8 +902,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not answered for, which the system is asked and goes on asking after
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
-- Of torrents of the second version only: taking one by its description alone and
-  asking peers for the rest, as is done for one known by a link; giving a peer that
+- Of torrents of the second version only: giving a peer that
   asks the hashes of the blocks of a piece, which are not kept, and it is told no;
   saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
