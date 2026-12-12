@@ -23,7 +23,7 @@ mod webseed;
 pub use announce::{Failure, Tiers, Tracker, TrackerState};
 pub use client::{Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState};
 pub use dht::{DhtConfig, ROUTERS};
-pub use disk::{Check, Start};
+pub use disk::{Check, Folder, Start};
 pub use limit::SpeedLimits;
 pub use lsd::LsdConfig;
 pub use make::{Making, make};

@@ -34,8 +34,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, Failure, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, OwnAddress,
-    Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    Add, Client, Config, DhtConfig, Encryption, Failure, Folder, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order,
+    OwnAddress, Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -3462,6 +3462,46 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
     leech.stop().await;
 
     for dir in [made_dir, dir, lied_to_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_of_many_files_has_them_straight_in_the_folder_given_if_that_is_asked() {
+    let (seed_dir, dir) = (scratch("own-folder-seed"), scratch("own-folder"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one", "a.bin"], bytes(100_000, 81)), (&["b.bin"], bytes(70_000, 82))];
+    let torrent = make(&seed_dir.join("files"), "named", &files, 32 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let from = vec![([127, 0, 0, 1], seeding.port()).into()];
+
+    // The folder is the torrent's own, by a name that is not the torrent's: its
+    // files are in it as the torrent has them, and no folder of its name is.
+    let own = dir.join("files/as somebody calls it");
+    let straight = |start| Add { dir: own.clone(), folder: Folder::Own, ..adding(&torrent, &dir, start) };
+    let leeching = client().await;
+    let mut leech = leeching.add(Add { peers: from, ..straight(Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.disk_waiting == 0).await;
+    assert!(
+        fs::read(own.join("one/a.bin")).unwrap() == files[0].1 && fs::read(own.join("b.bin")).unwrap() == files[1].1
+    );
+    assert!(!own.join("named").exists() && !dir.join("files/named").exists());
+    leech.stop().await;
+
+    // So they are found when they are read again, with nobody to fetch them from.
+    let mut leech = leeching.add(straight(Start::Check)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!(leech.stats().downloaded, 0);
+    // Taken to another folder they are straight in that one; and taken away, they
+    // are gone from it, and the folder, which was given and not made, is not.
+    let moved = dir.join("moved");
+    assert_eq!(leech.move_to(&moved).await, Ok(Vec::new()));
+    assert!(fs::read(moved.join("one/a.bin")).unwrap() == files[0].1 && !own.join("b.bin").exists());
+    assert_eq!(leech.remove(true).await, Ok(Vec::new()));
+    assert!(moved.is_dir() && fs::read_dir(&moved).unwrap().next().is_none());
+    for dir in [seed_dir, dir] {
         fs::remove_dir_all(dir).unwrap();
     }
 }

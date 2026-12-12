@@ -300,6 +300,16 @@ is; a tracker is told what is left of all of it, and that it is complete only wh
 all of it is here: one that has some of the files is no seed. `Handle::set_order`
 says whether pieces come rarest first or from the first to the last.
 
+**A torrent of many files is kept in a folder of its name, or straight in the folder
+given.** `Add::folder` says which (`Folder`): in a folder of the torrent's name inside
+the one given, as a torrent means it, so that many torrents share one folder and none
+is among another's files; or straight in the folder given, for whoever gives each
+torrent a folder of its own by whatever name, or has its files so from a client that
+kept them so. Its files are found there when they are read, taken with it when it is
+moved, straight into the folder they are taken to, and taken away with it; the
+folder itself, which was given and not made, is never taken away. A torrent of one
+file has that file in the folder given either way.
+
 **The files are read again when that is asked.** `Handle::recheck` reads all of a
 torrent's files and takes nothing on trust of what is here: for when something else
 has had its hands on them. Until it is done nobody is connected, there being nothing

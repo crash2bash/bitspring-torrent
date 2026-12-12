@@ -50,7 +50,7 @@ use torrent_core::{
 use crate::{
     announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
-    disk::{Carried, Check, Disk, Done, Held, Job, Start},
+    disk::{Carried, Check, Disk, Done, Folder, Held, Job, Start},
     limit::{Behind, Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
@@ -185,6 +185,9 @@ pub struct Add {
     /// The folder its journal is kept in.
     pub state: PathBuf,
     pub start: Start,
+    /// Where in `dir` its files go, if it has many: in a folder of its name there,
+    /// unless it is said otherwise.
+    pub folder: Folder,
     /// Peers known already.
     pub peers: Vec<SocketAddr>,
     /// Peers known already by a name and a port, as a magnet link may have them
@@ -229,6 +232,7 @@ impl Add {
             dir: dir.into(),
             state: state.into(),
             start: Start::default(),
+            folder: Folder::default(),
             peers: Vec::new(),
             named_peers: Vec::new(),
             web_seeds: torrent.web_seeds,
@@ -252,6 +256,7 @@ impl Add {
             dir: dir.into(),
             state: state.into(),
             start: Start::default(),
+            folder: Folder::default(),
             peers: peers.into_iter().filter_map(|peer| peer.parse().ok()).collect(),
             named_peers: named_peers.into_iter().cloned().collect(),
             web_seeds: magnet.web_seeds.clone(),
@@ -625,12 +630,12 @@ fn journal_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
 
 /// Takes away all that is kept of a torrent from one run to the next, and its files
 /// with it if what they are is given: the files that are still there are said.
-fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info)>) -> io::Result<Vec<PathBuf>> {
+fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info, Folder)>) -> io::Result<Vec<PathBuf>> {
     let journal = journal_path(state, swarm);
     // The files first: which of them are the torrent's is what the journal says, and
     // what is kept apart beside it.
     let left = match files {
-        Some((dir, info)) => crate::disk::take_away(dir, info, &journal, swarm)?,
+        Some((dir, info, folder)) => crate::disk::take_away(dir, info, &journal, swarm, folder)?,
         None => Vec::new(),
     };
     // And each as it was being written when something stopped that, which is
@@ -760,6 +765,7 @@ struct Open {
     dir: PathBuf,
     state: PathBuf,
     start: Start,
+    folder: Folder,
     chosen: Wanted,
     events: mpsc::Sender<Event>,
     /// Which of the torrent's disks this is: it has another after its files are read
@@ -777,7 +783,7 @@ struct Open {
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, start, chosen, events, disk, off, heard, behind } = with;
+    let Open { swarm, dir, state, start, folder, chosen, events, disk, off, heard, behind } = with;
     let journal = journal_path(&state, &swarm);
     let report = move |done| match done {
         // How far it has come is said to whoever is listening, and not waited with.
@@ -786,7 +792,7 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         done => drop(events.blocking_send(Event::Disk(disk, done))),
     };
     let apart = apart(&info, &chosen);
-    Disk::open(&dir, &journal, info, swarm, start, &apart, &off, report, behind)
+    Disk::open(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind)
 }
 
 /// How much each file of a torrent is wanted, from what was said of them. The filler
@@ -1129,8 +1135,21 @@ impl Client {
     /// all its files takes. One known only by its hash is started at once, and is asked
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, name, trackers, dir, state, start, peers, named_peers, web_seeds, limits, files } =
-            add;
+        let Add {
+            info,
+            info_hash,
+            name,
+            trackers,
+            dir,
+            state,
+            start,
+            folder,
+            peers,
+            named_peers,
+            web_seeds,
+            limits,
+            files,
+        } = add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
         // Those a web server can be asked at, each once, and no more than so many: a
@@ -1187,7 +1206,8 @@ impl Client {
                 };
                 let info = info.filter(|info| checked(info, only_v2)).or_else(|| kept().map(Arc::new));
                 let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
-                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
+                let with =
+                    Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard: false, behind };
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have, check)| Some((info, disk, have, check)))
             })
@@ -1262,6 +1282,7 @@ impl Client {
             dir,
             state,
             start,
+            folder,
             swarm,
             only_v2,
             undescribed: None,
@@ -2167,6 +2188,7 @@ struct Running {
     dir: PathBuf,
     state: PathBuf,
     start: Start,
+    folder: Folder,
     swarm: [u8; 20],
     /// It is known by the longer hash of the second version and no other.
     only_v2: bool,
@@ -3025,6 +3047,7 @@ impl Running {
             dir: self.dir.clone(),
             state: self.state.clone(),
             start,
+            folder: self.folder,
             chosen: self.chosen.clone(),
             events: self.events.clone(),
             disk: self.disk,
@@ -4016,9 +4039,9 @@ impl Running {
             self.moved(Some(event));
         }
         if let Some((files, answer)) = self.removing.take() {
-            let (state, swarm, dir) = (self.state.clone(), self.swarm, self.dir.clone());
+            let (state, swarm, dir, folder) = (self.state.clone(), self.swarm, self.dir.clone(), self.folder);
             let taken = tokio::task::spawn_blocking(move || {
-                let files = info.as_deref().filter(|_| files).map(|info| (dir.as_path(), info));
+                let files = info.as_deref().filter(|_| files).map(|info| (dir.as_path(), info, folder));
                 take_away(&state, &swarm, files).map_err(|error| error.to_string())
             });
             let taken = taken.await.unwrap_or_else(|_| Err("the files could not be gone to".to_owned()));

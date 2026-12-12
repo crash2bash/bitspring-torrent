@@ -598,7 +598,13 @@ fn under_its_own_folders(dir: &Path, path: &Path) -> bool {
 /// these folders between the two can have a file of that name taken away elsewhere.
 /// Whatever else is in the torrent's folders is somebody's, and a folder with
 /// something in it stays.
-pub(crate) fn take_away(dir: &Path, info: &Info, journal: &Path, id: &[u8; 20]) -> io::Result<Vec<PathBuf>> {
+pub(crate) fn take_away(
+    dir: &Path,
+    info: &Info,
+    journal: &Path,
+    id: &[u8; 20],
+    folder: Folder,
+) -> io::Result<Vec<PathBuf>> {
     // Where a torrent's names could be those of what is kept of torrents, none is
     // gone by: such a torrent was never opened either.
     if kept_under(dir, journal)? {
@@ -621,7 +627,7 @@ pub(crate) fn take_away(dir: &Path, info: &Info, journal: &Path, id: &[u8; 20]) 
     let apart: BTreeSet<(u32, usize)> =
         kept_apart(&parts)?.0.into_iter().map(|(piece, file, _)| (piece, file)).collect();
     let mut left = Vec::new();
-    for (file, path) in Files::places(dir, info)?.into_iter().enumerate() {
+    for (file, path) in Files::places(dir, info, folder)?.into_iter().enumerate() {
         let Some(path) = path else { continue };
         let there = match fs::symlink_metadata(&path) {
             Ok(there) => there,
@@ -692,6 +698,19 @@ pub enum Start {
     Check,
 }
 
+/// Where in the folder given a torrent of many files has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Folder {
+    /// In a folder of the torrent's name there, as a torrent means it: so many
+    /// torrents may be given one folder, and none is among another's files.
+    #[default]
+    Named,
+    /// Straight in it: for whoever gives each torrent a folder of its own, by
+    /// whatever name, or has its files so from a client that kept them so. A torrent
+    /// of one file has that file in the folder given either way.
+    Own,
+}
+
 /// How often what was written is made safe and written down.
 const FLUSH_EVERY: Duration = Duration::from_secs(1);
 /// Or after this many pieces, whichever comes first.
@@ -744,8 +763,9 @@ fn read_at(file: &File, mut bytes: &mut [u8], mut offset: u64) -> io::Result<()>
 /// the piece is read. When the file is wanted after all, it is put where it belongs.
 struct Files {
     layout: Arc<Layout>,
-    /// The folder they are kept in.
+    /// The folder they are kept in, and where in it.
     dir: PathBuf,
+    folder: Folder,
     /// Where each file is; nowhere for the filler between files, which is never written.
     paths: Vec<Option<PathBuf>>,
     open: HashMap<usize, File>,
@@ -761,8 +781,9 @@ struct Files {
 
 impl Files {
     /// Where each file of a torrent is, kept in a folder.
-    fn places(dir: &Path, info: &Info) -> io::Result<Vec<Option<PathBuf>>> {
-        let root = if info.single_file { dir.to_owned() } else { dir.join(metainfo::sanitise(&info.name)) };
+    fn places(dir: &Path, info: &Info, folder: Folder) -> io::Result<Vec<Option<PathBuf>>> {
+        let straight = info.single_file || folder == Folder::Own;
+        let root = if straight { dir.to_owned() } else { dir.join(metainfo::sanitise(&info.name)) };
         let mut paths = Vec::with_capacity(info.files.len());
         for file in &info.files {
             if file.padding || file.symlink.is_some() {
@@ -784,11 +805,12 @@ impl Files {
         Ok(paths)
     }
 
-    fn new(dir: &Path, info: &Info, parts: &Path, apart: &[bool]) -> io::Result<Files> {
+    fn new(dir: &Path, info: &Info, parts: &Path, apart: &[bool], folder: Folder) -> io::Result<Files> {
         let mut files = Files {
             layout: Arc::new(info.layout.clone()),
             dir: dir.to_owned(),
-            paths: Files::places(dir, info)?,
+            folder,
+            paths: Files::places(dir, info, folder)?,
             open: HashMap::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
@@ -984,7 +1006,7 @@ impl Files {
     /// and before the first file is written anew the disk it goes to is asked whether
     /// it has room for it and those after it, where it can be asked.
     fn move_to(&mut self, info: &Info, to: &Path, how: &How<'_>, carried: &Carried) -> Result<Vec<PathBuf>, NotMoved> {
-        let places = Files::places(to, info).map_err(NotMoved::Refused)?;
+        let places = Files::places(to, info, self.folder).map_err(NotMoved::Refused)?;
         // What was written is made safe where it is, and nothing is held open by
         // the name it is about to lose. What cannot be made safe is the disk's
         // failing, here as anywhere: it is not written down as safe after.
@@ -1121,7 +1143,7 @@ impl Files {
 
     /// The folder the files are in is gone to by another name from now on.
     fn known_as(&mut self, info: &Info, to: &Path) -> io::Result<()> {
-        let places = Files::places(to, info)?;
+        let places = Files::places(to, info, self.folder)?;
         self.open.clear();
         (self.dir, self.paths) = (to.to_owned(), places);
         Ok(())
@@ -1529,12 +1551,13 @@ impl Disk {
         info: Arc<Info>,
         id: [u8; 20],
         start: Start,
+        folder: Folder,
         apart: &[bool],
         off: &AtomicBool,
         report: impl Fn(Done) + Send + 'static,
         behind: Arc<Behind>,
     ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-        let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart)?;
+        let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart, folder)?;
         // A torrent names its own files, and may name one as the journal is named, or a
         // folder as the folder the journal is in. So the journals are not kept anywhere
         // under where torrents write; asked of the file system and not of the names,
@@ -1956,8 +1979,19 @@ mod tests {
         let (files_in, journal) = (dir.join("files"), dir.join("state/mend.journal"));
         let off = AtomicBool::new(false);
         let report = move |done| drop(said.send(done));
-        let (disk, _, _) =
-            Disk::open(&files_in, &journal, info, ID, Start::Journal, &[false], &off, report, behind.clone()).unwrap();
+        let (disk, _, _) = Disk::open(
+            &files_in,
+            &journal,
+            info,
+            ID,
+            Start::Journal,
+            Folder::Named,
+            &[false],
+            &off,
+            report,
+            behind.clone(),
+        )
+        .unwrap();
         let held = |bytes: &[u8]| Held { frame: bytes.to_vec(), at: 0 };
         let of = |piece: usize| content[piece * 4 * block..][..4 * block].chunks(block).map(held).collect::<Vec<_>>();
         let checked = || match hears.recv_timeout(Duration::from_secs(30)) {
@@ -2128,7 +2162,7 @@ mod tests {
             fs::write(at("e"), b"").unwrap();
         };
         let here = |which: &[u32]| drop(Journal::begin(&journal, &ID, &having(3, which)).unwrap());
-        let take = || take_away(&files, &info, &journal, &ID);
+        let take = || take_away(&files, &info, &journal, &ID, Folder::Named);
         let none = Vec::<PathBuf>::new();
 
         // It has all its pieces. Beside its files is one that is somebody's, and
@@ -2230,7 +2264,10 @@ mod tests {
         write();
         fs::create_dir_all(inside.parent().unwrap()).unwrap();
         drop(Journal::begin(&inside, &ID, &having(3, &[0, 1, 2])).unwrap());
-        assert_eq!(take_away(&files, &info, &inside, &ID).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            take_away(&files, &info, &inside, &ID, Folder::Named).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert!(at("one/a").exists() && at("c").exists());
 
         // What was kept apart beside the journal goes by its names, and the folder
@@ -2274,7 +2311,7 @@ mod tests {
         let (info, all) = three_files();
         let (old, new, parts) = (dir.join("old"), dir.join("new"), dir.join("state/three.parts"));
         // The last of the three is not wanted, and is not there to take.
-        let mut files = Files::new(&old, &info, &parts, &[false, false, true]).unwrap();
+        let mut files = Files::new(&old, &info, &parts, &[false, false, true], Folder::Named).unwrap();
         files.write(0, &all[..16]).unwrap();
         files.write(1, &all[16..32]).unwrap();
         let at = |dir: &Path, name: &str| dir.join("three").join(name);
@@ -2423,7 +2460,7 @@ mod tests {
         let dir = scratch("move-left");
         let (info, all) = three_files();
         let (old, new, parts) = (dir.join("old"), dir.join("new"), dir.join("state/three.parts"));
-        let mut files = Files::new(&old, &info, &parts, &[false, false, false]).unwrap();
+        let mut files = Files::new(&old, &info, &parts, &[false, false, false], Folder::Named).unwrap();
         for (piece, bytes) in all.chunks(16).enumerate() {
             files.write(piece as u32, bytes).unwrap();
         }
@@ -2531,7 +2568,7 @@ mod tests {
         let files_in = dir.join("files");
         fs::create_dir_all(&files_in).unwrap();
         fs::write(files_in.join("one"), &there).unwrap();
-        let mut files = Files::new(&files_in, &info, &dir.join("state/one.parts"), &[false]).unwrap();
+        let mut files = Files::new(&files_in, &info, &dir.join("state/one.parts"), &[false], Folder::Named).unwrap();
         let mut come_to = Vec::new();
         let (have, hashed) = read_all(&mut files, &info, &AtomicBool::new(false), |piece| come_to.push(piece)).unwrap();
         let right: Vec<u32> = (0..243).filter(|piece| ![3, 177].contains(piece)).collect();
@@ -2562,6 +2599,7 @@ mod tests {
                 info.clone(),
                 [7; 20],
                 Start::Check,
+                Folder::Named,
                 &[false; 3],
                 &off,
                 |_| {},
@@ -2618,6 +2656,7 @@ mod tests {
             info.clone(),
             [7; 20],
             Start::Journal,
+            Folder::Named,
             &[false; 3],
             &off,
             |_| {},
@@ -2635,7 +2674,7 @@ mod tests {
         let (info, all) = three_files();
         let (files_in, parts) = (dir.join("files"), dir.join("state/three.parts"));
         let at = |name: &str| files_in.join("three").join(name);
-        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap();
+        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true], Folder::Named).unwrap();
         files.write(0, &all[..16]).unwrap();
         files.write(1, &all[16..32]).unwrap();
         files.sync().unwrap();
@@ -2662,7 +2701,7 @@ mod tests {
         fs::write(parts.join("rubbish"), b"x").unwrap();
         fs::write(parts.join("2.2"), b"short").unwrap();
         fs::write(parts.join("9.9"), b"none such").unwrap();
-        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap();
+        let mut files = Files::new(&files_in, &info, &parts, &[true, false, true], Folder::Named).unwrap();
         assert_eq!(files.parted, BTreeSet::from([(0, 0), (1, 2)]));
         let mut have = having(3, &[0, 1, 2]);
         files.believe(&mut have);
@@ -2687,9 +2726,9 @@ mod tests {
         drop(files);
         fs::remove_dir_all(&parts).unwrap();
         fs::write(&parts, b"in the way").unwrap();
-        assert!(Files::new(&files_in, &info, &parts, &[true, false, true]).is_err());
+        assert!(Files::new(&files_in, &info, &parts, &[true, false, true], Folder::Named).is_err());
         fs::remove_file(&parts).unwrap();
-        assert!(Files::new(&files_in, &info, &parts, &[true, false, true]).unwrap().parted.is_empty());
+        assert!(Files::new(&files_in, &info, &parts, &[true, false, true], Folder::Named).unwrap().parted.is_empty());
         fs::remove_dir_all(dir).unwrap();
     }
 
