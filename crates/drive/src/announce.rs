@@ -543,12 +543,17 @@ struct Word {
     /// One of them is to be asked now, by hand: which is not said here, a word that
     /// is heard late being the last of those said meanwhile.
     named: u64,
+    /// The torrent fetches no more, as things stand: what it asks again can wait.
+    waits: bool,
 }
 
 /// When a tier is asked next, and how soon it may be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Due {
     at: Instant,
+    /// When it would be asked if it were not asked together with whatever else can
+    /// wait: when it is asked after all, once the torrent waits for nothing.
+    alone: Instant,
     soonest: Instant,
     /// How soon the tracker itself said it may be asked, if it said.
     said: Option<Instant>,
@@ -559,7 +564,7 @@ impl Due {
     /// sooner than `least` after it was asked, or a minute if the tracker did not say.
     fn new(asked: Instant, now: Instant, wait: Duration, least: Option<Duration>) -> Due {
         let said = least.map(|least| asked + least);
-        Due { at: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER), said }
+        Due { at: now + wait, alone: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER), said }
     }
 
     /// There is something to tell it that it is not waited with: at once, or as soon
@@ -578,7 +583,14 @@ impl Due {
     /// It can wait, and is asked with whatever else can: on the beat, if there is
     /// one. Never sooner for that, so no sooner than a tracker said it may be.
     fn together(&mut self, beat: &Beat) {
+        self.alone = self.at;
         self.at = Instant::from_std(beat.later(self.at.into_std()));
+    }
+
+    /// It waits for nothing after all: when it was to be asked before it was to be
+    /// asked together. Never later for that.
+    fn apart(&mut self) {
+        self.at = self.at.min(self.alone);
     }
 }
 
@@ -816,6 +828,12 @@ impl Trackers {
             self.word.send_modify(|word| word.named += 1);
         }
         one
+    }
+
+    /// Whether the torrent fetches no more, as things stand: what its trackers are
+    /// asked again can wait then, where what can wait is asked together.
+    pub fn waits(&mut self, waits: bool) {
+        self.word.send_if_modified(|word| std::mem::replace(&mut word.waits, waits) != waits);
     }
 
     /// How it stands with each, in the order they came.
@@ -1209,8 +1227,11 @@ impl Tier {
             };
             // A torrent that fetches no more has nothing a tracker could give it that
             // it is waiting for: it is asked again with whatever else can wait. One
-            // that is still fetching waits for nothing.
-            if phase != Phase::Fetching {
+            // that is still fetching waits for nothing; and which it is, is what
+            // whoever has the torrent says it is now, whatever a tracker was last
+            // told of it.
+            heard.waits = self.word.borrow().waits;
+            if heard.waits {
                 due.together(&self.way.beat);
             }
             // What was asked for by hand while it was being asked is answered by that.
@@ -1287,6 +1308,13 @@ impl Tier {
                         let by_name = self.asked_by_name();
                         if word.asked != heard.asked || by_name {
                             due.by_hand(Instant::now());
+                            waited.as_mut().reset(sooner(&due, news));
+                            self.asked_next(Some(sooner(&due, news)));
+                        }
+                        // It fetches again, or no more: asked when it was to be, then,
+                        // or with whatever else can wait.
+                        if word.waits != heard.waits {
+                            if word.waits { due.together(&self.way.beat) } else { due.apart() }
                             waited.as_mut().reset(sooner(&due, news));
                             self.asked_next(Some(sooner(&due, news)));
                         }
@@ -1437,6 +1465,15 @@ mod tests {
         let mut due = was;
         due.together(&beat);
         assert_eq!((due.at, due.soonest, due.said), (asked + minutes(30), was.soonest, was.said));
+        // Fetching again, it waits for nothing: when it was to be asked, and never
+        // later for having been asked by hand meanwhile.
+        let mut fetching = due;
+        fetching.apart();
+        assert_eq!(fetching.at, was.at);
+        let mut fetching = due;
+        fetching.by_hand(asked + minutes(2));
+        fetching.apart();
+        assert_eq!(fetching.at, asked + minutes(2));
         let mut on_it = Due::new(asked, asked, minutes(30), None);
         on_it.together(&beat);
         assert_eq!(on_it.at, asked + minutes(30));

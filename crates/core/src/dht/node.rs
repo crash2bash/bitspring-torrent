@@ -169,6 +169,9 @@ struct Search {
     found: BTreeSet<SocketAddr>,
     asked: usize,
     began: Time,
+    /// It is for the sake of what is known alone, and asks nobody while the node
+    /// rests ([`Dht::rest`]).
+    upkeep: bool,
 }
 
 impl Search {
@@ -315,6 +318,10 @@ impl Dht {
         self.resting = resting;
     }
 
+    fn rests(&self) -> bool {
+        self.resting && self.table.len() >= K
+    }
+
     /// Whether there is anybody to ask: a node known, or a router to begin from.
     pub fn has_whom_to_ask(&self) -> bool {
         !self.table.is_empty() || !self.routers.is_empty()
@@ -449,7 +456,8 @@ impl Dht {
         }
         let number = self.next_search;
         self.next_search = self.next_search.wrapping_add(1);
-        let mut search = Search { target, kind, candidates, heard_of, found: BTreeSet::new(), asked: 0, began: now };
+        let found = BTreeSet::new();
+        let mut search = Search { target, kind, candidates, heard_of, found, asked: 0, began: now, upkeep: false };
         // We are a node as any other, and may be one of those that were told who has it.
         if kind != Kind::Nodes
             && let Some(kept) = self.kept.get(&target)
@@ -487,6 +495,9 @@ impl Dht {
                 }
             }
             let next = next.filter(|_| search.asked < MOST_ASKED_IN_ONE && now.since(search.began) < LONGEST_SEARCH);
+            // What is looked for for the sake of what is known alone asks nobody
+            // else while the node rests: it is over when those it asked have said.
+            let next = next.filter(|_| !(search.upkeep && self.rests()));
             let Some(next) = next else {
                 if waiting {
                     self.searches.insert(number, search);
@@ -849,7 +860,7 @@ impl Dht {
         } else if now >= self.again_at && (!self.table.is_empty() || !self.routers.is_empty()) {
             self.begin(now);
         }
-        if self.resting && self.table.len() >= K {
+        if self.rests() {
             return;
         }
         for _ in 0..MET_AT_ONCE {
@@ -868,8 +879,12 @@ impl Dht {
         }
         if self.searches.len() < MOST_SEARCHES / 4 && !self.table.is_empty() {
             let chance = self.draw();
-            if let Some(target) = self.table.unlooked(chance, now) {
-                self.look(target, Kind::Nodes, now);
+            if let Some(target) = self.table.unlooked(chance, now)
+                && self.look(target, Kind::Nodes, now)
+            {
+                // (Wherever it was numbered: it is the one looking for this.)
+                let its = |search: &&mut Search| search.target == target && search.kind == Kind::Nodes;
+                self.searches.values_mut().find(its).into_iter().for_each(|search| search.upkeep = true);
             }
         }
     }
@@ -1058,7 +1073,8 @@ mod tests {
         assert!(dht.search([7; 20], None, at(long_after + 2)));
         assert!(!sent(&mut dht).is_empty());
         dht.give_up(&[7; 20]);
-        // Resting no more, it asks them.
+        // Resting no more, it asks them: and what it looks for then for the sake of
+        // what it knows goes no further once it rests again, whoever answers it.
         dht.rest(false);
         dht.tick(at(long_after + 250));
         let asked = sent(&mut dht);
@@ -1066,6 +1082,17 @@ mod tests {
             matches!(krpc::decode(packet).unwrap().body, Body::Query { query: Query::Ping, .. })
         };
         assert!(asked.iter().any(ping), "{}", asked.len());
+        let looked = |(_, packet): &(SocketAddr, Vec<u8>)| {
+            matches!(krpc::decode(packet).unwrap().body, Body::Query { query: Query::FindNode { .. }, .. })
+        };
+        let (to, packet) = asked.iter().find(|sent| looked(sent)).expect("somebody looked for").clone();
+        dht.rest(true);
+        let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
+        let SocketAddr::V4(whom) = to else { panic!() };
+        let knows = Reply { id: [whom.ip().octets()[3]; 20], nodes: vec![([200; 20], v4(200))], ..Reply::default() };
+        dht.packet(to, &krpc::answer(&transaction, &knows, addr(1), false), at(long_after + 300));
+        dht.tick(at(long_after + 500));
+        assert!(!sent(&mut dht).iter().any(looked));
 
         // One that knows few rests from nothing: it has a table to fill.
         let mut few = node(1);

@@ -404,8 +404,11 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    there and who else there is, for a while from each beat, and rests between
    them (`Dht::rest`); the router is asked again for what it gave, on the beat
    before, since that is not to run out. A torrent that is still fetching waits for
-   nothing, and what a tracker is told when a torrent starts, is whole or stops is
-   told then. Not on it yet: what is said to peers there is nothing to say to
+   nothing, by what it has and wants now and not by what a tracker was last told of
+   it; one that fetches again is asked for when it was to be. What a tracker is
+   told when a torrent starts, is whole or stops is told then. And what can wait
+   cannot wait for ever: those told in the DHT that we have a torrent are told
+   again before they forget it, on the beat before if the next is too far off. Not on it yet: what is said to peers there is nothing to say to
    (`keep_alive`) and of one another, and the neighbours being told what is here;
    and what others say is theirs to say when they will, which for a node of the
    DHT that answers is all day (`DhtConfig::read_only`).

@@ -575,11 +575,17 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
                 answer = attempt(&net, &config, trust, port, udp, &mut held) => match answer {
                     Ok((forwarded, lasts)) => {
                         state.send_replace(Some(forwarded));
-                        (lasts / 2).clamp(SOONEST, LATEST)
+                        // Where what can wait is done together, it is asked again
+                        // with the rest: on the beat before, since what a router
+                        // gave is not to run out.
+                        let due = now() + (lasts / 2).clamp(SOONEST, LATEST);
+                        beat.sooner(due, now())
                     }
                     Err(_) => {
                         state.send_replace(None);
-                        AGAIN
+                        // And one that gave nothing has nothing to run out: on the
+                        // beat after.
+                        beat.later(now() + AGAIN)
                     }
                 },
             };
@@ -588,9 +594,7 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
                     telling = told.ok();
                     break;
                 }
-                // Where what can wait is done together, it is asked again with the
-                // rest: on the beat before, since what a router gave is not to run out.
-                _ = sleep_until(Instant::from_std(beat.sooner(now() + wait, now()))) => {}
+                _ = sleep_until(Instant::from_std(wait)) => {}
             }
         }
         // Each is told at once, so that one that is slow to answer does not keep the

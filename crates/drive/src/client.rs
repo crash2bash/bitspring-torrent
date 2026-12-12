@@ -3196,6 +3196,13 @@ struct Running {
 const SEARCHED_EVERY: Duration = Duration::from_secs(15 * 60);
 const SEARCHED_WITH_NONE: Duration = Duration::from_secs(2 * 60);
 const SEARCHED_OF_NOBODY: Duration = Duration::from_secs(10);
+/// A torrent that is looked for together with whatever else can wait is looked for
+/// again no later than this after it last was: those told that we have it keep that
+/// for half an hour, as a rule, and the looking takes a while itself.
+const SEARCHED_NO_LATER: Duration = Duration::from_secs(20 * 60);
+/// And it is looked for a moment after the beat it is looked for on, which is not to
+/// make the next one it is looked for on the one after.
+const SEARCHED_A_MOMENT_AFTER: Duration = Duration::from_secs(60);
 
 impl Running {
     fn now(&self) -> Time {
@@ -3330,6 +3337,12 @@ impl Running {
     /// peers than with some, however it stood when it was last searched. That we have
     /// it is said only of a torrent known to be anybody's to know of: while only its
     /// hash is known it may yet be its tracker's affair alone, and it is only looked for.
+    /// Whether what the torrent does again and again can wait: it has all of it that
+    /// is wanted, as things stand now, whatever its trackers were last told of it.
+    fn can_wait(&self) -> bool {
+        matches!(&self.what, What::Here(whole) if whole.torrent.is_finished())
+    }
+
     fn search(&mut self) {
         let standing = matches!(self.what, What::Still) || self.alone();
         if standing || !self.in_the_dht() {
@@ -3338,11 +3351,21 @@ impl Running {
         let with_none = self.lines.is_empty() && self.known.is_empty() && self.hearsay.is_empty();
         let every = if with_none { SEARCHED_WITH_NONE } else { SEARCHED_EVERY };
         // One that fetches no more is looked for with whatever else can wait, where
-        // that is done together: one still fetching waits for nothing.
-        let waits = *self.phase.borrow() != Phase::Fetching;
-        let due = |at: Instant| if waits { self.shared.beat.later(at + every) } else { at + every };
-        let time = self.searched_at.is_none_or(|at| Instant::now() >= due(at));
-        if !time && self.search_again.is_none_or(|at| Instant::now() < at) {
+        // that is done together: one still fetching waits for nothing. Not for ever:
+        // those told that we have it keep that for so long, and are told again
+        // before then, on the beat before if the next is too far off.
+        let (waits, beat) = (self.can_wait(), &self.shared.beat);
+        let (now, fresh) = (Instant::now(), |at: Instant| at + SEARCHED_NO_LATER);
+        let due = |at: Instant| match waits {
+            true => beat.by(at + every, SEARCHED_A_MOMENT_AFTER, fresh(at), at),
+            false => at + every,
+        };
+        let time = self.searched_at.is_none_or(|at| now >= due(at));
+        let again = |at: Instant| match (waits, self.searched_at) {
+            (true, Some(searched)) => beat.later(at).min(fresh(searched)),
+            _ => at,
+        };
+        if !time && self.search_again.is_none_or(|at| now < again(at)) {
             return;
         }
         (self.searched_at, self.search_again) = (Some(Instant::now()), None);
@@ -3407,6 +3430,8 @@ impl Running {
                         self.tell_the_network();
                     }
                     self.ask_seeds();
+                    let waits = self.can_wait();
+                    self.trackers.waits(waits);
                     self.search();
                     self.act();
                     self.tell();
