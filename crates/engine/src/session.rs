@@ -196,6 +196,9 @@ pub(crate) struct Torrent {
     /// the next, which is whoever said them's to do.
     in_order: AtomicBool,
     limits: Mutex<SpeedLimits>,
+    /// Bytes that came and were sent in this run by it as it was before it was last
+    /// put in the client: each time it is, the client counts from nothing.
+    before: Mutex<(u64, u64)>,
 }
 
 /// A torrent in the client.
@@ -231,6 +234,7 @@ impl Torrent {
             changing: tokio::sync::Mutex::default(),
             in_order: AtomicBool::new(false),
             limits: Mutex::default(),
+            before: Mutex::default(),
         })
     }
 
@@ -275,9 +279,20 @@ impl Torrent {
     }
 
     /// It is out of the client, as it stood then.
-    fn stopped(&self, stats: Stats) {
+    fn stopped(&self, mut stats: Stats) {
         self.kept.lock().unwrap().stood = Stood::of(&stats);
+        // What it came to is counted as gone before, and not again as it stands.
+        let mut before = self.before.lock().unwrap();
+        (before.0, before.1) = (before.0 + stats.downloaded, before.1 + stats.uploaded);
+        (stats.downloaded, stats.uploaded) = (0, 0);
         *self.last.lock().unwrap() = stats;
+    }
+
+    /// Bytes that came and were kept, and that were sent, in this run: `stats` being
+    /// how it stands ([`Torrent::stats`]), what it did each time it was in the client.
+    pub fn transferred(&self, stats: &Stats) -> (u64, u64) {
+        let before = *self.before.lock().unwrap();
+        (before.0 + stats.downloaded, before.1 + stats.uploaded)
     }
 
     /// Something asked of it as it is in the client, stopped or not: how its files
@@ -829,7 +844,7 @@ impl Session {
             (kept.folder, kept.unread) = (folder, true);
         }
         let quiet = torrent.paused();
-        let put = self.put_held(&mut here, torrent, Vec::new(), quiet).await;
+        let put = self.put_held(&mut here, torrent, Vec::new(), quiet, true).await;
         drop(here);
         self.save();
         put
@@ -872,7 +887,7 @@ impl Session {
             None => {
                 torrent.kept.lock().unwrap().unread = true;
                 let quiet = torrent.paused();
-                self.put_held(&mut here, torrent, Vec::new(), quiet).await
+                self.put_held(&mut here, torrent, Vec::new(), quiet, true).await
             }
         };
         drop(here);
@@ -1025,7 +1040,8 @@ impl Session {
 
     /// Takes every torrent out of the client, each with what was written of it made
     /// safe, and none of them stopped for the next run by it. One that is being
-    /// looked at is looked at no longer.
+    /// looked at is looked at no longer. Then the client is closed: nothing is to be
+    /// added after.
     pub async fn close(&self) {
         // Whatever is being looked at is looked at no longer, and is out of the
         // client before this is done; and nothing is looked at after.
@@ -1040,6 +1056,21 @@ impl Session {
             }
         }
         self.save();
+        // With nothing in it, the client: the router is told we are done, and the DHT
+        // writes down whom it knows, for the next start.
+        self.client.close().await;
+    }
+
+    /// What a torrent is, as it was given or as peers gave it, from what is kept of it:
+    /// for whoever would know without its disk, which may not open.
+    pub async fn described(&self, torrent: &Torrent) -> Option<Info> {
+        let (kept, hash, given, was_given) =
+            (self.state.join(KEPT), torrent.hash, self.given(&torrent.hash), torrent.kept().given);
+        let reading = tokio::task::spawn_blocking(move || match read_given(&given, hash, was_given) {
+            Ok(Some(info)) => Some(info),
+            _ => torrent_drive::described(&kept, hash),
+        });
+        reading.await.ok().flatten()
     }
 
     /// Whether a torrent is one of this list, and in it still: not another list's,
@@ -1069,18 +1100,20 @@ impl Session {
         if torrent.gone.load(Ordering::Relaxed) {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
-        self.put_held(&mut here, torrent, peers, quiet).await
+        self.put_held(&mut here, torrent, peers, quiet, false).await
     }
 
-    /// As [`Session::put`], by whoever holds the torrent already.
+    /// As [`Session::put`], by whoever holds the torrent already; and with `read`, its
+    /// files read if they are to be, though it is put there stopped.
     async fn put_held(
         &self,
         here: &mut Option<Here>,
         torrent: &Torrent,
         peers: Vec<SocketAddr>,
         quiet: bool,
+        read: bool,
     ) -> Result<(), String> {
-        let put = self.put_there(here, torrent, peers, quiet).await;
+        let put = self.put_there(here, torrent, peers, quiet, read).await;
         if put.is_ok() || quiet {
             torrent.kept.lock().unwrap().paused = quiet;
         }
@@ -1094,8 +1127,16 @@ impl Session {
         torrent: &Torrent,
         peers: Vec<SocketAddr>,
         quiet: bool,
+        read: bool,
     ) -> Result<(), String> {
-        if here.as_ref().is_some_and(|is| is.quiet == quiet) {
+        // As it is to be: left so. Not one that stands still with an error, which is
+        // put there anew to try again; nor one that is to be stopped and is reading its
+        // files, which a stopped torrent does not do.
+        let as_it_is = |is: &Here| {
+            let stats = is.handle.stats();
+            is.quiet == quiet && stats.error.is_none() && !(quiet && stats.checking.is_some())
+        };
+        if here.as_ref().is_some_and(as_it_is) {
             return Ok(());
         }
         if let Some(Here { handle, .. }) = here.take() {
@@ -1107,8 +1148,11 @@ impl Session {
         let info = tokio::task::spawn_blocking(move || read_given(&given, hash, was_given));
         let info = info.await.map_err(|e| e.to_string())??;
         // Files that were to be read are read before anything is fetched over them,
-        // behind the torrent, which is added meanwhile and says how far that has come.
-        let start = if kept.unread { Start::CheckInBackground } else { Start::Journal };
+        // behind the torrent, which is added meanwhile and says how far that has come:
+        // when it is started, or when that is asked of one that is stopped. Otherwise a
+        // stopped one is taken as what was written down says, which a reading called
+        // off leaves as it was; and it is read when it is started.
+        let start = if kept.unread && (read || !quiet) { Start::CheckInBackground } else { Start::Journal };
         let add = Add {
             info: info.map(Arc::new),
             info_hash: hash,

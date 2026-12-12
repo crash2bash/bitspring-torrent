@@ -493,16 +493,29 @@ impl Shared {
 pub struct Client {
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
-    dht: Option<NodeOfTheDht>,
+    /// How many nodes of the DHT are known, and the number the node goes by, if there
+    /// is a node here.
+    dht: Option<(watch::Receiver<usize>, watch::Receiver<[u8; 20]>)>,
     lsd: Option<JoinHandle<()>>,
-    forward: Option<Forwarding>,
-    /// The socket over UDP at the port peers come to, if there is one, and whether uTP
-    /// is spoken by it.
-    udp: Option<utp::Socket>,
+    /// What the router says of letting peers in, if it is asked.
+    forwarded: Option<watch::Receiver<Option<Forwarded>>>,
+    /// Whether uTP is spoken over the socket over UDP at the port peers come to.
     utp: bool,
-    /// The same over IPv6, for uTP, where peers come over that as well.
-    udp6: Option<utp::Socket>,
     ipv6: bool,
+    /// What is stopped in order when the client is closed: by whoever holds it, shared
+    /// or not ([`Client::close`]).
+    closing: std::sync::Mutex<Closing>,
+}
+
+/// What a client stops when it is closed, until it is.
+#[derive(Default)]
+struct Closing {
+    dht: Option<JoinHandle<()>>,
+    forward: Option<Forwarding>,
+    /// The socket over UDP at the port peers come to, if there is one, and the same
+    /// over IPv6, for uTP, where peers come over that as well.
+    udp: Option<utp::Socket>,
+    udp6: Option<utp::Socket>,
 }
 
 /// How many that came over uTP wait to be asked who they are.
@@ -579,9 +592,6 @@ const HEARD_ASKING: usize = 4;
 /// How long a peer that could not be reached, or was parted with, is left alone; twice
 /// as long each time, up to the longest.
 const FIRST_REDIAL: Duration = Duration::from_secs(60);
-/// What a client has of its node of the DHT: how many nodes that knows, the number
-/// it goes by, and the task that is the node.
-type NodeOfTheDht = (watch::Receiver<usize>, watch::Receiver<[u8; 20]>, JoinHandle<()>);
 
 /// The address the node of the DHT is to go by a number of (BEP 42): of those we
 /// are believed to be seen at, the first over IPv4 that is of the internet and that
@@ -1137,7 +1147,13 @@ impl Client {
                 }
             }
         });
-        Ok(Client { shared, accepting, dht: node, lsd: local, forward, udp, utp, udp6, ipv6 })
+        let (dht, dht_task) = match node {
+            Some((known, id, task)) => (Some((known, id)), Some(task)),
+            None => (None, None),
+        };
+        let forwarded = forward.as_ref().map(|forward| forward.state.clone());
+        let closing = std::sync::Mutex::new(Closing { dht: dht_task, forward, udp, udp6 });
+        Ok(Client { shared, accepting, dht, lsd: local, forwarded, utp, ipv6, closing })
     }
 
     /// Whether peers can come over IPv6 as well as over IPv4, at the same port: it
@@ -1161,37 +1177,43 @@ impl Client {
     /// Whether the router lets peers in, and what it says of itself: nothing while it
     /// is being asked, where it would not, and where it was not asked.
     pub fn forwarded(&self) -> Option<Forwarded> {
-        self.forward.as_ref().and_then(|forward| *forward.state.borrow())
+        self.forwarded.as_ref().and_then(|state| *state.borrow())
     }
 
     /// The nodes of the DHT that are known, if there is a node here.
     pub fn dht_nodes(&self) -> Option<usize> {
-        self.dht.as_ref().map(|(known, _, _)| *known.borrow())
+        self.dht.as_ref().map(|(known, _)| *known.borrow())
     }
 
     /// The number the node of the DHT goes by, if there is a node here: one kept from
     /// another time or made by chance, until we are known to be seen at an address of
     /// the internet, and from then one made from that address (BEP 42).
     pub fn dht_id(&self) -> Option<[u8; 20]> {
-        self.dht.as_ref().map(|(_, id, _)| *id.borrow())
+        self.dht.as_ref().map(|(_, id)| *id.borrow())
     }
 
     /// Closes the port, tells the router that let peers in that we are done, and writes
     /// down the nodes of the DHT that are known for another time. Dropping a client
-    /// closes the port, and tells and writes nothing.
-    pub async fn close(mut self) {
-        if let Some(forward) = self.forward.take() {
+    /// closes the port, and tells and writes nothing. Once closed, it is of no use but
+    /// to say what it was: torrents in it are to be stopped first.
+    pub async fn close(&self) {
+        self.accepting.abort();
+        if let Some(lsd) = &self.lsd {
+            lsd.abort();
+        }
+        let closing = std::mem::take(&mut *self.closing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        if let Some(forward) = closing.forward {
             forward.stop().await;
         }
-        if let (Some(commands), Some((_, _, task))) = (&self.shared.dht, self.dht.take()) {
+        if let (Some(commands), Some(task)) = (&self.shared.dht, closing.dht) {
             let _ = commands.send(Command::Stop).await;
             let _ = task.await;
         }
         // Whoever is spoken with over uTP is told there is no such connection any more.
-        if let Some(udp) = self.udp.take() {
+        if let Some(udp) = closing.udp {
             udp.stop().await;
         }
-        if let Some(udp) = self.udp6.take() {
+        if let Some(udp) = closing.udp6 {
             udp.stop().await;
         }
     }
@@ -1487,7 +1509,8 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.accepting.abort();
-        if let Some((_, _, task)) = &self.dht {
+        let closing = self.closing.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(task) = &closing.dht {
             task.abort();
         }
         if let Some(task) = &self.lsd {

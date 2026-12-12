@@ -820,9 +820,10 @@ impl Engine {
                 inner: !a.outer(),
             })
             .collect();
-        // What the torrents have done in this run: of one that was taken out of the list,
-        // nothing any more.
+        // What the torrents have done in this run, however often they were stopped: of one
+        // that was taken out of the list, nothing any more.
         let sum = |of: fn(&torrent_drive::Stats) -> u64| stats.iter().map(of).sum::<u64>();
+        let (downloaded, uploaded) = all.iter().zip(&stats).map(|(t, s)| t.transferred(s)).fold((0, 0), |(d, u), (td, tu)| (d + td, u + tu));
         Snapshot {
             feeds_unread,
             categories: settings.categories.clone(),
@@ -830,8 +831,8 @@ impl Engine {
             session: SessionSummary {
                 download_speed: sum(|s| s.down_rate as u64),
                 upload_speed: sum(|s| s.up_rate as u64),
-                downloaded_bytes: sum(|s| s.downloaded),
-                uploaded_bytes: sum(|s| s.uploaded),
+                downloaded_bytes: downloaded,
+                uploaded_bytes: uploaded,
                 peers_connected: sum(|s| s.peers as u64) as u32,
                 listen_port: Some(client.port()),
                 dht_nodes: client.dht_nodes(),
@@ -865,11 +866,10 @@ impl Engine {
         // How much of each file is here, and how much each is wanted: known of one that is
         // in the client and is known to be what it is.
         let states = torrent.asked(async |h| h.files().await.ok()).await.flatten();
-        let wanted = |index: usize| match (&states, &kept.wanted) {
-            (Some(states), _) => states.get(index).is_none_or(|s| s.priority != SKIP),
-            (None, Want::All) => true,
-            (None, Want::Only(only)) => only.iter().any(|&f| f as usize == index),
-            (None, Want::Each(each)) => each.get(index).is_none_or(|&p| p != SKIP),
+        let as_kept = wanted_files(&kept.wanted, info.as_ref().map_or(0, |info| info.files.len()));
+        let wanted = |index: usize| match &states {
+            Some(states) => states.get(index).is_none_or(|s| s.priority != SKIP),
+            None => as_kept.get(index).copied().unwrap_or(true),
         };
         let files: Vec<FileEntry> = info
             .iter()
@@ -890,7 +890,7 @@ impl Engine {
             .collect();
 
         let paused = torrent.paused();
-        let trackers = stats.trackers.iter().map(|t| tracker_entry(t, paused)).collect();
+        let trackers = tracker_rows(&kept.trackers, &stats.trackers, paused);
         let web_seeds = stats.seeds.iter().map(|(url, state)| web_seed_entry(url, *state)).collect();
 
         // Peers are known only while the torrent is running.
@@ -999,7 +999,7 @@ impl Engine {
                 if let Some(f) = only.iter().find(|&&f| f >= r.file_count) {
                     bail!("no file {f} in the torrent");
                 }
-                Want::Each((0..r.file_count).map(|f| if only.contains(&f) { NORMAL } else { SKIP }).collect())
+                Want::Each(chosen_files(r.file_count, only).into_iter().map(|c| if c { NORMAL } else { SKIP }).collect())
             }
         };
         let new = New {
@@ -1162,7 +1162,8 @@ impl Engine {
             c.out_of_turn = false;
             c.seed_on = false;
         });
-        if !t.paused() {
+        // One that is stopped and reading its files, as asked, stops reading them.
+        if !t.paused() || t.stats().checking.is_some() {
             self.session.pause(&t).await;
         }
         // The place it leaves goes to the next in line.
@@ -1463,8 +1464,13 @@ impl Engine {
         }
         let _choosing = self.choosing.lock().await;
         let care = self.book.get(id);
-        let wanted = (0..info.files.len()).map(|f| if files.contains(&f) { file_priority(&care, f) } else { SKIP }).collect();
-        self.session.set_files(&t, wanted).await.map_err(|why| anyhow!(why))
+        let chosen = chosen_files(info.files.len(), files.iter().copied());
+        let wanted = chosen.iter().enumerate().map(|(f, &c)| if c { file_priority(&care, f) } else { SKIP }).collect();
+        self.session.set_files(&t, wanted).await.map_err(|why| anyhow!(why))?;
+        // The row's map is of the files chosen: drawn again at the next round, though no
+        // more of the torrent is here, nor more or less of it wanted, than before.
+        self.maps.lock().unwrap().remove(id);
+        Ok(())
     }
 
     // ---------------------------------------------------------------- limits and priorities
@@ -1704,8 +1710,8 @@ impl Engine {
                 }
             }
         });
-        let kept = t.kept().wanted;
-        let wanted = (0..info.files.len()).map(|f| if is_wanted(&kept, f) { file_priority(&care, f) } else { SKIP }).collect();
+        let kept = wanted_files(&t.kept().wanted, info.files.len());
+        let wanted = kept.iter().enumerate().map(|(f, &w)| if w { file_priority(&care, f) } else { SKIP }).collect();
         self.session.set_files(&t, wanted).await.map_err(|why| anyhow!(why))
     }
 
@@ -1805,7 +1811,12 @@ impl Engine {
         if let Some(info) = self.infos.lock().unwrap().get(&id) {
             return Some(info.clone());
         }
-        let info = t.asked(async |h| h.info().await.ok()).await.flatten()?;
+        // Asked of it in the client, and otherwise read from what is kept of it: one whose
+        // files are not where they were stands still without knowing what it is.
+        let info = match t.asked(async |h| h.info().await.ok()).await.flatten() {
+            Some(info) => info,
+            None => Arc::new(self.session.described(t).await?),
+        };
         self.infos.lock().unwrap().insert(id, info.clone());
         Some(info)
     }
@@ -2153,6 +2164,11 @@ impl Engine {
         (s.seed_ratio, s.seed_minutes) = self.seed_limits(&care);
         s.seeded_enough = s.state == TorrentState::Completed && seeded_enough(s.uploaded_bytes, s.total_bytes, s.seeded_secs, (s.seed_ratio, s.seed_minutes));
         let info = self.infos.lock().unwrap().get(&s.id).cloned();
+        // Read before the client says how big it is: as big as its files are.
+        if let (Some((done, of)), 0, Some(info)) = (stats.checking, s.total_bytes, &info) {
+            s.total_bytes = info.files.iter().filter(|f| !f.padding).map(|f| f.length).sum();
+            s.progress_bytes = checked(s.total_bytes, done, of);
+        }
         s.check = stats.check.as_ref().map(|report| {
             let names = report
                 .lost_files
@@ -2237,11 +2253,12 @@ fn stretch_fill(pieces: usize, stretches: usize, has: impl Fn(usize) -> bool) ->
 /// when all of its files are.
 fn chosen_pieces(info: &Info, wanted: &Want) -> Option<Vec<bool>> {
     let files = info.files.len();
-    if (0..files).all(|f| is_wanted(wanted, f)) {
+    let wanted = wanted_files(wanted, files);
+    if wanted.iter().all(|&w| w) {
         return None;
     }
     let layout = &info.layout;
-    let ranges = (0..files).filter(|&f| is_wanted(wanted, f) && !info.files[f].padding).map(|f| {
+    let ranges = (0..files).filter(|&f| wanted[f] && !info.files[f].padding).map(|f| {
         let pieces = layout.pieces_of(f);
         pieces.start as usize..pieces.end as usize
     });
@@ -2261,12 +2278,25 @@ fn row_map(info: &Info, wanted: &Want, have: &Bitfield) -> Vec<u8> {
 }
 
 /// Whether a torrent's file is wanted, as the list has it.
-fn is_wanted(wanted: &Want, file: usize) -> bool {
+/// Which of a torrent's `files` are chosen for download, as the list keeps that: in one
+/// pass, however many files there are and however many of them were chosen.
+fn wanted_files(wanted: &Want, files: usize) -> Vec<bool> {
     match wanted {
-        Want::All => true,
-        Want::Only(only) => only.iter().any(|&f| f as usize == file),
-        Want::Each(each) => each.get(file).is_none_or(|&p| p != SKIP),
+        Want::All => vec![true; files],
+        Want::Only(only) => chosen_files(files, only.iter().map(|&f| f as usize)),
+        Want::Each(each) => (0..files).map(|f| each.get(f).is_none_or(|&p| p != SKIP)).collect(),
     }
+}
+
+/// Of `files`, those `chosen`: a choice that names a file past the last names none.
+fn chosen_files(files: usize, chosen: impl IntoIterator<Item = usize>) -> Vec<bool> {
+    let mut each = vec![false; files];
+    for f in chosen {
+        if let Some(file) = each.get_mut(f) {
+            *file = true;
+        }
+    }
+    each
 }
 
 /// How much a file that is wanted is wanted, by its priority among the torrent's files:
@@ -2366,6 +2396,15 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
     let (download_speed, upload_speed) = (stats.down_rate as u64, stats.up_rate as u64);
     let total_bytes = if stats.described { stats.wanted } else { 0 };
     let left = if stats.described { stats.left.min(stats.wanted) } else { 0 };
+    // While its files are read, how far that has come, as a part of the torrent: it is
+    // not known before what of it is here.
+    let (total_bytes, left) = match stats.checking {
+        Some((done, of)) if of > 0 => {
+            let total = if total_bytes > 0 { total_bytes } else { stats.size };
+            (total, total - checked(total, done, of))
+        }
+        _ => (total_bytes, left),
+    };
     TorrentSummary {
         id: t.id(),
         order: t.order,
@@ -2398,6 +2437,11 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         check: None,
         moving: None,
     }
+}
+
+/// The part `done` of `of` of `total`.
+fn checked(total: u64, done: u32, of: u32) -> u64 {
+    (u128::from(total) * u128::from(done.min(of)) / u128::from(of.max(1))) as u64
 }
 
 /// A torrent that was looked at, as it is offered to be added.
@@ -2545,6 +2589,36 @@ fn web_seed_entry(url: &str, state: WebSeedState) -> WebSeedEntry {
         WebSeedState::Lied => (WebSeedStatus::Failed, Some("it gave what is not the torrent's, and is not asked again".to_owned())),
     };
     WebSeedEntry { url: url.to_owned(), status, message, downloaded_bytes: 0 }
+}
+
+/// A torrent's trackers as the list keeps them, tier by tier, each as the client says it
+/// stands where it says so: one that is stopped has none in the client, and is shown
+/// them all the same, asked nothing.
+fn tracker_rows(kept: &[Vec<String>], asked: &[Tracker], paused: bool) -> Vec<TrackerEntry> {
+    let mut rows: Vec<TrackerEntry> = kept
+        .iter()
+        .enumerate()
+        .flat_map(|(tier, urls)| urls.iter().map(move |url| (tier, url)))
+        .map(|(tier, url)| match asked.iter().find(|t| t.url == *url) {
+            Some(tracker) => TrackerEntry { tier: tier as u32, ..tracker_entry(tracker, paused) },
+            None => TrackerEntry {
+                url: url.clone(),
+                tier: tier as u32,
+                status: if paused { TrackerStatus::Idle } else { TrackerStatus::Standby },
+                message: None,
+                peers: None,
+                seeders: None,
+                leechers: None,
+                last_at: None,
+                next_in_secs: None,
+            },
+        })
+        .collect();
+    // And any the client has that the list does not: of a tier of their own after the rest.
+    let more = asked.iter().filter(|t| !kept.iter().flatten().any(|url| *url == t.url));
+    let next = kept.len() as u32;
+    rows.extend(more.map(|t| TrackerEntry { tier: next + t.tier as u32, ..tracker_entry(t, paused) }));
+    rows
 }
 
 /// How a tracker of a torrent stands, for whoever looks: one of a torrent that is stopped
@@ -2870,6 +2944,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn trackers_of_a_stopped_torrent_are_shown_as_kept() {
+        let kept = vec![vec!["udp://a.example:1337".to_owned(), "http://b.example/announce".to_owned()], vec!["https://c.example/announce".to_owned()]];
+        let rows = tracker_rows(&kept, &[], true);
+        let shown: Vec<(&str, u32)> = rows.iter().map(|r| (r.url.as_str(), r.tier)).collect();
+        assert_eq!(shown, [("udp://a.example:1337", 0), ("http://b.example/announce", 0), ("https://c.example/announce", 1)]);
+        assert!(rows.iter().all(|r| r.status == TrackerStatus::Idle && r.next_in_secs.is_none()));
+        // Of one that runs, those the client does not have yet stand by.
+        let rows = tracker_rows(&kept, &[], false);
+        assert!(rows.len() == 3 && rows.iter().all(|r| r.status == TrackerStatus::Standby));
+    }
+
+    #[test]
+    fn a_check_says_how_far_it_has_come() {
+        assert_eq!(checked(1000, 1, 4), 250);
+        assert_eq!(checked(1000, 9, 4), 1000);
+        assert_eq!(checked(u64::MAX, 1, 2), u64::MAX / 2);
+        assert_eq!(chosen_files(4, [3, 1, 9]), [false, true, false, true]);
+    }
+
     /// Waits until it is so, for a while.
     async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..600 {
@@ -2961,6 +3055,9 @@ mod tests {
         assert_eq!(first(&b), Some(TorrentState::Completed));
         b.resume(&made.id).await.unwrap();
         until("the torrent to seed again", || first(&b) == Some(TorrentState::Seeding)).await;
+        // What came in this run is counted still, though the client counts from nothing
+        // each time it is started.
+        assert!(b.snapshot().session.downloaded_bytes >= film.len() as u64);
 
         // Taken away with its files.
         b.remove(&made.id, true).await.unwrap();

@@ -88,16 +88,23 @@ async fn a_torrent_from_magnet_link_to_removal() {
     // Asking for more: the torrent goes back to downloading.
     let poster = details.files.iter().find(|f| f.path == "poster.jpg").unwrap().index;
     engine.set_files(SINTEL_ID, vec![subtitles, poster]).await.unwrap();
-    for _ in 0..240 {
-        let d = engine.details(SINTEL_ID).await.unwrap();
-        if d.files[poster].progress_bytes == d.files[poster].length {
-            break;
+    let arrived = async {
+        loop {
+            let d = engine.details(SINTEL_ID).await.unwrap();
+            if d.files[poster].progress_bytes == d.files[poster].length {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+    };
+    tokio::time::timeout(Duration::from_secs(120), arrived).await.expect("waited too long for the poster to arrive");
 
-    // A stream of a file nobody asked to download: the address answers, and reading the film's
-    // first bytes makes the engine fetch them.
+    // A file nobody asked to download is not read: the apps offer to play only those chosen,
+    // leaving one out meaning "do not fetch this".
+    assert!(engine.open_stream(SINTEL_ID, film).await.is_err(), "a file that is not chosen is not read");
+    // Chosen, it is: the address answers, and reading the film's first bytes makes the engine
+    // fetch them before the rest.
+    engine.set_files(SINTEL_ID, vec![subtitles, poster, film]).await.unwrap();
     let url = engine.stream_url(SINTEL_ID, film).unwrap().unwrap();
     assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/Sintel.mp4"), "{url}");
     let (mut stream, len) = engine.open_stream(SINTEL_ID, film).await.unwrap();

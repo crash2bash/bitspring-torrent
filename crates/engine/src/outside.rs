@@ -15,35 +15,25 @@
 ///
 /// The link is read with the parser the engine reads it with, and what goes on to the
 /// engine is written out again from what was kept. A filter that read the link its own way
-/// would pass whatever the two readings differ on: `%74r` is `tr` to one and not the other.
+/// would pass whatever the two readings differ on: `%74r` is `tr` to one and not the
+/// other, and `x.pe.1` is a peer to one and nothing to the other.
 pub fn without_local_trackers(magnet: &str) -> String {
-    let Ok(link) = url::Url::parse(magnet) else {
+    let Ok(mut link) = torrent_core::magnet::Magnet::parse(magnet) else {
         // Not a link to the engine either.
         return magnet.to_owned();
     };
-    let all = link.query_pairs().count();
-    let kept: Vec<(String, String)> = link
-        .query_pairs()
-        .filter(|(key, value)| {
-            let key = key.to_ascii_lowercase();
-            // A web seed ("ws") is asked like a tracker, by whoever wrote the link.
-            if key == "tr" || key.starts_with("tr.") || key == "ws" {
-                may_be_asked(value)
-            } else if key == "x.pe" {
-                // A peer to connect to straight away. The engine does not read these today.
-                host_elsewhere(&format!("http://{value}")).is_some()
-            } else {
-                true
-            }
-        })
-        .map(|(key, value)| (key.into_owned(), value.into_owned()))
-        .collect();
-    if kept.len() < all {
-        tracing::info!("left out {} tracker(s) from a link the system handed over: not plainly on the internet", all - kept.len());
+    let all = link.trackers.len() + link.web_seeds.len() + link.exact_sources.len() + link.peers.len();
+    // A web seed and a place the torrent's file is to be had at are asked as a tracker
+    // is, of whoever wrote the link; a peer is gone to straight away.
+    for asked in [&mut link.trackers, &mut link.web_seeds, &mut link.exact_sources] {
+        asked.retain(|address| may_be_asked(address));
     }
-    let mut out = url::Url::parse("magnet:?").expect("a magnet link with nothing in it");
-    out.query_pairs_mut().clear().extend_pairs(&kept);
-    out.into()
+    link.peers.retain(|peer| host_elsewhere(&format!("http://{peer}")).is_some());
+    let kept = link.trackers.len() + link.web_seeds.len() + link.exact_sources.len() + link.peers.len();
+    if kept < all {
+        tracing::info!("left out {} address(es) from a link the system handed over: not plainly on the internet", all - kept);
+    }
+    link.to_link()
 }
 
 /// Whether a tracker named in a stranger's link may be asked: an ordinary tracker address
@@ -99,5 +89,25 @@ mod tests {
         let link = without_local_trackers("magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&tr=http://127.0.0.1:8080/&ws=http://192.168.1.1/f/&tr=udp://tracker.example:1337");
         assert!(!link.contains("127.0.0.1") && !link.contains("192.168.1.1"), "{link}");
         assert!(link.contains("tracker.example"), "{link}");
+    }
+
+    #[test]
+    fn what_the_engine_reads_in_a_link_is_what_is_filtered() {
+        // Numbered, in capitals, escaped: each is read by the engine as what it is, and so
+        // left out here as that.
+        let hash = "08ada5a7a6183aae1e09d831df6748d566095a10";
+        let link = without_local_trackers(&format!(
+            "MAGNET:?xt=urn:btih:{hash}&X.PE.1=192.168.1.20:6881&x.pe=10.0.0.1:51413&ws.2=http://127.0.0.1/f&TR.3=http%3A%2F%2F192.168.1.1%2Fannounce&xs=http://localhost/a.torrent&x.pe=203.0.113.5:6881"
+        ));
+        let read = torrent_core::magnet::Magnet::parse(&link).unwrap();
+        assert!(read.trackers.is_empty() && read.web_seeds.is_empty() && read.exact_sources.is_empty(), "{link}");
+        assert_eq!(read.peers, ["203.0.113.5:6881"]);
+        assert_eq!(ids_of(&read), hash);
+        // What is no link to the engine is passed on as it is: it goes nowhere there either.
+        assert_eq!(without_local_trackers("magnet:?dn=nothing"), "magnet:?dn=nothing");
+    }
+
+    fn ids_of(link: &torrent_core::magnet::Magnet) -> String {
+        torrent_core::ids::to_hex(&link.info_hash.id())
     }
 }

@@ -114,7 +114,8 @@
   const s = $derived(details.summary);
   const fraction = $derived(s.total_bytes > 0 ? s.progress_bytes / s.total_bytes : 0);
   /** The file "watch" means for the torrent as a whole. */
-  const playFile = $derived(details.play_file != null ? details.files[details.play_file] : undefined);
+  // By the file's index: a torrent's list leaves out its padding, so a place in the list is not one.
+  const playFile = $derived(details.play_file != null ? details.files.find((f) => f.index === details.play_file) : undefined);
 
   const tabs = $derived<{ id: Tab; label: string; count?: number }[]>([
     { id: "overview", label: t("details.overview") },

@@ -732,7 +732,7 @@
   async function ready(id: string, file: number): Promise<boolean> {
     const d = details?.summary.id === id ? details : await api.details(id);
     // Only files chosen for download are offered; leaving one out means "do not fetch this".
-    if (!d.files[file]?.included) return false;
+    if (!d.files.find((f) => f.index === file)?.included) return false;
     // Whatever the queue says: somebody is waiting to watch.
     await api.startNow([id]);
     return true;

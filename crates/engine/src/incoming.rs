@@ -126,7 +126,7 @@ mod tests {
         assert!(link("MAGNET:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10").is_some());
         assert!(link("https://example.org/sintel.torrent").is_some());
         // What is no link to the engine either is left to it to say so.
-        assert_eq!(link("magnet:").as_deref(), Some("magnet:?"));
+        assert_eq!(link("magnet:").as_deref(), Some("magnet:"));
     }
 
     #[test]
