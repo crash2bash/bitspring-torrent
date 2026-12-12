@@ -43,8 +43,8 @@
 //!
 //! Where we are seen from outside is said when it is learnt: by the router, by a
 //! tracker, by two peers, or by finding ourselves at the far end of a connection. A
-//! peer said to be where the router says we are or where we found ourselves, at the
-//! port peers come to, is ourselves and is not gone to.
+//! peer said to be where the router says we are, at the port peers come to, or at
+//! the very place we found ourselves, is ourselves and is not gone to.
 //!
 //! A peer is gone to over TCP, and over uTP where TCP does not get there, and is taken
 //! whichever way it comes, unless `--no-utp`: then there is TCP and nothing else.
@@ -406,12 +406,16 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 None => println!("the router no longer lets peers in"),
             }
             if client.router_hides_its_address() {
-                println!("the router has not said its address: if it is behind another, nobody outside can come to us");
+                println!(
+                    "the router has not said its address: if it is behind another, that one must let the port in too"
+                );
             }
         }
         let own = client.own_addresses();
-        if own.iter().map(|own| own.ip).ne(seen_at.iter().copied()) {
-            seen_at = own.iter().map(|own| own.ip).collect();
+        // Said again when who says it changes, and not each time another peer does.
+        let said = |own: &torrent_drive::OwnAddress| (own.ip, own.router, own.tracker, own.itself, own.peers > 0);
+        if own.iter().map(said).ne(seen_at.iter().copied()) {
+            seen_at = own.iter().map(said).collect();
             for own in &own {
                 let peers = match own.peers {
                     0 => None,

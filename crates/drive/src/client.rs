@@ -382,8 +382,8 @@ impl Shared {
     }
 
     /// Whether a peer said to be there is ourselves: where a connection of ours was
-    /// answered as by us, or at the port peers come to at an address the router says
-    /// is its own or a connection of ours came back to us at.
+    /// answered as by us, or at the port peers come to at the address the router says
+    /// is its own.
     fn is_us(&self, addr: SocketAddr) -> bool {
         self.own().is_ours(addr, self.port, self.now())
     }
@@ -676,15 +676,14 @@ impl Client {
             began: Instant::now(),
         });
         // What the router says is its outside address is one we are seen at, for as
-        // long as it says so: said again before it would be forgotten.
+        // long as it says so and lets peers in: said again before it would be
+        // forgotten, and taken back when it says another, or none.
         if let Some(forward) = &forward {
             let (shared, mut state) = (shared.clone(), forward.state.clone());
             tokio::spawn(async move {
                 loop {
                     let address = state.borrow_and_update().and_then(|forwarded| forwarded.address);
-                    if let Some(address) = address {
-                        shared.own().router(IpAddr::V4(address), shared.now());
-                    }
+                    shared.own().router(address.map(IpAddr::V4), shared.now());
                     tokio::select! {
                         changed = state.changed() => if changed.is_err() {
                             return;
@@ -789,9 +788,9 @@ impl Client {
     /// of each kind the one most say first. The router's word for its own address, a
     /// tracker's for where it saw us (BEP 24), that of two peers on two networks
     /// (`yourip`), and where a connection of ours came back to us. A peer said to be
-    /// at one the router names or a connection came back at, and at the port peers
-    /// come to, is not gone to: it is us. What a tracker and peers say is for showing,
-    /// and nobody is passed over on their word.
+    /// at the one the router names, at the port peers come to, is not gone to, nor is
+    /// the very place a connection came back from: it is us. What a tracker and peers
+    /// say is for showing, and nobody is passed over on their word.
     pub fn own_addresses(&self) -> Vec<OwnAddress> {
         self.shared.own().believed(self.shared.now())
     }
@@ -804,9 +803,9 @@ impl Client {
     /// The router lets peers in and has not said at what address. It may not have been
     /// heard, and peers come all the same; or it will not say, as one does whose
     /// outside address is not of the internet, behind another router, a provider's as
-    /// a rule: nobody on the internet can come to us then, whatever it lets in. That
-    /// is so for certain where it says an address that is not of the internet
-    /// ([`OwnAddress::outer`]).
+    /// a rule: nobody on the internet can come to us then, whatever it lets in,
+    /// unless that other lets the port in as well. Behind another it is for certain
+    /// where it says an address that is not of the internet ([`OwnAddress::outer`]).
     pub fn router_hides_its_address(&self) -> bool {
         self.forwarded().is_some_and(|forwarded| forwarded.address.is_none())
     }
@@ -1691,7 +1690,16 @@ impl Running {
 
     /// Whether a peer said to be there is ourselves, and so passed over: counted.
     fn passed_over(&self, addr: SocketAddr) -> bool {
-        let ourselves = self.shared.is_us(addr);
+        self.passed_over_by(addr, self.shared.is_us(addr))
+    }
+
+    /// The same of one gone to over UDP and nothing else, which the router may not
+    /// have let in as it did TCP: only where a connection came back to us.
+    fn passed_over_there(&self, addr: SocketAddr) -> bool {
+        self.passed_over_by(addr, self.shared.own().answered_as_us(addr, self.shared.now()))
+    }
+
+    fn passed_over_by(&self, _: SocketAddr, ourselves: bool) -> bool {
         if ourselves {
             self.shared.own().pass_over();
         }
@@ -2868,7 +2876,7 @@ impl Running {
         // held against it. Being us, or shut out, or here, is.
         if self.error.is_some()
             || self.banned.contains(&addr.ip())
-            || self.passed_over(addr)
+            || self.passed_over_there(addr)
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
             // One being gone to in the common way has its place among the peers

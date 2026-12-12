@@ -13,10 +13,12 @@
 //! is said on to whoever looks at how things stand, and nothing more is made of it.
 //! Were a peer passed over on their word, one torrent's tracker could hide a peer
 //! from every other torrent. A peer is ourselves only where the router says we are,
-//! which is ours to ask and nobody else's to answer, or where a connection of ours
-//! came back to us: and that is taken for more than the one place only if, at that
-//! moment, somebody had come to us as ourselves, which is the other end of it. One
-//! that sends our own name back at us is at most never gone to again itself.
+//! at the port it lets in for us and for as long as it says so, the router being ours
+//! to ask and nobody else's to answer; or at the very place a connection of ours came
+//! back to us from, and no other port of that address, which may be another's. That
+//! such a place is where we are seen is said only if, at that moment, somebody had
+//! come to us as ourselves, which is the other end of it: one that sends our own name
+//! back at us is at most never gone to again itself.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -52,14 +54,14 @@ pub struct OwnAddress {
     pub tracker: bool,
     /// How many peers, each on a network of its own, say they see us at it.
     pub peers: usize,
-    /// A connection to it reached us ourselves.
+    /// A connection to it came back to us, at one port of it or another.
     pub itself: bool,
 }
 
 impl OwnAddress {
     /// Whether it is an address of the internet, and not one of a provider's network or
     /// of another router: at such a one nobody outside can come to us, whatever the
-    /// router lets in.
+    /// router lets in, unless whatever is before it lets the port in as well.
     pub fn outer(&self) -> bool {
         reach(self.ip) == Reach::World
     }
@@ -71,8 +73,8 @@ impl OwnAddress {
     /// Whose word it rests on: ours, a tracker's, or peers' alone.
     fn rank(&self) -> Rank {
         match () {
-            () if self.router || self.itself => Rank::Ours,
-            () if self.tracker => Rank::Tracker,
+            () if self.router => Rank::Ours,
+            () if self.tracker || self.itself => Rank::Tracker,
             () => Rank::Peers,
         }
     }
@@ -182,9 +184,11 @@ impl OwnAddresses {
         self.known.last_mut()
     }
 
-    /// The router says this is its outside address.
-    pub fn router(&mut self, ip: IpAddr, now: Time) {
-        if let Some(known) = self.of(ip, Rank::Ours, now) {
+    /// What the router says is its outside address, having let peers in at our port:
+    /// that and no other from now on, or none, where it lets none in or does not say.
+    pub fn router(&mut self, ip: Option<IpAddr>, now: Time) {
+        self.known.iter_mut().for_each(|known| known.router = None);
+        if let Some(known) = ip.and_then(|ip| self.of(ip, Rank::Ours, now)) {
             known.router = Some(now);
         }
     }
@@ -203,9 +207,9 @@ impl OwnAddresses {
     }
 
     /// A connection we made to this place was answered as by ourselves. The place is
-    /// not one to go to again, whoever answered so. It is where we are seen only if
-    /// we were come to as ourselves meanwhile, once for each: the name we go by is
-    /// anybody's to send back at us.
+    /// not one to go to again, whoever answered so. That it is where we are seen is
+    /// said only if we were come to as ourselves meanwhile, once for each: the name we
+    /// go by is anybody's to send back at us.
     pub fn itself(&mut self, addr: SocketAddr, now: Time) {
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
         self.answered.retain(|(known, at)| *known != addr && fresh(*at, now));
@@ -214,7 +218,7 @@ impl OwnAddresses {
         }
         self.answered.push((addr, now));
         let came = self.came.take().is_some_and(|came| now.since(came) < MEANWHILE);
-        if came && let Some(known) = self.of(addr.ip(), Rank::Ours, now) {
+        if came && let Some(known) = self.of(addr.ip(), Rank::Tracker, now) {
             known.itself = Some(now);
         }
     }
@@ -249,15 +253,22 @@ impl OwnAddresses {
         said
     }
 
-    /// Whether a peer said to be at `addr` is ourselves, we listening at `port`: it is
-    /// where a connection was answered as by us, or at our port at an address that
-    /// the router says is its own or that a connection of ours came back to us at.
-    /// Not at one a tracker or peers say: their word hides nobody from us.
+    /// Whether a peer said to be at `addr` is ourselves, we listening at `port`, which
+    /// is the port the router lets in for us: it is where a connection was answered
+    /// as by us, or at that port at the address the router says is its own. Not at one
+    /// a tracker or peers say: their word hides nobody from us. Nor at another port of
+    /// an address a connection came back from: that one may be another's.
     pub fn is_ours(&self, addr: SocketAddr, port: u16, now: Time) -> bool {
         let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
-        let answered = self.answered.iter().any(|(known, at)| *known == addr && fresh(*at, now));
-        let ours = |known: &Known| known.ip == addr.ip() && known.said(now).rank() == Rank::Ours;
-        answered || (addr.port() == port && self.known.iter().any(ours))
+        let routers = |known: &Known| known.ip == addr.ip() && known.said(now).router;
+        self.answered_as_us(addr, now) || (addr.port() == port && self.known.iter().any(routers))
+    }
+
+    /// Whether a connection to this very place was answered as by ourselves: all that
+    /// is known of a place gone to in a way the router was not asked to let in.
+    pub fn answered_as_us(&self, addr: SocketAddr, now: Time) -> bool {
+        let addr = SocketAddr::new(addr.ip().to_canonical(), addr.port());
+        self.answered.iter().any(|(known, at)| *known == addr && fresh(*at, now))
     }
 
     /// A peer was not gone to, being ourselves.
@@ -286,7 +297,7 @@ mod tests {
     #[test]
     fn the_router_and_a_tracker_are_taken_at_their_word_and_a_peer_only_with_another() {
         let mut own = OwnAddresses::default();
-        own.router(ip("203.0.114.7"), at(0));
+        own.router(Some(ip("203.0.114.7")), at(0));
         own.tracker(ip("2001:4860::7"), at(0));
         own.peer_says(ip("198.51.99.1"), ip("192.0.3.9"), at(0));
         let believed = own.believed(at(1));
@@ -317,16 +328,19 @@ mod tests {
     fn a_peer_at_our_address_and_port_is_ourselves_and_so_is_where_we_answered() {
         let mut own = OwnAddresses::default();
         let ours = |own: &OwnAddresses, addr: &str| own.is_ours(addr.parse().unwrap(), 6881, at(1));
-        own.router(ip("203.0.114.7"), at(0));
+        own.router(Some(ip("203.0.114.7")), at(0));
         assert!(ours(&own, "203.0.114.7:6881") && ours(&own, "[::ffff:203.0.114.7]:6881"));
-        // Another at the same address, behind the same router, is not us.
+        // Another at the same address, behind the same router, is not us. And the
+        // port is let in over TCP for certain, which is not to say the other way too.
         assert!(!ours(&own, "203.0.114.7:6882") && !ours(&own, "203.0.114.8:6881"));
-        // A port a router sends on to us: found by going there, we being come to as
-        // ourselves at that moment, and ours from then on.
+        assert!(!own.answered_as_us("203.0.114.7:6881".parse().unwrap(), at(1)));
+        // A port a router sends on to us: found by going there, and ours from then
+        // on, that port and no other of the address, which another may have. That
+        // we are seen there is said, we being come to as ourselves at that moment.
         own.came_as_ourselves(at(0));
         own.itself("198.51.99.5:40000".parse().unwrap(), at(0));
-        assert!(ours(&own, "198.51.99.5:40000") && ours(&own, "198.51.99.5:6881") && !ours(&own, "198.51.99.5:40001"));
-        assert!(own.believed(at(1)).iter().any(|own| own.ip == ip("198.51.99.5") && own.itself));
+        assert!(ours(&own, "198.51.99.5:40000") && own.answered_as_us("198.51.99.5:40000".parse().unwrap(), at(1)));
+        assert!(!ours(&own, "198.51.99.5:6881") && !ours(&own, "198.51.99.5:40001"));
         // One that sends our name back at us, nobody having come to us so: the place
         // is not gone to again, and that is all. Nor twice on one coming, or a late one.
         own.itself("198.51.99.6:40000".parse().unwrap(), at(0));
@@ -335,11 +349,15 @@ mod tests {
         own.itself("198.51.99.8:40000".parse().unwrap(), at(0));
         own.came_as_ourselves(at(0));
         own.itself("198.51.99.9:40000".parse().unwrap(), at(2));
-        for (place, at_our_port, ours_too) in [(6, "198.51.99.6:6881", false), (7, "198.51.99.7:6881", true)] {
-            assert!(ours(&own, &format!("198.51.99.{place}:40000")));
-            assert_eq!(ours(&own, at_our_port), ours_too, "{at_our_port}");
-        }
-        assert!(ours(&own, "198.51.99.8:40000") && !ours(&own, "198.51.99.8:6881") && !ours(&own, "198.51.99.9:6881"));
+        assert!((6..=9).all(|place| ours(&own, &format!("198.51.99.{place}:40000"))));
+        let came_back: Vec<IpAddr> = own.believed(at(3)).iter().filter(|own| own.itself).map(|own| own.ip).collect();
+        assert_eq!(came_back, [ip("198.51.99.5"), ip("198.51.99.7")]);
+        // The router says another address, or lets nobody in any more: the one it
+        // said is not ours on its word from then.
+        own.router(Some(ip("203.0.114.9")), at(3));
+        assert!(!ours(&own, "203.0.114.7:6881") && ours(&own, "203.0.114.9:6881"));
+        own.router(None, at(3));
+        assert!(!ours(&own, "203.0.114.9:6881") && own.believed(at(3)).iter().all(|own| !own.router));
         own.pass_over();
         assert_eq!(own.passed_over(), 1);
     }
@@ -347,19 +365,19 @@ mod tests {
     #[test]
     fn what_is_not_heard_again_is_forgotten_and_what_cannot_be_is_not_heard() {
         let mut own = OwnAddresses::default();
-        own.router(ip("203.0.114.7"), at(0));
+        own.router(Some(ip("203.0.114.7")), at(0));
         own.tracker(ip("203.0.114.8"), at(30));
         assert_eq!(own.believed(at(59)).len(), 2);
         assert_eq!(own.believed(at(61)).iter().map(|own| own.ip).collect::<Vec<_>>(), [ip("203.0.114.8")]);
         assert!(!own.is_ours("203.0.114.7:6881".parse().unwrap(), 6881, at(61)));
         // Heard again, it is known again.
-        own.router(ip("203.0.114.7"), at(62));
+        own.router(Some(ip("203.0.114.7")), at(62));
         assert_eq!(own.believed(at(63)).len(), 2);
 
         // Nobody is at no address, or at one for many; and a stranger on the internet
         // has not seen us on a network of somebody's own, as one on that network has.
         let mut own = OwnAddresses::default();
-        own.router(ip("0.0.0.0"), at(0));
+        own.router(Some(ip("0.0.0.0")), at(0));
         own.tracker(ip("224.0.0.1"), at(0));
         for from in ["198.51.99.1", "198.51.99.2"] {
             own.peer_says(ip(from), ip("192.168.1.5"), at(0));
@@ -375,7 +393,7 @@ mod tests {
     #[test]
     fn no_more_is_kept_than_so_much_and_what_is_believed_is_not_let_go_for_one_peers_word() {
         let mut own = OwnAddresses::default();
-        own.router(ip("203.0.114.7"), at(0));
+        own.router(Some(ip("203.0.114.7")), at(0));
         // One peer after another, each saying something else: none is believed, and
         // there are never more than so many kept.
         for n in 0..200u32 {
@@ -393,7 +411,7 @@ mod tests {
         own.peer_says(ip("198.51.99.1"), ip("192.0.3.9"), at(0));
         own.tracker(ip("192.0.3.11"), at(0));
         assert!(own.believed(at(1)).iter().all(|own| own.tracker));
-        own.router(ip("192.0.3.10"), at(0));
+        own.router(Some(ip("192.0.3.10")), at(0));
         let believed = own.believed(at(1));
         assert_eq!((believed.len(), believed[0].ip, believed[0].router), (MOST, ip("192.0.3.10"), true));
         assert!(own.is_ours("192.0.3.10:6881".parse().unwrap(), 6881, at(1)));

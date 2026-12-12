@@ -283,10 +283,13 @@ says the same, and one on the internet only of an address of the internet. Not a
 of it is believed for the same thing. A torrent is anybody's to write and names its
 own trackers: so what a tracker and peers say is for whoever looks at how things
 stand, and nobody is passed over on their word, or one torrent's tracker could hide
-a peer from every other. A peer is passed over at the port peers come to at an
-address the router says is its own, having let that port in, or that a connection
-of ours came back to us at; and at the very place a connection came back from,
-whatever its port, which is how a port a router sends on is found. The side that is
+a peer from every other. A peer is passed over at the port peers come to at the
+address the router says is its own, having let that port in and for as long as it
+says so; and at the very place a connection of ours came back to us from, whatever
+its port, which is how a port a router sends on is found, and that place only:
+another port of the address may be another's. One gone to through a hole, over
+UDP, which the router may not have let in as it did TCP, is passed over only at
+such a place. The side that is
 come to by ourselves says who it is before it lets go: hearing nothing, the side
 that came would take it for a peer gone and come again. And one that sends our own
 name back at us, nobody having come to us as ourselves at that moment, is not gone
@@ -295,7 +298,7 @@ to again itself, and that is all. What is not heard again in an hour is forgotte
 of the internet; `Client::peers_passed_over` how many were passed over; and
 `Client::router_hides_its_address` whether the router lets peers in and has not
 said where, as one behind another router will not, where nobody outside can come to
-us.
+us unless that other lets the port in as well.
 
 **Of the tiers of trackers, what is said to be asked is.** As it is unless said
 otherwise, every tier is asked, and of each tier one tracker at a time, the others
