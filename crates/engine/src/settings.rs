@@ -172,11 +172,6 @@ impl Settings {
         true
     }
 
-    /// What of a torrent's tiers of trackers is asked.
-    pub(crate) fn tracker_tiers(&self) -> librqbit::TrackerTiers {
-        librqbit::TrackerTiers { every_tracker: self.announce_every_tracker, every_tier: self.announce_every_tier }
-    }
-
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
     pub fn speed_limits(&self) -> [Option<u32>; 2] {
         if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
@@ -191,6 +186,8 @@ impl Settings {
             || self.dht != new.dht
             || self.local_discovery != new.local_discovery
             || self.local_trackers != new.local_trackers
+            || self.announce_every_tracker != new.announce_every_tracker
+            || self.announce_every_tier != new.announce_every_tier
             || self.peers_per_torrent != new.peers_per_torrent
             || self.proxy != new.proxy
     }
@@ -218,7 +215,9 @@ mod tests {
         // As qBittorrent asks them: every tier, one tracker of each.
         let s: Settings = serde_json::from_str(r#"{"download_folder": "/d", "local_trackers": true}"#).unwrap();
         assert!(s.local_trackers && s.announce_every_tier && !s.announce_every_tracker);
-        assert_eq!(s.tracker_tiers(), librqbit::TrackerTiers::default());
+        // Which is what the engine underneath does unless told otherwise.
+        let tiers = torrent_drive::Tiers { every_tracker: s.announce_every_tracker, every_tier: s.announce_every_tier };
+        assert_eq!(tiers, torrent_drive::Tiers::default());
     }
 
     #[test]

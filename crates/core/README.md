@@ -1,8 +1,8 @@
 # torrent-core
 
-BitSpring Torrent's own BitTorrent, being written to take the place of librqbit (the copies
-in `vendor/`). Until it does, the apps go on running on librqbit and nothing here is used by
-them.
+BitSpring Torrent's own BitTorrent, written to take the place of librqbit (the copies in
+`vendor/`). The engine the apps run on (`crates/engine`) is on it now; librqbit is left
+only for reading what it kept of the torrents of a run before.
 
 ## What is different about it
 
@@ -306,8 +306,11 @@ pieces of a torrent that is made hashed on threads of their own, and a torrent o
 second version only fetched and given from its file, with what its pieces are to
 hash to given to peers that ask, the hashes of blocks with it, which say which block of a wrong piece is the wrong one, and asked of them for one known by a link
 (`layers`). `vendor/README.md` is the list.
-4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
-   librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
+4. **The engine changes over.** Here so far: `torrent-engine` runs on this crate, its
+   list of torrents kept by itself (`session.rs`), and the files of torrents read by
+   players through it (`stream.rs`). Still to come: it reads the session librqbit left
+   (`session.json`, `.torrent`, `.bitv`) at its first start, and `vendor/` goes. Until
+   then the torrents of a run on librqbit are not in its list.
 5. **What no other engine does** (below).
 
 ## What it is for

@@ -9,8 +9,8 @@ description = "BitSpring Torrent's engine: sessions, torrents, and streams of fi
 # The BitTorrent implementation. `rust-tls` keeps the whole tree in Rust (rustls, ring's SHA-1),
 # so the same crate cross-compiles to Windows and Android with no OpenSSL to carry along.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
-# Our own: the engine is put on these, a part at a time, and the one above goes when
-# nothing is left on it.
+# Our own: the engine is on these. The one above is left only for reading what it kept
+# of the torrents of a run before ours, and goes when that has been taken over.
 torrent-core = { path = "../core" }
 torrent-drive = { path = "../drive" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
@@ -25,9 +25,10 @@ url = "2"
 # The time of day and the day of the week here, for the schedule of the speed limits.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tracing = "0.1"
-# Feeds of torrents: asked through the session's own HTTP client, read as XML, matched
-# with rules, and decoded from whatever encoding they declare.
-reqwest = { version = "0.13", default-features = false }
+# Feeds of torrents and the addresses of .torrent files: asked over HTTP(S) (rustls, as all
+# else here), through the proxy of the settings if there is one; feeds are read as XML,
+# matched with rules, and decoded from whatever encoding they declare.
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "socks"] }
 quick-xml = "0.41"
 regex = "1"
 encoding_rs = "0.8"

@@ -89,9 +89,9 @@ fn snapshot(backend: State<'_, Backend>) -> Cmd<Snapshot> {
     Ok(backend.engine()?.snapshot())
 }
 
-#[tauri::command(async)]
-fn details(backend: State<'_, Backend>, id: String) -> Cmd<TorrentDetails> {
-    backend.engine()?.details(&id).map_err(text)
+#[tauri::command]
+async fn details(backend: State<'_, Backend>, id: String) -> Cmd<TorrentDetails> {
+    backend.engine()?.details(&id).await.map_err(text)
 }
 
 #[tauri::command]
@@ -187,9 +187,9 @@ fn set_priority(backend: State<'_, Backend>, ids: Vec<String>, priority: Priorit
     Ok(())
 }
 
-#[tauri::command(async)]
-fn set_file_priority(backend: State<'_, Backend>, id: String, files: Vec<usize>, priority: Priority) -> Cmd<()> {
-    backend.engine()?.set_file_priority(&id, &files, priority).map_err(text)
+#[tauri::command]
+async fn set_file_priority(backend: State<'_, Backend>, id: String, files: Vec<usize>, priority: Priority) -> Cmd<()> {
+    backend.engine()?.set_file_priority(&id, &files, priority).await.map_err(text)
 }
 
 /// Reads the torrents' files again and checks every piece against the torrents' hashes.
@@ -253,12 +253,12 @@ async fn remove_trackers(backend: State<'_, Backend>, id: String, trackers: Vec<
 
 /// Asks the torrents' trackers for peers now, or the one tracker named. Says how many
 /// trackers will be asked: none of a torrent that is not running.
-#[tauri::command(async)]
-fn announce(backend: State<'_, Backend>, ids: Vec<String>, tracker: Option<String>) -> Cmd<usize> {
+#[tauri::command]
+async fn announce(backend: State<'_, Backend>, ids: Vec<String>, tracker: Option<String>) -> Cmd<usize> {
     let engine = backend.engine()?;
     let mut asked = 0;
     for id in ids {
-        asked += engine.announce(&id, tracker.as_deref()).map_err(text)?;
+        asked += engine.announce(&id, tracker.as_deref()).await.map_err(text)?;
     }
     Ok(asked)
 }

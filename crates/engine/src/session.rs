@@ -31,7 +31,7 @@ use torrent_core::{
     magnet::Magnet,
     metainfo::{Info, Limits, Metainfo},
 };
-use torrent_drive::{Add, Check, Client, Config, Folder, Handle, SpeedLimits, Start, Stats, Wanted};
+use torrent_drive::{Add, Check, Client, Config, Folder, Handle, Order, SpeedLimits, Start, Stats, Wanted};
 
 /// The list, in the folder the session is given.
 const LIST: &str = "list.json";
@@ -190,6 +190,12 @@ pub(crate) struct Torrent {
     /// its trackers, its web seeds. From when it is said to the torrent to when it
     /// is written down: of two at once, what is kept is what the torrent was told last.
     changing: tokio::sync::Mutex<()>,
+    /// Its pieces are fetched from each file's start to its end, not the rarest first;
+    /// and how fast it may go. For this run, as whoever keeps the list last said, and
+    /// so each time it is put in the client: they are not kept here from one run to
+    /// the next, which is whoever said them's to do.
+    in_order: AtomicBool,
+    limits: Mutex<SpeedLimits>,
 }
 
 /// A torrent in the client.
@@ -223,6 +229,8 @@ impl Torrent {
             gone: AtomicBool::new(false),
             read_before: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
+            in_order: AtomicBool::new(false),
+            limits: Mutex::default(),
         })
     }
 
@@ -284,7 +292,32 @@ impl Torrent {
         }
     }
 
+    /// How fast it may go at the most, from now and each time it is started in this
+    /// run. Said to it at once where nobody is starting or stopping it at this moment,
+    /// and otherwise when it is put in the client: whoever says it again soon after
+    /// has it said either way.
+    pub fn set_limits(&self, limits: SpeedLimits) {
+        *self.limits.lock().unwrap() = limits;
+        if let Ok(here) = self.here.try_read()
+            && let Some(Here { handle, .. }) = here.as_ref()
+        {
+            handle.set_limits(limits);
+        }
+    }
+
+    /// Whether its pieces are to be fetched from each file's start to its end, from
+    /// now and each time it is started in this run: said to it by
+    /// [`Session::apply_order`].
+    pub fn set_in_order(&self, in_order: bool) {
+        self.in_order.store(in_order, Ordering::Relaxed);
+    }
+
+    pub fn in_order(&self) -> bool {
+        self.in_order.load(Ordering::Relaxed)
+    }
+
     /// Tells it of peers, if it is not stopped.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn tell_of(&self, peers: Vec<SocketAddr>) {
         if let Some(Here { handle, quiet: false }) = self.here.read().await.as_ref() {
             handle.add_peers(peers);
@@ -764,6 +797,44 @@ impl Session {
         Ok(())
     }
 
+    /// Tells a torrent in what order its pieces are to be fetched, as it was last said
+    /// ([`Torrent::set_in_order`]): what is said of it then, whoever says it last, is
+    /// what holds when two say it at once.
+    pub async fn apply_order(&self, torrent: &Torrent) {
+        if let Some(Here { handle, .. }) = torrent.here.read().await.as_ref() {
+            let _ = handle.set_order(order_of(torrent.in_order())).await;
+        }
+    }
+
+    /// Has a torrent's files be in another folder from now on, as they are there: none
+    /// is taken there, and none is taken away from where it was. For files put there by
+    /// somebody else, which are read before anything is fetched over them, as all of
+    /// them are; what of the torrent is not there is fetched there.
+    pub async fn relocate(self: &Arc<Self>, torrent: &Arc<Torrent>, folder: PathBuf) -> Result<(), String> {
+        let (session, torrent) = (self.clone(), torrent.clone());
+        through(async move { session.relocate_now(&torrent, folder).await }).await?
+    }
+
+    async fn relocate_now(&self, torrent: &Torrent, folder: PathBuf) -> Result<(), String> {
+        let mut here = torrent.here.write().await;
+        if !self.ours(torrent) {
+            return Err(NOT_IN_THE_LIST.to_owned());
+        }
+        if let Some(Here { handle, .. }) = here.take() {
+            torrent.stopped(handle.stats());
+            handle.stop().await;
+        }
+        {
+            let mut kept = torrent.kept.lock().unwrap();
+            (kept.folder, kept.unread) = (folder, true);
+        }
+        let quiet = torrent.paused();
+        let put = self.put_held(&mut here, torrent, Vec::new(), quiet).await;
+        drop(here);
+        self.save();
+        put
+    }
+
     /// Reads all of a torrent's files again, and takes nothing on trust of what is
     /// here: see [`Handle::recheck`]. This returns when it has begun; and if the run
     /// ends before it is done, it is done by the next.
@@ -1050,11 +1121,14 @@ impl Session {
             peers: if quiet { Vec::new() } else { peers },
             named_peers: Vec::new(),
             web_seeds: kept.web_seeds,
-            limits: SpeedLimits::default(),
+            limits: *torrent.limits.lock().unwrap(),
             files: kept.wanted.into(),
             quiet,
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
+        if torrent.in_order() {
+            let _ = handle.set_order(Order::InOrder).await;
+        }
         *here = Some(Here { handle, quiet });
         *torrent.read_before.lock().unwrap() = None;
         Ok(())
@@ -1075,6 +1149,11 @@ impl Session {
             tracing::error!("{}: the list of torrents could not be written: {e}", self.state.display());
         }
     }
+}
+
+/// How pieces that are wanted alike are chosen among.
+fn order_of(in_order: bool) -> Order {
+    if in_order { Order::InOrder } else { Order::Rarest }
 }
 
 /// What is done to a torrent's trackers.

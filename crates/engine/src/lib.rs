@@ -2,9 +2,9 @@
 //!
 //! Everything the apps know about BitTorrent goes through [`Engine`]: the desktop and Android
 //! app, the command-line client, and the players that read a file while it is still downloading.
-//! The types in [`model`] are what crosses that boundary. librqbit, which does the protocol
-//! work underneath, does not appear in this crate's public interface, so the implementation
-//! can change without the apps noticing.
+//! The types in [`model`] are what crosses that boundary. The engine underneath, our own
+//! (`torrent-drive` on `torrent-core`), does not appear in this crate's public interface,
+//! so the implementation can change without the apps noticing.
 
 // Read by nothing yet: the engine is put on it when the one under it is changed.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -18,8 +18,6 @@ pub mod model;
 pub mod outside;
 mod rss;
 mod schedule;
-// As `before`: nothing is on it yet.
-#[cfg_attr(not(test), allow(dead_code))]
 mod session;
 mod settings;
 mod shares;

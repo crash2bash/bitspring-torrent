@@ -228,6 +228,17 @@ pub(crate) struct Carried {
 
 /// What is said of a move that was given up.
 const GIVEN_UP: &str = "the move was given up";
+/// What a move is refused with where the disk it is to go to has not the room: so
+/// many bytes are to be written there, this, and the room there is.
+const NO_ROOM: &str = " bytes are to be written there, and there is room for ";
+
+/// Of a move that was refused ([`crate::Handle::move_to`]), what it would take on the
+/// disk it was to go to and what that disk has, bytes, where it was refused for that.
+pub fn no_room(why: &str) -> Option<(u64, u64)> {
+    let (before, room) = why.split_once(NO_ROOM)?;
+    let needed = before.rsplit(' ').next()?.parse().ok()?;
+    Some((needed, room.trim().parse().ok()?))
+}
 
 /// How a file is given a second name, and how one name in place of another where no
 /// file can have two: neither ever in the place of something that is there. And how
@@ -1096,7 +1107,7 @@ impl Files {
                 let Some((room, unit)) = new.parent().and_then(|folder| (how.room)(folder)) else { return Ok(()) };
                 let needed: u64 = moves[at..].iter().map(|(old, _)| on_disk(old, unit)).sum();
                 if room < needed {
-                    let what = format!("{needed} bytes are to be written there, and there is room for {room}");
+                    let what = format!("{needed}{NO_ROOM}{room}");
                     return Err(io::Error::new(io::ErrorKind::StorageFull, what));
                 }
                 Ok(())
@@ -2809,7 +2820,11 @@ mod tests {
         let no_room = |_: &Path| Some((29, 1));
         let how = How { link: &another_disk, rename: &will_not, room: &no_room };
         let refused = files.move_to(&info, &new, &how, &Carried::default());
-        assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::StorageFull));
+        assert!(matches!(&refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::StorageFull));
+        // And whoever asked for it can tell how much is wanted there, and how much there is.
+        assert!(
+            matches!(&refused, Err(NotMoved::Refused(error)) if super::no_room(&error.to_string()) == Some((30, 29)))
+        );
         assert!(at(&old, "a").exists() && !at(&new, "a").exists() && !at(&new, "b").exists());
         assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
         // Nor with room for the bytes of them and not for the two files they are in,

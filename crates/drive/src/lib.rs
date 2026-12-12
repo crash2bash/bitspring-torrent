@@ -26,7 +26,7 @@ pub use client::{
     written_down,
 };
 pub use dht::{DhtConfig, ROUTERS};
-pub use disk::{Check, Folder, Start};
+pub use disk::{Check, Folder, Start, no_room};
 pub use limit::SpeedLimits;
 pub use lsd::LsdConfig;
 pub use make::{Making, Measured, make, measure};

@@ -437,7 +437,7 @@ async fn main() -> anyhow::Result<()> {
         if announce_after.is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs)) {
             announce_after = None;
             for t in &snap.torrents {
-                println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None)?, t.name);
+                println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None).await?, t.name);
             }
         }
         for notice in engine.take_notices() {
@@ -492,7 +492,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         for t in &snap.torrents {
-            if show_trackers && let Ok(details) = engine.details(&t.id) {
+            if show_trackers && let Ok(details) = engine.details(&t.id).await {
                 // When each is asked next changes every second; that is printed, not waited for.
                 let still = |rows: &[TrackerEntry]| rows.iter().cloned().map(|r| TrackerEntry { next_in_secs: None, ..r }).collect::<Vec<_>>();
                 if trackers_told.get(&t.id).is_none_or(|was| still(was) != still(&details.trackers)) {
@@ -503,7 +503,7 @@ async fn main() -> anyhow::Result<()> {
                     trackers_told.insert(t.id.clone(), details.trackers);
                 }
             }
-            if show_web_seeds && let Ok(details) = engine.details(&t.id) {
+            if show_web_seeds && let Ok(details) = engine.details(&t.id).await {
                 // What each has given grows all the time; that is printed, not waited for.
                 let still = |rows: &[torrent_engine::WebSeedEntry]| rows.iter().cloned().map(|r| torrent_engine::WebSeedEntry { downloaded_bytes: 0, ..r }).collect::<Vec<_>>();
                 if web_seeds_told.get(&t.id).is_none_or(|was| still(was) != still(&details.web_seeds)) {
@@ -514,7 +514,7 @@ async fn main() -> anyhow::Result<()> {
                     web_seeds_told.insert(t.id.clone(), details.web_seeds);
                 }
             }
-            if show_map && let Ok(details) = engine.details(&t.id) {
+            if show_map && let Ok(details) = engine.details(&t.id).await {
                 let chosen = map_line(&t.pieces, &[], 1);
                 let whole = map_line(&details.pieces, &details.pieces_chosen, 5);
                 if maps_told.get(&t.id).is_none_or(|(a, b)| *a != chosen || *b != whole) {
