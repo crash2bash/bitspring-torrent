@@ -17,7 +17,8 @@ use std::{
 
 use crate::{
     hash,
-    ids::InfoHash,
+    ids::{InfoHash, Sha256Digest},
+    layers,
     picker::PeerKey,
     time::Time,
     torrent::{Hello, Outgoing},
@@ -57,8 +58,12 @@ pub enum Output {
     NoUse {
         peer: PeerKey,
     },
-    /// The description, whole, with the hash the link has. Nothing more comes after it.
+    /// The description, whole, with the hash the link has. Nothing more comes after it,
+    /// unless more is asked for ([`Fetch::ask_layers`]).
     Done(Vec<u8>),
+    /// What the pieces of the files are to hash to, which was asked for after the
+    /// description: see [`layers::Output::Done`]. Nothing more comes after it.
+    Layers(BTreeMap<Sha256Digest, Vec<Sha256Digest>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +111,9 @@ pub struct Fetch {
     sole: Option<PeerKey>,
     out: VecDeque<Output>,
     done: bool,
+    /// What is asked of the same peers once the description is here: what the pieces
+    /// of its files are to hash to, of a torrent whose description does not say.
+    layers: Option<Box<layers::Fetch>>,
 }
 
 fn pieces_of(size: u32) -> u32 {
@@ -128,11 +136,37 @@ impl Fetch {
             sole: None,
             out: VecDeque::new(),
             done: false,
+            layers: None,
+        }
+    }
+
+    /// The description has come and does not say what the pieces of its files are to
+    /// hash to: that is asked of whoever is here, and of whoever comes, and given with
+    /// [`Output::Layers`]. Those that are here stay as they are, with what they have
+    /// said.
+    pub fn ask_layers(&mut self, mut layers: layers::Fetch, now: Time) {
+        if self.done {
+            self.peers.keys().for_each(|key| layers.peer_connected(*key, now));
+            self.layers = Some(Box::new(layers));
         }
     }
 
     pub fn poll(&mut self) -> Option<Output> {
-        self.out.pop_front()
+        if let Some(output) = self.out.pop_front() {
+            return Some(output);
+        }
+        Some(match self.layers.as_mut()?.poll()? {
+            layers::Output::Send { peer, message } => Output::Send { peer, message },
+            layers::Output::Lied { peer } => {
+                self.peers.remove(&peer);
+                Output::Lied { peer }
+            }
+            layers::Output::NoUse { peer } => {
+                self.peers.remove(&peer);
+                Output::NoUse { peer }
+            }
+            layers::Output::Done(layers) => Output::Layers(layers),
+        })
     }
 
     pub fn is_done(&self) -> bool {
@@ -142,6 +176,9 @@ impl Fetch {
     /// How many pieces are here and how many there are, once it is known how long the
     /// description is.
     pub fn progress(&self) -> Option<(u32, u32)> {
+        if let Some(layers) = &self.layers {
+            return Some(layers.progress());
+        }
         let here = self.slots.iter().filter(|slot| matches!(slot, Slot::Here(_))).count() as u32;
         self.size.map(|_| (here, self.slots.len() as u32))
     }
@@ -175,9 +212,15 @@ impl Fetch {
         if hello.fast {
             self.out.push_back(Output::Send { peer: key, message: Outgoing::HaveNone });
         }
+        if let Some(layers) = &mut self.layers {
+            layers.peer_connected(key, now);
+        }
     }
 
     pub fn peer_closed(&mut self, key: PeerKey) {
+        if let Some(layers) = &mut self.layers {
+            layers.peer_closed(key);
+        }
         if self.peers.remove(&key).is_some() {
             for slot in &mut self.slots {
                 if matches!(slot, Slot::Asked(of, _) if *of == key) {
@@ -187,10 +230,12 @@ impl Fetch {
         }
     }
 
-    /// A peer said something. Anything that is not about the description is passed by.
+    /// A peer said something. Anything that is not about the description, or about what
+    /// is asked for after it, is passed by.
     pub fn message(&mut self, key: PeerKey, message: &Message<'_>, now: Time) {
-        if self.done {
-            return;
+        let done = self.done;
+        if let Some(layers) = &mut self.layers {
+            layers.message(key, message, now);
         }
         let Message::Extended { id, payload } = *message else { return };
         let Some(peer) = self.peers.get_mut(&key) else { return };
@@ -214,12 +259,16 @@ impl Fetch {
                 }
             }
             OUR_ID => match MetadataMessage::decode(payload) {
-                Ok(MetadataMessage::Data { piece, data, .. }) => self.came(key, piece, data),
-                Ok(MetadataMessage::Reject { piece }) => {
+                Ok(MetadataMessage::Data { piece, data, .. }) if !done => self.came(key, piece, data),
+                Ok(MetadataMessage::Reject { piece }) if !done => {
                     peer.unwilling = true;
                     self.take_back(key, piece);
                 }
-                // We have nothing to give yet, and say so.
+                // All of it is here already.
+                Ok(MetadataMessage::Data { .. } | MetadataMessage::Reject { .. }) => {}
+                // We have nothing to give yet, and say so. With all of it here, the
+                // torrent that comes of it is what answers.
+                Ok(MetadataMessage::Request { .. }) if done => {}
                 Ok(MetadataMessage::Request { piece }) => {
                     if let Some(id) = peer.their_id {
                         let payload = MetadataMessage::Reject { piece }.encode();
@@ -230,11 +279,16 @@ impl Fetch {
             },
             _ => {}
         }
-        self.ask(now);
+        if !done {
+            self.ask(now);
+        }
     }
 
     /// Time has passed. To be called about once a second.
     pub fn tick(&mut self, now: Time) {
+        if let Some(layers) = &mut self.layers {
+            layers.tick(now);
+        }
         if self.done {
             return;
         }
@@ -514,6 +568,52 @@ mod tests {
         gives(&mut fetch, giver, &info, 5, at(3));
         assert_eq!(drain(&mut fetch), [Output::Done(info)]);
         assert!(fetch.is_done());
+    }
+
+    #[test]
+    fn what_the_pieces_are_to_hash_to_is_asked_of_the_same_peers_when_the_description_is_here() {
+        use crate::{layout::BLOCK, merkle::FileTree, wire::HashRequest};
+        let info = description(100);
+        let mut fetch = fetch_of(&info);
+        comes(&mut fetch, 1, 3, 100, at(0));
+        drain(&mut fetch);
+        // Nothing is asked for before the description is here.
+        let layer: Vec<Sha256Digest> = (0..5u8).map(|piece| hash::sha256(&[piece])).collect();
+        let tree = FileTree::over_pieces(layer.clone(), 2).unwrap();
+        let wanted = || layers::Fetch::new(2 * BLOCK, &[(tree.root(), 5)]).unwrap();
+        fetch.ask_layers(wanted(), at(0));
+        gives(&mut fetch, 1, &info, 0, at(1));
+        assert_eq!(drain(&mut fetch), [Output::Done(info.clone())]);
+        // Then it is asked of who is here, with nothing said anew; and one that comes
+        // is greeted as any is.
+        fetch.ask_layers(wanted(), at(1));
+        let request = HashRequest { pieces_root: tree.root().0, base_layer: 1, index: 0, length: 8, proof_layers: 2 };
+        let asks = Output::Send { peer: PeerKey(1), message: Outgoing::HashRequest(request) };
+        assert_eq!((drain(&mut fetch), fetch.progress()), (vec![asks], Some((0, 1))));
+        comes(&mut fetch, 2, 9, 100, at(1));
+        let greeting = drain(&mut fetch);
+        assert!(matches!(greeting[..], [Output::Send { .. }, Output::Send { message: Outgoing::HaveNone, .. }]));
+        // One that asks for the description is not answered here, where no more is
+        // asked: the torrent that comes of it answers. What comes of the description
+        // now is passed by, and time passing lets nobody go for having none to give.
+        let asked = MetadataMessage::Request { piece: 0 }.encode();
+        fetch.message(PeerKey(2), &Message::Extended { id: OUR_ID, payload: &asked }, at(2));
+        gives(&mut fetch, 1, &info, 0, at(2));
+        fetch.tick(at(25));
+        assert_eq!(drain(&mut fetch), []);
+        // One that does not answer is no use; what was asked of it is asked of the
+        // other, and what that gives is what there is to know.
+        fetch.tick(at(32));
+        let after = drain(&mut fetch);
+        let asks = Output::Send { peer: PeerKey(2), message: Outgoing::HashRequest(request) };
+        assert_eq!(after, [Output::NoUse { peer: PeerKey(1) }, asks]);
+        let (hashes, proof) = tree.prove(1, 0, 8, 2).unwrap();
+        let hashes: Vec<u8> = hashes.iter().chain(&proof).flat_map(|hash| hash.0).collect();
+        fetch.message(PeerKey(1), &Message::Hashes { request, hashes: &hashes }, at(33));
+        assert_eq!(drain(&mut fetch), []);
+        fetch.message(PeerKey(2), &Message::Hashes { request, hashes: &hashes }, at(33));
+        assert_eq!(drain(&mut fetch), [Output::Layers(BTreeMap::from([(tree.root(), layer)]))]);
+        assert_eq!(fetch.progress(), Some((1, 1)));
     }
 
     #[test]

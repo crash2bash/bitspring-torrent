@@ -46,6 +46,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `mse` | What goes between two peers hidden from whoever is between them (Message Stream Encryption): a key agreed on, the torrent shown to be the same one, and RC4 from there, as either side of the exchange |
 | `lsd` | Who on this network has a torrent, asked of the network itself (Local Service Discovery, BEP 14): what is said to everybody there, how often, and what is made of what they say |
 | `metadata` | A torrent's description asked of peers, for one known only by a magnet link (BEP 9): asked in pieces of whoever has it, believed only with the hash the link has, and whoever gave what was not it is not asked again |
+| `layers` | What the pieces of a v2 torrent's files are to hash to, asked of peers after its description (BEP 52): in runs with the hashes above them, each held against the root of its file, which the description has |
 | `exchange` | Peers telling one another of their peers (BEP 11): what each has been told, what has changed since, and a peer heard no more often than it may speak |
 | `portmap` | A port of the router's, asked for so that peers can come: NAT-PMP (RFC 6886) and UPnP, the bytes to send and the reading of what comes back, and whether what answers is somewhere a router of ours could be |
 | `punch` | Two peers behind routers, brought together by one that both are connected to (holepunching, BEP 55): who told of whom, what was asked of whom, and how often anything is done at one peer's word. The torrent does the rest, since it knows its peers |
@@ -272,9 +273,9 @@ wants nothing gives the turn back at once, so there are never more turns than we
 ## What comes next, in order
 
 1. ~~A torrent that downloads, in simulation.~~ Here: `torrent` and `sim`. Left for when
-   there is something to drive them: the hash trees of v2 asked of peers (the hashes
-   of pieces are given to those that ask, `Torrent::give_hashes`), and what `suggest`
-   says acted on.
+   there is something to drive them: the hashes of the blocks of a piece asked of peers
+   (those of pieces are asked for, `layers`, and given to those that ask,
+   `Torrent::give_hashes`), and what `suggest` says acted on.
 2. ~~The same torrent on a real network.~~ Here: `torrent-drive` (`crates/drive`), which
    has the sockets, the disk and the clock: TCP, HTTP and UDP trackers, pieces hashed in
    memory and written in one go, and a journal of what was written so that a torrent taken
@@ -291,7 +292,8 @@ did not answer told one way from another, a node of the DHT going by a number ma
 from the address it is seen at, a tracker told when more is wanted after all, and the
 pieces of a torrent that is made hashed on threads of their own, and a torrent of the
 second version only fetched and given from its file, with what its pieces are to
-hash to given to peers that ask. `vendor/README.md` is the list.
+hash to given to peers that ask, and asked of them for one known by a link
+(`layers`). `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

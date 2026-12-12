@@ -458,6 +458,44 @@ impl Info {
         })
     }
 
+    /// The files of a torrent of the second version only whose pieces' hashes are not in
+    /// its description: each that is more than a piece, once, by its root and with how
+    /// many pieces it has. What `piece layers` in a `.torrent` file is to have, and
+    /// what one who has the description alone asks peers for ([`crate::layers`]).
+    /// `None` for a torrent of another kind.
+    pub fn layers_wanted(&self) -> Option<Vec<(Sha256Digest, u32)>> {
+        if self.version != Version::V2 {
+            return None;
+        }
+        let mut wanted: Vec<(Sha256Digest, u32)> = Vec::new();
+        let mut seen = HashSet::new();
+        for (file, entry) in self.files.iter().enumerate() {
+            let pieces = self.layout.pieces_of(file).len() as u32;
+            if let Some(root) = entry.pieces_root.filter(|root| entry.length > 0 && pieces > 1 && seen.insert(*root)) {
+                wanted.push((root, pieces));
+            }
+        }
+        Some(wanted)
+    }
+
+    /// What the pieces of the files are to hash to is known from now on
+    /// ([`Info::v2_pieces`]), by these hashes of the pieces of each file that is more
+    /// than a piece, by its root: if they are all here, as many as each file has
+    /// pieces, and come to its root. Wherever they are from, they are held against the
+    /// roots here, which are the description's. Whether it is known.
+    pub fn take_layers(&mut self, layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> bool {
+        let Some(wanted) = self.layers_wanted() else { return false };
+        let right = |(root, pieces): &(Sha256Digest, u32)| {
+            let layer = layers.get(root).filter(|layer| layer.len() == *pieces as usize);
+            layer.is_some_and(|layer| merkle::verify_piece_layer(layer, self.piece_length, root))
+        };
+        if !wanted.iter().all(right) {
+            return false;
+        }
+        self.v2_pieces = v2_pieces(self, layers);
+        self.v2_pieces.is_some()
+    }
+
     /// What the pieces of the file with this root are to hash to, in a v2 torrent, where
     /// the file is more than a piece: what its `.torrent` file has for it in `piece
     /// layers`, for whoever asks. `None` where that is not known, or no file has it.
@@ -728,6 +766,26 @@ fn piece_layers(root: &Node<'_>, info: &Info) -> Result<BTreeMap<Sha256Digest, V
         layers.insert(pieces_root, layer);
     }
     Ok(layers)
+}
+
+/// A `.torrent` file of a description and the hashes of the pieces of its files, by
+/// their roots: the two that one known by a link is put together from, as whoever made
+/// the torrent would have written them, for another time.
+pub fn with_piece_layers(info: &[u8], layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> Vec<u8> {
+    let hashes: usize = layers.values().map(|layer| 48 + 32 * layer.len()).sum();
+    let mut torrent = Vec::with_capacity(info.len() + hashes + 32);
+    torrent.extend_from_slice(b"d4:info");
+    torrent.extend_from_slice(info);
+    torrent.extend_from_slice(b"12:piece layersd");
+    // In the order of their roots, which is the order a dictionary is written in.
+    for (root, layer) in layers {
+        torrent.extend_from_slice(b"32:");
+        torrent.extend_from_slice(&root.0);
+        torrent.extend_from_slice(format!("{}:", 32 * layer.len()).as_bytes());
+        layer.iter().for_each(|hash| torrent.extend_from_slice(&hash.0));
+    }
+    torrent.extend_from_slice(b"ee");
+    torrent
 }
 
 /// What every piece of a v2 torrent is to hash to, from the roots of its files and the
@@ -1369,6 +1427,62 @@ mod tests {
         let small = V2Piece { sum: Sha256Digest([0x22; 32]), alone: true };
         assert_eq!(info.v2_pieces, Some([&sums[..], &[small]].concat()));
         assert_eq!(Info::from_bytes(&written.encode(), &Limits::default()).unwrap().0.v2_pieces, None);
+    }
+
+    #[test]
+    fn a_description_takes_what_its_pieces_are_to_hash_to_from_wherever_it_comes() {
+        // Two files of three pieces that are the same file, one of less than a piece,
+        // one of nothing and one of five pieces.
+        let files = tree([
+            ("a.bin", leaf(40000, 0x11)),
+            ("b.bin", leaf(100, 0x33)),
+            ("c.bin", leaf(40000, 0x11)),
+            ("d.bin", leaf(0, 0)),
+            ("e.bin", leaf(70000, 0x22)),
+        ]);
+        let written = v2_torrent("several", files).encode();
+        let (mut info, _) = Info::from_bytes(&written, &Limits::default()).unwrap();
+        let (three, five) = (root_of(0x11, 40000), root_of(0x22, 70000));
+        assert_eq!((info.layers_wanted(), &info.v2_pieces), (Some(vec![(three, 3), (five, 5)]), &None));
+        // Not without all of them, nor with one that is another file's, or has a
+        // hash too few, or one too many that stands for no piece.
+        let right = BTreeMap::from([(three, layer_of(0x11, 3)), (five, layer_of(0x22, 5))]);
+        let with = |root: Sha256Digest, layer: Vec<Sha256Digest>| {
+            let mut layers = right.clone();
+            layers.insert(root, layer);
+            layers
+        };
+        let padded = [layer_of(0x11, 3), vec![merkle::pad_hash(0)]].concat();
+        assert_eq!(merkle::root_of_layer(&padded, 0), merkle::root_of_layer(&layer_of(0x11, 3), 0));
+        let wrong = [
+            BTreeMap::new(),
+            BTreeMap::from([(three, layer_of(0x11, 3))]),
+            with(three, layer_of(0x22, 3)),
+            with(five, layer_of(0x22, 4)),
+            with(three, padded),
+        ];
+        for layers in wrong {
+            assert!(!info.take_layers(&layers) && info.v2_pieces.is_none());
+        }
+        assert!(info.take_layers(&right));
+        let pieces = info.v2_pieces.clone().unwrap();
+        assert_eq!(pieces.len(), 3 + 1 + 3 + 5);
+        assert_eq!(
+            (pieces[3], pieces[7]),
+            (V2Piece { sum: root_of(0x33, 100), alone: true }, V2Piece { sum: layer_of(0x22, 5)[0], alone: false })
+        );
+        // And written with its description as a `.torrent` file, it is that torrent.
+        let meta = Metainfo::from_bytes(&with_piece_layers(&written, &right), &Limits::default()).unwrap();
+        assert_eq!((meta.info.v2_pieces, &meta.piece_layers), (Some(pieces), &right));
+        assert_eq!(meta.info_hash.v2(), Some(sha256(&written)));
+        // One of files of no more than a piece each wants nothing, and has it.
+        let written = v2_torrent("small", tree([("a.bin", leaf(100, 1)), ("b.bin", leaf(PIECE, 2))])).encode();
+        let (mut info, _) = Info::from_bytes(&written, &Limits::default()).unwrap();
+        assert!(info.layers_wanted() == Some(Vec::new()) && info.take_layers(&BTreeMap::new()));
+        assert_eq!(info.v2_pieces.map(|pieces| pieces.len()), Some(2));
+        // And a torrent of the first version has no such thing.
+        let (mut info, _) = Info::from_bytes(&hybrid().encode(), &Limits::default()).unwrap();
+        assert!(info.layers_wanted().is_none() && !info.take_layers(&right));
     }
 
     #[test]

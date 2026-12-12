@@ -13,6 +13,7 @@ pub mod dht;
 pub mod exchange;
 pub mod hash;
 pub mod ids;
+pub mod layers;
 pub mod layout;
 pub mod limit;
 pub mod lsd;

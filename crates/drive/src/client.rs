@@ -12,7 +12,7 @@
 //! for once, and then the torrent is as any other.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -32,6 +32,7 @@ use tokio::{
 use torrent_core::{
     Bitfield, InfoHash, PeerId, choice, hash,
     ids::Sha256Digest,
+    layers,
     layout::BLOCK,
     magnet::Magnet,
     merkle::FileTree,
@@ -149,13 +150,14 @@ impl Default for Config {
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// A torrent with the hash trees of v2 and nothing else, and what its pieces are to
-    /// hash to not known: its description alone, or a link to it. A `.torrent` file
-    /// has that beside the description; it is not asked of peers yet, and a piece
-    /// cannot be checked without it.
+    /// A torrent with the hash trees of v2, known by those alone, and what its pieces
+    /// are to hash to not known: its description alone, or a link to one that turns
+    /// out to be of both versions. A `.torrent` file has that beside the description,
+    /// and of one of the second version only that is known by a link it is asked of
+    /// peers; a piece cannot be checked without it.
     #[error(
-        "a torrent of the second version only, of which no more than its description is here: \
-         what its pieces are to hash to is in its file, and is not asked of peers yet"
+        "a torrent known by the second version alone, of which what its pieces are to hash to is not here: \
+         that is in the torrent's file, and is asked of peers for one of that version only that is known by a link"
     )]
     OnlyV2,
     #[error("the torrent is here already")]
@@ -621,20 +623,66 @@ fn kept_description(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<In
     if !(v1 && v2) {
         return None;
     }
-    Info::from_bytes(&bytes, &Limits::default()).ok().map(|(info, _)| info)
+    let (mut info, _) = Info::from_bytes(&bytes, &Limits::default()).ok()?;
+    // What the pieces of one of the second version only are to hash to is not in
+    // its description: it was asked of peers, and is kept beside it as the torrent's
+    // file would have had it. Unless no file of it is more than a piece, and its
+    // description says all there is.
+    if info.v2_pieces.is_none() && info.layers_wanted().is_some() {
+        if let Some(whole) = kept_torrent(state, swarm, hash) {
+            return Some(whole);
+        }
+        info.take_layers(&BTreeMap::new());
+    }
+    Some(info)
+}
+
+/// Where a torrent of the second version is kept as its file would have been, once
+/// peers have given what its pieces are to hash to.
+fn torrent_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
+    description_path(state, swarm).with_extension("torrent")
+}
+
+/// The torrent kept from another time with what its pieces are to hash to, if it is
+/// there and is this torrent: which is held against its description like any
+/// torrent's file, and the description against the hash.
+fn kept_torrent(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<Info> {
+    let path = torrent_path(state, swarm);
+    let limits = Limits::default();
+    let length = std::fs::metadata(&path).ok()?.len();
+    if length == 0 || length > limits.max_bytes as u64 {
+        return None;
+    }
+    let torrent = Metainfo::from_bytes(&std::fs::read(&path).ok()?, &limits).ok()?;
+    let this = hash.v2().is_some() && torrent.info_hash.v2() == hash.v2();
+    (this && torrent.info.v2_pieces.is_some()).then_some(torrent.info)
 }
 
 /// Keeps a description, whole or not at all: written beside where it goes and moved there.
 fn keep_description(state: &Path, swarm: &[u8; 20], bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write;
     std::fs::create_dir_all(state)?;
-    let path = description_path(state, swarm);
-    let fresh = path.with_extension("info-new");
+    keep_whole(&description_path(state, swarm), bytes)
+}
+
+/// Keeps a description with what its pieces are to hash to, as a torrent's file.
+fn keep_torrent(state: &Path, swarm: &[u8; 20], info: &[u8], layers: &Layers) -> io::Result<()> {
+    keep_whole(&torrent_path(state, swarm), &torrent_core::metainfo::with_piece_layers(info, layers))
+}
+
+/// What the pieces of a torrent's files are to hash to, by the roots of the files.
+type Layers = BTreeMap<Sha256Digest, Vec<Sha256Digest>>;
+
+/// Writes a file whole or not at all: beside where it goes, and moved there.
+fn keep_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut fresh = path.as_os_str().to_owned();
+    fresh.push("-new");
+    let fresh = PathBuf::from(fresh);
     let _ = std::fs::remove_file(&fresh);
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&fresh)?;
     file.write_all(bytes)?;
     file.sync_all()?;
-    std::fs::rename(&fresh, &path)
+    std::fs::rename(&fresh, path)
 }
 
 /// Whether it is known what the pieces of a torrent are to hash to, by the hash it is
@@ -1139,6 +1187,7 @@ impl Client {
             start,
             swarm,
             only_v2,
+            undescribed: None,
             events: events.clone(),
             lines: HashMap::new(),
             next_key: 0,
@@ -1474,11 +1523,12 @@ struct Heard {
 }
 
 /// Whether something a peer said while it was asked what the torrent is, is for the
-/// torrent to hear: not what was of the description, which has been heard, nor a
-/// block, which nobody asked it for.
+/// torrent to hear: not what was of the description, which has been heard, nor the
+/// hashes that were asked for after it, nor a block, which nobody asked it for.
 fn for_the_torrent(message: &torrent_core::wire::Message<'_>) -> bool {
     use torrent_core::wire::Message;
-    !matches!(message, Message::KeepAlive | Message::Piece { .. } | Message::Extended { id: 1.., .. })
+    let heard = matches!(message, Message::Hashes { .. } | Message::HashReject(_) | Message::Extended { id: 1.., .. });
+    !(heard || matches!(message, Message::KeepAlive | Message::Piece { .. }))
 }
 
 /// Whether a peer asks for a piece of the description. One that asks while the
@@ -1944,6 +1994,9 @@ struct Running {
     swarm: [u8; 20],
     /// It is known by the longer hash of the second version and no other.
     only_v2: bool,
+    /// Its description, as it was read and as it came, while what its pieces are to
+    /// hash to is asked of peers: of one of the second version only, known by a link.
+    undescribed: Option<(Info, Vec<u8>)>,
     events: mpsc::Sender<Event>,
     lines: HashMap<PeerKey, Conn>,
     next_key: u32,
@@ -2035,7 +2088,9 @@ impl Running {
         match &self.what {
             What::Opening(info, _) => info.private,
             What::Here(whole) => whole.info.private,
-            What::Asking(_) | What::Still => false,
+            // Its description is here and says so, while more is asked of its peers.
+            What::Asking(_) => self.undescribed.as_ref().is_some_and(|(info, _)| info.private),
+            What::Still => false,
         }
     }
 
@@ -2628,23 +2683,14 @@ impl Running {
 
     /// The description has come, from peers and with the hash it should have.
     fn described(&mut self, bytes: Vec<u8>) {
-        let info = match Info::from_bytes(&bytes, &Limits::default()) {
-            Ok((info, _)) => Arc::new(info),
+        let mut info = match Info::from_bytes(&bytes, &Limits::default()) {
+            Ok((info, _)) => info,
             Err(error) => return self.stand_still(format!("the torrent's description cannot be read: {error}")),
         };
         // Whoever is connected was greeted as by one who knows nothing, and has said what
         // it has to one who could not tell what that meant: which was kept, and they are
-        // the torrent's peers when its disk is open (`Running::take_up`). Where one that
-        // came to us says it listens is not where it came from: it is kept too, for if
-        // it is gone back to. Not one that only a stranger told of, if strangers are not
-        // to be heard.
-        if let What::Asking(fetch) = &self.what {
-            for (key, conn) in self.lines.iter_mut().filter(|(_, conn)| !conn.we_went) {
-                if let Some(port) = fetch.listens(*key) {
-                    conn.listens = Some(SocketAddr::new(conn.addr.ip(), port));
-                }
-            }
-        }
+        // the torrent's peers when its disk is open (`Running::take_up`). Not one that
+        // only a stranger told of, if strangers are not to be heard.
         self.lines.retain(|_, conn| !(info.private && conn.stranger && conn.we_went));
         // Nor one from where a lie came, of what the torrent is: nobody from there is
         // met again, and one that is here already is not kept for having come sooner.
@@ -2676,10 +2722,50 @@ impl Running {
         }
         self.name = Some(info.name.clone());
         // What its pieces are to hash to is not in its description, where it is of the
-        // second version and known by that: it stands here. After what is its
-        // trackers' affair alone has been made so, and not before.
+        // second version and known by that: it is asked of the peers the description
+        // came from, and of whoever comes, and the torrent is taken up when it is
+        // here. After what is its trackers' affair alone has been made so, and not
+        // before. One whose files are each no more than a piece has it all in its
+        // description; and one that turns out to be of both versions stands here.
         if !checked(&info, self.only_v2) {
+            let now = self.now();
+            let wanted = info.layers_wanted().filter(|_| self.only_v2);
+            let asked = wanted.as_ref().and_then(|wanted| layers::Fetch::new(info.piece_length, wanted));
+            match (asked, &mut self.what) {
+                (Some(asked), What::Asking(fetch)) => {
+                    fetch.ask_layers(asked, now);
+                    self.undescribed = Some((info, bytes));
+                    return self.tell();
+                }
+                (None, _) if wanted.is_some_and(|wanted| wanted.is_empty()) && info.take_layers(&BTreeMap::new()) => {}
+                _ => return self.stand_still(Error::OnlyV2.to_string()),
+            }
+        }
+        self.take_up_described(Arc::new(info), bytes, None);
+    }
+
+    /// What the pieces of the torrent's files are to hash to has come from its peers,
+    /// each run of it held against the root of its file: with its description, that is
+    /// the torrent.
+    fn layered(&mut self, layers: Layers) {
+        let Some((mut info, bytes)) = self.undescribed.take() else { return };
+        if !info.take_layers(&layers) {
             return self.stand_still(Error::OnlyV2.to_string());
+        }
+        self.take_up_described(Arc::new(info), bytes, Some(layers));
+    }
+
+    /// All that the torrent is has come from its peers: it is kept for another time,
+    /// and its disk is opened.
+    fn take_up_described(&mut self, info: Arc<Info>, bytes: Vec<u8>, layers: Option<Layers>) {
+        // Where one that came to us says it listens is not where it came from: it is
+        // kept, for if it is gone back to.
+        if let What::Asking(fetch) = &self.what {
+            for (key, conn) in self.lines.iter_mut().filter(|(_, conn)| !conn.we_went) {
+                if let Some(port) = fetch.listens(*key) {
+                    conn.listens = Some(SocketAddr::new(conn.addr.ip(), port));
+                }
+            }
         }
         // Where its files are to be read first, which may be long, nobody is kept
         // waiting for it: they are let go, and gone back to first of all. So are
@@ -2691,7 +2777,11 @@ impl Running {
         }
         let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
         let opening = tokio::task::spawn_blocking(move || {
-            keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, with))
+            keep_description(&state, &swarm, &bytes)?;
+            if let Some(layers) = layers {
+                keep_torrent(&state, &swarm, &bytes, &layers)?;
+            }
+            open(opened, with)
         });
         // Its files are read from now, if they are to be, and not from when it is
         // first said how far that has come.
@@ -3313,6 +3403,7 @@ impl Running {
                 Some(metadata::Output::Lied { peer }) => self.shut_out(peer, true, false),
                 Some(metadata::Output::NoUse { peer }) => self.shut_out(peer, false, false),
                 Some(metadata::Output::Done(bytes)) => self.described(bytes),
+                Some(metadata::Output::Layers(layers)) => self.layered(layers),
                 None => break,
             }
         }

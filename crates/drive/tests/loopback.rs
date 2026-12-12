@@ -826,8 +826,9 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     same(&seed_dir.join("files/second"), &leech_dir.join("files/second"), &files);
 
     // Known by no more than its description, what its pieces are to hash to is not
-    // known, and it is not asked of peers yet: it is not taken so; and known by a
-    // link, its description is fetched, and it stands there, saying why.
+    // known: it is not taken so. Known by a link, its description is asked of its
+    // peers and then what the pieces of its files are to hash to, of those of more
+    // than a piece: and it is fetched like any other.
     let alone = Info::from_bytes(&parsed.info.raw, &Limits::default()).unwrap().0;
     let bare = Add { info: Some(Arc::new(alone)), ..adding(&torrent, &link_dir, Start::Journal) };
     let linking = client().await;
@@ -837,10 +838,24 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     assert_eq!(magnet.info_hash, parsed.info_hash);
     let link = Add::magnet(&magnet, link_dir.join("files"), link_dir.join("state"));
     let mut linked = linking.add(Add { peers: vec![([127, 0, 0, 1], seeding.port()).into()], ..link }).await.unwrap();
-    let stood = until(&mut linked, |stats| stats.error.is_some()).await;
-    assert!(stood.error.unwrap().contains("second version only"));
+    whole(&mut linked).await;
+    assert_eq!((linked.stats().pieces, linked.stats().wasted, linked.stats().error.clone()), (9, 0, None));
     linked.stop().await;
+    drop(linking);
     seed.stop().await;
+    same(&seed_dir.join("files/second"), &link_dir.join("files/second"), &files);
+    // What its pieces are to hash to was kept with its description, as the torrent's
+    // file has it: another time it is known with nobody to ask, and is here whole.
+    let kept =
+        fs::read(link_dir.join("state").join(format!("{}.torrent", torrent_core::ids::to_hex(&long.truncated()))));
+    let kept = Metainfo::from_bytes(&kept.unwrap(), &Limits::default()).unwrap();
+    assert_eq!((kept.info_hash, kept.piece_layers.len()), (parsed.info_hash, 2));
+    let later = client().await;
+    let link = Add::magnet(&magnet, link_dir.join("files"), link_dir.join("state"));
+    let mut linked = later.add(link).await.unwrap();
+    whole(&mut linked).await;
+    assert_eq!((linked.stats().have, linked.stats().downloaded), (9, 0));
+    linked.stop().await;
     for dir in [seed_dir, leech_dir, link_dir] {
         let _ = fs::remove_dir_all(dir);
     }

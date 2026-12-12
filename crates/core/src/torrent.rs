@@ -240,6 +240,8 @@ pub enum Outgoing {
     Request(BlockRequest),
     Cancel(BlockRequest),
     Reject(BlockRequest),
+    /// Hashes of a file's tree are asked for (BEP 52).
+    HashRequest(HashRequest),
     /// Hashes of a file's tree that were asked for, and after them those that prove
     /// them, thirty-two bytes each (BEP 52).
     Hashes {
@@ -270,6 +272,7 @@ impl Outgoing {
             Outgoing::Request(request) => Message::Request(*request),
             Outgoing::Cancel(request) => Message::Cancel(*request),
             Outgoing::Reject(request) => Message::RejectRequest(*request),
+            Outgoing::HashRequest(request) => Message::HashRequest(*request),
             Outgoing::Hashes { request, hashes } => Message::Hashes { request: *request, hashes },
             Outgoing::HashReject(request) => Message::HashReject(*request),
             Outgoing::Port(port) => Message::Port(*port),

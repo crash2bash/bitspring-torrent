@@ -500,7 +500,8 @@ peers over uTP alone, through a proxy, is not started. What comes to us comes as
 ever, and the DHT, local discovery and the router are asked as ever: they are
 their own settings, for whoever sets a proxy to be hidden to turn off.
 
-**A torrent of the second version only is fetched and given, from its file.** Such a
+**A torrent of the second version only is fetched and given, from its file or by a
+link.** Such a
 torrent (BEP 52) has no hash of a piece: every file begins a piece and has a tree of
 hashes, the leaves the hashes of its blocks of 16 KiB, and its description has the
 root. A `.torrent` file has beside the description the hashes of the pieces of every
@@ -513,7 +514,20 @@ kept of it. One that is both (a hybrid) is the torrent of the first version it a
 is, as before; known by a link that has its longer hash alone, it is among those
 that go by the trees, and is not held against the hashes of the first kind it turns
 out to have, which are another word for what its files are and not theirs. Known by
-a link, or by its description alone, one of the second version is not taken: see
+a link, its description is asked of its peers like any other's, and then what the
+pieces of its files are to hash to, of each file that is more than a piece: up to
+five hundred and twelve hashes at a time, four runs of one peer at once, each with
+the hashes above it that bring it to the file's root. What does not come to the root
+is a lie, and whoever told it is not met again; an answer of another shape, none in
+half a minute from one that gives nothing meanwhile, or four noes in a row, and
+the peer is let go as no use, having been left alone a second longer after each no.
+Room is made for hashes as they come and are right, not for as many as a
+description says there are. With all of them here the torrent is taken up with
+whoever is connected, and is kept beside its description as its `.torrent` file
+would have been, so that another time it is known with nobody to ask. One whose
+files are each no more than a piece has it all in its description. Known by its
+description alone, without a link, one of the second version is not taken, and one
+that a link by the longer hash alone turns out to be of both versions stands: see
 below. Nor is anything asked of a web server for one, whatever it is doing when it
 is given one. A peer that asks what the pieces of a file are to hash to
 (`hash request`), having no more than the description, is told, with the hashes
@@ -740,7 +754,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   nothing having come for nothing, and the tracker was asked by the first twenty
   bytes of its hash. With one byte of a file another and the files read again, eight
   of nine pieces are here and one piece is fetched. By a link to it, its description
-  is fetched and it stands, saying why. A peer written by hand that asks the one
+  is fetched from the one that has it and then the hashes of the pieces of the two
+  files that are more than a piece, and its files are as they were; with nobody to
+  ask, another time, it is here whole by what was kept. A peer written by hand that asks the one
   that has it for the hashes of the four pieces of the first file is given them,
   and they come to the file's root; asking for the hashes of blocks, it is told no.
 - A folder of seven files, three with nothing in them, made a torrent of with pieces
@@ -880,18 +896,21 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not answered for, which the system is asked and goes on asking after
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
-- Of torrents of the second version only: asking peers what its pieces are to hash
-  to, without which one known by a link has its description fetched and stands there,
-  saying why; giving a peer that asks the hashes of the blocks of a piece, which are
-  not kept, and it is told no; saying which block of
+- Of torrents of the second version only: taking one by its description alone and
+  asking peers for the rest, as is done for one known by a link; giving a peer that
+  asks the hashes of the blocks of a piece, which are not kept, and it is told no;
+  saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
-  web servers, which are not asked for one; and going on with one known by a
-  description kept from another time, which has no more than a link has. A hybrid
-  is spoken of to nobody as the second version it also is. One that stands for
-  want of what its pieces are to hash to has its description and does not say so:
-  it is said to be not yet known what it is, its files and how long they are with
-  it. And what every piece is to hash to is held once for every file that has it,
+  and web servers, which are not asked for one. A hybrid
+  is spoken of to nobody as the second version it also is, and one that a link by
+  the longer hash alone turns out to be stands. One whose description is here while
+  what its pieces are to hash to is asked for, or that stands for want of it, does
+  not say that it has its description: it is said to be not yet known what it is,
+  its files and how long they are with it; how far the asking has come is said where
+  how far the description has is. What peers gave of the hashes is not kept until
+  all of it is here: one that is stopped meanwhile asks for its description and
+  for them again. And what every piece is to hash to is held once for every file that has it,
   where files that are the same have the one tree: thirty-three bytes a piece, of
   as many pieces as a torrent may have.
 - A torrent that stands still, for its disk or for anything else, is told of to its
