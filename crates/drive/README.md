@@ -343,7 +343,13 @@ in; and when it is asked next (`Tracker::next`): of one that answered, when it s
 to ask again; where none of a tier did, of the one that is tried first, when that
 is; and sooner than either if it is asked for by hand, which is said then. Of the
 others of its tier nothing is said, whether they are asked at all being as that one
-answers. A tracker that first hears of the torrent when it is whole is not told that it
+answers. One that has all it wants and not all there is says `paused` in place of the
+regular word (BEP 21), for a tracker to count it with neither those that have it all
+nor those still fetching: at once when it comes to be so, the first time, as
+becoming whole is told; and as its first word, in place of `started`, where it is so
+from the first. Over UDP, where no number was written down for it, it is the 4 that
+those who say it there say. It asks for as few peers as one that is whole.
+A tracker that first hears of the torrent when it is whole is not told that it
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
 
@@ -619,6 +625,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   be: one of the two is said to be tried again in half a minute and nothing is said of
   the other; the second tier's, which answered and said half an hour, then; asked for
   by hand, it is said to be asked within the minute.
+- Of three files with the middle one wanted, over HTTP and over UDP: the tracker is
+  told `started`, `paused` when that file is here, with what is left of the others
+  said to be left, and `stopped`; and started again with as much, `paused` first.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -744,8 +753,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   when it is asked for by name; and telling apart, of one that
   will not answer, the address that could not be found from the tracker that said
   no.
-- Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
-  wants say; remembering what was chosen from one run to the next, which is for
+- Of chosen files: telling a tracker at once that more is wanted after all, by one
+  that had said it has all it wants, which it hears with the next regular word;
+  remembering what was chosen from one run to the next, which is for
   whoever adds the torrent to say again; and taking away what is here of a file that
   is wanted no more. What is kept apart is believed as the files are, by being there
   and as long as it should be: if somebody takes it away, and the file it is part of

@@ -434,6 +434,9 @@ pub(crate) struct Counters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
     Fetching,
+    /// It has all of it that is wanted, and not all of it: it fetches no more, as
+    /// things stand.
+    Paused,
     /// It was whole when it was started: there is no completing to tell of.
     Whole,
     /// It became whole while running.
@@ -795,7 +798,7 @@ impl Tier {
         // goes to those that cannot come to it (`Running::dial`).
         let want = match (event, left) {
             (Event::Stopped, _) => 0,
-            (_, 0) => WANT_WITH_NOTHING_LEFT,
+            (Event::Paused, _) | (_, 0) => WANT_WITH_NOTHING_LEFT,
             _ => WANT,
         };
         let Tier { swarm, peer_id, port, key, .. } = *self;
@@ -914,7 +917,7 @@ impl Tier {
             self.urls.swap(at, (chance() % (at as u64 + 1)) as usize);
         }
         let mut tracker_id = None;
-        let (mut reached, mut said_completed, mut failures) = (false, false, 0u32);
+        let (mut reached, mut said_completed, mut said_paused, mut failures) = (false, false, false, 0u32);
         let mut heard = *self.word.borrow_and_update();
         loop {
             let phase = *self.phase.borrow_and_update();
@@ -979,7 +982,12 @@ impl Tier {
                 continue;
             }
             let completing = phase == Phase::Completed && !said_completed;
+            // One that has all it wants and not all there is says so with every
+            // regular word, for a tracker to count it with neither kind (BEP 21).
+            // It is its first word too, where it is so from the first: a tracker
+            // that is told it has started counts it with those still fetching.
             let event = match () {
+                () if phase == Phase::Paused => Event::Paused,
                 () if !reached => Event::Started,
                 () if completing => Event::Completed,
                 () => Event::None,
@@ -992,6 +1000,7 @@ impl Tier {
                     // One that first hears of the torrent when it is whole has seen
                     // nobody complete: it is not told so, then or later.
                     said_completed |= event == Event::Completed || phase == Phase::Completed;
+                    said_paused |= event == Event::Paused;
                     if let (Some(ip), Some(seen)) = (answer.seen_at, &self.way.seen) {
                         seen(ip);
                     }
@@ -1042,9 +1051,17 @@ impl Tier {
                         }
                         let phase = *self.phase.borrow();
                         // Becoming whole is told at once, to a tracker that answers. One
-                        // that does not is left its time all the same.
+                        // that does not is left its time all the same. So is coming to
+                        // have all that is wanted, the first time: what is wanted may
+                        // change as often as somebody likes, and a tracker is not asked
+                        // as often as that.
                         let stopped = matches!(phase, Phase::Stopped { .. });
-                        if stopped || (phase == Phase::Completed && !said_completed && reached) {
+                        let news = match phase {
+                            Phase::Completed => !said_completed,
+                            Phase::Paused => !said_paused,
+                            _ => false,
+                        };
+                        if stopped || (news && reached) {
                             break;
                         }
                     }

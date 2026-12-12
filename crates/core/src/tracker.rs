@@ -45,6 +45,10 @@ pub enum Event {
     Started,
     /// This is the last.
     Stopped,
+    /// Nothing, by one that has all it wants and not all there is: it gives and takes
+    /// no more, and is to be counted with neither those that have it all nor those
+    /// still fetching (BEP 21). Said in place of the regular word for as long as it is so.
+    Paused,
 }
 
 /// What a tracker is told. All of it is the truth: what a tracker counts by is what it
@@ -237,6 +241,7 @@ pub fn http_request(url: &HttpUrl<'_>, announce: &Announce, tracker_id: Option<&
         Event::Completed => query.push_str("&event=completed"),
         Event::Started => query.push_str("&event=started"),
         Event::Stopped => query.push_str("&event=stopped"),
+        Event::Paused => query.push_str("&event=paused"),
     }
     if let Some(id) = tracker_id {
         query.push_str("&trackerid=");
@@ -437,6 +442,9 @@ pub mod udp {
             Event::Completed => 1,
             Event::Started => 2,
             Event::Stopped => 3,
+            // No number was ever written down for it: this is the one those that
+            // say it over UDP say, and trackers that count by it know.
+            Event::Paused => 4,
         };
         packet[..8].copy_from_slice(&connection.to_be_bytes());
         packet[8..12].copy_from_slice(&ANNOUNCE.to_be_bytes());
@@ -578,7 +586,7 @@ mod tests {
         assert!(request.contains("&key=0000BEEF&trackerid=id%201 HTTP/1.1\r\n"), "{request}");
         assert!(!request.contains("event="));
         assert!(request.contains("User-Agent: BitSpring\r\n"), "a line cannot be added by a name: {request}");
-        for (event, word) in [(Event::Completed, "completed"), (Event::Stopped, "stopped")] {
+        for (event, word) in [(Event::Completed, "completed"), (Event::Stopped, "stopped"), (Event::Paused, "paused")] {
             let request = http_request(&url, &Announce { event, ..told() }, None, "x");
             assert!(text(&request).contains(&format!("&event={word} HTTP/1.1")));
         }
@@ -698,6 +706,8 @@ mod tests {
         // Downloaded, left, uploaded: not the order HTTP has them in.
         assert_eq!(packet[56..80], [0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 30, 0, 0, 0, 0, 0, 0, 0, 10]);
         assert_eq!(packet[80..84], [0, 0, 0, 2], "started is 2 here");
+        let paused = udp::announce(0xAABB_CCDD_0011_2233, 77, &Announce { event: Event::Paused, ..told() });
+        assert_eq!(paused[80..84], [0, 0, 0, 4], "and having all that is wanted of it, 4");
         assert_eq!(packet[84..88], [0; 4], "the address the packet comes from");
         assert_eq!(packet[88..], [0, 0, 0xBE, 0xEF, 0, 0, 0, 50, 0x1A, 0xE1]);
     }

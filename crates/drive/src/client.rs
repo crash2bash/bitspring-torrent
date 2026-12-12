@@ -998,12 +998,17 @@ impl Client {
             What::Here(whole) => Some(whole.info.name.clone()),
             _ => name,
         };
-        let (left, whole) = match &what {
-            What::Here(whole) => (whole.missing, whole.torrent.have().all()),
-            _ => (LEFT_UNKNOWN, false),
+        let (left, whole, wants_no_more) = match &what {
+            What::Here(whole) => (whole.missing, whole.torrent.have().all(), whole.torrent.is_finished()),
+            _ => (LEFT_UNKNOWN, false, false),
         };
         let (counters_out, counters_in) = watch::channel(Counters { uploaded: 0, downloaded: 0, left });
-        let (phase_out, phase_in) = watch::channel(if whole { Phase::Whole } else { Phase::Fetching });
+        let phase = match () {
+            () if whole => Phase::Whole,
+            () if wants_no_more => Phase::Paused,
+            () => Phase::Fetching,
+        };
+        let (phase_out, phase_in) = watch::channel(phase);
         let (stats_out, stats_in) = watch::channel(Stats::default());
 
         let ours = (swarm, self.shared.peer_id, self.shared.port, self.shared.key);
@@ -2744,7 +2749,7 @@ impl Running {
             // Found whole, and not made so by us. One that was made whole while it
             // ran, and is found whole when its files are read again, was that still.
             self.phase.send_if_modified(|phase| {
-                let found = *phase == Phase::Fetching;
+                let found = matches!(*phase, Phase::Fetching | Phase::Paused);
                 if found {
                     *phase = Phase::Whole;
                 }
@@ -3070,7 +3075,7 @@ impl Running {
                         // with what was left a moment ago still said to be left.
                         self.tell();
                         self.phase.send_if_modified(|phase| {
-                            let completed = *phase == Phase::Fetching;
+                            let completed = matches!(*phase, Phase::Fetching | Phase::Paused);
                             if completed {
                                 *phase = Phase::Completed;
                             }
@@ -3319,6 +3324,19 @@ impl Running {
         if !self.again && !matches!(self.what, What::Still) {
             let counters = Counters { uploaded: stats.uploaded, downloaded: stats.downloaded, left: missing };
             self.counters.send_replace(counters);
+            // And whether any of what is left is wanted: one that has all it wants
+            // and not all there is says so to a tracker (BEP 21), until more is
+            // wanted. With nothing left it is whole, which is said where it becomes so.
+            let wants_no_more = matches!(&self.what, What::Here(whole) if whole.torrent.is_finished());
+            self.phase.send_if_modified(|phase| {
+                let now = match *phase {
+                    Phase::Fetching if wants_no_more && missing > 0 => Phase::Paused,
+                    Phase::Paused if !wants_no_more && missing > 0 => Phase::Fetching,
+                    _ => return false,
+                };
+                *phase = now;
+                true
+            });
         }
         if matches!(self.what, What::Here(_)) {
             self.stats.send_replace(stats);

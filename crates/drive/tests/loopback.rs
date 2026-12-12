@@ -231,7 +231,7 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 assert_eq!(packet[8..12], [0, 0, 0, 1]);
                 let SocketAddr::V4(from4) = from else { panic!("not over IPv4") };
                 let port = u16::from_be_bytes([packet[96], packet[97]]);
-                let event = ["", "completed", "started", "stopped"][packet[83] as usize].to_owned();
+                let event = ["", "completed", "started", "stopped", "paused"][packet[83] as usize].to_owned();
                 let left = u64::from_be_bytes(packet[64..72].try_into().unwrap());
                 let others = kept.lock().unwrap().announce(
                     &packet[16..36],
@@ -2026,6 +2026,61 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
     same(&seed_dir.join("files/seen"), &own_dir.join("files/seen"), &files);
     for dir in [seed_dir, leech_dir, own_dir] {
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_has_all_it_wants_and_not_all_there_is_says_so_to_a_tracker_at_once_and_from_the_first() {
+    for over_udp in [false, true] {
+        let (seed_dir, leech_dir) = (scratch("paused-seed"), scratch("paused-leech"));
+        let (tracker, swarms) = if over_udp { udp_tracker().await } else { http_tracker().await };
+        let files: Vec<(&[&str], Vec<u8>)> =
+            vec![(&["a.bin"], bytes(100_000, 71)), (&["b.bin"], bytes(150_000, 72)), (&["c.bin"], bytes(120_000, 73))];
+        let torrent = make(&seed_dir.join("files"), "some", &files, 32 * 1024, &[&[tracker]]);
+        let seeding = client().await;
+        let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+
+        // The middle file alone is wanted. When it is here, a tracker is told that
+        // no more is fetched, with what is left of all of it: and is not told that
+        // the torrent is complete, which it is not.
+        let leeching = client().await;
+        let said = |port: u16| {
+            let told = swarms.lock().unwrap();
+            told.told.iter().filter(|told| told.port == port).map(|told| (told.event.clone(), told.left > 0)).collect()
+        };
+        let said_by = async |port: u16, words: &[(&str, bool)]| {
+            let words: Vec<(String, bool)> = words.iter().map(|(word, left)| (word.to_string(), *left)).collect();
+            for _ in 0..500 {
+                let said: Vec<(String, bool)> = said(port);
+                if said == words {
+                    return;
+                }
+                assert!(said.len() <= words.len() && words.starts_with(&said), "{said:?}, not {words:?}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("{:?}, not {words:?}", said(port) as Vec<(String, bool)>);
+        };
+        let only_b = Wanted::Each(vec![SKIP, NORMAL, SKIP]);
+        let add = Add { files: only_b.clone(), ..adding(&torrent, &leech_dir, Start::Journal) };
+        let mut leech = leeching.add(add).await.unwrap();
+        until(&mut leech, |stats| stats.finished).await;
+        said_by(leeching.port(), &[("started", true), ("paused", true)]).await;
+        leech.stop().await;
+        said_by(leeching.port(), &[("started", true), ("paused", true), ("stopped", true)]).await;
+        drop(leeching);
+
+        // Started again with as much, that is its first word: it has not started
+        // anything a tracker counts.
+        let again = client().await;
+        let add = Add { files: only_b, ..adding(&torrent, &leech_dir, Start::Journal) };
+        let leech = again.add(add).await.unwrap();
+        said_by(again.port(), &[("paused", true)]).await;
+        leech.stop().await;
+        said_by(again.port(), &[("paused", true), ("stopped", true)]).await;
+        seed.stop().await;
+        fs::remove_dir_all(seed_dir).unwrap();
+        fs::remove_dir_all(leech_dir).unwrap();
     }
 }
 
