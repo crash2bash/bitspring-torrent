@@ -677,6 +677,15 @@ pub fn forget(
     files: Option<(&Path, Folder)>,
 ) -> io::Result<Vec<PathBuf>> {
     let swarm = hash.id();
+    // What is given of what the torrent is, is held against the hash as what was
+    // kept is: another torrent's files are not taken away by this one's journal.
+    if let Some(info) = info {
+        let v1 = hash.v1().is_none_or(|v1| hash::sha1(&info.raw) == v1);
+        let v2 = hash.v2().is_none_or(|v2| hash::sha256(&info.raw) == v2);
+        if !(v1 && v2) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "what was given is not what the torrent is"));
+        }
+    }
     let kept = match info {
         Some(_) => None,
         None => kept_description(state, &swarm, hash),
