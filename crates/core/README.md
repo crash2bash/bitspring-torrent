@@ -286,8 +286,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
 a tracker told `paused` by one that has all it wants and not all there is, one that
 said what a torrent is kept as its peer, pieces hashed on threads of their own, and the
 end of a file that is read while it comes fetched with its beginning, how a tracker
-did not answer told one way from another, and a node of the DHT going by a number made
-from the address it is seen at. `vendor/README.md` is the list.
+did not answer told one way from another, a node of the DHT going by a number made
+from the address it is seen at, and a tracker told when more is wanted after all. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

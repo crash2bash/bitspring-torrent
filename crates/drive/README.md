@@ -399,7 +399,11 @@ the tracker said it may be asked, if it said; and as its first word, in place of
 are read again and some of a file that is not wanted is found gone. Over UDP, where no
 number was written down for it, it is the 4 that those who say it there say. A tracker
 that says no to the word is told the regular one in its place, and from then on. It
-asks for as few peers as one that is whole.
+asks for as few peers as one that is whole. When more is wanted after all, a tracker
+that last heard that no more is fetched is told so, with the regular word, as soon as
+it may be asked by hand: at once where it was asked a minute ago or longer, which is
+how it mostly is, and no sooner than it said. So is having all that is wanted again,
+after the first time. What is wanted and in a moment wanted no more is no news to it.
 A tracker that first hears of the torrent when it is whole is not told that it
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
@@ -689,7 +693,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
   does not pay.
-- `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
+- `cargo test -p torrent-drive --test loopback -- --ignored one_that_wants_more`: one
+  that has the one file it wants, and has said so, wants the other, which nobody has:
+  the tracker hears the regular word a minute after it was last asked, and not in
+  the first five seconds; wanting it no more a moment later, it hears nothing in the
+  next three. It takes over a minute, and is run by its name.
+- `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture half_a`: half a
   gibibyte between two clients arrives at 1360 MiB/s and is safe on the disk at 1140 MiB/s
   in the open, and at 643 and 588 MiB/s hidden: the cipher is a byte at a time, on each
   side (an M4 Max; the network being no limit, this is the clients and the disk). With
@@ -847,10 +856,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the name that is nobody's from the tracker there is no getting to, which the
   proxy does not say; nor is one that could not be found asked any less often
   for it.
-- Of chosen files: telling a tracker at once that more is wanted after all, by one
-  that had said it has all it wants, which it hears with the next regular word, as
-  does the next tracker of a tier, asked because the first did not answer, if more
-  came to be wanted while that one was asked;
+- Of chosen files: telling the next tracker of a tier, asked because the first did
+  not answer, that more is wanted after all, if more came to be wanted while that one
+  was asked: it hears it with the next regular word; a tracker that said no to
+  `paused` asked once more than it need be when more is wanted, having heard the
+  regular word already;
   remembering what was chosen from one run to the next, which is for
   whoever adds the torrent to say again; and taking away what is here of a file that
   is wanted no more. What is kept apart is believed as the files are, by being there

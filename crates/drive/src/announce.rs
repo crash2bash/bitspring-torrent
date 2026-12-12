@@ -1030,6 +1030,8 @@ impl Tier {
         }
         let mut tracker_id = None;
         let (mut reached, mut said_completed, mut said_paused, mut failures) = (false, false, false, 0u32);
+        // Whether the last word a tracker heard of us was that no more is fetched.
+        let mut heard_paused = false;
         let mut heard = *self.word.borrow_and_update();
         loop {
             let phase = *self.phase.borrow_and_update();
@@ -1113,6 +1115,7 @@ impl Tier {
                     // nobody complete: it is not told so, then or later.
                     said_completed |= event == Event::Completed || phase == Phase::Completed;
                     said_paused |= event == Event::Paused;
+                    heard_paused = event == Event::Paused;
                     if let (Some(ip), Some(seen)) = (answer.seen_at, &self.way.seen) {
                         seen(ip);
                     }
@@ -1166,7 +1169,10 @@ impl Tier {
                         // that does not is left its time all the same. So is coming to
                         // have all that is wanted, the first time: what is wanted may
                         // change as often as somebody likes, and a tracker is not asked
-                        // as often as that.
+                        // as often as that. After the first time it is told as soon as
+                        // it may be asked by hand, and so is wanting more after all,
+                        // by one it last heard from that no more is fetched: at once
+                        // where it was asked long ago, which is how it mostly is.
                         let stopped = matches!(phase, Phase::Stopped { .. });
                         if stopped || (phase == Phase::Completed && !said_completed && reached) {
                             break;
@@ -1177,6 +1183,13 @@ impl Tier {
                         if phase == Phase::Paused && !said_paused && reached {
                             waited.as_mut().reset(due.for_news(Instant::now()));
                             self.asked_next(Some(due.at));
+                        } else if reached && matches!(phase, Phase::Paused | Phase::Fetching) {
+                            // Not for what it was last told already: wanted again and
+                            // wanted no more in a moment is no news to it.
+                            if (phase == Phase::Paused) != heard_paused {
+                                waited.as_mut().reset(due.by_hand(Instant::now()));
+                                self.asked_next(Some(due.at));
+                            }
                         }
                     }
                     changed = self.word.changed() => {

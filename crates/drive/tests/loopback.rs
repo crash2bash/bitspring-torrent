@@ -2038,6 +2038,65 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     }
 }
 
+/// Takes over a minute: a tracker is asked again no sooner than a minute after it was
+/// asked, for anything but what it waits to hear. Run by its name:
+/// `cargo test -p torrent-drive --test loopback -- --ignored one_that_wants_more`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "takes over a minute"]
+async fn one_that_wants_more_after_all_says_so_to_a_tracker_as_soon_as_it_may_be_asked() {
+    let (seed_dir, leech_dir) = (scratch("more-seed"), scratch("more-leech"));
+    let (tracker, swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(100_000, 81)), (&["b.bin"], bytes(150_000, 82))];
+    let torrent = make(&seed_dir.join("files"), "more", &files, 32 * 1024, &[&[tracker]]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = client().await;
+    let said = || -> Vec<(String, bool)> {
+        let told = swarms.lock().unwrap();
+        let ours = told.told.iter().filter(|told| told.port == leeching.port());
+        ours.map(|told| (told.event.clone(), told.left > 0)).collect()
+    };
+    let words = |words: &[&str]| -> Vec<(String, bool)> { words.iter().map(|word| (word.to_string(), true)).collect() };
+    let add = Add { files: Wanted::Each(vec![SKIP, NORMAL]), ..adding(&torrent, &leech_dir, Start::Journal) };
+    let mut leech = leeching.add(add).await.unwrap();
+    until(&mut leech, |stats| stats.finished).await;
+    let told_paused = async {
+        while said() != words(&["started", "paused"]) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(LONG, told_paused).await.expect("in a minute");
+    let asked = std::time::Instant::now();
+    // Nobody has the rest any more, and it is wanted: it is fetched again, from
+    // nobody, for as long as this takes.
+    seed.stop().await;
+    leech.set_files(vec![NORMAL, NORMAL]).await.unwrap();
+    until(&mut leech, |stats| !stats.finished).await;
+    // Not at once, the tracker having been asked a moment ago; and when a minute
+    // has gone since, without waiting for the half hour it said.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(said(), words(&["started", "paused"]));
+    let told_more = async {
+        while said().len() < 3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(Duration::from_secs(90), told_more).await.expect("in a minute and a half");
+    assert_eq!(said(), words(&["started", "paused", ""]));
+    assert!(asked.elapsed() >= Duration::from_secs(59), "{:?}", asked.elapsed());
+    // Wanted no more, it is told so when it may be asked again, and no sooner: not
+    // within these few seconds.
+    leech.set_files(vec![SKIP, NORMAL]).await.unwrap();
+    until(&mut leech, |stats| stats.finished).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(said(), words(&["started", "paused", ""]));
+    leech.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to() {
     let (seed_dir, leech_dir, own_dir) = (scratch("own-seed"), scratch("own-leech"), scratch("own-itself"));
