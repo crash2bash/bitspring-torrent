@@ -653,6 +653,10 @@ fn kept_torrent(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<Info> 
     // could have been kept is read.
     let mut limits = Limits::default();
     limits.max_bytes = limits.max_bytes.max(metadata::LONGEST as usize + 80 * limits.max_pieces as usize);
+    // And it is the description one deeper, with two things more for every file
+    // whose hashes are with it.
+    limits.bencode.depth += 1;
+    limits.bencode.items += limits.max_pieces as usize + 8;
     let length = std::fs::metadata(&path).ok()?.len();
     if length == 0 || length > limits.max_bytes as u64 {
         return None;
@@ -2741,6 +2745,9 @@ impl Running {
                     // said to what asks.
                     fetch.ask_layers(asked, |key| self.lines.contains_key(&key), now);
                     self.undescribed = Some((info, bytes));
+                    // What is its trackers' affair alone is looked for nowhere else
+                    // from now, and not from when the rest of it has come.
+                    self.tell_the_network();
                     return self.tell();
                 }
                 (None, _) if wanted.is_some_and(|wanted| wanted.is_empty()) && info.take_layers(&BTreeMap::new()) => {}
@@ -3231,7 +3238,15 @@ impl Running {
                 What::Here(whole) => whole.torrent.peer(key).is_some_and(|peer| peer.seed || peer.upload_only),
                 _ => false,
             };
-            match (conn.seed, conn.listens) {
+            // Where one that came says it listens is kept when the torrent is taken
+            // up: of one that goes while more than the description is still asked
+            // for, which may be long, it is known from what asks.
+            let said = match &self.what {
+                What::Asking(fetch) if self.undescribed.is_some() && !conn.we_went => fetch.listens(key),
+                _ => None,
+            };
+            let listens = conn.listens.or(said.map(|port| SocketAddr::new(conn.addr.ip(), port)));
+            match (conn.seed, listens) {
                 (Some(seed), _) => self.seed_over(seed, false),
                 // One that said what the torrent is, and went while its disk was
                 // being opened: it is gone back to first of all, as all of them were

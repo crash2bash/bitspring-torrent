@@ -912,7 +912,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   what its pieces are to hash to is asked for, or that stands for want of it, does
   not say that it has its description: it is said to be not yet known what it is,
   its files and how long they are with it; how far the asking has come is said where
-  how far the description has is. What peers gave of the hashes is not kept until
+  how far the description has is. A peer that says no to hashes is asked for the
+  same again when it has been left alone, and not for those of another file first,
+  which it may have where it has not these: one that has what the pieces are to
+  hash to has it of every file, but for one that is itself still asking. What
+  peers gave of the hashes is not kept until
   all of it is here: one that is stopped meanwhile asks for its description and
   for them again. And what every piece is to hash to is held once for every file that has it,
   where files that are the same have the one tree: thirty-three bytes a piece, of

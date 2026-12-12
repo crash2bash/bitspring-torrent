@@ -171,8 +171,10 @@ impl Fetch {
         })
     }
 
+    /// Whether all that was asked for is here: the description, and what was asked
+    /// for after it, if anything was.
     pub fn is_done(&self) -> bool {
-        self.done
+        self.done && self.layers.as_ref().is_none_or(|layers| layers.is_done())
     }
 
     /// How many pieces are here and how many there are, once it is known how long the
@@ -244,7 +246,7 @@ impl Fetch {
     /// A peer said something. Anything that is not about the description, or about what
     /// is asked for after it, is passed by.
     pub fn message(&mut self, key: PeerKey, message: &Message<'_>, now: Time) {
-        let done = self.done;
+        let (done, all) = (self.done, self.is_done());
         if let Some(layers) = &mut self.layers {
             layers.message(key, message, now);
         }
@@ -277,9 +279,10 @@ impl Fetch {
                 }
                 // All of it is here already.
                 Ok(MetadataMessage::Data { .. } | MetadataMessage::Reject { .. }) => {}
-                // We have nothing to give yet, and say so. With all of it here, the
-                // torrent that comes of it is what answers.
-                Ok(MetadataMessage::Request { .. }) if done => {}
+                // We have nothing to give yet, and say so: nor while more is asked
+                // for, which may be long. With all of it here, the torrent that
+                // comes of it is what answers.
+                Ok(MetadataMessage::Request { .. }) if all => {}
                 Ok(MetadataMessage::Request { piece }) => {
                     if let Some(id) = peer.their_id {
                         let payload = MetadataMessage::Reject { piece }.encode();
@@ -611,11 +614,14 @@ mod tests {
         fetch.peer_closed(PeerKey(3));
         fetch.peer_connected(PeerKey(2), Hello { extended: false, ..FAST }, at(1));
         assert_eq!(drain(&mut fetch), [Output::Send { peer: PeerKey(2), message: Outgoing::HaveNone }]);
-        // One that asks for the description is not answered here, where no more is
-        // asked: the torrent that comes of it answers. What comes of the description
-        // now is passed by, and time passing lets nobody go for having none to give.
+        // One that asks for the description is told no for as long as more is asked
+        // for, as before. What comes of the description now is passed by, and time
+        // passing lets nobody go for having none to give.
         let asked = MetadataMessage::Request { piece: 0 }.encode();
         fetch.message(PeerKey(1), &Message::Extended { id: OUR_ID, payload: &asked }, at(2));
+        let told_no = MetadataMessage::Reject { piece: 0 }.encode();
+        let no = Output::Send { peer: PeerKey(1), message: Outgoing::Extended { id: 3, payload: told_no } };
+        assert_eq!((drain(&mut fetch), fetch.is_done()), (vec![no], false));
         gives(&mut fetch, 1, &info, 0, at(2));
         fetch.tick(at(25));
         assert_eq!(drain(&mut fetch), []);
@@ -632,6 +638,9 @@ mod tests {
         fetch.message(PeerKey(2), &Message::Hashes { request, hashes: &hashes }, at(33));
         assert_eq!(drain(&mut fetch), [Output::Layers(BTreeMap::from([(tree.root(), layer)]))]);
         assert_eq!(fetch.progress(), Some((1, 1)));
+        // With all of it here, one that asks is answered by the torrent that comes of it.
+        fetch.message(PeerKey(2), &Message::Extended { id: OUR_ID, payload: &asked }, at(34));
+        assert!(fetch.is_done() && drain(&mut fetch).is_empty());
     }
 
     #[test]
