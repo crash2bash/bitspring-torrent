@@ -42,6 +42,10 @@ const KEPT: &str = "kept";
 /// The folder a torrent that is only looked at is given for its files: it wants none
 /// of them, and nothing is made in it.
 const LOOKED: &str = "looked";
+/// The folder that what is written down of torrents that are only looked at is kept
+/// in, apart from what is written down of those of the list: all of it is the
+/// lookings', and none of it outlasts a run.
+const KNOWN: &str = "known";
 
 /// Which of a torrent's files are wanted, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -317,10 +321,6 @@ pub(crate) struct Session {
     /// been, and those being taken away, until nothing is kept of them: each by what
     /// it goes by among peers. One of these is not added meanwhile.
     busy: Mutex<HashSet<[u8; 20]>>,
-    /// The torrents that were looked at in this run and are not added, of which what
-    /// is written down is what the looking wrote down, and nothing from before it:
-    /// which is what is let go of ([`Session::let_go`]).
-    looked: Mutex<HashSet<[u8; 20]>>,
     /// Held by each looking at a link's torrent, and whole by the closing of the
     /// list, which waits so for each of them to be done.
     looking: tokio::sync::RwLock<()>,
@@ -354,6 +354,8 @@ impl Session {
     /// torrents.
     pub async fn start(config: Config, state: PathBuf) -> io::Result<Arc<Session>> {
         fs::create_dir_all(state.join(GIVEN))?;
+        // What a run before left of torrents it looked at and did not add.
+        let _ = fs::remove_dir_all(state.join(KNOWN));
         let list: List = match fs::read(state.join(LIST)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => List::default(),
@@ -386,7 +388,6 @@ impl Session {
             state,
             torrents: RwLock::new(torrents),
             busy: Mutex::default(),
-            looked: Mutex::default(),
             looking: tokio::sync::RwLock::default(),
             closed: tokio::sync::watch::Sender::new(false),
             next: AtomicUsize::new(next),
@@ -463,7 +464,7 @@ impl Session {
             Kept { order, v1, v2, name, folder, paused: paused_now, trackers, web_seeds, wanted, given, unread, stood };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
         // What is written down of it already, from a run that ended before it was
-        // in the list or from its having been looked at, is not this adding's.
+        // in the list, is not this adding's.
         let written_before = torrent_drive::written_down(&self.state.join(KEPT), added.hash);
         let started = async {
             if let Some(bytes) = torrent {
@@ -472,6 +473,11 @@ impl Session {
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| format!("the torrent's file could not be kept: {e}"))?;
+            } else {
+                // One that was looked at is known by what was kept of it then:
+                // which is this torrent's from now, with all else written down.
+                let (known, kept, hash) = (self.state.join(KNOWN), self.state.join(KEPT), added.hash);
+                let _ = tokio::task::spawn_blocking(move || torrent_drive::hand_over(&known, &kept, hash)).await;
             }
             self.put(&added, peers, paused).await
         };
@@ -487,8 +493,8 @@ impl Session {
             return Err(why);
         }
         self.torrents.write().unwrap().insert(order, added.clone());
-        // What was written down of it by a looking is the torrent's from now.
-        self.looked.lock().unwrap().remove(&added.hash.id());
+        // What was written down of it as one looked at has no use more.
+        let _ = torrent_drive::forget(&self.state.join(KNOWN), added.hash, None, None);
         self.save();
         Ok((added, false))
     }
@@ -498,10 +504,12 @@ impl Session {
     /// for as long as whoever asked waits, and the list is not closed. Nothing of
     /// the torrent is fetched, and no file of it made.
     ///
-    /// What it is, is kept: one added after by its hash, with no file, is known at
-    /// once and asks nobody again. One that is not added is let go of
-    /// ([`Session::let_go`]). Not of one that is in the list, or is being added,
-    /// taken away or looked at at this moment.
+    /// What it is, is kept for this run, apart from what is written down of the
+    /// torrents of the list: one added after by its hash, with no file, is known at
+    /// once and asks nobody again, and one looked at again is known so too. One that
+    /// is not added is let go of ([`Session::let_go`]), or goes when the list is
+    /// closed. Not of one that is in the list, or is being added, taken away or
+    /// looked at at this moment.
     pub async fn look_at(self: &Arc<Self>, link: &Magnet) -> Result<Arc<Info>, String> {
         let id = link.info_hash.id();
         {
@@ -534,31 +542,25 @@ impl Session {
         if *closed.borrow() {
             return Err(CLOSED.to_owned());
         }
-        // What is written down of it already, from a run that ended before it was
-        // in the list, is not this looking's: it is left as it is, whatever comes
-        // of this, and is not let go of after.
-        let kept = self.state.join(KEPT);
-        let before = torrent_drive::written_down(&kept, hash);
-        let forget = async || {
-            let kept = kept.clone();
-            let forgot = tokio::task::spawn_blocking(move || torrent_drive::forget(&kept, hash, None, None)).await;
-            forgot.map_err(|e| e.to_string()).and_then(|forgot| forgot.map(drop).map_err(|e| e.to_string()))
-        };
+        // What is kept already of what it is, is what it is: of a looking before
+        // this, or among the torrents' own, of a run that ended before it was in
+        // the list. Nothing of that is opened, and nobody is asked.
+        let (known, kept) = (self.state.join(KNOWN), self.state.join(KEPT));
+        for state in [known.clone(), kept] {
+            let had = tokio::task::spawn_blocking(move || torrent_drive::described(&state, hash)).await;
+            if let Ok(Some(info)) = had {
+                return Ok(Arc::new(info));
+            }
+        }
+        // All that this writes down is written apart from the torrents of the
+        // list: nothing of theirs is opened by it, or goes with it.
         let add = Add {
             start: Start::Journal,
             folder: Folder::Own,
             files: Wanted::Only(Vec::new()),
-            ..Add::magnet(&link, self.state.join(LOOKED), kept.clone())
+            ..Add::magnet(&link, self.state.join(LOOKED), known)
         };
-        let mut handle = match self.client.add(add).await {
-            Ok(handle) => handle,
-            Err(why) => {
-                if !before {
-                    let _ = forget().await;
-                }
-                return Err(why.to_string());
-            }
-        };
+        let mut handle = self.client.add(add).await.map_err(|e| e.to_string())?;
         let known = tokio::select! {
             known = async {
                 handle.described().await?;
@@ -567,42 +569,27 @@ impl Session {
             _ = &mut left => Err(LEFT.to_owned()),
             _ = async { let _ = closed.wait_for(|closed| *closed).await; } => Err(CLOSED.to_owned()),
         };
-        let Ok(info) = known else {
-            // Nothing of it stays, but what was there before.
-            match before {
-                true => handle.stop().await,
-                false => drop(handle.remove(false).await),
-            }
-            return known;
-        };
-        // It is taken out of the client with what it is kept: and may be added
-        // when that is done, not before.
-        handle.stop().await;
-        if !before {
-            // Kept for one that waits for it still, and is there to let go of it.
-            match left.try_recv() {
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    let _ = forget().await;
-                    return Err(LEFT.to_owned());
-                }
-                _ => drop(self.looked.lock().unwrap().insert(id)),
-            }
+        // It is taken out of the client: with what it is kept, if that is known,
+        // and may be added when that is done, not before. Nothing of it stays
+        // otherwise; and what does stay where nobody waits for it any more is
+        // let go of as any is, or goes with the run.
+        match known.is_ok() {
+            true => handle.stop().await,
+            false => drop(handle.remove(false).await),
         }
-        Ok(info)
+        known
     }
 
     /// Lets go of what was kept of a torrent that was looked at ([`Session::look_at`])
-    /// and is not to be added: of what the looking wrote down, and of nothing that
-    /// was written down of the torrent before it. Nothing is done of one that was
-    /// not looked at in this run, is in the list, or is being added, taken away or
-    /// looked at at this moment.
+    /// and is not to be added. Nothing is done of one that is in the list, or is
+    /// being added, taken away or looked at at this moment; and nothing that was
+    /// written down of a torrent as one of the list is touched by it.
     pub async fn let_go(self: &Arc<Self>, hash: InfoHash) -> Result<(), String> {
         let id = hash.id();
         {
             let torrents = self.torrents.read().unwrap();
             let mut busy = self.busy.lock().unwrap();
-            let looked = self.looked.lock().unwrap().contains(&id);
-            if !looked || busy.contains(&id) || torrents.values().any(|here| here.hash.id() == id) {
+            if busy.contains(&id) || torrents.values().any(|here| here.hash.id() == id) {
                 return Ok(());
             }
             busy.insert(id);
@@ -610,12 +597,10 @@ impl Session {
         let session = self.clone();
         let gone = through(async move {
             let _busy = Busy(&session.busy, id);
-            let kept = session.state.join(KEPT);
-            let forgot = tokio::task::spawn_blocking(move || torrent_drive::forget(&kept, hash, None, None)).await;
+            let known = session.state.join(KNOWN);
+            let forgot = tokio::task::spawn_blocking(move || torrent_drive::forget(&known, hash, None, None)).await;
             let forgot = forgot.map_err(|e| e.to_string())?;
-            forgot.map_err(|e| format!("what was kept of the torrent could not be taken away: {e}"))?;
-            session.looked.lock().unwrap().remove(&id);
-            Ok(())
+            forgot.map(drop).map_err(|e| format!("what was kept of the torrent could not be taken away: {e}"))
         });
         gone.await?
     }
@@ -975,6 +960,7 @@ impl Session {
         // client before this is done; and nothing is looked at after.
         self.closed.send_replace(true);
         drop(self.looking.write().await);
+        let _ = fs::remove_dir_all(self.state.join(KNOWN));
         for torrent in self.all() {
             let mut here = torrent.here.write().await;
             if let Some(Here { handle, .. }) = here.take() {
@@ -1477,40 +1463,58 @@ mod tests {
         let seeding = Session::start(alone(), dir.join("seed/state")).await.unwrap();
         let (seed, _) = seeding.add(New { unread: true, ..new(&file, &read, &source) }).await.unwrap();
         until("the files read", &seeding, || seed.stats().finished).await;
+        // Another, for one that is looked at and left at that.
+        let other_source = dir.join("seed/other");
+        fs::create_dir_all(&other_source).unwrap();
+        fs::write(other_source.join("c.bin"), vec![5u8; 50_000]).unwrap();
+        let (other_file, other_read) =
+            torrent_drive::make(&other_source, Making { piece_length: 32 * 1024, ..Making::default() }, |_, _| true)
+                .unwrap();
+        let (other, _) =
+            seeding.add(New { unread: true, ..new(&other_file, &other_read, &other_source) }).await.unwrap();
+        until("the other's files read", &seeding, || other.stats().finished).await;
+        let other_link = |peer: u16| {
+            format!("magnet:?xt=urn:btih:{}&x.pe=127.0.0.1:{peer}", ids::to_hex(&other_read.info_hash.id()))
+        };
 
         let state = dir.join("leech/state");
         let leeching = Session::start(alone(), state.clone()).await.unwrap();
-        let kept = || fs::read_dir(state.join(KEPT)).map(|kept| kept.count()).unwrap_or(0);
+        let count = |of: &str| fs::read_dir(state.join(of)).map(|of| of.count()).unwrap_or(0);
+        let (kept, known) = (|| count(KEPT), || count(KNOWN));
         let link = |peer: u16| {
             Magnet::parse(&format!("magnet:?xt=urn:btih:{}&dn=looked&x.pe=127.0.0.1:{peer}", ids::to_hex(&id))).unwrap()
         };
+        fn soon<F: Future>(looking: F) -> tokio::time::Timeout<F> {
+            tokio::time::timeout(Duration::from_secs(20), looking)
+        }
         // It is known by what the link says of it, which is the one hash.
         let hash = link(1).info_hash;
         // With nobody to ask, whoever waits no longer leaves nothing of it behind:
         // and it is looked at again, or added, as one never seen.
         let nobody = tokio::time::timeout(Duration::from_millis(300), leeching.look_at(&link(1))).await;
         assert!(nobody.is_err());
-        until("nothing of it left", &leeching, || kept() == 0 && leeching.busy.lock().unwrap().is_empty()).await;
+        until("nothing of it left", &leeching, || known() == 0 && leeching.busy.lock().unwrap().is_empty()).await;
         // Asked of one that has it, it is known: by its files, and with nothing of
-        // it fetched and nothing made where files would go. It is not in the list.
-        fn soon<F: Future>(looking: F) -> tokio::time::Timeout<F> {
-            tokio::time::timeout(Duration::from_secs(20), looking)
-        }
+        // it fetched and nothing made where files would go. It is not in the list,
+        // and nothing is written down of it where the list's torrents are.
         let looked = soon(leeching.look_at(&link(seeding.client().port()))).await.unwrap().unwrap();
         let files: Vec<u64> = looked.files.iter().map(|file| file.length).collect();
         assert_eq!((looked.name.as_str(), files), ("files", vec![100_000, 40_000]));
-        let made = fs::read_dir(state.join(LOOKED)).map(|made| made.count()).unwrap_or(0);
-        assert!(leeching.all().is_empty() && made == 0 && kept() > 0);
+        assert!(leeching.all().is_empty() && count(LOOKED) == 0 && kept() == 0 && known() > 0);
+        // Looked at again it is known with nobody asked.
+        assert!(soon(leeching.look_at(&link(1))).await.unwrap().is_ok());
         // Added after, stopped, by its hash alone: it has to do with nobody, and is
-        // known all the same, by what was kept of it.
+        // known all the same, by what was kept of it, which is the torrent's now.
         let by_hash = New { torrent: None, hash, paused: true, ..new(&file, &read, &dir.join("leech/files")) };
-        let (leech, _) = leeching.add(by_hash).await.unwrap();
+        let (leech, _) = leeching.add(by_hash.clone()).await.unwrap();
         let stats = leech.stats();
         assert_eq!((stats.described, stats.name.as_deref(), stats.size, stats.have), (true, Some("files"), 140_000, 0));
+        assert!(kept() > 0 && known() == 0);
         // One that is in the list is not looked at, nor let go of.
         assert_eq!(leeching.look_at(&link(1)).await.map(drop), Err(IN_THE_LIST.to_owned()));
+        let had = kept();
         leeching.let_go(hash).await.unwrap();
-        assert!(kept() > 0 && leeching.get(&id).is_some());
+        assert!(kept() == had && leeching.get(&id).is_some());
         // And it comes when it is started.
         leeching.resume(&leech).await.unwrap();
         leech.tell_of(vec![([127, 0, 0, 1], seeding.client().port()).into()]).await;
@@ -1518,24 +1522,30 @@ mod tests {
         assert_eq!(leeching.remove(&leech, true).await, Ok(Vec::new()));
         // One that was looked at and is not added is let go of, and nothing is kept.
         soon(leeching.look_at(&link(seeding.client().port()))).await.unwrap().unwrap();
-        assert!(kept() > 0);
+        assert!(known() > 0 && kept() == 0);
         leeching.let_go(hash).await.unwrap();
-        assert_eq!(kept(), 0);
-        // What was written down of one before it was looked at is not the
-        // looking's: it is known by it with nobody to ask, and is not let go of.
+        assert_eq!((known(), kept()), (0, 0));
+        // What is written down of one as a torrent of the list, in a run that
+        // ended before it was in the list, is not a looking's: it is known by it
+        // with nobody to ask and nothing of it opened, and is not let go of. And
+        // what a run left of those it looked at does not outlast it.
         soon(leeching.look_at(&link(seeding.client().port()))).await.unwrap().unwrap();
-        let by_hash = New { torrent: None, hash, paused: true, ..new(&file, &read, &dir.join("leech/files")) };
         let (leech, _) = leeching.add(by_hash).await.unwrap();
         drop(leech);
+        soon(leeching.look_at(&Magnet::parse(&other_link(seeding.client().port())).unwrap())).await.unwrap().unwrap();
+        assert!(known() > 0);
         leeching.close().await;
         drop(leeching);
+        assert_eq!(known(), 0);
         fs::remove_file(state.join(LIST)).unwrap();
+        fs::create_dir_all(state.join(KNOWN)).unwrap();
+        fs::write(state.join(KNOWN).join("left"), b"of a run that did not end well").unwrap();
         let leeching = Session::start(alone(), state.clone()).await.unwrap();
         let before = kept();
-        assert!(leeching.all().is_empty() && before > 0);
+        assert!(leeching.all().is_empty() && before > 0 && known() == 0);
         assert_eq!(soon(leeching.look_at(&link(1))).await.unwrap().map(|is| is.name.clone()), Ok("files".to_owned()));
         leeching.let_go(hash).await.unwrap();
-        assert_eq!(kept(), before);
+        assert_eq!((kept(), known()), (before, 0));
         // A list that is closed looks at nothing more, and waits for nothing.
         let unanswered = Magnet::parse(&format!("magnet:?xt=urn:btih:{}&x.pe=127.0.0.1:1", "ab".repeat(20))).unwrap();
         let looking = tokio::spawn({

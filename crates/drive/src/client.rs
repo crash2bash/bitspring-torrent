@@ -725,6 +725,33 @@ pub fn written_down(state: &Path, hash: InfoHash) -> bool {
         .any(|path| std::fs::symlink_metadata(path).is_ok())
 }
 
+/// What a torrent is, as it is kept in `state` from when peers gave it: if it is
+/// there, and is this torrent's. For whoever would know without adding it.
+pub fn described(state: &Path, hash: InfoHash) -> Option<Info> {
+    kept_description(state, &hash.id(), hash)
+}
+
+/// Gives what is kept in one folder of what a torrent is to another, that has nothing
+/// of it: so that one added there is known at once, as one is that was there before.
+/// Says whether anything was given. What is in the first folder stays there.
+pub fn hand_over(from: &Path, to: &Path, hash: InfoHash) -> io::Result<bool> {
+    let swarm = hash.id();
+    if std::fs::symlink_metadata(description_path(to, &swarm)).is_ok() || kept_description(from, &swarm, hash).is_none()
+    {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(to)?;
+    // What its pieces are to hash to first, where that is kept beside: the
+    // description says the rest is there, and is there last.
+    match std::fs::read(torrent_path(from, &swarm)) {
+        Ok(bytes) => keep_whole(&torrent_path(to, &swarm), &bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    keep_description(to, &swarm, &std::fs::read(description_path(from, &swarm))?)?;
+    Ok(true)
+}
+
 /// Where a torrent's description is kept once peers have given it.
 fn description_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
     state.join(format!("{}.info", torrent_core::ids::to_hex(swarm)))

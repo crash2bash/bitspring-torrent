@@ -22,7 +22,8 @@ mod webseed;
 
 pub use announce::{Failure, Tiers, Tracker, TrackerState};
 pub use client::{
-    Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState, forget, written_down,
+    Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState, described, forget, hand_over,
+    written_down,
 };
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::{Check, Folder, Start};
