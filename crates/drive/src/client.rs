@@ -752,6 +752,8 @@ fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info, Folder
         being_written(description.clone()),
         being_written(torrent.clone()),
         disk::unread_mark(&journal),
+        disk::names_path(&journal),
+        disk::names_path(&journal).with_extension("names-new"),
     ];
     for kept in [journal.clone(), description, torrent].into_iter().chain(unfinished) {
         match std::fs::remove_file(&kept) {
@@ -802,6 +804,57 @@ pub fn forget(
         ));
     }
     take_away(state, &swarm, files.and_then(|(dir, folder)| info.map(|info| (dir, info, folder))))
+}
+
+/// Looks for files of a torrent that are not where they are kept, of one that is not
+/// running: a file that was given another name, or put in another folder under the
+/// one the torrent's files are in, or the torrent's own folder by another name beside
+/// where it was. A file is known by what is in it: those as long as the ones gone
+/// are held against the torrent's own hashes. Only files with pieces written down
+/// are looked for, and only of those that are wanted (`files`); none that is another
+/// torrent's own is taken (`not`: a file, or a folder with all that is in it; asked
+/// for only where something is gone).
+///
+/// This writes nothing. What it found is gone by once it is said to be
+/// ([`name_files`]), and in the folder found, if one was: and the torrent's files are
+/// to be read through before they are believed, as any files from somewhere else are.
+/// `None` where nothing is gone, or nothing was found.
+///
+/// It reads the disk: not for a thread that has anything else to do.
+pub fn found_again(
+    state: &Path,
+    hash: InfoHash,
+    info: &Info,
+    dir: &Path,
+    folder: Folder,
+    files: &Wanted,
+    not: impl FnOnce() -> Vec<PathBuf>,
+) -> io::Result<Option<disk::Found>> {
+    let swarm = hash.id();
+    let (journal, apart) = (journal_path(state, &swarm), apart(info, files));
+    disk::found_again(dir, &journal, info, &swarm, folder, &apart, not, &AtomicBool::new(false))
+}
+
+/// Has files of a torrent that is not running be gone by other names than their own
+/// from now on ([`found_again`]): each the way to it from the folder the torrent's
+/// files are in, and all of them, those not said being by their own. It is written
+/// down with it that the torrent's files are to be read before they are believed,
+/// which is done by whoever next adds it to have to do with anybody.
+pub fn name_files(state: &Path, hash: InfoHash, names: &[(usize, PathBuf)]) -> io::Result<()> {
+    let not_a_name = || io::Error::new(io::ErrorKind::InvalidInput, "a file's name is not one to write to");
+    let mut by = disk::Names::new();
+    for (file, way) in names {
+        let way: Option<Vec<String>> = way.iter().map(|part| part.to_str().map(str::to_owned)).collect();
+        by.insert(*file, way.ok_or_else(not_a_name)?);
+    }
+    disk::name(&journal_path(state, &hash.id()), &by)
+}
+
+/// The names a torrent's files are by, of those that are not by their own
+/// ([`name_files`]): for whoever shows them, or opens one.
+pub fn named(state: &Path, hash: InfoHash) -> Vec<(usize, PathBuf)> {
+    let names = disk::names(&journal_path(state, &hash.id())).unwrap_or_default();
+    names.into_iter().map(|(file, way)| (file, way.iter().collect())).collect()
 }
 
 /// Whether anything is written down of a torrent in `state`: which pieces of it are
@@ -1124,7 +1177,7 @@ fn in_turn_with_what_is_here(
             let fresh = disk::nothing_yet(&dir, &journal, &asked, &swarm, folder).unwrap_or(false);
             // With none of its files there, there is nothing to read: and if pieces
             // are written down, that is for the opening to say, as of any torrent.
-            let there = !disk::none_there(&dir, &asked, folder).unwrap_or(true);
+            let there = !disk::none_there(&dir, &asked, folder, &journal).unwrap_or(true);
             (fresh, there && disk::unread_mark(&journal).exists())
         });
         let (fresh, unread) = looked.await.map_err(|_| no_thread())?;
@@ -1150,10 +1203,10 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
     // Asked here, on the thread that opens it and at the moment it does: which is
     // after its turn has come to be read, if it waited for one, and not when it
     // was added.
-    if had && disk::none_there(&dir, &info, folder)? {
+    let journal = journal_path(&state, &swarm);
+    if had && disk::none_there(&dir, &info, folder, &journal)? {
         return Err(io::Error::new(io::ErrorKind::NotFound, disk::FILES_AWAY));
     }
-    let journal = journal_path(&state, &swarm);
     let report = move |done| match done {
         // How far it has come is said to whoever is listening, and not waited with.
         Done::Checking { .. } if heard => drop(events.try_send(Event::Disk(disk, done))),
@@ -1181,7 +1234,7 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         // run that ends in between reads them, and does not fetch over them.
         disk::mark_unread(&journal)?;
         report(Done::Checking { done: 0, of: info.piece_count() });
-        match disk::bring(&dir, &info, folder, &apart, &like, &off)? {
+        match disk::bring(&dir, &info, folder, &journal, &apart, &like, &off)? {
             // Nothing came of it: it is as it would have been.
             0 => drop(std::fs::remove_file(&unread)),
             _ if start == Start::Journal => start = Start::Check,
@@ -1701,7 +1754,7 @@ impl Client {
                 let unread = !quiet
                     && start == Start::Journal
                     && disk::unread_mark(&journal).exists()
-                    && !disk::none_there(&dir, &info, folder).unwrap_or(true);
+                    && !disk::none_there(&dir, &info, folder, &journal).unwrap_or(true);
                 let start = if unread { Start::CheckInBackground } else { start };
                 let heard = start == Start::CheckInBackground;
                 // One that has nothing yet is looked for what is here already of its
@@ -3438,7 +3491,8 @@ impl Running {
                 let mut whole = Vec::new();
                 if let (What::Here(here), true) = (&self.what, settled) {
                     let (layout, have) = (&here.info.layout, here.torrent.have());
-                    let places = disk::places(&self.dir, &here.info, self.folder).unwrap_or_default();
+                    let journal = journal_path(&self.state, &self.swarm);
+                    let places = disk::places(&self.dir, &here.info, self.folder, &journal).unwrap_or_default();
                     for (file, (extent, place)) in layout.files().iter().zip(places).enumerate() {
                         let asked_for = extent.length > 0 && lengths.binary_search(&extent.length).is_ok();
                         if let (true, Some(place)) = (asked_for, place)

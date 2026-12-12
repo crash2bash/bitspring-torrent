@@ -352,6 +352,23 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    put there, and until they have been: a run that ends in between reads them.
    Not yet: files that are no torrent's, lying somewhere on the disk.
 
+   Files that are not where they are kept are looked for before they are taken for
+   gone (`found_again` in the driver, `Session::put_there` and `come_back` in the
+   engine): of a torrent that had them, each one with pieces written down that is
+   not there by its name. A file given another name, or put in another folder under
+   the one the torrent's files are in, is known by how long it is and by the
+   torrent's own hashes of the first and last piece of it that are here; and where not one of them is
+   there, the folders beside it are looked at for the torrent's folder by another
+   name. What is found is gone by from then: the names beside the journal
+   (`<hash>.names`), the folder in the list. The files are read against the hashes
+   before they are believed, and the torrent goes on, with nothing fetched again.
+   A torrent that stands still for its files is looked for so now and then. No file
+   that is another torrent's own is taken, and nothing is looked at outside the
+   folder the files were in and the one it is in. Not yet: a file with no piece to
+   itself; files taken somewhere else altogether, which the system could say by the
+   number it knows a file by; and the reading is of all of it, where the file being
+   the very one it was would do.
+
 ## What it is for
 
 Things users of every client complain of, that an engine can fix and none has:

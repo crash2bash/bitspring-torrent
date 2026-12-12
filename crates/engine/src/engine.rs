@@ -892,12 +892,17 @@ impl Engine {
             Some(states) => states.get(index).is_none_or(|s| s.priority != SKIP),
             None => as_kept.get(index).copied().unwrap_or(true),
         };
+        // By the name each has now, of those whoever has them gave another: where it is.
+        let named: std::collections::HashMap<usize, PathBuf> = self.session.named(&torrent).into_iter().collect();
         let files: Vec<FileEntry> = info
             .iter()
             .flat_map(|info| info.files.iter().enumerate())
             .filter(|(_, f)| !f.padding)
             .map(|(index, f)| {
-                let path = f.path.join("/");
+                let path = match named.get(&index) {
+                    Some(way) => way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"),
+                    None => f.path.join("/"),
+                };
                 FileEntry {
                     index,
                     kind: media::kind(&path),
@@ -1319,8 +1324,11 @@ impl Engine {
         // new folder by files that are not where they were: moved there by hand before, or
         // somebody's own that only share a name.
         let (mut moved_files, mut moved_bytes, mut found_files) = (0, 0, 0);
-        for file in info.files.iter().filter(|f| !f.padding) {
-            let (old, new) = (place_of_file(&from, &file.path), place_of_file(&to, &file.path));
+        let named: std::collections::HashMap<usize, PathBuf> = self.session.named(&t).into_iter().collect();
+        for (index, file) in info.files.iter().enumerate().filter(|(_, f)| !f.padding) {
+            // Each by the name it has, which it keeps where it is taken.
+            let way = named.get(&index).cloned().unwrap_or_else(|| file.path.iter().collect());
+            let (old, new) = (from.join(&way), to.join(&way));
             match std::fs::metadata(&old) {
                 Ok(is) if is.is_file() => (moved_files, moved_bytes) = (moved_files + 1, moved_bytes + is.len()),
                 _ if new.exists() => found_files += 1,
@@ -2614,11 +2622,6 @@ fn resolved(
         web_seeds,
         peers,
     }
-}
-
-/// Where a file of a torrent is, in the folder its files are straight in.
-fn place_of_file(folder: &Path, path: &[String]) -> PathBuf {
-    path.iter().fold(folder.to_owned(), |place, part| place.join(part))
 }
 
 /// Whether two folders are on the same disk, as far as the system says: of a folder that
