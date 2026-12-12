@@ -519,7 +519,7 @@ impl Trackers {
             tier,
             alone: self.way.tiers.every_tracker,
             asked: Instant::now(),
-            soonest: Instant::now(),
+            soonest: None,
             held: Vec::new(),
             swarm: self.swarm,
             peer_id: self.peer_id,
@@ -678,9 +678,10 @@ struct Tier {
     alone: bool,
     /// When a tracker was last asked.
     asked: Instant,
-    /// How soon the tracker that last answered may be asked again, as it said: kept
-    /// while the tier stands back for one before it, whose turn may pass soon.
-    soonest: Instant,
+    /// The tracker that last answered, and how soon it may be asked again, as it
+    /// said: kept while the tier stands back for one before it, whose turn may pass
+    /// soon. It is that tracker's and no other's: with another first, nothing waits.
+    soonest: Option<(String, Instant)>,
     /// Those of its trackers that the tiers they left had yet to let go, when last
     /// looked at.
     held: Vec<String>,
@@ -803,7 +804,7 @@ impl Tier {
             let first = self.urls.remove(0);
             let _ = timeout(PARTING_WITHIN, self.tell(&first, Event::Stopped, tracker_id.as_deref())).await;
             (*reached, *tracker_id) = (false, None);
-            self.soonest = Instant::now();
+            self.soonest = None;
         }
         let listed: Vec<bool> = self.urls.iter().map(|url| self.listed(url)).collect();
         let mut listed = listed.into_iter();
@@ -811,17 +812,24 @@ impl Tier {
         // What it had to say to those that left it is said: they are let go, for
         // whoever has them now to ask. And those put in this tier since are taken in,
         // last: its stand-ins.
-        let (mut let_go, mut came) = (false, Vec::new());
+        let mut let_go = false;
         {
             let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             for tracker in states.iter_mut() {
-                let held = tracker.held_by.len();
-                tracker.held_by.retain(|keeping| *keeping != self.place.id);
-                let_go |= tracker.held_by.len() != held;
+                // Only one whose leaving was seen above: one put elsewhere since is
+                // among this tier's still, and is let go when that has been seen, and
+                // what there was to say to it said. One that is back here is its own.
+                let here = tracker.tier == self.tier && tracker.kept == self.place.id;
+                if here || !self.urls.contains(&tracker.url) {
+                    let held = tracker.held_by.len();
+                    tracker.held_by.retain(|keeping| *keeping != self.place.id);
+                    let_go |= tracker.held_by.len() != held;
+                }
                 if !self.alone && tracker.tier == self.tier && !self.urls.contains(&tracker.url) {
                     tracker.kept = self.place.id;
                     self.urls.push(tracker.url.clone());
-                    came.push(tracker.url.clone());
+                    // As if it had been held: if it is not, it can be asked now.
+                    self.held.push(tracker.url.clone());
                 }
             }
         }
@@ -829,8 +837,8 @@ impl Tier {
             // Nothing of the board is changed: those that wait on it look again.
             self.place.board.send_modify(|_| {});
         }
-        // One that can be asked now and could not be before.
-        let free = came.iter().any(|url| !self.held(url)) | self.let_go();
+        // One that can be asked now and could not be before, by the one look at them.
+        let free = self.let_go();
         first_went || (free && (!*reached || self.place.down()))
     }
 
@@ -892,7 +900,9 @@ impl Tier {
             // Nor while all it has are another tier's still, which has yet to say
             // what it had to say to them: nothing is asked until it has.
             self.board.borrow_and_update();
-            self.let_go();
+            if !self.held.is_empty() {
+                self.let_go();
+            }
             if self.held.len() == self.urls.len() {
                 if !self.wait(None).await {
                     return;
@@ -910,8 +920,9 @@ impl Tier {
             }
             // Nor sooner than the tracker that last answered said it may be asked:
             // this tier stood back for one before it, which answers no more already.
-            if !reached && Instant::now() < self.soonest {
-                if !self.wait(Some(self.soonest)).await {
+            let soonest = self.soonest.as_ref().filter(|(url, _)| self.urls.first() == Some(url)).map(|(_, at)| *at);
+            if !reached && let Some(soonest) = soonest.filter(|soonest| Instant::now() < *soonest) {
+                if !self.wait(Some(soonest)).await {
                     return;
                 }
                 continue;
@@ -932,7 +943,7 @@ impl Tier {
                     said_completed |= event == Event::Completed || phase == Phase::Completed;
                     found(answer.peers);
                     let due = Due::new(self.asked, Instant::now(), answer.interval, answer.min_interval);
-                    self.soonest = due.soonest;
+                    self.soonest = self.urls.first().map(|first| (first.clone(), due.soonest));
                     due
                 }
                 // The first was taken away while it was asked: the rest are asked at
@@ -966,7 +977,7 @@ impl Tier {
                         }
                         // One of its own is let go by the tier it left, where nobody
                         // answers: it is asked at once.
-                        if self.let_go() && (!reached || self.place.down()) {
+                        if !self.held.is_empty() && self.let_go() && (!reached || self.place.down()) {
                             break;
                         }
                     }
