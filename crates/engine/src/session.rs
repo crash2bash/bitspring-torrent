@@ -12,11 +12,14 @@
 //! name whoever adds it gives: the folder is not made of the torrent's name here.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     fs, io,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
 };
 
 use serde::{Deserialize, Serialize};
@@ -122,6 +125,9 @@ impl Kept {
 
 #[derive(Default, Serialize, Deserialize)]
 struct List {
+    /// The number the next torrent gets.
+    #[serde(default)]
+    next: usize,
     torrents: Vec<Kept>,
 }
 
@@ -161,6 +167,8 @@ pub(crate) struct Torrent {
     last: Mutex<Stats>,
     /// Why it could not be started, or taken away, the last time that was tried.
     error: Mutex<Option<String>>,
+    /// It was taken out of the list: whoever holds it still does nothing with it.
+    gone: AtomicBool,
 }
 
 impl Torrent {
@@ -184,6 +192,7 @@ impl Torrent {
             going: tokio::sync::RwLock::new(None),
             last: Mutex::new(last),
             error: Mutex::default(),
+            gone: AtomicBool::new(false),
         })
     }
 
@@ -221,7 +230,15 @@ impl Torrent {
         still(self.last.lock().unwrap().clone())
     }
 
-    /// Something asked of it as it runs: nothing, of one that does not.
+    /// It is stopped, as it stood then.
+    fn stopped(&self, stats: Stats) {
+        self.kept.lock().unwrap().stood = Stood::of(&stats);
+        *self.last.lock().unwrap() = stats;
+    }
+
+    /// Something asked of it as it runs: nothing, of one that does not. Not what
+    /// changes where its files are, which of them are wanted, or anything else that
+    /// is kept of it: that is asked of the session, which writes it down.
     pub async fn running<T>(&self, ask: impl AsyncFnOnce(&Handle) -> T) -> Option<T> {
         match self.going.read().await.as_ref() {
             Some(handle) => Some(ask(handle).await),
@@ -262,9 +279,26 @@ pub(crate) struct Session {
     /// The folder the list is in, and all that is kept with it.
     state: PathBuf,
     torrents: RwLock<BTreeMap<usize, Arc<Torrent>>>,
+    /// The torrents that are being added, and are not in the list until they have
+    /// been, and those being taken away, until nothing is kept of them: each by what
+    /// it goes by among peers. One of these is not added meanwhile.
+    busy: Mutex<HashSet<[u8; 20]>>,
+    /// The number the next torrent gets: none is given twice, whatever was taken away.
+    next: AtomicUsize,
     /// One writing of the list at a time, each of the list as it is then.
     writing: Mutex<()>,
 }
+
+/// A torrent kept from being added by another while this is held.
+struct Busy<'a>(&'a Mutex<HashSet<[u8; 20]>>, [u8; 20]);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().remove(&self.1);
+    }
+}
+
+const NOT_IN_THE_LIST: &str = "the torrent is not in the list any more";
 
 impl Session {
     /// Starts a client and puts in it the torrents of the list in `state` that are
@@ -277,24 +311,30 @@ impl Session {
             Err(e) if e.kind() == io::ErrorKind::NotFound => List::default(),
             Err(e) => return Err(e),
         };
-        let mut torrents = BTreeMap::new();
+        let not_a_list = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
+        let (mut torrents, mut ids) = (BTreeMap::new(), HashSet::new());
         for kept in list.torrents {
             let order = kept.order;
-            let torrent = Torrent::of(kept).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("torrent {order} of the list has no hash that is one"),
-                )
-            })?;
+            let torrent = Torrent::of(kept)
+                .ok_or_else(|| not_a_list(format!("torrent {order} of the list has no hash that is one")))?;
+            // Two that are one torrent would have one journal and one file between them.
+            if !ids.insert(torrent.hash.id()) {
+                return Err(not_a_list(format!("torrent {order} of the list is in it twice")));
+            }
             if torrents.insert(order, Arc::new(torrent)).is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("two torrents of the list are number {order}"),
-                ));
+                return Err(not_a_list(format!("two torrents of the list are number {order}")));
             }
         }
+        let next = torrents.keys().next_back().map_or(0, |last| last + 1).max(list.next);
         let client = Client::start(config).await?;
-        let session = Arc::new(Session { client, state, torrents: RwLock::new(torrents), writing: Mutex::default() });
+        let session = Arc::new(Session {
+            client,
+            state,
+            torrents: RwLock::new(torrents),
+            busy: Mutex::default(),
+            next: AtomicUsize::new(next),
+            writing: Mutex::default(),
+        });
         for torrent in session.all() {
             // One that cannot be started is in the list all the same, and says why.
             if !torrent.paused()
@@ -321,34 +361,49 @@ impl Session {
         self.torrents.read().unwrap().values().find(|torrent| torrent.hash.id() == *id).cloned()
     }
 
-    /// Adds a torrent to the list, and starts it unless it is added stopped. One that
-    /// is in the list already is given as it is, and nothing of it is changed: the
-    /// second of what this gives says so.
+    /// Adds a torrent to the list, and starts it unless it is added stopped: it is in
+    /// the list once that is done, and not before. One that is in the list already is
+    /// given as it is, and nothing of it is changed: the second of what this gives
+    /// says so. One that is being added or taken away at this moment is not added.
     pub async fn add(&self, new: New) -> Result<(Arc<Torrent>, bool), String> {
         let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread } = new;
         if let Some(bytes) = &torrent {
             let read =
                 Metainfo::from_bytes(bytes, &Limits::default()).map_err(|e| format!("not a torrent's file: {e}"))?;
-            if read.info_hash.id() != hash.id() {
+            if !agree(hash, read.info_hash) {
                 return Err("the file is another torrent's than the one that was to be added".to_owned());
             }
             (hash, name) = (read.info_hash, Some(read.info.name));
         }
-        let (v1, v2) = (hash.v1().map(|v1| ids::to_hex(&v1.0)), hash.v2().map(|v2| ids::to_hex(&v2.0)));
-        let added = {
-            let mut torrents = self.torrents.write().unwrap();
-            if let Some(here) = torrents.values().find(|here| here.hash.id() == hash.id()) {
+        let id = hash.id();
+        let _busy = {
+            let torrents = self.torrents.read().unwrap();
+            if let Some(here) = torrents.values().find(|here| here.hash.id() == id) {
                 return Ok((here.clone(), true));
             }
-            let order = torrents.keys().next_back().map_or(0, |last| last + 1);
-            let stood = Stood::default();
-            // Stopped until it has been started: one that could not be is not left
-            // in the list as one that runs.
-            let kept = Kept { order, v1, v2, name, folder, paused: true, trackers, web_seeds, wanted, unread, stood };
-            let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
-            torrents.insert(order, added.clone());
-            added
+            if !self.busy.lock().unwrap().insert(id) {
+                return Err("the torrent is being added or taken away at this moment".to_owned());
+            }
+            Busy(&self.busy, id)
         };
+        let (v1, v2) = (hash.v1().map(|v1| ids::to_hex(&v1.0)), hash.v2().map(|v2| ids::to_hex(&v2.0)));
+        let order = self.next.fetch_add(1, Ordering::Relaxed);
+        // Stopped until it has been started.
+        let (paused_until_started, stood) = (true, Stood::default());
+        let kept = Kept {
+            order,
+            v1,
+            v2,
+            name,
+            folder,
+            paused: paused_until_started,
+            trackers,
+            web_seeds,
+            wanted,
+            unread,
+            stood,
+        };
+        let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
         let started = async {
             if let Some(bytes) = torrent {
                 let given = self.given(&added.hash);
@@ -359,18 +414,17 @@ impl Session {
             }
             if !paused {
                 self.go(&added, peers).await?;
-                added.kept.lock().unwrap().paused = false;
             }
             Ok(())
         };
         if let Err(why) = started.await {
-            // Nothing of it stays: not in the list, and not what was begun to be
-            // written down of it.
-            self.torrents.write().unwrap().remove(&added.order);
+            // Nothing of it stays: it was never in the list, and what was begun to
+            // be written down of it goes.
             let _ = fs::remove_file(self.given(&added.hash));
             let _ = torrent_drive::forget(&self.state.join(KEPT), added.hash, None, None);
             return Err(why);
         }
+        self.torrents.write().unwrap().insert(order, added.clone());
         self.save();
         Ok((added, false))
     }
@@ -379,11 +433,12 @@ impl Session {
     /// safe, and stays stopped from one run to the next until it is started.
     pub async fn pause(&self, torrent: &Torrent) {
         let mut going = torrent.going.write().await;
+        if torrent.gone.load(Ordering::Relaxed) {
+            return;
+        }
         if let Some(handle) = going.take() {
-            let stats = handle.stats();
+            torrent.stopped(handle.stats());
             handle.stop().await;
-            torrent.kept.lock().unwrap().stood = Stood::of(&stats);
-            *torrent.last.lock().unwrap() = stats;
         }
         torrent.kept.lock().unwrap().paused = true;
         drop(going);
@@ -394,9 +449,10 @@ impl Session {
     /// written down of it. One that cannot be started stays stopped, and says why.
     pub async fn resume(&self, torrent: &Torrent) -> Result<(), String> {
         let started = self.go(torrent, Vec::new()).await;
-        *torrent.error.lock().unwrap() = started.clone().err();
+        if !torrent.gone.load(Ordering::Relaxed) {
+            *torrent.error.lock().unwrap() = started.clone().err();
+        }
         started?;
-        torrent.kept.lock().unwrap().paused = false;
         self.save();
         Ok(())
     }
@@ -407,13 +463,26 @@ impl Session {
     /// and says why.
     pub async fn remove(&self, torrent: &Torrent, files: bool) -> Result<Vec<PathBuf>, String> {
         let mut going = torrent.going.write().await;
+        if torrent.gone.load(Ordering::Relaxed) {
+            return Err(NOT_IN_THE_LIST.to_owned());
+        }
+        // Nobody adds it anew before nothing is left of it as it was.
+        let id = torrent.hash.id();
+        self.busy.lock().unwrap().insert(id);
+        let _busy = Busy(&self.busy, id);
         let taken = match going.take() {
-            Some(handle) => handle.remove(files).await,
+            Some(handle) => {
+                torrent.stopped(handle.stats());
+                handle.remove(files).await
+            }
             None => {
                 let (kept, hash, given) = (self.state.join(KEPT), torrent.hash, self.given(&torrent.hash));
                 let folder = torrent.kept().folder;
                 let taking = tokio::task::spawn_blocking(move || {
-                    let info = read_given(&given, hash)?;
+                    // What the torrent is, is wanted only to know its files by:
+                    // one whose file cannot be read is taken out of the list all
+                    // the same, if its files are not to go with it.
+                    let info = if files { read_given(&given, hash)? } else { None };
                     let files = files.then_some((folder.as_path(), Folder::Own));
                     torrent_drive::forget(&kept, hash, info.as_ref(), files).map_err(|e| e.to_string())
                 });
@@ -423,15 +492,57 @@ impl Session {
         let left = match taken {
             Ok(left) => left,
             Err(why) => {
+                // It is not running now, whatever became of its files: and is not
+                // started by the next run to fetch what may have been taken away.
+                torrent.kept.lock().unwrap().paused = true;
                 *torrent.error.lock().unwrap() = Some(why.clone());
+                drop(going);
+                self.save();
                 return Err(why);
             }
         };
+        torrent.gone.store(true, Ordering::Relaxed);
         self.torrents.write().unwrap().remove(&torrent.order);
         drop(going);
-        let _ = fs::remove_file(self.given(&torrent.hash));
+        if let Err(e) = fs::remove_file(self.given(&torrent.hash))
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            tracing::warn!("{}: the torrent's file that was kept could not be taken away: {e}", torrent.id());
+        }
         self.save();
         Ok(left)
+    }
+
+    /// Takes a running torrent's files to another folder, which is where they are
+    /// kept from then on, in this run and the next: see [`Handle::move_to`]. Not of
+    /// one that is stopped.
+    pub async fn move_to(&self, torrent: &Torrent, folder: PathBuf) -> Result<Vec<PathBuf>, String> {
+        let going = torrent.going.read().await;
+        let Some(handle) = going.as_ref() else {
+            return Err("the torrent is stopped: its files are taken to another folder while it runs".to_owned());
+        };
+        let left = handle.move_to(folder.clone()).await?;
+        torrent.kept.lock().unwrap().folder = folder;
+        drop(going);
+        self.save();
+        Ok(left)
+    }
+
+    /// Says how much each file of a torrent is wanted, in their order in the torrent,
+    /// from now on and in the next run: at once of one that is running, and when it
+    /// is started of one that is not.
+    pub async fn set_files(&self, torrent: &Torrent, files: Vec<u8>) -> Result<(), String> {
+        let going = torrent.going.read().await;
+        if torrent.gone.load(Ordering::Relaxed) {
+            return Err(NOT_IN_THE_LIST.to_owned());
+        }
+        if let Some(handle) = going.as_ref() {
+            handle.set_files(files.clone()).await?;
+        }
+        torrent.kept.lock().unwrap().wanted = Want::Each(files);
+        drop(going);
+        self.save();
+        Ok(())
     }
 
     /// Looks at how each running torrent stands, and writes down what of it is kept
@@ -463,10 +574,8 @@ impl Session {
         for torrent in self.all() {
             let mut going = torrent.going.write().await;
             if let Some(handle) = going.take() {
-                let stats = handle.stats();
+                torrent.stopped(handle.stats());
                 handle.stop().await;
-                torrent.kept.lock().unwrap().stood = Stood::of(&stats);
-                *torrent.last.lock().unwrap() = stats;
             }
         }
         self.save();
@@ -477,17 +586,27 @@ impl Session {
         self.state.join(GIVEN).join(format!("{}.torrent", ids::to_hex(&hash.id())))
     }
 
-    /// Puts a torrent in the client, unless it is there: with its file if one was
-    /// given, and otherwise by its hash, as what peers gave of it another time or
-    /// to be asked of them.
+    /// Puts a torrent in the client, unless it is there, and it is not stopped from
+    /// then: with its file if one was given, and otherwise by its hash, as what peers
+    /// gave of it another time or to be asked of them.
     async fn go(&self, torrent: &Torrent, peers: Vec<SocketAddr>) -> Result<(), String> {
         let mut going = torrent.going.write().await;
+        if torrent.gone.load(Ordering::Relaxed) {
+            return Err(NOT_IN_THE_LIST.to_owned());
+        }
         if going.is_some() {
+            torrent.kept.lock().unwrap().paused = false;
             return Ok(());
         }
         let (kept, hash, given) = (torrent.kept(), torrent.hash, self.given(&torrent.hash));
         let info = tokio::task::spawn_blocking(move || read_given(&given, hash));
         let info = info.await.map_err(|e| e.to_string())??;
+        // Files that were to be read are read before anything is fetched over them.
+        // Of one whose file is here, as it runs, and not waited for: it is asked
+        // below, at once. Of one that is known by its hash, by the client, when it is
+        // known what it is; which is at once, and is waited for, if that was kept
+        // from another time.
+        let start = if kept.unread && info.is_none() { Start::Check } else { Start::Journal };
         let add = Add {
             info: info.map(Arc::new),
             info_hash: hash,
@@ -495,7 +614,7 @@ impl Session {
             trackers: kept.trackers,
             dir: kept.folder,
             state: self.state.join(KEPT),
-            start: Start::Journal,
+            start,
             folder: Folder::Own,
             peers,
             named_peers: Vec::new(),
@@ -504,17 +623,15 @@ impl Session {
             files: kept.wanted.into(),
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
-        // Files that were to be read are read as it runs, and not waited for: it is
-        // asked at once, before anything can have been fetched over them. Of one
-        // that is not known yet there is nothing to read, and it stays to be.
         if kept.unread
-            && handle.stats().described
+            && start == Start::Journal
             && let Err(why) = handle.recheck().await
         {
             handle.stop().await;
             return Err(why);
         }
         *going = Some(handle);
+        torrent.kept.lock().unwrap().paused = false;
         Ok(())
     }
 
@@ -522,7 +639,10 @@ impl Session {
     /// written is said, and is no reason to undo what was done.
     fn save(&self) {
         let _writing = self.writing.lock().unwrap();
-        let list = List { torrents: self.all().iter().map(|torrent| torrent.kept()).collect() };
+        let list = List {
+            next: self.next.load(Ordering::Relaxed),
+            torrents: self.all().iter().map(|torrent| torrent.kept()).collect(),
+        };
         let written = serde_json::to_vec_pretty(&list)
             .map_err(io::Error::other)
             .and_then(|bytes| keep_whole(&self.state.join(LIST), &bytes));
@@ -530,6 +650,12 @@ impl Session {
             tracing::error!("{}: the list of torrents could not be written: {e}", self.state.display());
         }
     }
+}
+
+/// Whether a torrent that is said to be one is the one a file says it is: by every
+/// hash that was said of it, each whole.
+fn agree(said: InfoHash, is: InfoHash) -> bool {
+    said.v1().is_none_or(|v1| is.v1() == Some(v1)) && said.v2().is_none_or(|v2| is.v2() == Some(v2))
 }
 
 /// The torrent a file kept as it was given says it is, if there is one: nothing of a
@@ -542,7 +668,7 @@ fn read_given(given: &Path, hash: InfoHash) -> Result<Option<Info>, String> {
     };
     let read =
         Metainfo::from_bytes(&bytes, &Limits::default()).map_err(|e| format!("the torrent's file is not one: {e}"))?;
-    if read.info_hash.id() != hash.id() {
+    if read.info_hash != hash {
         return Err("the torrent's file that was kept is another torrent's".to_owned());
     }
     Ok(Some(read.info))
@@ -610,6 +736,11 @@ mod tests {
         }
     }
 
+    /// Why a torrent was not added.
+    async fn leechless(session: &Session, new: New) -> String {
+        session.add(new).await.map(|_| ()).unwrap_err()
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_torrent_is_stopped_and_started_and_is_in_the_list_from_one_run_to_the_next() {
         let dir = scratch("list");
@@ -633,6 +764,12 @@ mod tests {
         // Added again it is the one that is here.
         let (again, was_here) = seeding.add(new(&file, &read, &dir.join("elsewhere"))).await.unwrap();
         assert!(was_here && again.order == seed.order && seeding.all().len() == 1);
+        // And a file that is not the torrent that was to be added is not added: by
+        // either hash, where two are said of it.
+        let other = InfoHash::V1(Sha1Digest([7; 20]));
+        assert!(
+            leechless(&seeding, New { hash: other, ..new(&file, &read, &source) }).await.contains("another torrent's")
+        );
         let from = vec![([127, 0, 0, 1], seeding.client().port()).into()];
 
         // Added stopped, it is in the list and not in the client: nothing comes.
@@ -640,6 +777,9 @@ mod tests {
         let (leech, _) = leeching.add(New { paused: true, ..new(&file, &read, &fetched) }).await.unwrap();
         assert!(leech.paused() && leech.running(async |_| ()).await.is_none());
         assert_eq!((leech.stats().name.as_deref(), leech.stats().have), (Some("named"), 0));
+        // What is wanted of it is said while it is stopped, and is so when it runs.
+        leeching.set_files(&leech, vec![torrent_drive::NORMAL, torrent_drive::HIGHEST]).await.unwrap();
+        assert_eq!(leech.kept().wanted, Want::Each(vec![torrent_drive::NORMAL, torrent_drive::HIGHEST]));
         // Started, it comes, straight into its folder.
         leeching.resume(&leech).await.unwrap();
         leech.tell_of(from.clone()).await;
@@ -649,6 +789,16 @@ mod tests {
                 && fs::read(fetched.join("deep/b.bin")).unwrap() == second
         );
         assert!(!leech.paused());
+        // Taken to another folder, its files are there from then on: stopped and
+        // started, it has them by what was written down.
+        let (was_in, fetched) = (fetched, dir.join("leech/moved"));
+        assert_eq!(leeching.move_to(&leech, fetched.clone()).await, Ok(Vec::new()));
+        assert!(!was_in.join("a.bin").exists() && fs::read(fetched.join("a.bin")).unwrap() == first);
+        leeching.pause(&leech).await;
+        assert!(leeching.move_to(&leech, was_in.clone()).await.unwrap_err().contains("stopped"));
+        leeching.resume(&leech).await.unwrap();
+        until("what was written down", &leeching, || leech.stats().finished).await;
+        assert_eq!((leech.stats().downloaded, leech.kept().folder), (0, fetched.clone()));
 
         // Stopped, it is as it stood, with nobody; and so it is after another run,
         // of which the first thing is that it is not started.
@@ -683,6 +833,15 @@ mod tests {
         assert!(!fetched.join("a.bin").exists() && !fetched.join("deep").exists() && fetched.is_dir());
         assert_eq!(seeding.remove(&seed, false).await, Ok(Vec::new()));
         assert!(fs::read(source.join("a.bin")).unwrap() == first);
+        // Whoever holds one that was taken away does nothing with it: it is not
+        // started, and what is added after it, under a number of its own, is not
+        // taken away in its place.
+        let (after, _) = seeding.add(New { paused: true, ..new(&file, &read, &source) }).await.unwrap();
+        assert!(after.order > seed.order);
+        assert_eq!(seeding.resume(&seed).await, Err(NOT_IN_THE_LIST.to_owned()));
+        assert_eq!(seeding.remove(&seed, true).await, Err(NOT_IN_THE_LIST.to_owned()));
+        assert!(seeding.all().len() == 1 && fs::read(source.join("a.bin")).unwrap() == first);
+        assert_eq!(seeding.remove(&after, false).await, Ok(Vec::new()));
         for (session, state) in [(leeching, "leech/state"), (seeding, "seed/state")] {
             assert!(session.all().is_empty());
             session.close().await;
@@ -711,6 +870,23 @@ mod tests {
             Some(io::ErrorKind::InvalidData)
         );
         assert_eq!(fs::read(dir.join(LIST)).unwrap(), nameless.as_bytes());
+        // Nor one with a torrent in it twice, under two numbers.
+        let one = |order: usize| {
+            format!(
+                r#"{{"order": {order}, "v1": "{}", "v2": null, "name": null, "folder": "/", "paused": true,
+                "trackers": [], "web_seeds": [], "wanted": "All"}}"#,
+                "ab".repeat(20)
+            )
+        };
+        fs::write(dir.join(LIST), format!(r#"{{"torrents": [{}, {}]}}"#, one(0), one(1))).unwrap();
+        assert_eq!(
+            Session::start(alone(), dir.clone()).await.err().map(|e| e.kind()),
+            Some(io::ErrorKind::InvalidData)
+        );
+        // One of them alone is a list, and the next torrent's number is past it.
+        fs::write(dir.join(LIST), format!(r#"{{"torrents": [{}]}}"#, one(4))).unwrap();
+        let session = Session::start(alone(), dir.clone()).await.unwrap();
+        assert_eq!((session.all().len(), session.next.load(Ordering::Relaxed)), (1, 5));
         fs::remove_dir_all(dir).unwrap();
     }
 }

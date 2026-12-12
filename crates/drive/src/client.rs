@@ -682,6 +682,14 @@ pub fn forget(
         None => kept_description(state, &swarm, hash),
     };
     let info = info.or(kept.as_ref());
+    // Something is kept of what it is, and it cannot be made out: its files are not
+    // known, and are not said to be gone. Nothing is taken away, for another time.
+    if files.is_some() && info.is_none() && std::fs::symlink_metadata(description_path(state, &swarm)).is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "what was kept of what the torrent is cannot be read: nothing of it is taken away",
+        ));
+    }
     take_away(state, &swarm, files.and_then(|(dir, folder)| info.map(|info| (dir, info, folder))))
 }
 
