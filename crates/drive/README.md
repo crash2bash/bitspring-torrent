@@ -357,18 +357,27 @@ only the hash is known has no files to take, and is asked again when it has.
 **A torrent is taken away, with its files if that is asked.** `Handle::remove`
 stops a torrent as `Handle::stop` does and keeps nothing of it for another time:
 the journal, what peers gave of what it is, and what was kept apart of files that
-were not wanted. Added again it is one never seen, and its files are read to find
-what is here. With its files, those the torrent names are taken away where they are
-kept now, and the folders left with nothing in them, up to the folder the torrent
-was added to and not that. Only what the torrent names goes, by the names it is
-written under: what somebody else put beside its files stays, and the folder it is
-in with it; a folder where a file would be is not the torrent's, and is said to be
-there still; a name that leads somewhere else is taken away, and what it leads to
-is not. A file that would not go is named to whoever asked. If its files are being
-taken to another folder just then, that is waited for, and they are taken away from
-where they went: what the disk has still to say when a torrent stops is heard,
-which is also how whoever asked for the move hears what came of it, and not that
-the torrent was stopped.
+were not wanted. Added again it is one never seen: its files are read to find
+what is here if that is asked (`Start::Check`), and are otherwise taken to have
+nothing in them. With its files, those the torrent names are taken away where they
+are kept now, and the folders left with nothing in them, up to the folder the
+torrent was added to and not that. A torrent names its files, and a name is no more
+than that: what is under one may have been there before, and be somebody's. So a
+file goes only if the torrent has something in it: a piece written down as here,
+which was written there or read there and found right, and is not kept apart; one
+of nothing goes where nothing is in it. A file by one of its names that it has no
+piece of stays, and is said to be there still. So does what somebody put beside its
+files, and the folder it is in with it; a folder where a file would be; and what is
+under a folder that is a name for one somewhere else, which is whoever's made it
+so. A name that itself leads somewhere else is taken away, and what it leads to is
+not. A file that would not go is named to whoever asked. Where the journals are
+kept under the folder its files are in, which is where no torrent is opened, none
+of its files is gone by. If its files are being taken to another folder just then,
+that is waited for, and they are taken away from where they went: what the disk has
+still to say when a torrent stops is heard, which is also how whoever asked for the
+move hears what came of it, and not that the torrent was stopped. And a torrent
+that is added while another of its hash is being taken away is refused until that
+is done, as one that is here already.
 
 **A tracker on this machine or a network of somebody's own is asked only where that
 is said.** A torrent names its trackers, and one "at" 127.0.0.1 or 192.168.1.1 is a
@@ -900,8 +909,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of taking a torrent away: the files of one whose files are in two places, a move
   having failed half way, which are taken away from the one it was last known to
   be in; what a crash left beside a journal or a description that was being
-  written, which has another name; and telling a file that the torrent wrote from
-  one that was there before under its name, which is the torrent's file either way.
+  written, which has another name; a file the torrent wrote of which every piece
+  was found wrong since, or was not written down before a crash, which is left as
+  one it has nothing in; the files of one of the second version whose description
+  is here and what its pieces hash to is not, which has written none; a folder
+  among them made a name for another between the looking and the taking, which is
+  gone through; and a folder the files were moved to by a name that was one for
+  another folder, and is one for a third since: they are looked for where the name
+  leads now.
 - Of reading the files again: reading only some of them; going on, the next time,
   from where a reading that was given up had come to; reading more files than
   one at once, where they are on disks that are not one; and what the last reading

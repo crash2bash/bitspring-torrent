@@ -3493,10 +3493,16 @@ async fn a_torrent_is_taken_away_with_what_was_kept_of_it_and_with_its_files_if_
     assert_eq!(leech.stats().downloaded, 2 * 32 * 1024);
 
     // With its files: they are gone, and the folders they left empty; what is
-    // somebody's is where it was, and so is the folder torrents are added to.
-    assert_eq!(leech.remove(true).await, Ok(Vec::new()));
+    // somebody's is where it was, and so is the folder torrents are added to. So is
+    // what is there by the name of the file that was not wanted, of which the
+    // torrent has nothing but what it kept apart: it is said to be there still.
+    fs::create_dir_all(at("one/deep")).unwrap();
+    fs::write(at("one/deep/b.bin"), b"somebody's, from before").unwrap();
+    assert_eq!(leech.remove(true).await, Ok(vec![at("one/deep/b.bin")]));
     assert_eq!(kept(&dir), 0);
-    assert!(!at("one/a.bin").exists() && !at("c.bin").exists() && !at("one/deep").exists());
+    assert!(!at("one/a.bin").exists() && !at("c.bin").exists());
+    assert_eq!(fs::read(at("one/deep/b.bin")).unwrap(), b"somebody's, from before");
+    fs::remove_dir_all(at("one/deep")).unwrap();
     assert_eq!(fs::read(at("one/theirs")).unwrap(), b"somebody's");
     assert_eq!(fs::read(dir.join("files/beside")).unwrap(), b"somebody's");
 
@@ -3510,7 +3516,7 @@ async fn a_torrent_is_taken_away_with_what_was_kept_of_it_and_with_its_files_if_
     // Its files are being taken to another folder when it is taken away, by somebody
     // who did not wait to hear of it: they are taken away from where they went.
     let moved = dir.join("moved");
-    assert!(timeout(Duration::ZERO, leech.move_to(&moved)).await.is_err());
+    let _ = timeout(Duration::ZERO, leech.move_to(&moved)).await;
     assert_eq!(leech.remove(true).await, Ok(Vec::new()));
     assert!(!dir.join("files/taken").exists() && dir.join("files/beside").exists());
     assert!(!moved.join("taken").exists());

@@ -625,19 +625,20 @@ fn journal_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
 /// with it if what they are is given: the files that are still there are said.
 fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info)>) -> io::Result<Vec<PathBuf>> {
     let journal = journal_path(state, swarm);
-    // The journal first: without it nothing is believed of the files, whatever
-    // becomes of the rest.
+    // The files first: which of them are the torrent's is what the journal says, and
+    // what is kept apart beside it.
+    let left = match files {
+        Some((dir, info)) => crate::disk::take_away(dir, info, &journal, swarm)?,
+        None => Vec::new(),
+    };
     for kept in [journal.clone(), description_path(state, swarm), torrent_path(state, swarm)] {
         match std::fs::remove_file(&kept) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
     }
-    crate::disk::take_parts_away(&journal);
-    match files {
-        Some((dir, info)) => crate::disk::take_away(dir, info),
-        None => Ok(Vec::new()),
-    }
+    crate::disk::take_parts_away(&journal)?;
+    Ok(left)
 }
 
 /// Where a torrent's description is kept once peers have given it.
@@ -1565,14 +1566,18 @@ impl Handle {
     /// Stops it as [`Handle::stop`] does, and keeps nothing of it for another time:
     /// what was written down of which pieces are here, what peers gave of what it
     /// is, and what was kept apart of files that were not wanted. Added again, it is
-    /// one never seen, whose files are read to find what is here.
+    /// one never seen: its files are read to find what is here if that is asked
+    /// ([`Start::Check`]), and are otherwise taken to have nothing in them, and
+    /// fetched again.
     ///
-    /// With `files`, its files are taken away as well: those the torrent names, where
-    /// they are kept now, and the folders that are left empty by it, but not the
-    /// folder it was added to. Nothing else that is in those folders is touched, and
-    /// a folder with something in it stays. This gives the files that are there still
-    /// for all that: none, as a rule. Of a torrent that is not known yet there are no
-    /// files to take.
+    /// With `files`, its files are taken away as well: those the torrent names and
+    /// has something in, where they are kept now, and the folders that are left empty
+    /// by it, but not the folder it was added to. Nothing else that is in those
+    /// folders is touched, and a folder with something in it stays. A file by one of
+    /// its names of which it has no piece is not its own to take: it may have been
+    /// there before, and stays. This gives the files that are there still for all
+    /// that: none, as a rule. Of a torrent that is not known yet there are no files
+    /// to take.
     pub async fn remove(self, files: bool) -> Result<Vec<PathBuf>, String> {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
@@ -3930,11 +3935,21 @@ impl Running {
         self.trackers.part().await;
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
+        // What the disk still has to say is heard while it is waited for: it waits
+        // to say it, and would wait for ever with nobody listening. Of a move that
+        // was under way, where the files are now, which whoever asked for it is told
+        // as well.
         let mut info = self.unopened.take();
         let disk = match std::mem::replace(&mut self.what, What::Still) {
-            What::Opening(opened, opening) => {
+            What::Opening(opened, mut opening) => {
                 info = Some(opened);
-                opening.await.ok().and_then(Result::ok).map(|(disk, ..)| disk)
+                let opened = loop {
+                    tokio::select! {
+                        opened = &mut opening => break opened,
+                        event = coming.recv() => self.moved(event),
+                    }
+                };
+                opened.ok().and_then(Result::ok).map(|(disk, ..)| disk)
             }
             What::Here(mut whole) => {
                 info = Some(whole.info.clone());
@@ -3944,23 +3959,19 @@ impl Running {
             }
             What::Asking(_) | What::Still => None,
         };
+        let mut closed = Ok(());
         if let Some(disk) = disk {
-            // What the disk still has to say is heard while it is closed: it waits
-            // to say it, and would wait for ever with nobody listening. Of a move
-            // that was under way, where the files are now, which whoever asked for
-            // it is told as well.
             let mut closing = tokio::task::spawn_blocking(move || disk.close());
-            loop {
+            closed = loop {
                 tokio::select! {
-                    _ = &mut closing => break,
+                    closed = &mut closing => break closed.unwrap_or_else(|_| Err("the disk's thread fell over".to_owned())),
                     event = coming.recv() => self.moved(event),
                 }
-            }
+            };
         }
         while let Ok(event) = coming.try_recv() {
             self.moved(Some(event));
         }
-        self.shared.forget(&self.swarm);
         if let Some((files, answer)) = self.removing.take() {
             let (state, swarm, dir) = (self.state.clone(), self.swarm, self.dir.clone());
             let taken = tokio::task::spawn_blocking(move || {
@@ -3968,8 +3979,16 @@ impl Running {
                 take_away(&state, &swarm, files).map_err(|error| error.to_string())
             });
             let taken = taken.await.unwrap_or_else(|_| Err("the files could not be gone to".to_owned()));
-            let _ = answer.send(taken);
+            // Files that are kept are kept as they were written: if the last of
+            // that could not be, it is said, there being nothing left to say it.
+            let _ = answer.send(match (taken, closed) {
+                (Ok(_), Err(why)) if !files => Err(format!("not all that came was written to its files: {why}")),
+                (taken, _) => taken,
+            });
         }
+        // Until nothing more is done to what was kept of it, it is here: one added
+        // in its place meanwhile would have its journal taken from under it.
+        self.shared.forget(&self.swarm);
         self.tell();
     }
 
