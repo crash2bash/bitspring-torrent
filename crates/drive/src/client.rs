@@ -3567,12 +3567,22 @@ impl Running {
                     whole.mending.remove(&piece);
                     whole.ask(Job::Discard { piece, remember });
                 }
-                // The piece is with the disk, where it was hashed: which keeps the
-                // blocks that were right, and the piece is hashed again of those and
-                // of the ones that come in place of these.
+                // Of a piece that is coming still, what is here of it is here. One
+                // that was hashed is with the disk: which keeps the blocks that were
+                // right, and the piece is hashed again of those and of the ones that
+                // come in place of these. And one that is being mended so is in both.
                 Output::DiscardBlocks { piece, blocks } => {
-                    whole.mending.insert(piece);
-                    whole.ask(Job::Keep { piece, but: blocks });
+                    let coming = whole.air.get_mut(&piece).map(|held| {
+                        for block in &blocks {
+                            if let Some(place) = held.get_mut(*block as usize) {
+                                *place = None;
+                            }
+                        }
+                    });
+                    if coming.is_none() || whole.mending.contains(&piece) {
+                        whole.mending.insert(piece);
+                        whole.ask(Job::Keep { piece, but: blocks });
+                    }
                 }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),

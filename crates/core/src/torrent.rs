@@ -159,9 +159,10 @@ impl Hashes {
     /// of a piece of more than eight megabytes; and of a piece of one block.
     fn of_blocks(&self, piece: u32) -> Option<(HashRequest, Sha256Digest)> {
         let V2Piece { sum, alone } = *self.info.v2_pieces.as_ref()?.get(piece as usize)?;
+        // One file's, where every file begins a piece: files of nothing may lie beside it.
         let of_file = |at: usize| self.info.layout.pieces_of(at);
-        let at =
-            (0..self.info.files.len()).find(|at| self.info.files[*at].length > 0 && of_file(*at).contains(&piece))?;
+        let has = |at: &usize| self.info.files.get(*at).is_some_and(|file| file.length > 0);
+        let at = self.info.layout.files_of(piece).find(has)?;
         let (blocks, per_piece) = (self.info.layout.blocks_in(piece), self.info.piece_length / BLOCK);
         let (index, length) = match alone {
             true => (0, blocks.checked_next_power_of_two()?),
@@ -1622,6 +1623,10 @@ impl Torrent {
             peer.heard = peer.heard.max(now);
             peer.pace.not_read(now);
         }
+        // Nor has one said nothing that was asked what the blocks of a piece hash to.
+        for doubt in self.doubts.values_mut() {
+            doubt.since = doubt.since.max(now);
+        }
     }
 
     /// Time has passed. To be called about once a second.
@@ -1674,9 +1679,10 @@ impl Torrent {
             self.close(key, Why::Silent);
         }
         // Of a piece in doubt, one that was asked and is gone, or has said nothing for
-        // as long as it is waited for: another is asked.
-        let gone =
-            |doubt: &Doubt| !self.peers.contains_key(&doubt.asked) || now.since(doubt.since) >= BLOCKS_SAID_WITHIN;
+        // as long as it is waited for, and as what it said may wait to be read where
+        // what comes is held to a speed: another is asked.
+        let within = BLOCKS_SAID_WITHIN + self.kept_waiting;
+        let gone = |doubt: &Doubt| !self.peers.contains_key(&doubt.asked) || now.since(doubt.since) >= within;
         let unanswered: Vec<u32> =
             self.doubts.iter().filter(|(_, doubt)| gone(doubt)).map(|(piece, _)| *piece).collect();
         for piece in unanswered {
@@ -1914,7 +1920,8 @@ impl Torrent {
     /// have the piece found wrong again with somebody else's name beside its own.
     fn alone_in(&mut self, key: PeerKey, piece: u32) {
         let Some(suspects) = self.suspects.get(&piece) else { return };
-        if self.checking.contains(&piece) {
+        // All of it is here, and it is being hashed or asked about as it is.
+        if self.checking.contains(&piece) || self.doubts.contains_key(&piece) {
             return;
         }
         let suspect = |peer: PeerKey| suspects.contains(&Some(peer));
@@ -4038,6 +4045,13 @@ mod tests {
         // nothing either: and wrong is all that is known of the piece.
         let (mut torrent, mut now, rest, _) = fetching(5, 0, &of_a[..4]);
         let [(first, _)] = asked(&rest)[..] else { panic!("{rest:?}") };
+        // While nothing is read from anybody, by no doing of theirs, nobody is late.
+        for _ in 0..15 {
+            now += 1000;
+            torrent.not_read(at(now));
+            torrent.tick(at(now));
+            assert_eq!(asked(&drain(&mut torrent)), []);
+        }
         let mut waited = |torrent: &mut Torrent, until: &dyn Fn(&[Output]) -> bool| {
             (1..=12).find(|_| {
                 now += 1000;

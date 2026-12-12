@@ -68,8 +68,8 @@ pub(crate) enum Job {
     Mended { piece: u32, blocks: Vec<Option<Held>> },
     /// The piece that was checked is right: write it.
     Save { piece: u32 },
-    /// The piece that was checked is wrong: let go of it, remembering if asked what each
-    /// block was, to tell later which of them were wrong.
+    /// The piece that was checked is wrong, or wanted no more: let go of it,
+    /// remembering if asked what each block was, to tell later which of them were wrong.
     Discard { piece: u32, remember: bool },
     /// Read a block a peer asked for.
     Read { peer: PeerKey, request: BlockRequest },
@@ -1325,8 +1325,9 @@ struct Worker {
     beside: Option<PathBuf>,
     /// Pieces that were hashed and wait to be written or let go of.
     held: HashMap<u32, Vec<Held>>,
-    /// Of pieces found wrong in some of their blocks, the others: until those have
-    /// come again.
+    /// Pieces that were found wrong, until it is said what becomes of them; and of
+    /// those that are wrong in some of their blocks only, the others, until those have
+    /// come again. None of it is counted as the disk's to write.
     kept: HashMap<u32, Vec<Option<Held>>>,
     /// For a piece that was wrong and nobody yet to blame: what each block of it was.
     remembered: HashMap<u32, Vec<[u8; 20]>>,
@@ -1513,7 +1514,7 @@ impl Worker {
                 self.work(Job::Hashed { piece, blocks, wrong })
             }
             Job::Hashed { piece, blocks, wrong } => {
-                let result = wrong.unwrap_or_else(|| {
+                let result = wrong.clone().unwrap_or_else(|| {
                     // What is not as it was when the piece was wrong is what was wrong.
                     let was = self.remembered.remove(&piece).unwrap_or_default();
                     let differs = |(index, block): (usize, &Held)| {
@@ -1522,8 +1523,20 @@ impl Worker {
                     Checked::Good { differed: blocks.iter().enumerate().filter_map(differs).collect() }
                 });
                 // One held under that number already is held no more.
-                if let Some(was) = self.held.insert(piece, blocks) {
+                if let Some(was) = self.held.remove(&piece) {
                     self.behind.0.done(self.behind.1, length_of(&was));
+                }
+                self.kept.remove(&piece);
+                match wrong {
+                    // Nothing of a piece that is wrong is for the disk to write, now
+                    // or when the disk has caught up: it is kept until it is said what
+                    // becomes of it, and nobody is held back for it meanwhile. Held
+                    // back for it, the blocks that are to mend it would never be read.
+                    Some(_) => {
+                        self.behind.0.done(self.behind.1, length_of(&blocks));
+                        self.kept.insert(piece, blocks.into_iter().map(Some).collect());
+                    }
+                    None => drop(self.held.insert(piece, blocks)),
                 }
                 Ok(Some(Done::Checked { piece, result }))
             }
@@ -1542,48 +1555,51 @@ impl Worker {
                 Ok(None)
             }
             Job::Keep { piece, but } => {
-                let Some(blocks) = self.held.remove(&piece) else { return Ok(None) };
-                let mut kept: Vec<Option<Held>> = blocks.into_iter().map(Some).collect();
-                for block in but {
-                    if let Some(gone) = kept.get_mut(block as usize).and_then(Option::take) {
-                        self.behind.0.done(self.behind.1, gone.bytes().len() as u64);
+                if let Some(kept) = self.kept.get_mut(&piece) {
+                    for block in but {
+                        if let Some(place) = kept.get_mut(block as usize) {
+                            *place = None;
+                        }
                     }
                 }
-                self.kept.insert(piece, kept);
                 Ok(None)
             }
             Job::Mended { piece, blocks } => {
-                // Each block is the one that came again, or else the one that was kept.
+                // Each block is the one that came again, or else the one that was kept:
+                // of which only those that came are counted as the disk's to write.
                 let mut all = self.kept.remove(&piece).unwrap_or_default();
                 all.resize_with(all.len().max(blocks.len()), || None);
+                let bytes = |block: &Held| block.bytes().len() as u64;
+                let (mut were_kept, mut came_now) = (all.iter().flatten().map(bytes).sum::<u64>(), 0);
                 for (place, came) in all.iter_mut().zip(blocks) {
-                    if let Some(came) = came
-                        && let Some(was) = place.replace(came)
-                    {
-                        self.behind.0.done(self.behind.1, was.bytes().len() as u64);
+                    if let Some(came) = came {
+                        came_now += bytes(&came);
+                        were_kept -= place.replace(came).as_ref().map_or(0, bytes);
                     }
                 }
-                let held: u64 = all.iter().flatten().map(|block| block.bytes().len() as u64).sum();
                 match all.into_iter().collect::<Option<Vec<Held>>>() {
-                    Some(blocks) => self.work(Job::Check { piece, blocks }),
+                    // All of it is the disk's to write if it is right now.
+                    Some(blocks) => {
+                        self.behind.0.given(self.behind.1, were_kept);
+                        self.work(Job::Check { piece, blocks })
+                    }
                     // The torrent counted blocks that are not here: it is told the
                     // piece is wrong, and fetches it again.
                     None => {
-                        self.behind.0.done(self.behind.1, held);
+                        self.behind.0.done(self.behind.1, came_now);
                         Ok(Some(Done::Checked { piece, result: Checked::Bad }))
                     }
                 }
             }
             Job::Discard { piece, remember } => {
-                if let Some(kept) = self.kept.remove(&piece) {
-                    let held = kept.iter().flatten().map(|block| block.bytes().len() as u64).sum();
-                    self.behind.0.done(self.behind.1, held);
-                }
-                let blocks = self.held.remove(&piece);
-                if let Some(blocks) = &blocks {
+                // One that was found wrong, all of it; or one that was right and is
+                // wanted no more, which was the disk's to write.
+                let wrong: Option<Vec<Held>> = self.kept.remove(&piece).and_then(|kept| kept.into_iter().collect());
+                let right = self.held.remove(&piece);
+                if let Some(blocks) = &right {
                     self.behind.0.done(self.behind.1, length_of(blocks));
                 }
-                if let Some(blocks) = blocks.filter(|_| remember) {
+                if let Some(blocks) = wrong.or(right).filter(|_| remember) {
                     self.remembered.insert(piece, blocks.iter().map(|block| hash::sha1(block.bytes()).0).collect());
                 }
                 Ok(None)
@@ -1738,6 +1754,72 @@ mod tests {
             ("pieces", Item::from(&pieces[..])),
         ]);
         (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn a_piece_found_wrong_is_not_the_disks_to_write_and_is_hashed_again_of_what_was_right_in_it() {
+        use torrent_core::make::{Maker, Plan};
+        let dir = scratch("mend");
+        let block = BLOCK as usize;
+        // A file of two pieces of four blocks, of a torrent of the second version.
+        let content: Vec<u8> = (0..8 * block).map(|at| (at * 31 % 251) as u8).collect();
+        let plan = Plan {
+            name: "mend".to_owned(),
+            files: vec![(vec!["a".to_owned()], content.len() as u64)],
+            piece_length: 4 * BLOCK,
+            second_version: true,
+            ..Plan::default()
+        };
+        let mut maker = Maker::new(plan, &metainfo::Limits::default()).unwrap();
+        maker.feed(&content).unwrap();
+        let info = Arc::new(maker.finish().unwrap().1.info);
+        let (said, hears) = mpsc::channel();
+        let behind = Behind::new();
+        let (files_in, journal) = (dir.join("files"), dir.join("state/mend.journal"));
+        let off = AtomicBool::new(false);
+        let report = move |done| drop(said.send(done));
+        let (disk, _, _) =
+            Disk::open(&files_in, &journal, info, ID, Start::Journal, &[false], &off, report, behind.clone()).unwrap();
+        let held = |bytes: &[u8]| Held { frame: bytes.to_vec(), at: 0 };
+        let of = |piece: usize| content[piece * 4 * block..][..4 * block].chunks(block).map(held).collect::<Vec<_>>();
+        let checked = || match hears.recv_timeout(Duration::from_secs(30)) {
+            Ok(Done::Checked { piece, result }) => (piece, result),
+            _ => panic!("nothing of a piece that was to be hashed"),
+        };
+
+        // With its second block another, the piece is wrong, and it is said what each
+        // block of it hashes to. It is kept, and nobody is held back for it.
+        let mut blocks = of(0);
+        blocks[1] = held(&vec![9; block]);
+        disk.ask(Job::Check { piece: 0, blocks });
+        let right: Vec<Sha256Digest> = content[..4 * block].chunks(block).map(hash::sha256).collect();
+        let (piece, Checked::BadOf(ours)) = checked() else { panic!("a piece that is wrong") };
+        assert!(piece == 0 && ours[1] == hash::sha256(&vec![9; block]));
+        assert!((ours[0], &ours[2..]) == (right[0], &right[2..]));
+        assert_eq!(behind.stands(), (0, false));
+        // That block is let go and comes again as it is to be: the piece is right, of
+        // it and the three that were kept, and all of it is the disk's to write.
+        disk.ask(Job::Keep { piece: 0, but: vec![1] });
+        assert_eq!(behind.stands(), (0, false));
+        disk.ask(Job::Mended { piece: 0, blocks: vec![None, Some(held(&content[block..2 * block])), None, None] });
+        assert_eq!(checked(), (0, Checked::Good { differed: Vec::new() }));
+        assert_eq!(behind.stands(), (4 * u64::from(BLOCK), false));
+        disk.ask(Job::Save { piece: 0 });
+
+        // Of two blocks let go, one that comes again is not the piece: it is wrong,
+        // and nothing of it is kept.
+        let mut blocks = of(1);
+        blocks[0] = held(&vec![9; block]);
+        disk.ask(Job::Check { piece: 1, blocks });
+        assert!(matches!(checked(), (1, Checked::BadOf(_))));
+        disk.ask(Job::Keep { piece: 1, but: vec![0, 2] });
+        disk.ask(Job::Mended { piece: 1, blocks: vec![Some(held(&content[4 * block..5 * block]))] });
+        assert_eq!(checked(), (1, Checked::Bad));
+        disk.ask(Job::Discard { piece: 1, remember: false });
+        disk.close().unwrap();
+        assert_eq!(behind.stands(), (0, false));
+        assert_eq!(fs::read(files_in.join("mend/a")).unwrap()[..4 * block], content[..4 * block]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
