@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -31,8 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, Proxy, SKIP,
-    SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, OwnAddress, Proxy,
+    SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -192,7 +192,10 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                     SocketAddrV4::new(*from.ip(), port),
                     told,
                 );
-                let body = Item::dict([("interval", Item::from(1800u32)), ("peers", Item::from(others))]).encode();
+                // And where it saw whoever asks, as some trackers say (BEP 24).
+                let seen_at = Item::from(&from.ip().octets()[..]);
+                let said = [("external ip", seen_at), ("interval", Item::from(1800u32)), ("peers", Item::from(others))];
+                let body = Item::dict(said).encode();
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
                 stream.write_all(&[head.as_bytes(), &body].concat()).await.unwrap();
             });
@@ -1786,6 +1789,67 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     assert_eq!(told(&thirds), ["started", "stopped"]);
     assert_eq!(told(&seconds), ["started", "stopped"]);
     for dir in [all_dir, one_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to() {
+    let (seed_dir, leech_dir, own_dir) = (scratch("own-seed"), scratch("own-leech"), scratch("own-itself"));
+    let (tracker, _swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(100_000, 66))];
+    let tiers = [&tracker].map(std::slice::from_ref);
+    let torrent = make(&seed_dir.join("files"), "seen", &files, 16 * 1024, &tiers);
+    // The tracker says where it saw each of them, and each tells the other where it
+    // sees it: the one is taken at its word, and the other is one peer's, which is
+    // counted, and would be believed with a second's.
+    let (seeding, leeching) = (client().await, client().await);
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    let here: IpAddr = [127, 0, 0, 1].into();
+    let known = async |client: &Client, so: &dyn Fn(&[OwnAddress]) -> bool| {
+        let wait = async {
+            while !so(&client.own_addresses()) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        timeout(LONG, wait).await.expect("in a minute");
+        client.own_addresses()
+    };
+    for client in [&seeding, &leeching] {
+        let own = known(client, &|own| own.iter().any(|own| own.tracker && own.peers == 1)).await;
+        assert_eq!(own.len(), 1, "{own:?}");
+        let own = own[0];
+        // Not an address of the internet: nobody out there could come to it.
+        assert_eq!((own.ip, own.router, own.itself, own.outer()), (here, false, false, false));
+        assert_eq!(client.peers_passed_over(), 0);
+        assert!(!client.router_hides_its_address());
+    }
+
+    // One told that a peer is where it is itself goes there once and finds itself
+    // there, the side that was come to saying who it is before it lets go; and it
+    // does not go again, whoever tells of that place.
+    let alone = client().await;
+    let itself: SocketAddr = ([127, 0, 0, 1], alone.port()).into();
+    let add = Add { trackers: Vec::new(), peers: vec![itself], ..adding(&torrent, &own_dir, Start::Journal) };
+    let mut lone = alone.add(add).await.unwrap();
+    let own = known(&alone, &|own| own.iter().any(|own| own.itself)).await;
+    assert_eq!((own.len(), own[0].ip, own[0].tracker, own[0].peers), (1, here, false, 0));
+    assert_eq!((alone.peers_passed_over(), lone.stats().peers), (0, 0));
+    lone.add_peers(vec![itself, itself]);
+    known(&alone, &|_| alone.peers_passed_over() == 2).await;
+    assert_eq!(lone.stats().peers, 0);
+    // At another port of the same address there is another, and that one is gone to.
+    lone.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+    whole(&mut lone).await;
+    assert_eq!(alone.peers_passed_over(), 2);
+    same(&seed_dir.join("files/seen"), &own_dir.join("files/seen"), &files);
+    for handle in [seed, leech, lone] {
+        handle.stop().await;
+    }
+    for dir in [seed_dir, leech_dir, own_dir] {
         let _ = fs::remove_dir_all(dir);
     }
 }

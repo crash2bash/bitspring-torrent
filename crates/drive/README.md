@@ -271,6 +271,25 @@ in. A tracker that first hears of the torrent when it is whole is not told that 
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
 
+**Where we are seen is known, and a peer that is ourselves is not gone to.** A
+machine behind a router does not know the address the world sees it at, and every
+tracker that lists us tells us of a peer there. So what is told of it is kept, for
+every torrent of the client (`own` in the core): the router's word for its outside
+address, a tracker's for where it saw us (`external ip`, BEP 24), what peers say
+they see us at (`yourip`, which we tell each peer of itself too), and where a
+connection of ours was answered by ourselves. The router and a tracker are taken at
+their word; a peer is anybody, and is believed when a second, at another address,
+says the same, and one on the internet only of an address of the internet. A peer
+said to be at one of those addresses and the port peers come to is passed over, and
+so is the very place a connection came back to us from, whatever its port, which is
+how a port a router sends on is found. The side that is come to by ourselves says
+who it is before it lets go: hearing nothing, the side that came would take it for
+a peer gone and come again. What is not heard again in an hour is forgotten.
+`Client::own_addresses` says them, with who says each and whether it is an address
+of the internet; `Client::peers_passed_over` how many were passed over; and
+`Client::router_hides_its_address` whether the router lets peers in and will not
+say where, as one behind another router does, where nobody outside can come to us.
+
 **Of the tiers of trackers, what is said to be asked is.** As it is unless said
 otherwise, every tier is asked, and of each tier one tracker at a time, the others
 its stand-ins (BEP 12): `Config::tracker_tiers` (`Tiers`) has every tracker of a
@@ -381,6 +400,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the peer and the tracker over HTTP are gone to through it, the tracker over UDP is
   not asked at all and it is said why; and with the wrong password nothing is gone
   to, round the proxy or through it.
+- A tracker says where it saw each of two clients, and each tells the other where
+  it sees it: each knows the address, by a tracker and one peer. One given itself
+  as a peer goes there once, finds itself, and passes the place over from then on,
+  whoever tells of it; another at the same address and another port is gone to.
 - Of two trackers in one tier both are asked where every tracker is to be. And
   where only the first tier that answers is: of three tiers, the first nobody, the
   second is asked and the third hears nothing; a tracker of the third put in the
@@ -567,6 +590,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   and trying it with a real one, which is somebody's to allow.
 - Of peers: which country each is in, and what part of what we asked of it has
   come; and of those that have gone, anything.
+- Of where we are: the addresses of this machine's own network cards, which are
+  ours whoever says so, and are not asked of the system here; what a peer says
+  while a torrent's description is still being fetched from it; and telling the
+  trackers and the DHT the address the router says, where they would take it.
 - Of trackers: saying when each is asked next; what of the tiers is asked changed
   while a client runs, which is set when it is started; one in reserve asked once
   when it is asked for by name; and telling apart, of one that

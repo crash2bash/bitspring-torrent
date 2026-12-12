@@ -31,4 +31,4 @@ pub use peer::{Encryption, Transport};
 pub use portmap::{By, ForwardConfig, Forwarded};
 pub use stream::FileStream;
 pub use torrent_core::picker::{HIGHEST, NORMAL, Order, SKIP};
-pub use torrent_core::{socks::Proxy, torrent::PeerView};
+pub use torrent_core::{own::OwnAddress, socks::Proxy, torrent::PeerView};

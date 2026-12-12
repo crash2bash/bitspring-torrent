@@ -143,6 +143,8 @@ pub(crate) struct Way {
     pub trust: Trust,
     /// What of the tiers is asked.
     pub tiers: Tiers,
+    /// Told where a tracker says it saw us (BEP 24).
+    pub seen: Option<Arc<dyn Fn(IpAddr) + Send + Sync>>,
 }
 
 /// What of a torrent's tiers of trackers is asked (BEP 12). As it is unless said
@@ -941,6 +943,9 @@ impl Tier {
                     // One that first hears of the torrent when it is whole has seen
                     // nobody complete: it is not told so, then or later.
                     said_completed |= event == Event::Completed || phase == Phase::Completed;
+                    if let (Some(ip), Some(seen)) = (answer.seen_at, &self.way.seen) {
+                        seen(ip);
+                    }
                     found(answer.peers);
                     let due = Due::new(self.asked, Instant::now(), answer.interval, answer.min_interval);
                     self.soonest = self.urls.first().map(|first| (first.clone(), due.soonest));

@@ -18,7 +18,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Arc,
     time::Duration,
 };
@@ -256,6 +256,12 @@ pub enum Output {
     Node {
         addr: SocketAddr,
     },
+    /// A peer says where it sees us (`yourip`): what we look like from where it is,
+    /// on its word (`own`).
+    SeenAt {
+        from: PeerKey,
+        ip: IpAddr,
+    },
     /// Everything that was wanted is here.
     Finished,
 }
@@ -405,6 +411,8 @@ struct Peer {
     sent_us: Sometimes,
     /// It has said where its node of the DHT is; it is heard once.
     told_of_node: bool,
+    /// Where it last said it sees us: said on, when it says another.
+    sees_us_at: Option<IpAddr>,
 }
 
 impl Peer {
@@ -809,9 +817,13 @@ impl Torrent {
             asked_of_us: Sometimes::default(),
             sent_us: Sometimes::default(),
             told_of_node: false,
+            sees_us_at: None,
         };
         if hello.extended {
-            let ours = self.greeting().encode();
+            // And where we see it, which it may not know: it is behind a router as
+            // often as we are.
+            let your_ip = hello.addr.map(|addr| addr.ip().to_canonical());
+            let ours = ExtendedHandshake { your_ip, ..self.greeting() }.encode();
             say(&mut self.out, key, &mut peer, now, Outgoing::Extended { id: 0, payload: ours });
         }
         let have = self.picker.have();
@@ -977,6 +989,12 @@ impl Torrent {
                         peer.upload_only_id = change;
                     }
                     peer.greeted = true;
+                    if let Some(ip) = theirs.your_ip.map(|ip| ip.to_canonical())
+                        && peer.sees_us_at != Some(ip)
+                    {
+                        peer.sees_us_at = Some(ip);
+                        self.out.push_back(Output::SeenAt { from: key, ip });
+                    }
                     if !peer.dialed
                         && let (Some(from), Some(port)) = (peer.from, theirs.listen_port.filter(|port| *port != 0))
                     {
@@ -1903,6 +1921,35 @@ mod tests {
         torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
         drain(&mut torrent);
         assert_eq!(ask(&mut torrent, 0), []);
+    }
+
+    #[test]
+    fn a_peer_is_told_where_it_is_seen_and_where_it_sees_us_is_passed_on() {
+        let mut torrent = whole();
+        let where_it_is: SocketAddr = "[::ffff:198.51.100.4]:50000".parse().unwrap();
+        torrent.peer_connected(PeerKey(1), Hello { addr: Some(where_it_is), ..FAST }, at(0));
+        torrent.peer_connected(PeerKey(2), FAST, at(0));
+        let greeting = |outputs: &[Output], to: u32| {
+            let said = said(outputs, to);
+            let Outgoing::Extended { id: 0, payload } = &said[0] else { panic!("{said:?}") };
+            ExtendedHandshake::decode(payload).unwrap()
+        };
+        let outputs = drain(&mut torrent);
+        // As the address it would be gone to at; and nothing where nobody knows.
+        assert_eq!(greeting(&outputs, 1).your_ip, "198.51.100.4".parse().ok());
+        assert_eq!(greeting(&outputs, 2).your_ip, None);
+        // What it says of us is passed on once, and again when it says something else.
+        let says = |torrent: &mut Torrent, ip: &str| {
+            let theirs = ExtendedHandshake { your_ip: ip.parse().ok(), ..ExtendedHandshake::default() };
+            torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
+            drain(torrent)
+        };
+        let seen = |ip: &str| vec![Output::SeenAt { from: PeerKey(1), ip: ip.parse().unwrap() }];
+        assert_eq!(says(&mut torrent, "203.0.113.7"), seen("203.0.113.7"));
+        assert_eq!(says(&mut torrent, "203.0.113.7"), []);
+        assert_eq!(says(&mut torrent, "::ffff:203.0.113.7"), []);
+        assert_eq!(says(&mut torrent, "nothing"), []);
+        assert_eq!(says(&mut torrent, "2001:db8::7"), seen("2001:db8::7"));
     }
 
     #[test]

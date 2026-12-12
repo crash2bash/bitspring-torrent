@@ -81,6 +81,9 @@ pub struct Answer {
     pub warning: Option<String>,
     /// A word it wants said back to it the next time (HTTP only).
     pub tracker_id: Option<Vec<u8>>,
+    /// The address it saw us at, if it said (`external ip`, BEP 24; HTTP only): what
+    /// we look like from outside our router.
+    pub seen_at: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -350,6 +353,12 @@ pub fn http_answer(body: &[u8]) -> Result<Answer, Error> {
         peers: Vec::new(),
         warning: root.bytes("warning message").map(words).filter(|warning| !warning.is_empty()),
         tracker_id: root.bytes("tracker id").filter(|id| id.len() <= 256).map(<[u8]>::to_vec),
+        // As many bytes as an address has, and not written out.
+        seen_at: root.bytes("external ip").and_then(|ip| match ip.len() {
+            4 => <[u8; 4]>::try_from(ip).ok().map(IpAddr::from),
+            16 => <[u8; 16]>::try_from(ip).ok().map(|ip| IpAddr::from(ip).to_canonical()),
+            _ => None,
+        }),
     };
     let peers = &mut answer.peers;
     match root.get("peers").map(|peers| (peers.as_bytes(), peers.as_list())) {
@@ -620,6 +629,7 @@ mod tests {
         let answer = Item::dict([
             ("complete", Item::from(5u32)),
             ("incomplete", Item::from(7u32)),
+            ("external ip", Item::from(&[203, 0, 113, 7][..])),
             ("interval", Item::from(1800u32)),
             ("min interval", Item::from(5u32)),
             ("peers", Item::from(&v4[..])),
@@ -634,6 +644,7 @@ mod tests {
         assert_eq!((answer.seeders, answer.leechers), (Some(5), Some(7)));
         assert_eq!(answer.warning.as_deref(), Some("slowdown"));
         assert_eq!(answer.tracker_id.as_deref(), Some(b"abc".as_slice()));
+        assert_eq!(answer.seen_at, Some(IpAddr::from([203, 0, 113, 7])));
         // A peer with no port, and one with no address, is no peer.
         let expected: [SocketAddr; 2] = ["10.0.0.1:6881".parse().unwrap(), "[2001:db8::7]:6882".parse().unwrap()];
         assert_eq!(answer.peers, expected);
@@ -645,6 +656,11 @@ mod tests {
         assert_eq!(answer.interval, USUAL_INTERVAL);
         let expected: [SocketAddr; 2] = ["10.0.0.3:6881".parse().unwrap(), "[::1]:9".parse().unwrap()];
         assert_eq!(answer.peers, expected);
+        // Where it saw us is so many bytes, or sixteen; written out, it is not read.
+        let seen = |ip: &[u8]| http_answer(&Item::dict([("external ip", Item::from(ip))]).encode()).unwrap().seen_at;
+        assert_eq!(seen(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7).octets()), "2001:db8::7".parse().ok());
+        assert_eq!(seen(&Ipv4Addr::new(203, 0, 113, 7).to_ipv6_mapped().octets()), "203.0.113.7".parse().ok());
+        assert_eq!((seen(b"203.0.113.7"), seen(b""), answer.seen_at), (None, None, None));
 
         let refused = Item::dict([("failure reason", Item::from("unregistered\r\ntorrent"))]).encode();
         assert_eq!(http_answer(&refused), Err(Error::Refused("unregisteredtorrent".to_owned())));

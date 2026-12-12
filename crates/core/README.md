@@ -39,6 +39,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `hash`, `merkle` | SHA-1 and SHA-256 of pieces as their blocks arrive; the hash trees of v2 |
 | `wire` | The messages peers exchange, read in place from the buffer they arrived in |
 | `picker` | Which block to ask which peer for |
+| `own` | Where we are, as others see us: what the router, a tracker (BEP 24), peers (`yourip`) and a connection that came back to us say of our address, who is believed (a peer only with a second at another address), for how long, and whether a peer said to be somewhere is ourselves |
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |
@@ -276,7 +277,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), trackers on this machine or a network of somebody's own asked only where that is said, and of their tiers what is said to be asked. `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), trackers on this machine or a network of somebody's own asked only where that is said, of their tiers what is said to be asked, and where we are seen from outside, with a peer that is ourselves not gone to (`own`). `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

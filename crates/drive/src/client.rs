@@ -35,6 +35,7 @@ use torrent_core::{
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
+    own::{OwnAddress, OwnAddresses},
     picker::{HIGHEST, NORMAL, Order, PeerKey, SKIP},
     socks::Proxy,
     time::Time,
@@ -363,9 +364,29 @@ struct Shared {
     /// How many torrents are fetching: what may come is for them all, and each asks
     /// for no more than its part of it.
     fetching: AtomicUsize,
+    /// Where we are, as others see us: the router, trackers, peers, and what was found
+    /// at the far end of a connection of ours. For every torrent: what one finds to be
+    /// ourselves, none goes to.
+    own: Mutex<OwnAddresses>,
+    /// When the client began: what is known of where we are is forgotten by this clock.
+    began: Instant,
 }
 
 impl Shared {
+    fn own(&self) -> std::sync::MutexGuard<'_, OwnAddresses> {
+        self.own.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn now(&self) -> Time {
+        Time::from_micros(self.began.elapsed().as_micros() as u64)
+    }
+
+    /// Whether a peer said to be there is ourselves: at an address we are seen at and
+    /// the port peers come to, or where a connection of ours was answered by us.
+    fn is_us(&self, addr: SocketAddr) -> bool {
+        self.own().is_ours(addr, self.port, self.now())
+    }
+
     fn torrents(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], mpsc::Sender<Event>>> {
         self.torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -414,6 +435,9 @@ const MOST_KNOWN: usize = 5000;
 /// How long a peer that could not be reached, or was parted with, is left alone; twice
 /// as long each time, up to the longest.
 const FIRST_REDIAL: Duration = Duration::from_secs(60);
+/// How often what the router says of its address is taken down again: sooner than it
+/// would be forgotten (`own::FORGOTTEN_AFTER`).
+const ROUTER_SAID_AGAIN: Duration = Duration::from_secs(10 * 60);
 const LONGEST_REDIAL: Duration = Duration::from_secs(60 * 60);
 /// The most peers remembered as tried.
 const MOST_TRIED: usize = 20_000;
@@ -647,7 +671,28 @@ impl Client {
             holes: Mutex::default(),
             limits,
             fetching: AtomicUsize::new(0),
+            own: Mutex::default(),
+            began: Instant::now(),
         });
+        // What the router says is its outside address is one we are seen at, for as
+        // long as it says so: said again before it would be forgotten.
+        if let Some(forward) = &forward {
+            let (shared, mut state) = (shared.clone(), forward.state.clone());
+            tokio::spawn(async move {
+                loop {
+                    let address = state.borrow_and_update().and_then(|forwarded| forwarded.address);
+                    if let Some(address) = address {
+                        shared.own().router(IpAddr::V4(address), shared.now());
+                    }
+                    tokio::select! {
+                        changed = state.changed() => if changed.is_err() {
+                            return;
+                        },
+                        () = tokio::time::sleep(ROUTER_SAID_AGAIN) => {}
+                    }
+                }
+            });
+        }
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let accepting = tokio::spawn({
             let shared = shared.clone();
@@ -739,6 +784,29 @@ impl Client {
         self.shared.port
     }
 
+    /// The addresses we are seen at from outside, as far as is known: IPv4 first, and
+    /// of each kind the one most say first. The router's word for its own address, a
+    /// tracker's for where it saw us (BEP 24), that of two peers at two addresses
+    /// (`yourip`), and where a connection of ours was answered by ourselves. A peer
+    /// said to be at one of them and the port peers come to is not gone to: it is us.
+    pub fn own_addresses(&self) -> Vec<OwnAddress> {
+        self.shared.own().believed(self.shared.now())
+    }
+
+    /// How many peers were not gone to, being ourselves.
+    pub fn peers_passed_over(&self) -> u64 {
+        self.shared.own().passed_over()
+    }
+
+    /// The router lets peers in and will not say at what address: as one does whose
+    /// outside address is not of the internet, behind another router, a provider's as
+    /// a rule. Nobody on the internet can come to us then, whatever it lets in; and
+    /// neither where it says an address that is not of the internet
+    /// ([`OwnAddress::outer`]).
+    pub fn router_hides_its_address(&self) -> bool {
+        self.forwarded().is_some_and(|forwarded| forwarded.address.is_none())
+    }
+
     pub fn peer_id(&self) -> PeerId {
         self.shared.peer_id
     }
@@ -823,6 +891,10 @@ impl Client {
             local: config.local_trackers,
             trust: config.torrent.trust,
             tiers: config.tracker_tiers,
+            seen: Some(Arc::new({
+                let shared = self.shared.clone();
+                move |ip| shared.own().tracker(ip, shared.now())
+            })),
         };
         let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, way);
         its_trackers.add(trackers);
@@ -854,7 +926,6 @@ impl Client {
             tried: HashMap::new(),
             banned: HashSet::new(),
             gone: VecDeque::new(),
-            ourselves: HashSet::new(),
             dialing: HashMap::new(),
             error: None,
             last_parting: None,
@@ -1503,8 +1574,6 @@ struct Running {
     banned: HashSet<IpAddr>,
     /// The last peers to have gone, and where each was.
     gone: VecDeque<(PeerKey, Whence)>,
-    /// Addresses that turned out to be our own.
-    ourselves: HashSet<SocketAddr>,
     /// Peers being gone to, each in the one way or through a hole in its router or
     /// both: a hole is made when a peer says, whatever else is being tried.
     dialing: HashMap<(SocketAddr, bool), Dial>,
@@ -1612,7 +1681,7 @@ impl Running {
             tried.at.elapsed() < rest.min(LONGEST_REDIAL)
         });
         let connected = self.lines.values().any(|conn| conn.addr == addr);
-        let not_one = self.banned.contains(&addr.ip()) || self.ourselves.contains(&addr);
+        let not_one = self.banned.contains(&addr.ip()) || self.shared.is_us(addr);
         resting || connected || self.going_to(addr) || not_one
     }
 
@@ -2043,6 +2112,11 @@ impl Running {
     fn found(&mut self, peers: Vec<SocketAddr>, hearsay: bool) {
         for addr in peers {
             let addr = normalised(addr);
+            // Ourselves, as every tracker that lists us tells of us: passed over.
+            if self.shared.is_us(addr) {
+                self.shared.own().pass_over();
+                continue;
+            }
             if !hearsay {
                 // Told of by one whose word counts, whoever told of it first and however
                 // far it has been gone to since: it is a stranger's word alone no more.
@@ -2386,9 +2460,18 @@ impl Running {
     fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
         let addr = normalised(addr);
         if theirs.peer_id == self.shared.peer_id {
-            // Ourselves, by an address a tracker gave us: not one to go to again. The
-            // address and not all of where it is: others may be behind it with us.
-            self.ourselves.insert(addr);
+            if we_went {
+                // Ourselves, by an address somebody gave us: not one to go to again,
+                // for any torrent. The place and not all of the address: others may
+                // be behind it with us.
+                self.shared.own().itself(addr, self.shared.now());
+            } else {
+                // And the side that came is told whom it came to before it is let go:
+                // hearing nothing, it would take this for a peer gone, and come again.
+                let mut ours = Vec::with_capacity(HANDSHAKE_LEN);
+                self.ours().encode(&mut ours);
+                tokio::spawn(stream.say_and_close(ours));
+            }
             return;
         }
         let opening = matches!(self.what, What::Opening(..));
@@ -2689,6 +2772,11 @@ impl Running {
                 // All that is wanted is here. A tracker is told that it is complete
                 // when all there is is here, which is said where the last piece comes:
                 // one that has some of the files is no seed.
+                Output::SeenAt { from, ip } => {
+                    if let Some(conn) = self.lines.get(&from) {
+                        self.shared.own().peer_says(conn.addr.ip(), ip, self.shared.now());
+                    }
+                }
                 Output::Finished => self.tell(),
             }
         }
@@ -2758,7 +2846,7 @@ impl Running {
         // held against it. Being us, or shut out, or here, is.
         if self.error.is_some()
             || self.banned.contains(&addr.ip())
-            || self.ourselves.contains(&addr)
+            || self.shared.is_us(addr)
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
             // One being gone to in the common way has its place among the peers

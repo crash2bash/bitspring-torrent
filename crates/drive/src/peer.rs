@@ -303,6 +303,19 @@ impl Sock {
         Sock { reading: Reading { socket: stream, cipher: None, already, at: 0 }, cipher: None }
     }
 
+    /// Says this to a peer that came, and closes, not waiting long: for one that is
+    /// not taken in, and is to know whom it came to.
+    pub(crate) async fn say_and_close(mut self, mut bytes: Vec<u8>) {
+        if let Some(cipher) = &mut self.cipher {
+            cipher.apply(&mut bytes);
+        }
+        let saying = async {
+            self.reading.socket.write_all(&bytes).await?;
+            self.reading.socket.shutdown().await
+        };
+        let _ = timeout(HANDSHAKE_WITHIN, saying).await;
+    }
+
     fn agreed(stream: Stream, agreed: Agreed) -> Sock {
         let reading = Reading { socket: stream, cipher: agreed.read, already: agreed.already, at: 0 };
         Sock { reading, cipher: agreed.write }

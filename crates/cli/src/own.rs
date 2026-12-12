@@ -41,6 +41,10 @@
 //! The router is asked to let peers in at the port they come to, by NAT-PMP or UPnP,
 //! unless `--no-port-forwarding`; it is told when we are done.
 //!
+//! Where we are seen from outside is said when it is learnt: by the router, by a
+//! tracker, by two peers, or by finding ourselves at the far end of a connection. A
+//! peer said to be there, at the port peers come to, is ourselves and is not gone to.
+//!
 //! A peer is gone to over TCP, and over uTP where TCP does not get there, and is taken
 //! whichever way it comes, unless `--no-utp`: then there is TCP and nothing else.
 //!
@@ -369,6 +373,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let (mut was_described, mut was_whole) = (false, handle.stats().finished);
     let mut read = false;
     let mut let_in = None;
+    let mut seen_at = Vec::new();
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
@@ -398,6 +403,29 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                     println!("the router lets peers in ({how}): they come to {at}, port {}", forwarded.port);
                 }
                 None => println!("the router no longer lets peers in"),
+            }
+            if client.router_hides_its_address() {
+                println!("the router does not say its address: behind another, nobody outside can come to us");
+            }
+        }
+        let own = client.own_addresses();
+        if own.iter().map(|own| own.ip).ne(seen_at.iter().copied()) {
+            seen_at = own.iter().map(|own| own.ip).collect();
+            for own in &own {
+                let peers = match own.peers {
+                    0 => None,
+                    1 => Some("a peer".to_owned()),
+                    peers => Some(format!("{peers} peers")),
+                };
+                let who = [
+                    own.router.then(|| "the router".to_owned()),
+                    own.tracker.then(|| "a tracker".to_owned()),
+                    peers,
+                    own.itself.then(|| "a connection that came back to us".to_owned()),
+                ];
+                let who: Vec<String> = who.into_iter().flatten().collect();
+                let inner = if own.outer() { "" } else { "; not an address of the internet" };
+                println!("we are seen at {} (by {}){inner}", own.ip, who.join(", "));
             }
         }
         if let Some(error) = &stats.error {
