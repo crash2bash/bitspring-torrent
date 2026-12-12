@@ -41,10 +41,30 @@ pub(crate) struct Left {
     pub web_seeds: Option<Vec<String>>,
     /// The files that are wanted, by their numbers, if not all of them are.
     pub only_files: Option<Vec<usize>>,
-    /// Its file, if one was kept: of a link whose description never came there is none.
-    pub torrent: Option<Vec<u8>>,
-    /// The bits of which pieces were here, as they were written; see [`had`].
-    pub bits: Option<Vec<u8>>,
+}
+
+impl Left {
+    /// Its file, if one was kept beside the list in `session`: of a link whose
+    /// description never came there is none. Read when it is asked for, and not kept
+    /// with the list: the files of a thousand torrents are more than is to be held at
+    /// once. One that is there and cannot be read is an error, and not one that is
+    /// not there: it is no link's.
+    pub fn torrent(&self, session: &Path) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.beside(session, "torrent", TORRENT_LARGEST)?.filter(|bytes| !bytes.is_empty()))
+    }
+
+    /// The bits of which pieces were here, as they were written, if they were; see
+    /// [`had`].
+    pub fn bits(&self, session: &Path) -> io::Result<Option<Vec<u8>>> {
+        self.beside(session, "bitv", BITS_LARGEST)
+    }
+
+    /// What is kept beside the list by the torrent's hash, as that engine wrote it,
+    /// in the small letters of sixteen: nothing a name could lead anywhere with.
+    fn beside(&self, session: &Path, ending: &str, most: u64) -> io::Result<Option<Vec<u8>>> {
+        let hash: String = self.info_hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        read_at_most(&session.join(format!("{hash}.{ending}")), most)
+    }
 }
 
 /// What was left: the torrents in the order they were added in, and how many more the
@@ -55,25 +75,25 @@ pub(crate) struct Before {
     pub unread: usize,
 }
 
+/// The list, which is one only with its torrents in it, however few.
 #[derive(Deserialize)]
 struct List {
-    #[serde(default)]
     torrents: BTreeMap<String, serde_json::Value>,
 }
 
+/// A torrent of the list, with all that engine always wrote of one: an entry
+/// without some of it is not one of its, and is not guessed at. One it stopped is
+/// not to be started for want of a word.
 #[derive(Deserialize)]
 struct Entry {
     info_hash: String,
-    #[serde(default)]
     trackers: Vec<String>,
     #[serde(default)]
     tracker_tiers: Vec<u32>,
     #[serde(default)]
     web_seeds: Option<Vec<String>>,
     output_folder: PathBuf,
-    #[serde(default)]
     only_files: Option<Vec<usize>>,
-    #[serde(default)]
     is_paused: bool,
 }
 
@@ -96,18 +116,9 @@ pub(crate) fn read(session: &Path) -> io::Result<Before> {
             before.unread += 1;
             continue;
         };
-        // By the name the list has it under, as that engine wrote it: what a name
-        // could lead to is nothing a hash of forty letters can spell.
-        let beside = |ending: &str, most| {
-            read_at_most(&session.join(format!("{}.{ending}", entry.info_hash.to_ascii_lowercase())), most)
-                .ok()
-                .flatten()
-        };
         before.torrents.push(Left {
             order,
             info_hash,
-            torrent: beside("torrent", TORRENT_LARGEST).filter(|bytes| !bytes.is_empty()),
-            bits: beside("bitv", BITS_LARGEST),
             folder: entry.output_folder,
             paused: entry.is_paused,
             trackers: tiers(entry.trackers, &entry.tracker_tiers),
@@ -244,8 +255,8 @@ mod tests {
         assert_eq!(left.trackers, tiers);
         assert_eq!(left.web_seeds, Some(Vec::new()));
         assert_eq!(left.only_files, None);
-        assert_eq!(left.torrent.as_deref(), Some(&made.bytes[..]));
-        assert_eq!(had(left.bits.as_deref().unwrap(), made.pieces), Some(vec![true, true, false]));
+        assert_eq!(left.torrent(&session_in).unwrap().as_deref(), Some(&made.bytes[..]));
+        assert_eq!(had(&left.bits(&session_in).unwrap().unwrap(), made.pieces), Some(vec![true, true, false]));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -257,6 +268,11 @@ mod tests {
         // A list that is not one is said to be none.
         fs::write(dir.join("session.json"), b"{\"torrents\": [").unwrap();
         assert_eq!(read(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        // So is one that has no torrents in it, few or many: of none, it says so.
+        fs::write(dir.join("session.json"), b"{}").unwrap();
+        assert_eq!(read(&dir).unwrap_err().kind(), io::ErrorKind::InvalidData);
+        fs::write(dir.join("session.json"), b"{\"torrents\": {}}").unwrap();
+        assert_eq!(read(&dir).unwrap(), Before::default());
 
         let (first, second) = ([0x1a; 20], [0x2b; 20]);
         let list = format!(
@@ -267,7 +283,7 @@ mod tests {
                        "web_seeds": ["http://seed/"], "output_folder": "/where/two is", "only_files": null,
                        "is_paused": true, "something": "said later"}},
                 "3": {{"info_hash": "not a hash", "trackers": [], "output_folder": "/", "only_files": null, "is_paused": true}},
-                "4": {{"info_hash": "{}", "trackers": []}},
+                "4": {{"info_hash": "{}", "trackers": [], "output_folder": "/", "only_files": null}},
                 "five": {{"info_hash": "{}", "trackers": [], "output_folder": "/", "only_files": null, "is_paused": true}}
             }}}}"#,
             hex(&first),
@@ -292,15 +308,19 @@ mod tests {
         // where there are no numbers.
         assert_eq!(two.trackers, vec![vec!["udp://b".to_owned()], vec!["udp://a".to_owned(), "udp://c".to_owned()]]);
         assert_eq!(two.web_seeds, Some(vec!["http://seed/".to_owned()]));
-        assert_eq!(two.torrent.as_deref(), Some(&b"d4:infod4:name1:xee"[..]));
+        assert_eq!(two.torrent(&dir).unwrap().as_deref(), Some(&b"d4:infod4:name1:xee"[..]));
         assert_eq!((seven.order, seven.info_hash, seven.paused), (7, first, false));
         assert_eq!(seven.trackers, vec![vec!["udp://a".to_owned()], vec!["udp://b".to_owned()]]);
         assert_eq!((&seven.web_seeds, &seven.only_files), (&None, &Some(vec![0, 2])));
-        assert_eq!((&seven.torrent, &seven.bits), (&None, &None));
+        assert_eq!((seven.torrent(&dir).unwrap(), seven.bits(&dir).unwrap()), (None, None));
+        // What is there and cannot be read is not what is not there.
+        fs::remove_file(dir.join(format!("{}.torrent", hex(&first)))).unwrap();
+        fs::create_dir(dir.join(format!("{}.torrent", hex(&first)))).unwrap();
+        assert!(seven.torrent(&dir).is_err());
 
         // The bits, the first piece the highest of the first byte; and only of a
         // torrent of as many pieces as they are of.
-        let bits = two.bits.as_deref().unwrap();
+        let bits = &two.bits(&dir).unwrap().unwrap();
         assert_eq!(had(bits, 9), Some(vec![true, false, true, false, false, false, false, false, true]));
         assert_eq!(had(bits, 16).map(|had| had.iter().filter(|here| **here).count()), Some(3));
         assert_eq!((had(bits, 8), had(bits, 17), had(&[], 0)), (None, None, Some(Vec::new())));
