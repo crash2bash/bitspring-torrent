@@ -32,6 +32,7 @@ use torrent_core::{
 };
 
 use crate::{
+    beat::Beat,
     net::Net,
     proxy::{through, went},
 };
@@ -157,6 +158,8 @@ pub(crate) struct Way {
     pub tiers: Tiers,
     /// Told where a tracker says it saw us (BEP 24).
     pub seen: Option<Arc<dyn Fn(IpAddr) + Send + Sync>>,
+    /// When what can wait is asked, where that is together with what else can.
+    pub beat: Beat,
 }
 
 /// What of a torrent's tiers of trackers is asked (BEP 12). As it is unless said
@@ -570,6 +573,12 @@ impl Due {
     fn by_hand(&mut self, now: Instant) -> Instant {
         self.at = self.at.min(self.soonest.max(now));
         self.at
+    }
+
+    /// It can wait, and is asked with whatever else can: on the beat, if there is
+    /// one. Never sooner for that, so no sooner than a tracker said it may be.
+    fn together(&mut self, beat: &Beat) {
+        self.at = Instant::from_std(beat.later(self.at.into_std()));
     }
 }
 
@@ -1198,6 +1207,12 @@ impl Tier {
                     Due::new(self.asked, Instant::now(), wait, None)
                 }
             };
+            // A torrent that fetches no more has nothing a tracker could give it that
+            // it is waiting for: it is asked again with whatever else can wait. One
+            // that is still fetching waits for nothing.
+            if phase != Phase::Fetching {
+                due.together(&self.way.beat);
+            }
             // What was asked for by hand while it was being asked is answered by that.
             heard.asked = self.word.borrow().asked;
             self.asked_by_name();
@@ -1409,6 +1424,32 @@ mod tests {
             }
         });
         (port, vouched_for)
+    }
+
+    #[test]
+    fn what_can_wait_is_asked_on_the_beat_and_no_sooner_than_it_was_to_be() {
+        let began = std::time::Instant::now();
+        let (asked, minutes) = (Instant::from_std(began), |minutes: u64| Duration::from_secs(60 * minutes));
+        let was = Due::new(asked, asked, minutes(30) - Duration::from_secs(7), Some(minutes(1)));
+        // Every five minutes: on the one after it was to be asked, and when it may be
+        // asked by hand is as the tracker said.
+        let beat = Beat::new(began, Some(minutes(5)));
+        let mut due = was;
+        due.together(&beat);
+        assert_eq!((due.at, due.soonest, due.said), (asked + minutes(30), was.soonest, was.said));
+        let mut on_it = Due::new(asked, asked, minutes(30), None);
+        on_it.together(&beat);
+        assert_eq!(on_it.at, asked + minutes(30));
+        // Asked for by hand, or with something to tell, it is asked as soon as it
+        // may be all the same.
+        assert_eq!(due.by_hand(asked + minutes(2)), asked + minutes(2));
+        let mut due = was;
+        due.together(&beat);
+        assert_eq!(due.for_news(asked + Duration::from_secs(10)), asked + minutes(1));
+        // With no beat, when it was to be.
+        let mut due = was;
+        due.together(&Beat::default());
+        assert_eq!(due, was);
     }
 
     #[test]

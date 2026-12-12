@@ -83,6 +83,8 @@ enum Router {
     AnotherOverUdp,
     /// Gives the one asked for, and says nothing when told it is done with.
     SilentWhenDone,
+    /// Gives the one asked for, for half a minute and no longer.
+    Briefly,
 }
 
 /// A router that knows NAT-PMP, on this machine. What it was asked is kept.
@@ -105,7 +107,11 @@ async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>
                     let another =
                         (does == Router::Another || does == Router::AnotherOverUdp && op == 1) && external != 0;
                     let given = if another { external.wrapping_add(1) } else { external }.to_be_bytes();
-                    vec![0, op + 128, 0, 0, 0, 0, 0, 9, i0, i1, given[0], given[1], l0, l1, l2, l3]
+                    let lasts = match does {
+                        Router::Briefly if [l0, l1, l2, l3] != [0; 4] => [0, 0, 0, 30],
+                        _ => [l0, l1, l2, l3],
+                    };
+                    [&[0, op + 128, 0, 0, 0, 0, 0, 9, i0, i1, given[0], given[1]][..], &lasts[..]].concat()
                 }
                 _ => continue,
             };
@@ -113,6 +119,49 @@ async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>
         }
     });
     (at, kept)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_router_is_asked_again_on_the_beat_where_what_can_wait_is_done_together() {
+    // What this router gives lasts half a minute: it is asked again when half of that
+    // is over, fifteen seconds on. With what can wait done together every ten
+    // seconds, that is on the beat before: every ten, and what it gave never runs out.
+    let (router, asked) = nat_pmp_router(Router::Briefly).await;
+    let (group, _nobody) = a_network_of_this_machine().await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let starting = async {
+        loop {
+            let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+            let (listen, sparing) = (SocketAddr::from((HERE, 0)), Some(Duration::from_secs(10)));
+            let config = Config { listen, torrent, forward: Some(forward), sparing, ..Config::default() };
+            match Client::start(config).await {
+                Ok(client) => return client,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    let client = timeout(LONG, starting).await.expect("somewhere free to listen at");
+    let port = client.port();
+    let for_peers = portmap::natpmp_map(Protocol::Tcp, port, port, 7200).to_vec();
+    let asked_for = || asked.lock().unwrap().iter().filter(|request| **request == for_peers).count();
+    let mut times = Vec::new();
+    let all = async {
+        while times.len() < 3 {
+            if asked_for() > times.len() {
+                times.push(std::time::Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    timeout(LONG, all).await.expect("asked three times in half a minute");
+    // The first is when the client began, which is on no beat but the first of them:
+    // the next is on the last beat before it was due, and from then on it is on them.
+    let (first, then) = (times[1] - times[0], times[2] - times[1]);
+    let slack = Duration::from_millis(700);
+    assert!(first > Duration::from_secs(5) - slack && first < Duration::from_secs(15) + slack, "{first:?}");
+    assert!(then.abs_diff(Duration::from_secs(10)) < slack, "{then:?}");
+    client.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

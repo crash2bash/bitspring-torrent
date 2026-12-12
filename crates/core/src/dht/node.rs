@@ -215,6 +215,8 @@ pub struct Dht {
     renumbered: Option<(Time, Duration)>,
     /// We go by a number, and those nearest it have yet to be looked for.
     unlooked_for: bool,
+    /// Nobody is asked for the sake of what is known alone ([`Dht::rest`]).
+    resting: bool,
 }
 
 /// A number is made anew from an address no sooner than this after the first time,
@@ -257,6 +259,7 @@ impl Dht {
             to_meet: VecDeque::new(),
             renumbered: None,
             unlooked_for: false,
+            resting: false,
         };
         dht.secrets = [dht.draw(), dht.draw()];
         dht
@@ -299,6 +302,17 @@ impl Dht {
     /// The nodes known, to be kept for another time.
     pub fn nodes(&self) -> Vec<(NodeId, SocketAddrV4)> {
         self.table.nodes().map(|node| (node.id, node.addr)).collect()
+    }
+
+    /// While it rests, nobody is asked for the sake of what is known alone: whether
+    /// those that have been quiet are still there, who else there is where nobody
+    /// has been looked for in long, and who those are that asked us something. All
+    /// of that can wait, for whoever has it done at times of its choosing; none of
+    /// it is lost, and it is done when the node rests no more. What is looked for
+    /// is looked for all the same, and one that knows few rests from nothing: it
+    /// has a table to fill.
+    pub fn rest(&mut self, resting: bool) {
+        self.resting = resting;
     }
 
     /// Whether there is anybody to ask: a node known, or a router to begin from.
@@ -835,6 +849,9 @@ impl Dht {
         } else if now >= self.again_at && (!self.table.is_empty() || !self.routers.is_empty()) {
             self.begin(now);
         }
+        if self.resting && self.table.len() >= K {
+            return;
+        }
         for _ in 0..MET_AT_ONCE {
             let Some((id, addr)) = self.to_meet.pop_front() else { break };
             if self.table.has_room_for(&id, addr) && !self.asked.values().any(|asked| asked.to == addr) {
@@ -1020,6 +1037,42 @@ mod tests {
         // Once: not each time the time is told.
         dht.tick(at(4));
         assert_eq!(for_itself(&sent(&mut dht)), 0);
+    }
+
+    #[test]
+    fn a_node_that_rests_asks_nobody_for_the_sake_of_what_it_knows_until_it_rests_no_more() {
+        let mut dht = node(1);
+        for which in 2..=40 {
+            introduce(&mut dht, which, at(0));
+        }
+        assert!(dht.len() >= K);
+        // Long after, they have all been quiet for long, and nobody was looked for
+        // anywhere: resting, it asks none of them, and looks for nobody.
+        let long_after = 16 * 60 * 1000;
+        dht.rest(true);
+        dht.tick(at(long_after));
+        assert!(sent(&mut dht).is_empty());
+        // What it is asked, it answers all the same; and what is looked for is
+        // looked for.
+        assert!(ask(&mut dht, 50, &Query::Ping, at(long_after + 1)).is_some());
+        assert!(dht.search([7; 20], None, at(long_after + 2)));
+        assert!(!sent(&mut dht).is_empty());
+        dht.give_up(&[7; 20]);
+        // Resting no more, it asks them.
+        dht.rest(false);
+        dht.tick(at(long_after + 250));
+        let asked = sent(&mut dht);
+        let ping = |(_, packet): &(SocketAddr, Vec<u8>)| {
+            matches!(krpc::decode(packet).unwrap().body, Body::Query { query: Query::Ping, .. })
+        };
+        assert!(asked.iter().any(ping), "{}", asked.len());
+
+        // One that knows few rests from nothing: it has a table to fill.
+        let mut few = node(1);
+        introduce(&mut few, 2, at(0));
+        few.rest(true);
+        few.tick(at(long_after));
+        assert!(!sent(&mut few).is_empty());
     }
 
     #[test]

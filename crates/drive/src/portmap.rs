@@ -18,7 +18,7 @@ use tokio::{
     net::UdpSocket,
     sync::{oneshot, watch},
     task::JoinHandle,
-    time::{Instant, sleep, timeout, timeout_at},
+    time::{Instant, sleep_until, timeout, timeout_at},
 };
 use torrent_core::{
     portmap::{self, NatPmp, Protocol, Service},
@@ -27,7 +27,7 @@ use torrent_core::{
     webseed::{self, Chunked},
 };
 
-use crate::{announce::AGENT, net::Net};
+use crate::{announce::AGENT, beat::Beat, net::Net};
 
 /// How a client asks its router to let peers in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -553,11 +553,12 @@ async fn release(net: Net, held: Held, port: u16) {
 
 /// Starts asking the router to let peers in at `port`, over TCP and with `udp` over UDP
 /// as well, and goes on asking for as long as the client is there.
-pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, udp: bool) -> Forwarding {
+pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, udp: bool, beat: Beat) -> Forwarding {
     let (state, watched) = watch::channel(None);
     let (stop, mut stopped) = oneshot::channel::<watch::Sender<()>>();
     let task = tokio::spawn(async move {
         let mut held = Vec::new();
+        let now = std::time::Instant::now;
         // Held for as long as the router is being told we are done.
         let mut telling = None;
         // Not while one before us is still giving this port back.
@@ -587,7 +588,9 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
                     telling = told.ok();
                     break;
                 }
-                _ = sleep(wait) => {}
+                // Where what can wait is done together, it is asked again with the
+                // rest: on the beat before, since what a router gave is not to run out.
+                _ = sleep_until(Instant::from_std(beat.sooner(now() + wait, now()))) => {}
             }
         }
         // Each is told at once, so that one that is slow to answer does not keep the

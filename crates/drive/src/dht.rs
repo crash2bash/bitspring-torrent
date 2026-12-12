@@ -33,6 +33,7 @@ use torrent_core::{
 
 use crate::{
     announce::{chance, unguessable},
+    beat::Beat,
     net::{Net, Udp},
 };
 
@@ -97,6 +98,10 @@ pub(crate) enum Found {
 const TICK: Duration = Duration::from_millis(250);
 /// How often the nodes known are written down.
 const SAVED_EVERY: Duration = Duration::from_secs(10 * 60);
+/// For how long from each beat the node asks who is still there and who else there
+/// is, where what can wait is done together ([`Beat`]): long enough to have asked
+/// all it knows of, a few at a time as ever.
+const KEPT_UP_FOR: Duration = Duration::from_secs(20);
 /// The most nodes written down, and the most taken up from what was.
 const MOST_SAVED: usize = 300;
 /// The searches that may wait for the first node to be known.
@@ -168,6 +173,7 @@ pub(crate) async fn start(
     packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
+    beat: Beat,
     found: impl Fn([u8; 20], Found) + Send + 'static,
 ) -> io::Result<Node> {
     // The number the node goes by if it has none from another time, and what its tokens
@@ -208,7 +214,7 @@ pub(crate) async fn start(
             }
         }
     });
-    let task = tokio::spawn(run(socket, packets, config, trust, made, coming, (known_out, id_out), found));
+    let task = tokio::spawn(run(socket, packets, config, (trust, beat), made, coming, (known_out, id_out), found));
     Ok(Node { commands, known, id, task })
 }
 
@@ -217,7 +223,7 @@ async fn run(
     socket: Arc<Udp>,
     mut packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
-    trust: Trust,
+    (trust, beat): (Trust, Beat),
     (id, secret, nodes): (NodeId, [u8; 20], Vec<SocketAddr>),
     mut coming: mpsc::Receiver<Command>,
     (known, goes_by): (watch::Sender<usize>, watch::Sender<NodeId>),
@@ -253,6 +259,9 @@ async fn run(
                 None => break,
             },
             _ = tick.tick() => {
+                // What it does for the sake of what it knows alone can wait, where
+                // what can wait is done together: for a while from each beat.
+                dht.rest(!beat.is_on(Instant::now(), KEPT_UP_FOR));
                 dht.tick(now());
                 // Those that waited for somebody to ask, or for fewer searches at once: each
                 // waits on until it is being looked for.
@@ -356,7 +365,8 @@ mod tests {
         let socket = Arc::new(Udp::of(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let (_packets, coming) = mpsc::channel(8);
         let config = DhtConfig { state: Some(state), ..DhtConfig::default() };
-        let mut node = start(socket, Net::default(), coming, config, Trust::default(), |_, _| {}).await.unwrap();
+        let mut node =
+            start(socket, Net::default(), coming, config, Trust::default(), Beat::default(), |_, _| {}).await.unwrap();
         // The number that was kept, and not one made by chance meanwhile.
         assert_eq!(*node.id.borrow_and_update(), [9; 20]);
         // On this machine it is seen by nobody outside; at an address of the

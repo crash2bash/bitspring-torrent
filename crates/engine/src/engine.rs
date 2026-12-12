@@ -799,6 +799,16 @@ impl Engine {
         self.shutdown_within().await;
     }
 
+    /// What can wait is done together, this long from one time to the next; or, with
+    /// none, each thing when it is due, as it is unless this is said. For a phone that
+    /// is not on a charger, or has the app out of sight: its radio is awake for some
+    /// seconds after anything is sent, and what is said in one breath wakes it once.
+    /// What a torrent that is still fetching does waits for nothing
+    /// ([`torrent_drive::Client::spare`]).
+    pub fn spare(&self, every: Option<Duration>) {
+        self.session.spare(every);
+    }
+
     /// [`Engine::shutdown`], by one that has no time to speak of: a phone's system stops
     /// what it will when it will. What was written is made safe and written down as ever;
     /// trackers and the router are told, and waited for no longer than this from now,

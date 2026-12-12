@@ -49,6 +49,7 @@ use torrent_core::{
 
 use crate::{
     announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
+    beat::Beat,
     dht::{self, Command, DhtConfig, Found},
     disk::{self, Carried, Check, Disk, Done, Folder, Held, Job, Like, Start},
     limit::{Behind, Pair, SpeedLimits, Through},
@@ -105,6 +106,11 @@ pub struct Config {
     /// Whether the router is asked to let peers in, and how: at the port they come to,
     /// and for the node of the DHT, if there is one, at the same port over UDP.
     pub forward: Option<ForwardConfig>,
+    /// What can wait is done together, this long from one time to the next and no
+    /// longer than a quarter of an hour ([`Client::spare`]): for a phone, whose radio
+    /// is awake for a while after anything is sent. None, and each thing is done when
+    /// it is due.
+    pub sparing: Option<Duration>,
     /// How peers are gone to: over TCP, over uTP, or whichever gets there. uTP goes by
     /// the port peers come to, over UDP, as the node of the DHT does.
     pub transport: Transport,
@@ -162,6 +168,7 @@ impl Default for Config {
             local_trackers: false,
             tracker_tiers: Tiers::default(),
             forward: None,
+            sparing: None,
             transport: Transport::default(),
             limits: SpeedLimits::default(),
             proxy: None,
@@ -524,6 +531,8 @@ struct Shared {
     own: Mutex<OwnAddresses>,
     /// When the client began: what is known of where we are is forgotten by this clock.
     began: Instant,
+    /// When what can wait is done, where that is together ([`Client::spare`]).
+    beat: Beat,
     /// Whose files are read through to find what of a torrent is here, of all the
     /// torrents: one's at a time ([`in_turn`]).
     reading: Arc<Semaphore>,
@@ -1405,6 +1414,8 @@ impl Client {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
         let net = Net::of(config.only_by.as_deref());
+        let began = Instant::now();
+        let beat = Beat::new(began, config.sparing);
         // The sockets peers come to. Under the rule of one network they are of that
         // network as it is now, and while it is away there are none, which is no
         // reason for there to be no client: they are made when it is there. That
@@ -1465,7 +1476,9 @@ impl Client {
             };
             let (packets, coming) = mpsc::channel(1024);
             to_the_node = Some(packets);
-            node = Some(dht::start(socket.clone(), net.clone(), coming, dht, config.torrent.trust, found).await?);
+            node = Some(
+                dht::start(socket.clone(), net.clone(), coming, dht, config.torrent.trust, beat.clone(), found).await?,
+            );
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
         let udp6 = udp6_held.clone().map(|socket| utp::Socket::start(socket, true, None, came_over_utp.clone()));
@@ -1502,10 +1515,10 @@ impl Client {
         let (to_the_network, local) = local.unzip();
         // The router is asked to let in what comes to the port: peers, and over UDP
         // whoever asks the node of the DHT, if it is one that answers.
-        let forward = config
-            .forward
-            .and_then(|forward| to_where_peers_come(forward, config.listen.ip()))
-            .map(|forward| portmap::start(net.clone(), forward, config.torrent.trust, port, dht_answers || utp));
+        let forward =
+            config.forward.and_then(|forward| to_where_peers_come(forward, config.listen.ip())).map(|forward| {
+                portmap::start(net.clone(), forward, config.torrent.trust, port, dht_answers || utp, beat.clone())
+            });
         let limits = Pair::new(config.limits);
         let shared = Arc::new(Shared {
             peer_id,
@@ -1523,7 +1536,8 @@ impl Client {
             limits,
             fetching: AtomicUsize::new(0),
             own: Mutex::default(),
-            began: Instant::now(),
+            began,
+            beat,
             reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
             no_later: watch::Sender::new(None),
             parting: Mutex::default(),
@@ -1706,6 +1720,28 @@ impl Client {
     /// to say what it was: torrents in it are to be stopped first.
     pub async fn close(&self) {
         self.close_within().await;
+    }
+
+    /// What can wait is done together from now, this long from one time to the next
+    /// (and no longer than a quarter of an hour, however long is said: what can wait
+    /// cannot wait for ever); or, with none, each thing when it is due, as it is
+    /// unless this is said. For a
+    /// phone, whose radio is awake for some seconds after anything at all is sent: it
+    /// is those seconds that cost, and a hundred small things said in one breath wake
+    /// it once.
+    ///
+    /// What can wait: a tracker asked again by a torrent that fetches no more, such a
+    /// torrent looked for in the DHT again, the node of the DHT asking who is still
+    /// there and who else there is, the router asked again for what it gave. Nothing
+    /// is asked sooner than it may be for that, nor does what a router gave run out.
+    /// What cannot wait does not: a torrent that is still fetching waits for nothing,
+    /// and what a tracker is told when a torrent starts, is whole or stops is told
+    /// then. What is waited for already is waited for as it was.
+    ///
+    /// What others say wakes a radio as well, and is theirs to say when they will:
+    /// a node of the DHT that answers is asked all day (`DhtConfig::read_only`).
+    pub fn spare(&self, every: Option<Duration>) {
+        self.shared.beat.set(every);
     }
 
     /// From now, nothing of the network is waited for longer than this, by one that
@@ -1992,6 +2028,7 @@ impl Client {
             local: config.local_trackers,
             trust: config.torrent.trust,
             tiers: config.tracker_tiers,
+            beat: self.shared.beat.clone(),
             seen: Some(Arc::new({
                 let shared = self.shared.clone();
                 move |ip| shared.own().tracker(ip, shared.now())
@@ -3300,7 +3337,11 @@ impl Running {
         }
         let with_none = self.lines.is_empty() && self.known.is_empty() && self.hearsay.is_empty();
         let every = if with_none { SEARCHED_WITH_NONE } else { SEARCHED_EVERY };
-        let time = self.searched_at.is_none_or(|at| at.elapsed() >= every);
+        // One that fetches no more is looked for with whatever else can wait, where
+        // that is done together: one still fetching waits for nothing.
+        let waits = *self.phase.borrow() != Phase::Fetching;
+        let due = |at: Instant| if waits { self.shared.beat.later(at + every) } else { at + every };
+        let time = self.searched_at.is_none_or(|at| Instant::now() >= due(at));
         if !time && self.search_again.is_none_or(|at| Instant::now() < at) {
             return;
         }

@@ -7,6 +7,7 @@
 //! torrent taken up again is not checked.
 
 mod announce;
+mod beat;
 mod client;
 mod dht;
 mod disk;

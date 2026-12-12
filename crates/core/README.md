@@ -393,8 +393,23 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    anew and made safe each time, which was most of what a start cost: three hundred
    torrents start in a twentieth of a second where they took near two (the measure
    is a test that is not run with the others, `a_stop_and_a_start_of_many_torrents_are_timed`).
-   Not yet: storage the person chose on Android, written to directly; and nothing
-   waking the radio that can wait.
+   And what can wait is done together, where that is asked for (`Engine::spare`,
+   `Client::spare`): a radio is awake for some seconds after anything is sent, and
+   it is those seconds that cost, so that a hundred small things each said when it
+   happens to be due keep it awake all day, and the same hundred said in one breath
+   wake it once. There is one beat for everything, counted from when the client
+   began, so that nothing has to agree with anything else on when it is. On it: a
+   torrent that fetches no more asks its trackers again and is looked for in the
+   DHT again, never sooner than it was to be; the node of the DHT asks who is still
+   there and who else there is, for a while from each beat, and rests between
+   them (`Dht::rest`); the router is asked again for what it gave, on the beat
+   before, since that is not to run out. A torrent that is still fetching waits for
+   nothing, and what a tracker is told when a torrent starts, is whole or stops is
+   told then. Not on it yet: what is said to peers there is nothing to say to
+   (`keep_alive`) and of one another, and the neighbours being told what is here;
+   and what others say is theirs to say when they will, which for a node of the
+   DHT that answers is all day (`DhtConfig::read_only`).
+   Not yet: storage the person chose on Android, written to directly.
 
 ## What it is for
 

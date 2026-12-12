@@ -1361,6 +1361,12 @@ impl Session {
         self.client.hurry(within);
     }
 
+    /// What can wait is done together, this long from one time to the next, or each
+    /// thing when it is due ([`torrent_drive::Client::spare`]).
+    pub fn spare(&self, every: Option<Duration>) {
+        self.client.spare(every);
+    }
+
     async fn close_within(&self) {
         // Whatever is being looked at is looked at no longer, and is out of the
         // client before this is done; and nothing is looked at after.
