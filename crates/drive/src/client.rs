@@ -445,7 +445,7 @@ impl Shared {
 pub struct Client {
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
-    dht: Option<(watch::Receiver<usize>, JoinHandle<()>)>,
+    dht: Option<NodeOfTheDht>,
     lsd: Option<JoinHandle<()>>,
     forward: Option<Forwarding>,
     /// The socket over UDP at the port peers come to, if there is one, and whether uTP
@@ -531,6 +531,12 @@ const HEARD_ASKING: usize = 4;
 /// How long a peer that could not be reached, or was parted with, is left alone; twice
 /// as long each time, up to the longest.
 const FIRST_REDIAL: Duration = Duration::from_secs(60);
+/// What a client has of its node of the DHT: how many nodes that knows, the number
+/// it goes by, and the task that is the node.
+type NodeOfTheDht = (watch::Receiver<usize>, watch::Receiver<[u8; 20]>, JoinHandle<()>);
+
+/// How often the node of the DHT is told where we are seen from outside.
+const SEEN_TOLD_EVERY: Duration = Duration::from_secs(2);
 /// How often what the router says of its address is taken down again: sooner than it
 /// would be forgotten (`own::FORGOTTEN_AFTER`).
 const ROUTER_SAID_AGAIN: Duration = Duration::from_secs(10 * 60);
@@ -751,7 +757,7 @@ impl Client {
             proxy,
         };
         let (commands, node) = match node {
-            Some(node) => (Some(node.commands), Some((node.known, node.task))),
+            Some(node) => (Some(node.commands), Some((node.known, node.id, node.task))),
             None => (None, None),
         };
         let dht_answers = config.dht.as_ref().is_some_and(|dht| !dht.read_only);
@@ -794,6 +800,29 @@ impl Client {
             own: Mutex::default(),
             began: Instant::now(),
         });
+        // The node of the DHT is told where we are seen from outside, as that comes to
+        // be known and when it is another: the address most say, of those over IPv4
+        // that are of the internet. Told again and again, which is nothing to a node
+        // that goes by a number of that address already; and by one that holds no
+        // client here that would be gone otherwise.
+        if shared.dht.is_some() {
+            let shared = Arc::downgrade(&shared);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(SEEN_TOLD_EVERY).await;
+                    let Some(shared) = shared.upgrade() else { return };
+                    let Some(dht) = shared.dht.as_ref().filter(|dht| !dht.is_closed()) else { return };
+                    let believed = shared.own().believed(shared.now());
+                    let seen = believed.iter().find_map(|own| match own.ip {
+                        IpAddr::V4(ip) if own.outer() => Some(ip),
+                        _ => None,
+                    });
+                    if let Some(ip) = seen {
+                        let _ = dht.try_send(Command::SeenAt(ip));
+                    }
+                }
+            });
+        }
         // What the router says is its outside address is one we are seen at, for as
         // long as it says so and lets peers in: said again before it would be
         // forgotten, and taken back when it says another, or none.
@@ -875,7 +904,14 @@ impl Client {
 
     /// The nodes of the DHT that are known, if there is a node here.
     pub fn dht_nodes(&self) -> Option<usize> {
-        self.dht.as_ref().map(|(known, _)| *known.borrow())
+        self.dht.as_ref().map(|(known, _, _)| *known.borrow())
+    }
+
+    /// The number the node of the DHT goes by, if there is a node here: one kept from
+    /// another time or made by chance, until we are known to be seen at an address of
+    /// the internet, and from then one made from that address (BEP 42).
+    pub fn dht_id(&self) -> Option<[u8; 20]> {
+        self.dht.as_ref().map(|(_, id, _)| *id.borrow())
     }
 
     /// Closes the port, tells the router that let peers in that we are done, and writes
@@ -885,7 +921,7 @@ impl Client {
         if let Some(forward) = self.forward.take() {
             forward.stop().await;
         }
-        if let (Some(commands), Some((_, task))) = (&self.shared.dht, self.dht.take()) {
+        if let (Some(commands), Some((_, _, task))) = (&self.shared.dht, self.dht.take()) {
             let _ = commands.send(Command::Stop).await;
             let _ = task.await;
         }
@@ -1114,7 +1150,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.accepting.abort();
-        if let Some((_, task)) = &self.dht {
+        if let Some((_, _, task)) = &self.dht {
             task.abort();
         }
         if let Some(task) = &self.lsd {

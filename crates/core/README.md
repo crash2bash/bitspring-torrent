@@ -50,7 +50,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `portmap` | A port of the router's, asked for so that peers can come: NAT-PMP (RFC 6886) and UPnP, the bytes to send and the reading of what comes back, and whether what answers is somewhere a router of ours could be |
 | `punch` | Two peers behind routers, brought together by one that both are connected to (holepunching, BEP 55): who told of whom, what was asked of whom, and how often anything is done at one peer's word. The torrent does the rest, since it knows its peers |
 | `reach` | How far an address reaches, and whether one a stranger tells of is somewhere to go: anybody's to go to, or on the stranger's own small network; never this machine, the wire it is on, or a port of the system's. An IPv4 address written as IPv6 is the address it would be gone to as |
-| `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
+| `dht` | The DHT (BEP 5): the messages nodes send (`krpc`), the nodes known, by how near (`table`), the number a node goes by, made from its address (`number`, BEP 42), and the node itself (`node`), which looks for who has a torrent, says that we have it, and answers what others ask. Given the packets that came and the time, it says which packets to send |
 | `webseed` | A torrent's files asked of a web server that has them (BEP 19): where a file is there, which bytes of which files a run of the torrent is, what is sent to ask, and what is made of the answer, a body in chunks included |
 | `tracker` | What a tracker is asked and what it answers, over HTTP and UDP: the bytes to send and the reading of what came, with nothing sent from here |
 | `utp` | A connection over UDP that gives way to everything else on the line (uTP, BEP 29): the packets, and one end of a connection, which is told what was heard and what time it is and says what datagram to send next. What is lost is sent again; how much is sent at once goes by how long packets stand in a queue on the way (LEDBAT) |
@@ -100,7 +100,10 @@ nobody fills what is kept by itself; where nodes and peers are said to be is wei
 `reach`; a search ends after two hundred nodes or a minute, whatever it is told; a node
 told that we have a torrent is counted when it has said it heard; and no more than 16 kB
 of answers are sent in a second, whoever asks. What tokens and transactions are made from
-is given by whoever makes the node: there is none it would make do with.
+is given by whoever makes the node: there is none it would make do with. Told where it
+is seen from outside, it goes by a number made from that address (`dht::number`, BEP 42):
+one address has eight beginnings of a number to choose from, and cannot choose to stand
+next to a torrent. What others go by is not held against them yet.
 
 **Encryption hides, and keeps no secret.** `mse` is what every client calls protocol
 encryption: it hides what this is from equipment that slows BitTorrent down by the look of
@@ -280,8 +283,9 @@ wants nothing gives the turn back at once, so there are never more turns than we
    (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), trackers on this machine or a network of somebody's own asked only where that is said, of their tiers what is said to be asked, where we are seen from outside, with a peer that is ourselves not gone to (`own`), a port for peers over IPv6, peers held back while the disk is behind, one that has everything going to those it hears of, no more peers at one address than may be, peers a link names by a name looked up, one that would not hide not asked to again for a day, when each tracker is asked next,
 a tracker told `paused` by one that has all it wants and not all there is, one that
 said what a torrent is kept as its peer, pieces hashed on threads of their own, and the
-end of a file that is read while it comes fetched with its beginning, and how a tracker
-did not answer told one way from another. `vendor/README.md` is the list.
+end of a file that is read while it comes fetched with its beginning, how a tracker
+did not answer told one way from another, and a node of the DHT going by a number made
+from the address it is seen at. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

@@ -22,9 +22,15 @@ use std::{
 
 use super::{
     krpc::{self, Body, NodeId, Query, Reply},
+    number,
     table::{K, Table, distance},
 };
-use crate::{hash, reach::Trust, time::Time, wire::normalised};
+use crate::{
+    hash,
+    reach::{Reach, Trust, reach},
+    time::Time,
+    wire::normalised,
+};
 
 /// The nodes asked at once in one search.
 const AT_ONCE: usize = 3;
@@ -204,7 +210,14 @@ pub struct Dht {
     allowed_at: Time,
     /// Those that asked us something, and may be nodes worth knowing.
     to_meet: VecDeque<(NodeId, SocketAddrV4)>,
+    /// When the number we go by was last made anew from an address.
+    renumbered: Option<Time>,
 }
+
+/// A number is made anew from an address no sooner than this after the last time: a
+/// node that is one and then another is none that anybody knows, and of two
+/// addresses we are said to be seen at by turns, one is gone by for that long.
+const RENUMBERED_NO_SOONER: Duration = Duration::from_secs(10 * 60);
 
 const FIRST_AGAIN: Duration = Duration::from_secs(5);
 
@@ -235,6 +248,7 @@ impl Dht {
             allowance: ANSWERED_AT_ONCE,
             allowed_at: now,
             to_meet: VecDeque::new(),
+            renumbered: None,
         };
         dht.secrets = [dht.draw(), dht.draw()];
         dht
@@ -242,6 +256,26 @@ impl Dht {
 
     pub fn id(&self) -> &NodeId {
         self.table.own()
+    }
+
+    /// We are seen at `ip` from outside, by the word of one who is believed. If it is
+    /// an address of the internet and the number we go by is not one that address may
+    /// go by (BEP 42), we go by one that is from now on, and say so: the nodes known
+    /// are known still, as many as there is room for by the new number, and those
+    /// nearest it are looked for. Whoever knew us by the old one finds nobody of
+    /// that number here, and comes to know us again as anybody does.
+    pub fn seen_at(&mut self, ip: Ipv4Addr, now: Time) -> bool {
+        let ip = IpAddr::V4(ip);
+        let too_soon = self.renumbered.is_some_and(|at| now.since(at) < RENUMBERED_NO_SOONER);
+        if reach(ip) != Reach::World || number::goes_by(self.table.own(), ip) || too_soon {
+            return false;
+        }
+        let id = number::number_for(ip, self.draw());
+        self.table.go_by(id, now);
+        self.renumbered = Some(now);
+        self.again_after = FIRST_AGAIN;
+        self.begin(now);
+        true
     }
 
     /// The nodes known.
@@ -883,6 +917,47 @@ mod tests {
         let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
         let answer = krpc::answer(&transaction, &Reply { id: [which; 20], ..Reply::default() }, to, false);
         dht.packet(addr(which), &answer, now);
+    }
+
+    #[test]
+    fn a_node_goes_by_a_number_made_from_the_address_it_is_seen_at_and_knows_whom_it_knew() {
+        // As many as there is room for wherever they are, by whatever number.
+        let mut dht = node(1);
+        for which in 2..10 {
+            introduce(&mut dht, which, at(0));
+        }
+        let knew = dht.nodes();
+        let seen: Ipv4Addr = [84, 124, 73, 14].into();
+        // An address nobody outside sees us at makes no number; nor does one the
+        // number we go by is a number of already.
+        for local in [[192, 168, 1, 7], [10, 0, 0, 1], [127, 0, 0, 1], [169, 254, 1, 1], [0, 0, 0, 0]] {
+            assert!(!dht.seen_at(local.into(), at(1)), "{local:?}");
+        }
+        assert_eq!((*dht.id(), sent(&mut dht).len()), ([1; 20], 0));
+
+        assert!(dht.seen_at(seen, at(1)));
+        let id = *dht.id();
+        assert!(number::goes_by(&id, seen.into()) && !number::goes_by(&[1; 20], seen.into()));
+        // Those it knew it knows, and it asks them who is nearest what it goes by now.
+        let mut knows = dht.nodes();
+        knows.sort_unstable();
+        assert_eq!(knows, { knew.iter().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>() });
+        let asked = sent(&mut dht);
+        assert!(!asked.is_empty());
+        for (_, packet) in &asked {
+            let Body::Query { id: as_whom, query, .. } = krpc::decode(packet).unwrap().body else { panic!() };
+            assert_eq!((as_whom, query), (id, Query::FindNode { target: id }));
+        }
+        // It answers by that number, and is not one that knows itself by the old.
+        assert_eq!(reply(ask(&mut dht, 50, &Query::Ping, at(2))).id, id);
+        // Seen there again, it is who it is; seen elsewhere a moment later, likewise,
+        // and when ten minutes have gone it goes by a number of that address.
+        let elsewhere: Ipv4Addr = [43, 213, 53, 83].into();
+        assert!(!dht.seen_at(seen, at(3)) && !dht.seen_at(elsewhere, at(3)));
+        assert!(!dht.seen_at(elsewhere, at(1 + 599_000)));
+        assert_eq!(*dht.id(), id);
+        assert!(dht.seen_at(elsewhere, at(1 + 600_000)));
+        assert!(number::goes_by(dht.id(), elsewhere.into()) && *dht.id() != id && dht.len() == 8);
     }
 
     #[test]

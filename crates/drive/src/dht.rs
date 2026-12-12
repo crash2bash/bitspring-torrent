@@ -13,7 +13,7 @@
 
 use std::{
     fs, io,
-    net::{SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -74,6 +74,9 @@ pub(crate) enum Command {
     Node(SocketAddr),
     /// Where the routers are, their names having been looked up.
     Routers(Vec<SocketAddr>),
+    /// We are seen there from outside, by one who is believed: the number the node
+    /// goes by is one of that address (BEP 42).
+    SeenAt(Ipv4Addr),
     Stop,
 }
 
@@ -150,6 +153,8 @@ fn keep(path: &Path, id: &NodeId, nodes: &[(NodeId, SocketAddrV4)]) -> io::Resul
 pub(crate) struct Node {
     pub commands: mpsc::Sender<Command>,
     pub known: watch::Receiver<usize>,
+    /// The number it goes by.
+    pub id: watch::Receiver<NodeId>,
     pub task: JoinHandle<()>,
 }
 
@@ -167,6 +172,7 @@ pub(crate) async fn start(
     let made = (unguessable()?, unguessable()?);
     let (commands, coming) = mpsc::channel(1024);
     let (known_out, known) = watch::channel(0);
+    let (id_out, id) = watch::channel(made.0);
     // The names of the routers are looked up meanwhile: it may take long, or never end.
     let routers = config.routers.clone();
     let to_node = commands.clone();
@@ -191,8 +197,8 @@ pub(crate) async fn start(
             }
         }
     });
-    let task = tokio::spawn(run(socket, packets, config, trust, made, coming, known_out, found));
-    Ok(Node { commands, known, task })
+    let task = tokio::spawn(run(socket, packets, config, trust, made, coming, (known_out, id_out), found));
+    Ok(Node { commands, known, id, task })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +209,7 @@ async fn run(
     trust: Trust,
     (fresh, secret): (NodeId, [u8; 20]),
     mut coming: mpsc::Receiver<Command>,
-    known: watch::Sender<usize>,
+    (known, goes_by): (watch::Sender<usize>, watch::Sender<NodeId>),
     found: impl Fn([u8; 20], Found),
 ) {
     let began = Instant::now();
@@ -215,6 +221,7 @@ async fn run(
     let (id, nodes) = was.unwrap_or_else(|| (fresh, Vec::new()));
     let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
     let mut dht = Dht::new(id, secret, core, now());
+    goes_by.send_replace(id);
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {
         dht.add_node(node, now());
@@ -272,6 +279,11 @@ async fn run(
                 }
                 Some(Command::Node(addr)) => dht.add_node(addr, now()),
                 Some(Command::Routers(routers)) => dht.bootstrap(routers, now()),
+                Some(Command::SeenAt(ip)) => {
+                    if dht.seen_at(ip, now()) {
+                        goes_by.send_replace(*dht.id());
+                    }
+                }
             },
         }
         while let Some(output) = dht.poll() {

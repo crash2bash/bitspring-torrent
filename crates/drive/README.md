@@ -69,6 +69,13 @@ says of who has it is not heard, asked for or not; one that turns out private wh
 description comes forgets what strangers said of it, calls off those it was going to on
 their word, and does not go back to those it went to so, unless a tracker or the user
 has told of them since. A torrent that is stopped is no longer looked for or spoken of.
+The number the node goes by (`Client::dht_id`) is one kept from another time, or made by
+chance; when we are known to be seen at an address of the internet over IPv4, by the
+router, a tracker, a connection that came back or two peers, and the number is not one
+that address may go by (BEP 42), the node goes by one that is from then on, knowing whom
+it knew as far as there is room by the new number, and looks for who is near that. It
+is told the address every two seconds, which is nothing to one that goes by a number of
+it already, and changes its number no sooner than ten minutes after it last did.
 
 **What goes between peers is hidden where the peer will have it so.** `Config::encryption`
 is `Preferred` unless said otherwise: a peer we go to is asked to hide first
@@ -688,6 +695,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the end; none of the end twice by one that reads near it, and none by one that has
   read to it; with four pieces a reader may wait for, the two, one of the end and one
   more.
+- A node of the DHT alone on this machine, told by a tracker that it is seen at
+  84.124.73.14: when it is next told, a few seconds later, it goes by a number of
+  that address, and by the same one five seconds after that. The five addresses BEP 42 writes out make the numbers
+  it writes for them.
 - A tracker that says no, one that says what no tracker says, one whose server
   answers 502, one that sends us on to itself three times, one that takes us in and
   hangs up, one at a port nobody is at, one on this machine where that is not said
@@ -769,8 +780,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   opened again; telling one that would not from one that somebody between us
   kept from it, which nobody at either end can; and remembering it of TCP and of
   uTP apart, for where what is between us lets the one hide and not the other.
-- Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
-  (BEP 42), and the real network. Everything above was measured on this machine; no
+- Of the DHT: nodes over IPv6 (BEP 32); whether the number another node goes by is
+  one its address may go by (BEP 42), which is not looked at: such a one is known,
+  asked and believed as any other; where nodes say they see us, which they say in
+  every answer and is not listened to, the address being whatever the client is told
+  otherwise; and the real network. Everything above was measured on this machine; no
   router outside has been asked anything yet.
 - Of one that has everything going to those it hears of: that one of them wants
   nothing either is known only by going to it, once an hour, and is forgotten when

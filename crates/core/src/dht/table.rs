@@ -144,10 +144,33 @@ impl Table {
             }
             return;
         }
-        if self.one_per_address && self.addresses.contains(addr.ip()) {
+        self.place(Node { id, addr, heard: now, asked: now, fails: 0 });
+    }
+
+    /// The node goes by another number from now on. Those known are put where they
+    /// belong by the new number, the ones that waited for room after the ones that
+    /// had it: what is near and what is far is otherwise than it was, and of those
+    /// that are far now and were not, the ones there is no room for wait for it.
+    pub fn go_by(&mut self, own: NodeId, now: Time) {
+        let first = Bucket { looked: now, ..Bucket::default() };
+        let was = std::mem::replace(&mut self.buckets, vec![first]);
+        self.own = own;
+        self.addresses.clear();
+        let (mut nodes, mut spare) = (Vec::new(), Vec::new());
+        for bucket in was {
+            nodes.extend(bucket.nodes);
+            spare.extend(bucket.spare);
+        }
+        nodes.into_iter().chain(spare).for_each(|node| self.place(node));
+    }
+
+    /// Puts a node that is not here where it belongs, if there is room for it or one
+    /// that is failing to give way to it; and has it wait for room otherwise.
+    fn place(&mut self, new: Node) {
+        let (id, addr) = (new.id, new.addr);
+        if id == self.own || (self.one_per_address && self.addresses.contains(addr.ip())) {
             return;
         }
-        let new = Node { id, addr, heard: now, asked: now, fails: 0 };
         loop {
             let at = self.bucket_of(&id);
             let last = at + 1 == self.buckets.len();
@@ -288,6 +311,41 @@ mod tests {
     }
 
     const OWN: NodeId = [0x55; 20];
+
+    #[test]
+    fn one_that_goes_by_another_number_knows_whom_it_knew_each_where_it_belongs_now() {
+        let mut table = Table::new(OWN, true, at(0));
+        // Twelve at each of five distances, none of them near: eight of each have
+        // room, and four wait.
+        for which in 0..60u8 {
+            table.answered(id(&OWN, usize::from(which % 5), which), addr(which), at(0));
+        }
+        let knew: BTreeSet<NodeId> = table.nodes().map(|node| node.id).collect();
+        assert_eq!(knew.len(), 40);
+        // One of them has failed, and is known to have by the new number as by the old.
+        let failing = id(&OWN, 4, 9);
+        table.failed(&failing, addr(9));
+
+        // The new number is next to one of the twelve that were least far: they are
+        // near now, where there is room for all that are known, and the rest are as
+        // far as they were.
+        let near = id(&OWN, 4, 4);
+        let mut other = near;
+        other[19] ^= 1;
+        table.go_by(other, at(9));
+        assert_eq!(*table.own(), other);
+        let knows: BTreeSet<NodeId> = table.nodes().map(|node| node.id).collect();
+        assert!(knows.is_superset(&knew) && knows.len() == 44, "{} of {}", knows.len(), knew.len());
+        assert_eq!(table.nearest(&other, 1)[0].0, near);
+        assert_eq!(table.nodes().filter(|node| node.fails > 0).map(|node| node.id).collect::<Vec<_>>(), [failing]);
+        // One to an address still, and nobody twice.
+        let addresses: BTreeSet<Ipv4Addr> = table.nodes().map(|node| *node.addr.ip()).collect();
+        assert_eq!(addresses.len(), table.len());
+        assert!(!table.has_room_for(&near, addr(200)) && !table.has_room_for(&other, addr(201)));
+        // The number of one that is known is gone by: that one is not known any more.
+        table.go_by(near, at(10));
+        assert!(table.nodes().all(|node| node.id != near) && table.len() == knows.len() - 1);
+    }
 
     #[test]
     fn how_near_numbers_are() {
