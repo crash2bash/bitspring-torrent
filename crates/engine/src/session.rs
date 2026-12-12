@@ -1128,7 +1128,7 @@ impl Session {
             // Read to the end: what that came to is said, which is not what the
             // reading before it came to, and nothing of it is under way. One that
             // could not be read to the end is to be read still.
-            let before = torrent.read_before.lock().unwrap();
+            let mut before = torrent.read_before.lock().unwrap();
             let this_one = match (&stats.check, &*before) {
                 (Some(check), Some(before)) => !Arc::ptr_eq(check, before),
                 (check, _) => check.is_some(),
@@ -1139,6 +1139,12 @@ impl Session {
                 // of how it stood before, for a run that ends without stopping it.
                 (kept.unread, kept.had, changed) = (false, stats.have > 0, true);
                 kept.stood = Stood::of(&stats);
+            } else if !kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
+                // A reading nobody here asked for, as of files that were found to be
+                // here already as another torrent's: what it found is how the torrent
+                // stands from now, for a run that ends without stopping it. Once.
+                (kept.stood, changed) = (Stood::of(&stats), true);
+                *before = stats.check.clone();
             }
             if stats.have > 0 && stats.error.is_none() && !kept.had {
                 (kept.had, changed) = (true, true);
@@ -1721,9 +1727,8 @@ mod tests {
         // It has something from now: by the next look, and for the next run, when it
         // has been stopped as it stood.
         session.look();
-        assert!(leech.kept().had);
+        assert!(leech.kept().had && leech.kept().stood.have == stats.have);
         session.close().await;
-        assert_eq!(leech.kept().stood.have, stats.have);
         drop((seed, leech, session));
         fs::remove_dir_all(dir).unwrap();
     }

@@ -4104,10 +4104,16 @@ async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is
     assert!(!second_dir.join("files/second/other.bin").exists());
 
     // Nothing is put where a torrent's files may not be: one whose journal would be
-    // kept among them is not added, and has nothing there for having been tried.
-    let among = Add { state: in_dir.join("files/state"), ..adding(&second, in_dir, Start::Journal) };
-    assert!(ours.add(among).await.is_err());
-    assert!(!in_dir.join("files/second").exists());
+    // kept among them stands still for that, with nothing there for having been tried.
+    let third_files: Vec<(&[&str], Vec<u8>)> =
+        vec![(&["a film.bin"], film.clone()), (&["else.bin"], bytes(70_000, 505))];
+    let third = described("third", &third_files, piece, &[], false);
+    let among = Add { state: in_dir.join("files/state"), ..adding(&third, in_dir, Start::Journal) };
+    let mut misplaced = ours.add(among).await.unwrap();
+    let stats = until(&mut misplaced, |stats| stats.error.is_some()).await;
+    assert!(stats.error.as_deref().is_some_and(|why| why.contains("journals are kept inside")), "{:?}", stats.error);
+    assert!(!in_dir.join("files/third").exists());
+    misplaced.stop().await;
 
     // A run that ended when the file had been put there and not read yet left that
     // written down: the next reads it, behind the torrent, and does not fetch over it.

@@ -1297,6 +1297,23 @@ pub(crate) fn unread_mark(journal: &Path) -> PathBuf {
     journal.with_extension("unread")
 }
 
+/// Writes that down ([`unread_mark`]), so that it is there whatever happens next. A
+/// new file by that name, or the one that is there from a run before: nothing that
+/// is by the name is opened to be written to, whatever it is.
+pub(crate) fn mark_unread(journal: &Path) -> io::Result<()> {
+    let mark = unread_mark(journal);
+    match OpenOptions::new().write(true).create_new(true).open(&mark) {
+        Ok(made) => made.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(&mark)?.is_file() {
+                return Err(error);
+            }
+        }
+        Err(error) => return Err(error),
+    }
+    mark.parent().map_or(Ok(()), made_safe)
+}
+
 /// Whether nothing of a torrent is here: no piece written down, and not one of its
 /// files where it would be kept.
 pub(crate) fn nothing_yet(dir: &Path, journal: &Path, info: &Info, id: &[u8; 20], folder: Folder) -> io::Result<bool> {
@@ -1359,7 +1376,9 @@ fn opened_itself(path: &Path, length: u64) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    // (Nor is what is no file waited for, as a pipe by that name would be for
+    // somebody to write to it.)
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
     // (The link itself is opened, on Windows, and is then seen to be no file.)
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
@@ -1385,7 +1404,17 @@ const MOST_HELD_AGAINST: usize = 16;
 /// torrent's. Given up when `off` says so, with nothing found.
 pub(crate) fn alike(info: &Info, apart: &[bool], here: &[(u64, PathBuf)], off: &AtomicBool) -> Vec<Like> {
     let (mut like, mut bytes) = (Vec::new(), Vec::new());
-    let (mut taken, mut next) = (vec![false; here.len()], 0);
+    let mut taken = vec![false; here.len()];
+    // Those that are here, by their length, in the order they were said: and how far
+    // into each length's the last one found was. And by their length and name.
+    let mut of_length: HashMap<u64, (Vec<usize>, usize)> = HashMap::new();
+    let mut named: HashMap<(u64, &std::ffi::OsStr), Vec<usize>> = HashMap::new();
+    for (nth, (length, at)) in here.iter().enumerate() {
+        of_length.entry(*length).or_default().0.push(nth);
+        if let Some(name) = at.file_name() {
+            named.entry((*length, name)).or_default().push(nth);
+        }
+    }
     for (file, extent) in info.layout.files().iter().enumerate() {
         if off.load(Ordering::Relaxed) {
             return Vec::new();
@@ -1406,16 +1435,31 @@ pub(crate) fn alike(info: &Info, apart: &[bool], here: &[(u64, PathBuf)], off: &
             }
             Ok(true)
         };
-        let mut of_its_length: Vec<usize> =
-            (0..here.len()).filter(|nth| !taken[*nth] && here[*nth].0 == extent.length).collect();
-        let named_so = |nth: &usize| match (here[*nth].1.file_name(), is.path.last()) {
-            (Some(theirs), Some(ours)) => theirs == ours.as_str(),
-            _ => false,
+        let Some((of_its_length, last)) = of_length.get_mut(&extent.length) else { continue };
+        let named_so: &[usize] = match is.path.last() {
+            Some(name) => named.get(&(extent.length, std::ffi::OsStr::new(name))).map_or(&[], Vec::as_slice),
+            None => &[],
         };
-        of_its_length.sort_by_key(|nth| (!named_so(nth), (nth + here.len() - next) % here.len()));
-        let found = of_its_length.into_iter().take(MOST_HELD_AGAINST).find(|nth| same(&here[*nth].1).unwrap_or(false));
+        // Those by its name, then those after the one found last, around to it.
+        let after = (0..of_its_length.len()).map(|step| of_its_length[(*last + step) % of_its_length.len()]);
+        let (mut held_against, mut found) = (0, None);
+        for nth in named_so.iter().copied().chain(after.filter(|nth| !named_so.contains(nth))) {
+            if taken[nth] {
+                continue;
+            }
+            if held_against == MOST_HELD_AGAINST {
+                break;
+            }
+            held_against += 1;
+            if same(&here[nth].1).unwrap_or(false) {
+                found = Some(nth);
+                break;
+            }
+        }
         if let Some(found) = found {
-            (taken[found], next) = (true, found + 1);
+            taken[found] = true;
+            // (They are in order, each length's: where this one is among them.)
+            *last = of_its_length.binary_search(&found).map_or(*last, |place| place + 1);
             like.push(Like { file, at: here[found].1.clone() });
         }
     }
@@ -1499,13 +1543,11 @@ pub(crate) fn bring(
             Ok(()) => Ok(()),
             Err(_) => anew_of(from, to, &AtomicU64::new(0), off).map(drop),
         };
-        // A file of its own, as long as it is to be: or nothing is there for it.
+        // A file of its own, as long as it is to be. What is there and is not that
+        // is not what was put there, whoever put it: it is left, and not counted.
         let there = there.and_then(|()| match fs::symlink_metadata(to) {
             Ok(is) if is.is_file() && is.len() == extent.length => Ok(()),
-            _ => {
-                let _ = fs::remove_file(to);
-                Err(io::Error::other("what was put there is not the file that was taken"))
-            }
+            _ => Err(io::Error::other("what is there is not the file that was put there")),
         });
         // The torrent writes to what is its own, whoever might not to what it was.
         #[cfg(unix)]
@@ -2583,6 +2625,17 @@ mod tests {
                 0
             );
             assert!(fs::symlink_metadata(&put).is_err());
+        }
+        // Nor is a pipe by a file's name waited at for somebody to write to it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let pipe = here.join("pipe");
+            let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name is a string that ends in a zero, there for the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            assert!(opened_itself(&pipe, 0).is_err());
+            assert_eq!(alike(&info, &wanted, &said(&[&pipe]), &off), Vec::new());
         }
         // Nor one that is not as long as it was.
         assert_eq!(

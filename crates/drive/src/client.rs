@@ -1022,8 +1022,10 @@ async fn here_already(
     }
     // Held against the hashes a torrent at a time, whatever client it is of: a piece
     // of each file is in memory for it, and a piece may be long.
-    static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
-    let Ok(_turn) = ONE_AT_A_TIME.acquire().await else { return Vec::new() };
+    // Not waited for by one that was called off meanwhile.
+    static ONE_AT_A_TIME: std::sync::OnceLock<Arc<Semaphore>> = std::sync::OnceLock::new();
+    let one_at_a_time = ONE_AT_A_TIME.get_or_init(|| Arc::new(Semaphore::new(1))).clone();
+    let Ok(_turn) = turn(one_at_a_time, off).await else { return Vec::new() };
     let (info, off) = (info.clone(), off.clone());
     tokio::task::spawn_blocking(move || disk::alike(&info, &apart, &here, &off)).await.unwrap_or_default()
 }
@@ -1108,6 +1110,7 @@ fn in_turn<T: Send + 'static>(
 fn in_turn_with_what_is_here(
     shared: Arc<Shared>,
     reads: bool,
+    looks: bool,
     first: impl FnOnce() -> io::Result<()> + Send + 'static,
     info: Arc<Info>,
     mut with: Open,
@@ -1119,7 +1122,10 @@ fn in_turn_with_what_is_here(
         let (asked, swarm) = (info.clone(), with.swarm);
         let looked = tokio::task::spawn_blocking(move || {
             let fresh = disk::nothing_yet(&dir, &journal, &asked, &swarm, folder).unwrap_or(false);
-            (fresh, disk::unread_mark(&journal).exists())
+            // With none of its files there, there is nothing to read: and if pieces
+            // are written down, that is for the opening to say, as of any torrent.
+            let there = !disk::none_there(&dir, &asked, folder).unwrap_or(true);
+            (fresh, there && disk::unread_mark(&journal).exists())
         });
         let (fresh, unread) = looked.await.map_err(|_| no_thread())?;
         // Files that were put where its own go, by a run that ended before they were
@@ -1127,7 +1133,7 @@ fn in_turn_with_what_is_here(
         if unread && with.start == Start::Journal {
             with.start = Start::Check;
         }
-        if fresh && with.like.is_empty() {
+        if looks && fresh && with.like.is_empty() {
             with.like = here_already(&shared, swarm, &info, &with.chosen, &with.off).await;
         }
         let _turn = match reads || with.start != Start::Journal || !with.like.is_empty() {
@@ -1173,7 +1179,7 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         disk::kept_elsewhere(&dir, &journal)?;
         // Written down first that they are to be read, and until they have been: a
         // run that ends in between reads them, and does not fetch over them.
-        std::fs::write(&unread, b"")?;
+        disk::mark_unread(&journal)?;
         report(Done::Checking { done: 0, of: info.piece_count() });
         match disk::bring(&dir, &info, folder, &apart, &like, &off)? {
             // Nothing came of it: it is as it would have been.
@@ -1690,7 +1696,12 @@ impl Client {
                 // they were read against its hashes: they are read now, behind it,
                 // and not fetched over. Not of one that has to do with nobody.
                 let journal = journal_path(&state, &swarm);
-                let unread = !quiet && start == Start::Journal && disk::unread_mark(&journal).exists();
+                // Nor with none of its files there: there is nothing to read, and if
+                // pieces are written down, that is for the opening to say.
+                let unread = !quiet
+                    && start == Start::Journal
+                    && disk::unread_mark(&journal).exists()
+                    && !disk::none_there(&dir, &info, folder).unwrap_or(true);
                 let start = if unread { Start::CheckInBackground } else { start };
                 let heard = start == Start::CheckInBackground;
                 // One that has nothing yet is looked for what is here already of its
@@ -1753,7 +1764,7 @@ impl Client {
                 let opening = match looks {
                     // Looked for what is here already of its files, if it has nothing
                     // yet and was not looked for: behind it, as they are read.
-                    true => in_turn_with_what_is_here(self.shared.clone(), true, || Ok(()), opened, with),
+                    true => in_turn_with_what_is_here(self.shared.clone(), true, true, || Ok(()), opened, with),
                     false => in_turn(&self.shared.reading, &off, true, || Ok(()), move || open(opened, with)),
                 };
                 What::Opening(info, opening)
@@ -3751,9 +3762,12 @@ impl Running {
         };
         let reads = self.start != Start::Journal;
         let looks = self.shared.config.here_already && !self.quiet && !self.had && self.start != Start::Check;
-        let opening = match looks {
-            true => in_turn_with_what_is_here(self.shared.clone(), reads, keep, opened, with),
-            false => in_turn(&self.shared.reading, &self.off, reads, keep, move || open(opened, with)),
+        // Looked for what is here already of its files, if that is done; and whether
+        // or not, for files a run before this put there and did not read. Not of one
+        // that has to do with nobody, which reads nothing it was not asked to.
+        let opening = match self.quiet {
+            false => in_turn_with_what_is_here(self.shared.clone(), reads, looks, keep, opened, with),
+            true => in_turn(&self.shared.reading, &self.off, reads, keep, move || open(opened, with)),
         };
         // Its files are read from now, if they are to be, and not from when it is
         // first said how far that has come.
