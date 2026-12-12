@@ -486,12 +486,18 @@ fn anew(old: &Path, new: &Path, written: &AtomicU64, off: &AtomicBool) -> io::Re
         _ => Err(io::Error::other("a file written anew is not as long as it was")),
     });
     let done = done.and_then(|put| into.sync_all().map(|()| put));
-    if done.is_err() {
+    done.map_err(|error| {
         // Half of it there is nothing there; and it is ours, having been made here.
+        // If it will not go it is in the way of the next that is tried, and is said.
         drop(into);
-        let _ = fs::remove_file(new);
-    }
-    done
+        match fs::remove_file(new) {
+            Err(left) if left.kind() != io::ErrorKind::NotFound => {
+                let what = format!("{error}; and what was written of it could not be taken away: {left}");
+                io::Error::new(error.kind(), what)
+            }
+            _ => error,
+        }
+    })
 }
 
 /// The names in a folder are made safe, where the system has a way to ask for that.
@@ -1072,6 +1078,11 @@ impl Files {
                 }
             }
             failed = folders.into_iter().rev().try_for_each(made_safe).err();
+        }
+        // Given up while the last of them was made safe: nothing has been taken
+        // away from where it was yet, and nothing is.
+        if failed.is_none() && carried.off.load(Ordering::Relaxed) {
+            failed = Some(io::Error::other(GIVEN_UP));
         }
         if let Some(failed) = failed {
             // Unmade, the last first. What was made is ours to take away; a name
@@ -2318,6 +2329,19 @@ mod tests {
             assert!(!at(&new, "a").exists() && !at(&new, "b").exists());
             assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
         }
+
+        // And given up as the last of them is taken there, before any is taken away
+        // from where it was.
+        let carried = Carried::default();
+        let at_the_last = |old: &Path, new: &Path| {
+            carried.off.store(old.ends_with("b"), Ordering::Relaxed);
+            fs::hard_link(old, new)
+        };
+        let how = How { link: &at_the_last, rename: &will_not, ..How::SYSTEM };
+        let given_up = files.move_to(&info, &new, &how, &carried);
+        assert!(matches!(given_up, Err(NotMoved::Refused(error)) if error.to_string().ends_with(GIVEN_UP)));
+        assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists() && !at(&new, "b").exists());
+        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
 
         // To another disk, where a file cannot be given a name, and which has not the
         // room for what there is of them: nothing is written there, and it is said.
