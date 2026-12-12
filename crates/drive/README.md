@@ -1106,3 +1106,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   came while the disk was behind read together when it has caught up, which is
   more at once than the limit lets through, though no more in all.
 - Checking the pieces that were in the air when a crash came: they are fetched again.
+- Of files read behind a torrent as it is added: its trackers are told of it from the
+  first, as one that has nothing, and that it has all of it not before each is next
+  asked; and as many torrents' files are read at once as are added so, each by a
+  thread of its own that is not there for anything else meanwhile: whoever adds
+  many sees to it that they are not all added at once.

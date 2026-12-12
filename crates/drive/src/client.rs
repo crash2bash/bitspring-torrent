@@ -1365,6 +1365,7 @@ impl Client {
             rates: Rates::default(),
             disk: 0,
             off,
+            told: checking.is_some(),
             checking,
             again: false,
             check,
@@ -2287,6 +2288,9 @@ struct Running {
     checking: Option<(u32, u32)>,
     /// Its files are being read again, having been open already.
     again: bool,
+    /// It was added with its files to be read behind it, and it was known what it
+    /// is: which is said from the first, and not when they have been read.
+    told: bool,
     /// What the last reading of its files came to.
     check: Option<Arc<Check>>,
     /// Its files are being taken to another folder.
@@ -3975,7 +3979,7 @@ impl Running {
             What::Asking(fetch) => stats.describing = fetch.progress(),
             // Its files are read again: what it is, is known as it was, and what of
             // it is here is not.
-            What::Opening(info, _) if self.again => {
+            What::Opening(info, _) if self.again || self.told => {
                 stats = Stats { described: true, pieces: info.piece_count(), size: info.layout.size(), ..stats };
             }
             What::Opening(..) | What::Still => {}

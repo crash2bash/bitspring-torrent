@@ -3475,7 +3475,10 @@ async fn a_torrents_files_are_read_behind_it_if_it_is_added_so() {
     // said as any reading of them is, with what it came to.
     let seeding = client().await;
     let mut seed = seeding.add(adding(&torrent, &dir, Start::CheckInBackground)).await.unwrap();
-    assert_eq!(seed.stats().name.as_deref(), Some("behind"));
+    // What it is, is known from the first, and is asked without waiting for them.
+    timeout(LONG, seed.described()).await.unwrap().unwrap();
+    let stats = seed.stats();
+    assert_eq!((stats.name.as_deref(), stats.described, stats.size), (Some("behind"), true, 350_000));
     whole(&mut seed).await;
     let stats = seed.stats();
     assert!(stats.check.is_some() && stats.checking.is_none() && stats.downloaded == 0, "{stats:?}");
