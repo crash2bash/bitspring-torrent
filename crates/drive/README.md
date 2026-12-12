@@ -523,7 +523,9 @@ file said. The tree of a file of more than sixty-five thousand pieces is made on
 thread for such things, and those that asked meanwhile are answered when it is
 there. Hashes are looked for sixty-four times a second for one peer, who is told no
 after that, and go to it no faster than blocks may, in turn with them: they are as
-much as a block, and are asked for by one who need not be let ask for blocks.
+much as a block, and are asked for by one who need not be let ask for blocks. No
+more than sixteen answers wait for their turn to go to one peer, which is told no
+to what it asks meanwhile.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same

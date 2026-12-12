@@ -224,6 +224,10 @@ pub(crate) const HANDSHAKE_WITHIN: Duration = Duration::from_secs(10);
 const WRITE_WITHIN: Duration = Duration::from_secs(120);
 /// How much is put together before it is written.
 const WRITE_AT_ONCE: usize = 256 * 1024;
+/// How many answers with hashes of a file's tree wait for their turn to go to one peer,
+/// at the most: whoever asks for more meanwhile is told no. Blocks that wait are no more
+/// than the peer may have asked for at once; hashes are asked for as fast as it likes.
+const HASHES_WAIT: usize = 16;
 
 /// Something to write to a peer.
 pub(crate) enum ToPeer {
@@ -578,8 +582,9 @@ async fn read<E>(
 
 /// Writes what there is to write, as much at once as has gathered. A block waits its
 /// turn under what may go, and so do hashes of a file's tree, which are as much as a
-/// block and asked for as cheaply. Nothing else waits behind them: what else is said
-/// to a peer is little, and some of it is what keeps blocks coming from it.
+/// block and asked for as cheaply: [`HASHES_WAIT`] of those and no more, the rest being
+/// answered with a no. Nothing else waits behind them: what else is said to a peer is
+/// little, and some of it is what keeps blocks coming from it.
 async fn write<E>(
     mut socket: WriteHalf,
     mut cipher: Option<Rc4>,
@@ -604,6 +609,11 @@ async fn write<E>(
             bytes.extend_from_slice(&data);
         };
     let take = |bytes: &mut Vec<u8>, held: &mut VecDeque<(Option<BlockRequest>, Vec<u8>)>, what: ToPeer| match what {
+        ToPeer::Message(Outgoing::Hashes { request, .. })
+            if held.iter().filter(|(block, _)| block.is_none()).count() >= HASHES_WAIT =>
+        {
+            Outgoing::HashReject(request).as_message().encode(bytes)
+        }
         ToPeer::Message(message @ Outgoing::Hashes { .. }) => {
             let mut written = Vec::new();
             message.as_message().encode(&mut written);
@@ -827,6 +837,29 @@ mod tests {
             assert_eq!((heard[4], heard[16_000 - 1]), (22, with));
             assert!(began.elapsed() >= Duration::from_millis(no_sooner), "{with}: {:?}", began.elapsed());
         }
+        drop(line);
+
+        // No more of them wait than so many, however slowly they may go: one that asks
+        // for more meanwhile is told no, at once, and by what it asked.
+        let (theirs, ours) = tokio::join!(TcpStream::connect(there), listener.accept());
+        let (mut theirs, ours) = (theirs.unwrap(), ours.unwrap().0);
+        let reading = Reading { socket: Stream::Tcp(ours), cipher: None, already: Vec::new(), at: 0 };
+        let (events, _heard) = mpsc::channel(8);
+        let limits = Through::of(Pair::new(SpeedLimits::default()), Pair::new(SpeedLimits::of(0, 1000)));
+        let line =
+            run(Sock { reading, cipher: None }, Vec::new(), Decoder::new(1 << 20), 8, limits, events, |what| what);
+        let asked = |index: u32| HashRequest { index, ..request };
+        for index in 0..1 + HASHES_WAIT as u32 + 3 {
+            let said = Outgoing::Hashes { request: asked(index * 512), hashes: vec![1; 16_000 - 48 - 5] };
+            line.to_write.send(ToPeer::Message(said)).await.unwrap();
+        }
+        let mut heard = vec![0; 16_000 + 3 * 53];
+        timeout(HANDSHAKE_WITHIN, theirs.read_exact(&mut heard)).await.unwrap().unwrap();
+        let mut told_no = Vec::new();
+        for index in 1 + HASHES_WAIT as u32..1 + HASHES_WAIT as u32 + 3 {
+            Outgoing::HashReject(asked(index * 512)).as_message().encode(&mut told_no);
+        }
+        assert_eq!((heard[4], &heard[16_000..]), (22, &told_no[..]));
         drop(line);
     }
 
