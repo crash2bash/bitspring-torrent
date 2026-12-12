@@ -349,10 +349,12 @@ fn left_empty(into: &mut File, empty: u64, next: u64) -> io::Result<u64> {
 
 /// Writes what is in one file into another that has nothing in it. What is nothing
 /// but zeros for long enough is not written but passed over, wherever in the file it
-/// begins and ends, and reads as zeros all the same: so a file with half of it still
-/// to come takes no more of the new disk than it did of the old. Nor is it read,
-/// where the disk it is on keeps it as nothing and the system says where that is: so
-/// such a file is no longer in the writing than what is in it. `written` is told of
+/// lies, and reads as zeros all the same: so a file with half of it still to come
+/// takes no more of the new disk than it did of the old. It is looked at 4 KiB at a
+/// time, as disks keep it: long enough is 64 KiB of those that are nothing at all.
+/// Nor is it read, where the disk it is on keeps it as nothing and the system says
+/// where that is, but for what of it a reading that began at something runs on
+/// into: so such a file is little longer in the writing than what is in it. `written` is told of
 /// every byte that is there, written or not; how many were written is what is given.
 fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u64> {
     let mut read = vec![0; ANEW_AT_ONCE];
@@ -363,17 +365,22 @@ fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u
     let mut asked = has_what_is_empty(from);
     loop {
         if asked {
-            let there = match something_from(from, at) {
-                Ok(Some(there)) => there,
-                Ok(None) => from.metadata()?.len().max(at),
+            // With nothing more to its end there is nothing more to read, and it
+            // is not read: the file was left where it was, not at its end.
+            let (there, more) = match something_from(from, at) {
+                Ok(Some(there)) => (there, true),
+                Ok(None) => (from.metadata()?.len().max(at), false),
                 Err(Unsaid) => {
                     asked = false;
-                    from.seek(SeekFrom::Start(at))?
+                    (from.seek(SeekFrom::Start(at))?, true)
                 }
             };
             empty += there - at;
             written.fetch_add(there - at, Ordering::Release);
             at = there;
+            if !more {
+                break;
+            }
         }
         // As much as there is room for, or all there is.
         let mut length = 0;
@@ -435,6 +442,12 @@ fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<u64> {
         false => Ok(()),
     };
     let done = like(&into).and_then(|()| copied(&from, &mut into, written));
+    // As long as it was, whatever of it was passed over: or it is not what it was,
+    // and the old one is not to be taken away for it.
+    let done = done.and_then(|put| match (from.metadata(), into.metadata()) {
+        (Ok(was), Ok(is)) if was.len() == is.len() => Ok(put),
+        _ => Err(io::Error::other("a file written anew is not as long as it was")),
+    });
     let done = done.and_then(|put| into.sync_all().map(|()| put));
     if done.is_err() {
         // Half of it there is nothing there; and it is ours, having been made here.
@@ -1420,6 +1433,20 @@ mod tests {
         if on_disk(&old, 1) < content.len() as u64 / 2 {
             assert!(on_disk(&new, 1) < content.len() as u64 / 2, "{} of {}", on_disk(&new, 1), content.len());
         }
+        // Something, and then nothing to its end that the disk never wrote: it is as
+        // long as it was, and no longer.
+        let (old, new) = (dir.join("ends"), dir.join("ends-anew"));
+        let mut content = vec![0u8; 3 * ANEW_AT_ONCE + 5];
+        content[..3].copy_from_slice(b"abc");
+        let file = File::create(&old).unwrap();
+        (&file).write_all(b"abc").unwrap();
+        file.set_len(content.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        written.store(0, Ordering::Relaxed);
+        let put = anew(&old, &new, &written).unwrap();
+        assert_eq!(fs::metadata(&new).unwrap().len(), content.len() as u64);
+        assert!(fs::read(&new).unwrap() == content);
+        assert_eq!((written.load(Ordering::Relaxed), put), (content.len() as u64, LOOKED_AT as u64));
         // Nothing that lies across where one reading ends and the next begins, with
         // something on both sides of it, in a file that is all on the disk: passed
         // over as it would be anywhere, all of it that is looked at as nothing.

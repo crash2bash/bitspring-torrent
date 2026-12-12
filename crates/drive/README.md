@@ -240,12 +240,13 @@ written anew the disk it goes to is asked whether it has room for it and those
 after it, as much as they take of the disk they are on, in whole ones of what the
 new disk gives itself out in, and with too little none is written (where the system
 can be asked that: not on Windows). What is nothing but zeros in a file, for 64 KiB
-or more wherever it begins, is not written anew but passed over, and reads as zeros
-all the same: so a file with half of it still to come takes no more of the new disk
-than of the old, where the new one keeps what is passed over as nothing. Nor is it
-read, where the old disk keeps it as nothing and the system says where that is
-(Linux, Android, macOS): so such a file is no longer in the writing than what is in
-it. And how far a move has come is said while it goes (`Stats::moved`): the bytes
+or more of the 4 KiB at a time it is looked at, wherever that lies, is not written
+anew but passed over, and reads as zeros all the same: so a file with half of it
+still to come takes no more of the new disk than of the old, where the new one
+keeps what is passed over as nothing. Nor is it read, where the old disk keeps it
+as nothing and the system says where that is (Linux, Android, macOS), but for what
+a reading of 1 MiB that began at something runs on into: so such a file is little
+longer in the writing than what is in it. And how far a move has come is said while it goes (`Stats::moved`): the bytes
 of the files that are there, of how many. The folders left with nothing in them are taken away, but
 never the folder the torrent was kept in. The journal stays where it is, which is
 not among the files: a folder the journal is under is refused. A torrent of which
@@ -534,8 +535,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   file written anew there marked as one that has nothing in places, without which
   NTFS writes the zeros: both asked of the system itself and not through what Rust
   has; room asked of each disk where the files go to more than one, a folder among
-  them being another disk's; room for all of a file on a disk that keeps nothing as
-  nothing (FAT); giving up a move that is under way; holding peers back meanwhile,
+  them being another disk's, and not for a file that only gets a second name there;
+  room for all of a file on a disk that keeps nothing as nothing (FAT), and for each
+  stretch of something apart on one that gives itself out in more at a time than the
+  old; reading no further than where something ends in a file, which the system
+  also says; giving up a move that is under way; holding peers back meanwhile,
   which is for when the disk is behind at all
   (what comes while files are written anew waits in memory for as long as that
   takes); a folder among them that is a link, which is gone through, as it is
