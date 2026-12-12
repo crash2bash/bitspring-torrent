@@ -573,9 +573,10 @@ fn under_its_own_folders(dir: &Path, path: &Path) -> bool {
 /// said to be there still.
 ///
 /// A file that was never written is not there to take; a folder where a file would
-/// be is not the torrent's, and stays with whatever is in it; a name that leads
-/// somewhere else is taken away, and what it leads to is not; and a file under a
-/// folder that is such a name is left, the folder being whoever's made it so. That
+/// be is not the torrent's, and stays with whatever is in it; so does a name that
+/// leads somewhere else, which the torrent did not make, with what it leads to; and
+/// a file under a folder that is such a name, the folder being whoever's made it
+/// so. That
 /// is looked at and then acted on, which is two things: whoever can make a link in
 /// these folders between the two can have a file of that name taken away elsewhere.
 /// Whatever else is in the torrent's folders is somebody's, and a folder with
@@ -589,9 +590,19 @@ pub(crate) fn take_away(dir: &Path, info: &Info, journal: &Path, id: &[u8; 20]) 
             "journals are kept inside the folder the torrent's files are in: none of its files is taken away",
         ));
     }
+    // What is kept apart is read through a name that leads to a folder somewhere
+    // else, where it is one, and is not looked for there by this: so what the
+    // torrent has in its files is not known, and none is taken away.
+    let parts = journal.with_extension("parts");
+    if fs::symlink_metadata(&parts).is_ok_and(|there| !there.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "what is kept apart of the torrent is not in a folder of its own: none of its files is taken away",
+        ));
+    }
     let have = Journal::read(journal, id, info.piece_count());
     let apart: BTreeSet<(u32, usize)> =
-        kept_apart(&journal.with_extension("parts"))?.0.into_iter().map(|(piece, file, _)| (piece, file)).collect();
+        kept_apart(&parts)?.0.into_iter().map(|(piece, file, _)| (piece, file)).collect();
     let mut left = Vec::new();
     for (file, path) in Files::places(dir, info)?.into_iter().enumerate() {
         let Some(path) = path else { continue };
@@ -604,12 +615,12 @@ pub(crate) fn take_away(dir: &Path, info: &Info, journal: &Path, id: &[u8; 20]) 
                 continue;
             }
         };
-        let nothing = info.layout.files().get(file).is_some_and(|extent| extent.length == 0);
-        let ours = match nothing {
-            true => there.is_file() && there.len() == 0,
-            false => info.layout.pieces_of(file).any(|piece| have.get(piece) && !apart.contains(&(piece, file))),
-        };
-        if there.is_dir() || !ours || !under_its_own_folders(dir, &path) || fs::remove_file(&path).is_err() {
+        // A file, which is all the torrent makes: and no longer than the torrent
+        // says it is, which nothing it wrote is.
+        let length = info.layout.files().get(file).map_or(0, |extent| extent.length);
+        let has = |piece: u32| have.get(piece) && !apart.contains(&(piece, file));
+        let ours = there.is_file() && there.len() <= length && (length == 0 || info.layout.pieces_of(file).any(has));
+        if !ours || !under_its_own_folders(dir, &path) || fs::remove_file(&path).is_err() {
             left.push(path);
             continue;
         }
@@ -1797,7 +1808,9 @@ impl Worker {
                     Err(error) => Err(NotMoved::Refused(error)),
                 };
                 match moved {
-                    Ok(left) => Ok(Some(Done::Moved { to, result: Ok(left), answer })),
+                    // Where they are now, as the system has it and not as it was
+                    // asked for: a name for that folder may be one for another later.
+                    Ok(left) => Ok(Some(Done::Moved { to: self.files.dir.clone(), result: Ok(left), answer })),
                     Err(NotMoved::Refused(error)) => {
                         Ok(Some(Done::Moved { to, result: Err(error.to_string()), answer }))
                     }
@@ -2074,8 +2087,8 @@ mod tests {
         let at = |name: &str| files.join("three").join(name);
         let write = || {
             fs::create_dir_all(at("one/deep")).unwrap();
-            for name in ["one/a", "one/deep/b", "c"] {
-                fs::write(at(name), b"under its name").unwrap();
+            for (name, length) in [("one/a", 10), ("one/deep/b", 20), ("c", 10)] {
+                fs::write(at(name), vec![1; length]).unwrap();
             }
             fs::write(at("e"), b"").unwrap();
         };
@@ -2150,15 +2163,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            // A name that leads somewhere else is taken away; what it leads to is not.
+            // A name that leads somewhere else is not a file the torrent made: it
+            // stays, and what it leads to.
             write();
             let elsewhere = dir.join("elsewhere");
             fs::write(&elsewhere, b"somebody's").unwrap();
             fs::remove_file(at("c")).unwrap();
             symlink(&elsewhere, at("c")).unwrap();
-            assert_eq!(take().unwrap(), none);
-            assert!(!files.join("three").exists());
+            assert_eq!(take().unwrap(), [at("c")]);
+            assert!(!at("one").exists() && at("c").is_symlink());
             assert_eq!(fs::read(&elsewhere).unwrap(), b"somebody's");
+            fs::remove_dir_all(files.join("three")).unwrap();
 
             // A folder that is such a name is not gone through: what is by the
             // torrent's names where it leads stays, folders and all.
@@ -2168,7 +2183,7 @@ mod tests {
             fs::write(far.join("deep/b"), b"somebody's").unwrap();
             fs::create_dir_all(files.join("three")).unwrap();
             symlink(&far, at("one")).unwrap();
-            fs::write(at("c"), b"under its name").unwrap();
+            fs::write(at("c"), [1; 10]).unwrap();
             assert_eq!(take().unwrap(), [at("one/a"), at("one/deep/b")]);
             assert!(far.join("a").exists() && far.join("deep/b").exists() && !at("c").exists());
             fs::remove_dir_all(files.join("three")).unwrap();
@@ -2195,7 +2210,9 @@ mod tests {
         take_parts_away(&journal).unwrap();
         assert!(!parts.exists());
         // Nothing at all is no failure. And a name that leads to a folder somewhere
-        // else is not gone into, whatever is named there as what is kept apart is.
+        // else is not gone into, whatever is named there as what is kept apart is;
+        // nor is any file taken away then, what the torrent has in them being
+        // what such a folder would say.
         take_parts_away(&journal).unwrap();
         #[cfg(unix)]
         {
@@ -2204,7 +2221,14 @@ mod tests {
             std::os::unix::fs::symlink(&far, &parts).unwrap();
             take_parts_away(&journal).unwrap();
             assert!(far.join("3.4").exists());
+            assert_eq!(take().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(at("one/a").exists() && at("c").exists());
+            fs::remove_file(&parts).unwrap();
         }
+        // A file longer than the torrent says its file is, is not one it wrote.
+        fs::write(at("c"), b"longer than ten").unwrap();
+        assert_eq!(take().unwrap(), [at("c")]);
+        assert!(!at("one").exists() && at("c").exists());
 
         fs::remove_dir_all(dir).unwrap();
     }

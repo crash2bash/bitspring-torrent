@@ -631,7 +631,17 @@ fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info)>) -> i
         Some((dir, info)) => crate::disk::take_away(dir, info, &journal, swarm)?,
         None => Vec::new(),
     };
-    for kept in [journal.clone(), description_path(state, swarm), torrent_path(state, swarm)] {
+    // And each as it was being written when something stopped that, which is
+    // under another name until it is whole.
+    let being_written = |kept: PathBuf| {
+        let mut fresh = kept.into_os_string();
+        fresh.push("-new");
+        PathBuf::from(fresh)
+    };
+    let (description, torrent) = (description_path(state, swarm), torrent_path(state, swarm));
+    let unfinished =
+        [journal.with_extension("new"), being_written(description.clone()), being_written(torrent.clone())];
+    for kept in [journal.clone(), description, torrent].into_iter().chain(unfinished) {
         match std::fs::remove_file(&kept) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}

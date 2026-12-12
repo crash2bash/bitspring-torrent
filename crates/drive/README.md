@@ -366,11 +366,11 @@ than that: what is under one may have been there before, and be somebody's. So a
 file goes only if the torrent has something in it: a piece written down as here,
 which was written there or read there and found right, and is not kept apart; one
 of nothing goes where nothing is in it. A file by one of its names that it has no
-piece of stays, and is said to be there still. So does what somebody put beside its
+piece of stays, or that is longer than the torrent says its file is, and is said
+to be there still. So does what somebody put beside its
 files, and the folder it is in with it; a folder where a file would be; and what is
 under a folder that is a name for one somewhere else, which is whoever's made it
-so. A name that itself leads somewhere else is taken away, and what it leads to is
-not. A file that would not go is named to whoever asked. Where the journals are
+so, and a name that itself leads somewhere else, which no torrent makes. A file that would not go is named to whoever asked. Where the journals are
 kept under the folder its files are in, which is where no torrent is opened, none
 of its files is gone by. If its files are being taken to another folder just then,
 that is waited for, and they are taken away from where they went: what the disk has
@@ -908,15 +908,16 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   itself there and not through what Rust has: until then such a move is a copy.
 - Of taking a torrent away: the files of one whose files are in two places, a move
   having failed half way, which are taken away from the one it was last known to
-  be in; what a crash left beside a journal or a description that was being
-  written, which has another name; a file the torrent wrote of which every piece
+  be in; a file under one of its names that somebody put in place of the one it
+  wrote, no longer than that was, which is taken for it: what it wrote is known by
+  its pieces and not by which file of the disk it was; a file the torrent wrote of which every piece
   was found wrong since, or was not written down before a crash, which is left as
   one it has nothing in; the files of one of the second version whose description
   is here and what its pieces hash to is not, which has written none; a folder
   among them made a name for another between the looking and the taking, which is
-  gone through; and a folder the files were moved to by a name that was one for
-  another folder, and is one for a third since: they are looked for where the name
-  leads now.
+  gone through; and a folder a torrent was added to by a name that was one for
+  another folder, and is one for a third since: its files are looked for where the
+  name leads now (where they were moved to is kept as the system has it).
 - Of reading the files again: reading only some of them; going on, the next time,
   from where a reading that was given up had come to; reading more files than
   one at once, where they are on disks that are not one; and what the last reading
