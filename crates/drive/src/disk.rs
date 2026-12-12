@@ -1156,6 +1156,11 @@ impl Files {
         Ok(())
     }
 
+    /// Whether not one of the torrent's files is where it is kept.
+    fn none_there(&self) -> bool {
+        self.paths.iter().flatten().all(|path| fs::symlink_metadata(path).is_err())
+    }
+
     /// Files of nothing are files all the same, and no piece will ever make them.
     fn make_empty(&mut self) -> io::Result<()> {
         for index in 0..self.paths.len() {
@@ -1194,6 +1199,10 @@ impl Files {
 }
 
 // ---- The journal ----
+
+/// What is said of a torrent that has pieces written down and none of its files.
+pub(crate) const FILES_GONE: &str =
+    "pieces of the torrent are written down as here, and none of its files is where they were kept";
 
 const MAGIC: &[u8; 8] = b"BSTJRNL1";
 const HEADER: usize = 32;
@@ -1565,6 +1574,15 @@ impl Disk {
         behind: Arc<Behind>,
     ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart, folder)?;
+        let pieces = info.piece_count();
+        // Pieces written down as here, and not one of the torrent's files there:
+        // they are somewhere else, as on a disk that is not there now, or were taken
+        // away. Which of the two is not for this to say, and what was written down is
+        // not written over with nothing for it: nothing is made where they were, and
+        // whoever has the torrent is told, to put them back or have them read.
+        if start == Start::Journal && files.none_there() && !Journal::read(journal, &id, pieces).none() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, FILES_GONE));
+        }
         // A torrent names its own files, and may name one as the journal is named, or a
         // folder as the folder the journal is in. So the journals are not kept anywhere
         // under where torrents write; asked of the file system and not of the names,
@@ -1579,7 +1597,6 @@ impl Disk {
                 ));
             }
         }
-        let pieces = info.piece_count();
         let mut check = None;
         let have = match start {
             Start::Journal => {

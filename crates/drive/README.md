@@ -311,7 +311,11 @@ folder itself, which was given and not made, is never taken away. A torrent that
 one file has that file in the folder given either way; one that is a folder with one
 file in it is a folder. The journal does not know where the files it speaks of are:
 a torrent added again in another folder, or the other way in the same one, is added
-with `Start::Check`.
+with `Start::Check`. And one that has pieces written down, and not one of its files
+where they are kept, is not added by its journal at all: they are somewhere else, as
+on a disk that is not there now, or were taken away, and what was written down is not
+written over with nothing for it, nor anything made where they were. Whoever has the
+torrent is told, to put them back or have what is there read.
 
 **A torrent can be here and have to do with nobody.** Added so (`Add::quiet`), no
 tracker is asked or told of it, nobody of the DHT or near, and no web server; no peer

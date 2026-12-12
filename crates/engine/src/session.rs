@@ -30,7 +30,7 @@ use torrent_core::{
     ids::{self, InfoHash},
     metainfo::{Info, Limits, Metainfo},
 };
-use torrent_drive::{Add, Client, Config, Folder, Handle, SpeedLimits, Start, Stats, Wanted};
+use torrent_drive::{Add, Check, Client, Config, Folder, Handle, SpeedLimits, Start, Stats, Wanted};
 
 /// The list, in the folder the session is given.
 const LIST: &str = "list.json";
@@ -175,6 +175,9 @@ pub(crate) struct Torrent {
     error: Mutex<Option<String>>,
     /// It was taken out of the list: whoever holds it still does nothing with it.
     gone: AtomicBool,
+    /// What the last reading of its files had come to when this one was asked for:
+    /// it is this one that is waited for, and not that one taken for it.
+    read_before: Mutex<Option<Arc<Check>>>,
     /// One change at a time of what is kept of it besides: which files are wanted,
     /// its trackers, its web seeds. From when it is said to the torrent to when it
     /// is written down: of two at once, what is kept is what the torrent was told last.
@@ -210,6 +213,7 @@ impl Torrent {
             last: Mutex::new(last),
             error: Mutex::default(),
             gone: AtomicBool::new(false),
+            read_before: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
         })
     }
@@ -510,6 +514,14 @@ impl Session {
         let id = torrent.hash.id();
         self.busy.lock().unwrap().insert(id);
         let _busy = Busy(&self.busy, id);
+        // One that does not know what it is has no files to take away, and would
+        // say none are left: of such a one what was kept of it is asked, which
+        // refuses if what the torrent is was written down and cannot be read.
+        let unknown = here.as_ref().is_some_and(|is| files && !is.handle.stats().described);
+        if unknown && let Some(Here { handle, .. }) = here.take() {
+            torrent.stopped(handle.stats());
+            handle.stop().await;
+        }
         let taken = match here.take() {
             Some(Here { handle, .. }) => {
                 torrent.stopped(handle.stats());
@@ -588,6 +600,9 @@ impl Session {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
         match here.as_ref() {
+            // One that is stopped before it is known what it is has nobody to learn
+            // it from: what is said of its files is kept for when it is started.
+            Some(Here { handle, quiet: true }) if !handle.stats().described => {}
             Some(Here { handle, .. }) => handle.set_files(files.clone()).await?,
             // Of one that is not in the client and whose file is here, it is said of
             // as many files as it has, or of none: when it is started, what is said
@@ -617,21 +632,33 @@ impl Session {
     }
 
     async fn recheck_now(&self, torrent: &Torrent) -> Result<(), String> {
-        let here = torrent.here.read().await;
+        // Held as by one that starts or stops it: nobody looks at it meanwhile
+        // ([`Session::look`]), to take what the last reading came to for this one.
+        let here = torrent.here.write().await;
         if !self.ours(torrent) {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
-        // Of one that is not in the client, they are read when it is put there.
-        if let Some(Here { handle, .. }) = here.as_ref() {
-            handle.recheck().await?;
+        match here.as_ref() {
+            Some(Here { handle, .. }) => {
+                let before = handle.stats().check;
+                handle.recheck().await?;
+                *torrent.read_before.lock().unwrap() = before;
+                torrent.kept.lock().unwrap().unread = true;
+                drop(here);
+                self.save();
+                Ok(())
+            }
+            // One that is not in the client is put there, as it was to be, with its
+            // files to be read: which is what is asked for one whose files were
+            // not where they were kept, and are to be taken as they are now.
+            None => {
+                drop(here);
+                torrent.kept.lock().unwrap().unread = true;
+                let put = self.put(torrent, Vec::new(), torrent.paused()).await;
+                self.save();
+                put
+            }
         }
-        // Written down once it has begun, and so said by the torrent: whoever looks
-        // meanwhile ([`Session::look`]) sees what the last reading came to, and
-        // would take that for this one.
-        torrent.kept.lock().unwrap().unread = true;
-        drop(here);
-        self.save();
-        Ok(())
     }
 
     /// Gives a torrent more trackers, in tiers after those it has; one it has already
@@ -723,11 +750,15 @@ impl Session {
             true => handle.add_web_seeds(urls.clone()).await?,
             false => handle.remove_web_seeds(urls.clone()).await?,
         };
+        // Those it took are the torrent's from now, and not one it had no place
+        // for: that one would be asked in the next run, though it was said here
+        // that it was not taken.
+        let took = handle.stats().seeds;
         let mut kept = torrent.kept.lock().unwrap();
         match add {
             true => {
                 for url in urls {
-                    if !kept.web_seeds.contains(&url) {
+                    if took.iter().any(|(has, _)| *has == url) && !kept.web_seeds.contains(&url) {
                         kept.web_seeds.push(url);
                     }
                 }
@@ -743,7 +774,11 @@ impl Session {
     /// Asks a torrent's trackers now, all of them or the one named: see
     /// [`Handle::announce`]. Says how many are asked; none, of one that is stopped.
     pub async fn announce(&self, torrent: &Torrent, tracker: Option<String>) -> Result<usize, String> {
-        match (torrent.here.read().await.as_ref(), tracker) {
+        let here = torrent.here.read().await;
+        if !self.ours(torrent) {
+            return Err(NOT_IN_THE_LIST.to_owned());
+        }
+        match (here.as_ref(), tracker) {
             (Some(Here { handle, quiet: false }), Some(url)) => handle.announce_to(url).await,
             (Some(Here { handle, quiet: false }), None) => handle.announce().await,
             _ => Ok(0),
@@ -763,8 +798,15 @@ impl Session {
             if stats.name.is_some() && stats.described && kept.name != stats.name {
                 (kept.name, changed) = (stats.name.clone(), true);
             }
-            // Read to the end: what that came to is said, and nothing of it is under way.
-            if kept.unread && stats.checking.is_none() && stats.check.is_some() {
+            // Read to the end: what that came to is said, which is not what the
+            // reading before it came to, and nothing of it is under way. One that
+            // could not be read to the end is to be read still.
+            let before = torrent.read_before.lock().unwrap();
+            let this_one = match (&stats.check, &*before) {
+                (Some(check), Some(before)) => !Arc::ptr_eq(check, before),
+                (check, _) => check.is_some(),
+            };
+            if kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
                 (kept.unread, changed) = (false, true);
             }
         }
@@ -860,6 +902,7 @@ impl Session {
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
         *here = Some(Here { handle, quiet });
+        *torrent.read_before.lock().unwrap() = None;
         Ok(())
     }
 
@@ -1169,6 +1212,20 @@ mod tests {
         assert!(leech.paused() && stood.finished && stood.peers == 0 && stood.have == stood.pieces);
         leeching.close().await;
         drop((leech, leeching));
+        // With its files not where they were kept, as on a disk that is not there,
+        // it is in the list and says so, as it last stood: nothing is made there,
+        // it is not started, and what was written down of it is not written over.
+        let away = dir.join("leech/away");
+        fs::rename(&fetched, &away).unwrap();
+        let leeching = Session::start(alone(), dir.join("leech/state")).await.unwrap();
+        let leech = leeching.get(&id).unwrap();
+        assert!(leech.paused() && leech.error().unwrap().contains("none of its files") && !fetched.exists());
+        assert_eq!((leech.stats().finished, leech.stats().have), (true, stood.pieces));
+        assert!(leeching.resume(&leech).await.is_err() && leech.paused() && !fetched.exists());
+        assert!(leeching.move_to(&leech, away.clone()).await.unwrap_err().contains("none of its files"));
+        leeching.close().await;
+        drop((leech, leeching));
+        fs::rename(&away, &fetched).unwrap();
         let leeching = Session::start(alone(), dir.join("leech/state")).await.unwrap();
         let leech = leeching.get(&id).unwrap();
         assert!(leech.paused() && leech.error().is_none() && leech.stats().trackers.is_empty());

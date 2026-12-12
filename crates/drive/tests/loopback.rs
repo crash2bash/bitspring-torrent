@@ -3467,6 +3467,43 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_was_written_down_is_kept_when_none_of_a_torrents_files_is_there() {
+    let dir = scratch("gone");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(120_000, 81)), (&["b.bin"], bytes(30_000, 82))];
+    let torrent = make(&dir.join("files"), "gone", &files, 32 * 1024, &[]);
+    let one = client().await;
+    let mut here = one.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    whole(&mut here).await;
+    here.stop().await;
+    // Its files are somewhere else, as on a disk that is not there: it is not added
+    // by what was written down, nothing is made where they were, and what was
+    // written down is not written over with nothing.
+    let (kept, away) = (dir.join("files/gone"), dir.join("away"));
+    fs::rename(&kept, &away).unwrap();
+    let refused = one.add(adding(&torrent, &dir, Start::Journal)).await.err().unwrap();
+    assert!(refused.to_string().contains("none of its files"), "{refused}");
+    assert!(!kept.exists());
+    // Put back, it has all of it by what was written down, with nothing read.
+    fs::rename(&away, &kept).unwrap();
+    let mut here = one.add(adding(&torrent, &dir, Start::Journal)).await.unwrap();
+    whole(&mut here).await;
+    assert!(here.stats().check.is_none() && here.stats().downloaded == 0);
+    here.stop().await;
+    // One of them gone, with the other there, is what it has not: as it was.
+    fs::remove_file(kept.join("b.bin")).unwrap();
+    let here = one.add(adding(&torrent, &dir, Start::Journal)).await.unwrap();
+    let stats = here.stats();
+    assert!(stats.have > 0 && stats.left > 0 && !stats.finished, "{stats:?}");
+    here.stop().await;
+    // And gone for good, its files are read when that is asked: there is nothing.
+    fs::rename(&kept, &away).unwrap();
+    let here = one.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    assert_eq!((here.stats().have, here.stats().left), (0, 150_000));
+    here.stop().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_that_has_to_do_with_nobody_is_looked_at_all_the_same() {
     let (dir, leech_dir) = (scratch("quiet"), scratch("quiet-leech"));
     let (tracker, swarms) = http_tracker().await;
