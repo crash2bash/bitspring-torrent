@@ -890,6 +890,15 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         // How far it has come is said to whoever is listening, and not waited with.
         Done::Checking { .. } if heard => drop(events.try_send(Event::Disk(disk, done))),
         Done::Checking { .. } => {}
+        // Said by whoever asked the disk something, which is the torrent itself, as
+        // likely as not, and is not to wait: it is told by one that may.
+        Done::Unbegun(why) => match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                let events = events.clone();
+                drop(runtime.spawn(async move { events.send(Event::Disk(disk, Done::Failed(why))).await }));
+            }
+            Err(_) => drop(events.blocking_send(Event::Disk(disk, Done::Failed(why)))),
+        },
         done => drop(events.blocking_send(Event::Disk(disk, done))),
     };
     let apart = apart(&info, &chosen);
@@ -2764,7 +2773,7 @@ impl Running {
                 }
                 let _ = answer.send(result);
             }
-            Event::Disk(_, Done::Failed(why)) => {
+            Event::Disk(_, Done::Failed(why) | Done::Unbegun(why)) => {
                 self.moving = None;
                 self.stand_still(why)
             }

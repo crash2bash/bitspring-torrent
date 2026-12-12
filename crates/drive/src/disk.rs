@@ -188,6 +188,10 @@ pub(crate) enum Done {
     },
     /// The disk would not: nothing more is to be asked of it.
     Failed(String),
+    /// The disk could not begin on what it was asked, there being no thread to be
+    /// had for it: nothing more is to be asked of it. This is said on the thread of
+    /// whoever asked, which may be one that is not to wait for anything.
+    Unbegun(String),
 }
 
 /// Why a torrent's files were not taken to another folder.
@@ -780,6 +784,8 @@ struct Files {
     /// Where each file is; nowhere for the filler between files, which is never written.
     paths: Vec<Option<PathBuf>>,
     open: HashMap<usize, File>,
+    /// Of each file, whether it has been open since the disk was.
+    was_open: Vec<bool>,
     /// Files written to since they were last made safe.
     dirty: BTreeSet<usize>,
     /// Of each file, whether it is not wanted.
@@ -823,12 +829,14 @@ impl Files {
             folder,
             paths: Files::places(dir, info, folder)?,
             open: HashMap::new(),
+            was_open: Vec::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
             parts: parts.to_owned(),
             parted: BTreeSet::new(),
         };
         files.apart = files.said_apart(apart);
+        files.was_open = vec![false; files.paths.len()];
         // What was kept apart before: each by its name, if it is as long as it should
         // be. Anything else in the folder is nothing of ours to read.
         // No such folder is nothing kept. One that cannot be read is not that: taken
@@ -939,15 +947,27 @@ impl Files {
                 // name, when the time comes.
                 self.open.clear();
             }
-            if create && let Some(parent) = path.parent() {
+            // One that was open before and is not there now was taken away: made
+            // anew it would be as long as what is written to it next, and all that
+            // was written to it before would be taken for being in it still.
+            let was_open = self.was_open.get(index) == Some(&true);
+            let make = create && !was_open;
+            if make && let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let both = OpenOptions::new().read(true).write(true).create(create).truncate(false).open(path);
+            let both = OpenOptions::new().read(true).write(true).create(make).truncate(false).open(path);
             // A file that may only be read can still be given to peers.
             let file = match both {
                 Err(error) if !create && error.kind() == io::ErrorKind::PermissionDenied => File::open(path)?,
+                Err(error) if create && was_open && error.kind() == io::ErrorKind::NotFound => {
+                    let why = format!("{FILE_GONE}: {}", path.display());
+                    return Err(io::Error::new(io::ErrorKind::NotFound, why));
+                }
                 other => other?,
             };
+            if let Some(was_open) = self.was_open.get_mut(index) {
+                *was_open = true;
+            }
             self.open.insert(index, file);
         }
         Ok(self.open.get(&index))
@@ -1227,6 +1247,9 @@ impl Files {
 
 // ---- The journal ----
 
+/// What is said of a file that was written to and is not there to be written to again.
+const FILE_GONE: &str = "a file of the torrent is gone from where it was written";
+
 /// What is said of a torrent that has pieces written down and none of its files.
 pub(crate) const FILES_GONE: &str =
     "pieces of the torrent are written down as here, and none of its files is where they were kept";
@@ -1255,20 +1278,16 @@ struct Journal {
 }
 
 /// Which file one is, by what stays the same of it whatever it is called and
-/// whatever is put where it was: its number on the disk it is on, where there is
-/// such a thing to be asked; when it was made, elsewhere.
+/// whatever is put where it was: its number on the disk it is on. Where there is no
+/// such thing to be asked, a journal is not closed while its disk rests
+/// ([`Worker::rest`]), and is never to be known again.
 fn which(is: &fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         (is.dev(), is.ino())
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        (is.creation_time(), 0)
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     {
         let _ = is;
         (0, 0)
@@ -1478,7 +1497,7 @@ impl Shared {
         // Whoever waits for an answer of it hears there will be none, as the
         // work is let go of.
         if let Doing::Nobody(at, _) = at {
-            (at.report)(Done::Failed(why));
+            (at.report)(Done::Unbegun(why));
         }
     }
 
@@ -2160,7 +2179,11 @@ impl Worker {
     /// made so by their names, when the time comes.
     fn rest(&mut self) {
         self.files.open.clear();
-        self.journal.file = None;
+        // The journal only where it is known again for the file it was: elsewhere
+        // it stays open, which costs nothing that is short there.
+        if cfg!(unix) {
+            self.journal.file = None;
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -2307,6 +2330,53 @@ mod tests {
         }
         assert!(disk.close().is_err());
         assert_eq!(fs::read(&journal).unwrap(), as_it_was);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_written_to_and_is_gone_is_not_made_anew() {
+        let dir = scratch("gone");
+        let (info, all) = three_files();
+        let (said, hears) = mpsc::channel();
+        let (files_in, journal) = (dir.join("files"), dir.join("state/gone.journal"));
+        let (off, apart, behind) = (AtomicBool::new(false), [false; 3], Behind::new());
+        let report = move |done| drop(said.send(done));
+        let start = Start::Journal;
+        let (disk, _, _) =
+            Disk::open(&files_in, &journal, Arc::new(info), ID, start, Folder::Named, &apart, &off, report, behind)
+                .unwrap();
+        let check = |piece: u32| {
+            let bytes = &all[piece as usize * 16..(piece as usize * 16 + 16).min(all.len())];
+            disk.ask(Job::Check { piece, blocks: vec![Held { frame: bytes.to_vec(), at: 0 }] });
+            assert!(matches!(
+                hears.recv_timeout(Duration::from_secs(30)),
+                Ok(Done::Checked { result: Checked::Good { .. }, .. })
+            ));
+            disk.ask(Job::Save { piece });
+        };
+        // The first piece is written: all of the first file, and some of the second.
+        check(0);
+        let (answer, given) = oneshot::channel();
+        disk.ask(Job::Give { piece: 0, begin: 0, length: 16, answer });
+        assert_eq!(given.blocking_recv().unwrap().unwrap(), &all[..16]);
+        let began = Instant::now();
+        while !disk.rests() {
+            assert!(began.elapsed() < Duration::from_secs(30), "a disk that is asked nothing and does not rest");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The second file is taken away while the disk rests, and the next piece
+        // has the rest of it: it is not made anew, as long as that piece makes it,
+        // with what the first piece had of it taken for being there. The disk says
+        // it is gone, and does no more.
+        let second = files_in.join("three/b");
+        fs::remove_file(&second).unwrap();
+        check(1);
+        match hears.recv_timeout(Duration::from_secs(30)) {
+            Ok(Done::Failed(why)) => assert!(why.contains("is gone from where it was written"), "{why}"),
+            _ => panic!("a file that was gone was written to"),
+        }
+        assert!(disk.close().is_err() && !second.exists());
+        assert_eq!(Journal::read(&journal, &ID, 3).ones().collect::<Vec<_>>(), [0]);
         fs::remove_dir_all(dir).unwrap();
     }
 

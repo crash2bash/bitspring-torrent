@@ -335,8 +335,13 @@ files closed and its journal with them, and has a thread again when it is asked
 something. One that is added and asked nothing has none from the first. The journal
 is opened again where it was left only if what is opened is the file that was left,
 that very one and as long, and no link is gone through to it: whatever else is in
-its place is not added to, and the torrent says so and stands still. So it does
-where no thread is to be had for its disk. A list of a thousand torrents, most of them stopped or whole and
+its place is not added to, and the torrent says so and stands still. Where a file
+cannot be known again for the one it was, which is anywhere but on a Unix, the
+journal stays open. A file of the torrent that was written to and has been taken
+away meanwhile is not made anew, to be as long as the next piece makes it with all
+that was in it before taken for being there: the torrent says it is gone, and
+stands still until its files are read. So it does where no thread is to be had for
+its disk. A list of a thousand torrents, most of them stopped or whole and
 asked for by nobody, is the threads and the open files of those that are busy.
 
 **The files are read again when that is asked.** `Handle::recheck` reads all of a
