@@ -1021,8 +1021,9 @@ impl Handle {
     /// Puts one of the torrent's trackers in another of its tiers, counted from 0 as
     /// [`Stats::trackers`] has them in order, or, one past the last, in a tier of its
     /// own after them. It is the last of the tier it goes to, a stand-in for those
-    /// there; the tier it leaves, if it was the one asked there, is told we are
-    /// leaving it.
+    /// there; the tier it leaves tells it we are leaving, if it was the one asked
+    /// there, before the tier it comes to asks it anything, and goes on with the next
+    /// of its own.
     pub async fn set_tracker_tier(&self, url: String, tier: usize) -> Result<(), String> {
         self.of_trackers(OfTrackers::Tier(url, tier)).await.map(drop)
     }

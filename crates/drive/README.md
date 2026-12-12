@@ -282,8 +282,11 @@ the tracker that knew of us is told we are leaving it. Each tier is a task of it
 own, and none of them is anybody's to order about: what each knows of the others is
 on a board they all write on, where the tiers before it stand. `Handle::set_tracker_tier`
 puts one of a torrent's trackers in another of its tiers, last, or in a tier of its
-own after them: the tier it leaves is told we are leaving it if it was the one asked
-there, and the tier it comes to asks it at once if nobody there answers.
+own after them: the tier it leaves tells it we are leaving if it was the one asked
+there, and only when that is said does the tier it comes to ask it, at once if
+nobody there answers; so the last it hears of us is not that we left. A tier that
+stood back and whose turn comes again does not ask the tracker that answered it
+sooner than that one said it may be asked.
 
 **Web seeds are given and taken away while a torrent runs.** `Handle::add_web_seeds`
 gives a torrent more of them, asked from then on as those it came with are, by the

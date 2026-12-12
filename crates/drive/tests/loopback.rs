@@ -1720,11 +1720,21 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     let mut leech = every.add(Add { trackers, ..adding(&torrent, &all_dir, Start::Journal) }).await.unwrap();
     let stats = until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
     assert_eq!((stats.trackers.len(), stats.trackers[0].tier, stats.trackers[1].tier), (2, 0, 0));
+    // One of them put in a tier of its own, and back: each time whoever asked it tells
+    // it we are leaving before whoever asks it next tells it we have started, so that
+    // the last it hears is that we are there.
+    for (to, tier) in [(1, 1), (0, 0)] {
+        leech.set_tracker_tier(first.clone(), to).await.unwrap();
+        let moved = |stats: &Stats| {
+            let first = stats.trackers.iter().find(|tracker| tracker.url == first).unwrap();
+            (first.tier == 0) == (tier == 0) && answered(first) && told(&firsts).len() == 3 + 2 * to.abs_diff(1)
+        };
+        until(&mut leech, moved).await;
+    }
     leech.stop().await;
-    assert_eq!(
-        (told(&firsts), told(&seconds)),
-        (vec!["started".to_owned(), "stopped".to_owned()], vec!["started".to_owned(), "stopped".to_owned()])
-    );
+    let coming_and_going = ["started", "stopped", "started", "stopped", "started", "stopped"];
+    assert_eq!(told(&firsts), coming_and_going);
+    assert_eq!(told(&seconds), ["started", "stopped"]);
     for swarms in [&firsts, &seconds] {
         swarms.lock().unwrap().told.clear();
     }
