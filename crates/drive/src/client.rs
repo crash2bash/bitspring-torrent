@@ -46,7 +46,7 @@ use torrent_core::{
 use crate::{
     announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
-    disk::{Check, Disk, Done, Held, Job, Start},
+    disk::{Carried, Check, Disk, Done, Held, Job, Start},
     limit::{Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
@@ -237,6 +237,10 @@ pub struct Stats {
     /// What the last reading of its files came to, if they have been read since it
     /// was added: how much is here, and what was thought to be and is not.
     pub check: Option<Arc<Check>>,
+    /// While its files are being taken to another folder ([`Handle::move_to`]): the
+    /// bytes of the files that are there, and of how many. To a folder of the disk
+    /// they are on that is at once; to another disk they are written anew.
+    pub moved: Option<(u64, u64)>,
     pub pieces: u32,
     pub have: u32,
     /// Bytes of all its pieces; of the pieces that are wanted, which is all of them
@@ -938,7 +942,7 @@ impl Client {
             checking: None,
             again: false,
             check,
-            moving: false,
+            moving: None,
             before: Before::default(),
             stats: stats_out,
             phase: phase_out,
@@ -1594,7 +1598,8 @@ struct Running {
     /// What the last reading of its files came to.
     check: Option<Arc<Check>>,
     /// Its files are being taken to another folder.
-    moving: bool,
+    /// Its files are being taken to another folder: how far that has come.
+    moving: Option<Arc<Carried>>,
     /// What it had done before its files were last read again.
     before: Before,
     stats: watch::Sender<Stats>,
@@ -1899,7 +1904,7 @@ impl Running {
             }
             // Nothing can be kept and nothing given: the torrent stands still, and says why.
             Event::Disk(_, Done::Moved { to, result, answer }) => {
-                self.moving = false;
+                self.moving = None;
                 // Where its files are kept from now on: where they are read again
                 // from, should that be asked.
                 if result.is_ok() {
@@ -1908,7 +1913,7 @@ impl Running {
                 let _ = answer.send(result);
             }
             Event::Disk(_, Done::Failed(why)) => {
-                self.moving = false;
+                self.moving = None;
                 self.stand_still(why)
             }
             Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
@@ -2276,7 +2281,7 @@ impl Running {
         let cannot = match (&self.what, &self.error) {
             (_, Some(error)) => Some(error.clone()),
             // Where they are is where they would be read: that is known first.
-            (What::Here(_), None) if self.moving => Some("the torrent's files are being moved".to_owned()),
+            (What::Here(_), None) if self.moving.is_some() => Some("the torrent's files are being moved".to_owned()),
             (What::Here(whole), None) if whole.disk.is_some() => None,
             (What::Opening(..), None) => Some("the torrent's files are being read already".to_owned()),
             (What::Asking(_), None) => Some("what the torrent is, is not known yet".to_owned()),
@@ -2434,7 +2439,9 @@ impl Running {
     fn move_to(&mut self, to: PathBuf, answer: oneshot::Sender<Result<Vec<PathBuf>, String>>) {
         let cannot = match (&self.what, &self.error) {
             (_, Some(error)) => Some(error.clone()),
-            (What::Here(_), None) if self.moving => Some("the torrent's files are being moved already".to_owned()),
+            (What::Here(_), None) if self.moving.is_some() => {
+                Some("the torrent's files are being moved already".to_owned())
+            }
             (What::Here(whole), None) if whole.disk.is_some() => None,
             // Which files it has is not known, nor then what would be in their way.
             (What::Asking(_), None) => Some("what the torrent is, is not known yet".to_owned()),
@@ -2445,8 +2452,9 @@ impl Running {
             return drop(answer.send(Err(cannot)));
         }
         if let Some(disk) = self.whole().and_then(|whole| whole.disk.as_ref()) {
-            disk.ask(Job::Move { to, answer });
-            self.moving = true;
+            let carried = Arc::new(Carried::default());
+            disk.ask(Job::Move { to, answer, carried: carried.clone() });
+            self.moving = Some(carried);
         }
     }
 
@@ -2964,6 +2972,10 @@ impl Running {
         };
         stats.checking = self.checking;
         stats.check = self.check.clone();
+        stats.moved = self.moving.as_ref().map(|carried| {
+            let so_far = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
+            (so_far(&carried.done), so_far(&carried.of))
+        });
         // While its files are read again, a tracker is told what it was told before:
         // what is left is not known, and is not said to be nothing or everything.
         // Nor of one that has come to a stand: what was last so is so still.

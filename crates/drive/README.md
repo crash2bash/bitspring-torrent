@@ -235,7 +235,15 @@ files are in two places. Where the system cannot be asked so (Windows, and macOS
 a disk of another making), the file is written anew there too: looking first and
 renaming after is no way to be sure. A file that could not be taken away from where
 it was, or that something else has taken the name of meanwhile, is left, though it
-is in the new folder as well, and named to whoever asked. The folders left with nothing in them are taken away, but
+is in the new folder as well, and named to whoever asked. Before the first file is
+written anew the disk it goes to is asked whether it has room for it and those
+after it, as much as they take of the disk they are on, and with too little none is
+written (where the system can be asked that: not on Windows). What is nothing but
+zeros in a file, for 64 KiB or more, is not written anew but passed over, and reads
+as zeros all the same: so a file with half of it still to come takes no more of the
+new disk than of the old, and is no longer in the writing than what is in it. And
+how far a move has come is said while it goes (`Stats::moved`): the bytes of the
+files that are there, of how many. The folders left with nothing in them are taken away, but
 never the folder the torrent was kept in. The journal stays where it is, which is
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
@@ -519,9 +527,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   folder on the way to a file is looked at for being no link, and the file is opened
   as itself; a folder made a link of between the looking and the opening is gone
   through.
-- Of moving the files: saying how far it has come, to another disk, and whether
-  there is room there; keeping what is empty in a file empty when it is written
-  anew; holding peers back meanwhile, which is for when the disk is behind at all
+- Of moving the files: whether there is room on another disk, on Windows, where
+  that is asked of the system itself and not through what Rust has; giving up a
+  move that is under way; holding peers back meanwhile, which is for when the disk
+  is behind at all
   (what comes while files are written anew waits in memory for as long as that
   takes); a folder among them that is a link, which is gone through, as it is
   when the files are written; and on Windows, giving a file the new name in place

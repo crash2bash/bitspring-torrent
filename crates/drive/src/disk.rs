@@ -13,11 +13,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -63,7 +63,8 @@ pub(crate) enum Job {
     Choose { apart: Vec<bool>, answer: oneshot::Sender<Result<(), String>> },
     /// The torrent's files are to be kept in another folder from now on, and those
     /// there are, taken there. [`Done::Moved`] says how it went.
-    Move { to: PathBuf, answer: oneshot::Sender<Result<Vec<PathBuf>, String>> },
+    /// `carried` is how far it has come, for whoever asks meanwhile.
+    Move { to: PathBuf, answer: oneshot::Sender<Result<Vec<PathBuf>, String>>, carried: Arc<Carried> },
     /// Read bytes of a piece that is here for whoever reads a file of the torrent, and
     /// give them to it: asked after the piece was asked to be written, never before.
     Give { piece: u32, begin: u32, length: u32, answer: oneshot::Sender<io::Result<Vec<u8>>> },
@@ -184,31 +185,85 @@ enum Gone {
     Renamed,
 }
 
+/// How far a move of a torrent's files has come.
+#[derive(Debug, Default)]
+pub(crate) struct Carried {
+    /// The bytes of the files that are where they are to be.
+    pub done: AtomicU64,
+    /// Of how many: all of the files there are to take, however each is taken.
+    pub of: AtomicU64,
+}
+
 /// How a file is given a second name, and how one name in place of another where no
-/// file can have two: neither ever in the place of something that is there.
+/// file can have two: neither ever in the place of something that is there. And how
+/// much room there is on the disk a folder is on, if the system says.
 struct How<'a> {
     link: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
     rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
+    room: &'a dyn Fn(&Path) -> Option<u64>,
 }
 
 impl How<'_> {
     /// As the system does it.
-    const SYSTEM: How<'static> = How { link: &|old, new| fs::hard_link(old, new), rename: &renamed };
+    const SYSTEM: How<'static> = How { link: &|old, new| fs::hard_link(old, new), rename: &renamed, room: &room_at };
+}
+
+/// How many bytes can be written on the disk a folder is on, by one who is nobody in
+/// particular; nothing where the system has no way to be asked that is here.
+fn room_at(folder: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        let said = rustix::fs::statvfs(folder).ok()?;
+        Some(said.f_bavail.saturating_mul(said.f_frsize))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = folder;
+        None
+    }
+}
+
+/// How much of a disk a file takes: what is empty in it takes none, where the system
+/// says how much is not. A small file that is said to take nothing is kept among the
+/// names, as some disks keep them, and takes what it is long.
+fn on_disk(path: &Path) -> u64 {
+    let Ok(is) = fs::metadata(path) else { return 0 };
+    #[cfg(unix)]
+    {
+        const AMONG_THE_NAMES: u64 = 4096;
+        match std::os::unix::fs::MetadataExt::blocks(&is).saturating_mul(512) {
+            0 if is.len() <= AMONG_THE_NAMES => is.len(),
+            taken => is.len().min(taken),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        is.len()
+    }
 }
 
 /// Takes one file to where it is to be: by a second name, or written anew where the
 /// disk is another, or by the new name in place of the old where no file has two.
-fn taken(old: &Path, new: &Path, how: &How<'_>) -> io::Result<Gone> {
+/// Before one is written anew `room` is asked whether there is room for it, and
+/// `written` is how many bytes of it are there.
+fn taken(
+    old: &Path,
+    new: &Path,
+    how: &How<'_>,
+    room: &mut dyn FnMut() -> io::Result<()>,
+    written: &AtomicU64,
+) -> io::Result<Gone> {
     use io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
+    let mut anew = || room().and_then(|()| anew(old, new, written)).map(|()| Gone::Anew);
     match (how.link)(old, new) {
         Ok(()) => Ok(Gone::Named),
         // Something came to be there since it was looked at: it is not ours.
         Err(error) if error.kind() == AlreadyExists => Err(error),
-        Err(error) if error.kind() == CrossesDevices => anew(old, new).map(|()| Gone::Anew),
+        Err(error) if error.kind() == CrossesDevices => anew(),
         // A disk that gives a file no second name.
         Err(_) => match (how.rename)(old, new) {
             Ok(()) => Ok(Gone::Renamed),
-            Err(error) if matches!(error.kind(), CrossesDevices | Unsupported) => anew(old, new).map(|()| Gone::Anew),
+            Err(error) if matches!(error.kind(), CrossesDevices | Unsupported) => anew(),
             Err(error) => Err(error),
         },
     }
@@ -237,9 +292,57 @@ fn renamed(old: &Path, new: &Path) -> io::Result<()> {
     }
 }
 
+/// How much of a file is read at once when it is written anew.
+const ANEW_AT_ONCE: usize = 1 << 20;
+/// What is nothing but zeros for so long, in a file written anew, is not written.
+const EMPTY_FOR: usize = 64 * 1024;
+
+/// Writes what is in one file into another that has nothing in it. What is nothing
+/// but zeros for long enough is not written but passed over, and reads as zeros
+/// all the same: so a file with half of it still to come takes no more of the new
+/// disk than it did of the old, and is no longer in the writing than what is in it.
+/// `written` is told of every byte that is there, written or not.
+fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<()> {
+    let mut read = vec![0; ANEW_AT_ONCE];
+    let (mut at, mut passed_over) = (0u64, false);
+    loop {
+        // As much as there is room for, or all there is: so that what is empty is
+        // told from what is not by the same measure wherever it lies.
+        let mut length = 0;
+        while length < read.len() {
+            match from.read(&mut read[length..]) {
+                Ok(0) => break,
+                Ok(more) => length += more,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
+        if length == 0 {
+            break;
+        }
+        for part in read[..length].chunks(EMPTY_FOR) {
+            if part.iter().all(|byte| *byte == 0) {
+                passed_over = true;
+            } else {
+                if std::mem::take(&mut passed_over) {
+                    into.seek(SeekFrom::Start(at))?;
+                }
+                into.write_all(part)?;
+            }
+            at += part.len() as u64;
+            written.fetch_add(part.len() as u64, Ordering::Relaxed);
+        }
+    }
+    // What is empty at its end is its all the same: it is as long as it was.
+    if passed_over {
+        into.set_len(at)?;
+    }
+    Ok(())
+}
+
 /// Writes a file anew under another name, which nothing has, for whom the old one
-/// was for and nobody else, and makes it safe.
-fn anew(old: &Path, new: &Path) -> io::Result<()> {
+/// was for and nobody else, and makes it safe. `written` is told how far it has come.
+fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<()> {
     let from = File::open(old)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -250,13 +353,13 @@ fn anew(old: &Path, new: &Path) -> io::Result<()> {
         true => into.set_permissions(from.metadata()?.permissions()),
         false => Ok(()),
     };
-    let written = like(&into).and_then(|()| io::copy(&mut &from, &mut into)).and_then(|_| into.sync_all());
-    if written.is_err() {
+    let done = like(&into).and_then(|()| copied(&from, &mut into, written)).and_then(|()| into.sync_all());
+    if done.is_err() {
         // Half of it there is nothing there; and it is ours, having been made here.
         drop(into);
         let _ = fs::remove_file(new);
     }
-    written
+    done
 }
 
 /// The names in a folder are made safe, where the system has a way to ask for that.
@@ -591,8 +694,10 @@ impl Files {
     /// the old, and the old back again should a later one fail.
     ///
     /// Gives the files that could not be taken away from where they were, though
-    /// they are where they are to be as well.
-    fn move_to(&mut self, info: &Info, to: &Path, how: &How<'_>) -> Result<Vec<PathBuf>, NotMoved> {
+    /// they are where they are to be as well. `carried` is told how far it has come;
+    /// and before the first file is written anew the disk it goes to is asked whether
+    /// it has room for it and those after it, where it can be asked.
+    fn move_to(&mut self, info: &Info, to: &Path, how: &How<'_>, carried: &Carried) -> Result<Vec<PathBuf>, NotMoved> {
         let places = Files::places(to, info).map_err(NotMoved::Refused)?;
         // What was written is made safe where it is, and nothing is held open by
         // the name it is about to lose. What cannot be made safe is the disk's
@@ -626,12 +731,38 @@ impl Files {
                 None => {}
             }
         }
+        let length = |path: &Path| fs::metadata(path).map_or(0, |is| is.len());
+        carried.done.store(0, Ordering::Relaxed);
+        carried.of.store(moves.iter().map(|(old, _)| length(old)).sum(), Ordering::Relaxed);
         let mut gone: Vec<(&PathBuf, &PathBuf, Gone, Mark)> = Vec::new();
         let mut failed = None;
-        for (old, new) in moves {
+        let mut asked_of_room = false;
+        for (at, (old, new)) in moves.iter().copied().enumerate() {
+            let (before, all_of_it) = (carried.done.load(Ordering::Relaxed), length(old));
+            // Asked once, of the first that is written anew, for it and all after
+            // it: they go where it goes. A disk that says nothing is not held to it.
+            let mut room = || {
+                if std::mem::replace(&mut asked_of_room, true) {
+                    return Ok(());
+                }
+                let needed: u64 = moves[at..].iter().map(|(old, _)| on_disk(old)).sum();
+                match new.parent().and_then(|folder| (how.room)(folder)) {
+                    Some(room) if room < needed => {
+                        let what = format!("{needed} bytes are to be written there, and there is room for {room}");
+                        Err(io::Error::new(io::ErrorKind::StorageFull, what))
+                    }
+                    _ => Ok(()),
+                }
+            };
             let made = new.parent().map_or(Ok(()), fs::create_dir_all);
             // What it is now: it is not taken away later if it is another by then.
-            let taken = made.and_then(|()| mark(old)).and_then(|was| Ok((taken(old, new, how)?, was)));
+            let taken = made
+                .and_then(|()| mark(old))
+                .and_then(|was| Ok((taken(old, new, how, &mut room, &carried.done)?, was)));
+            // However it went there, all of it is there now.
+            if taken.is_ok() {
+                carried.done.store(before + all_of_it, Ordering::Relaxed);
+            }
             match taken {
                 Ok((went, was)) => gone.push((old, new, went, was)),
                 Err(error) => {
@@ -1048,7 +1179,7 @@ impl Worker {
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
             }
-            Job::Move { to, answer } => {
+            Job::Move { to, answer, carried } => {
                 // The journals are not kept anywhere under where a torrent writes:
                 // there no more than where it was. And where the files are is
                 // nowhere to take them, by whatever name it is called.
@@ -1076,7 +1207,7 @@ impl Worker {
                     Ok((at, false, true)) => {
                         self.files.known_as(&self.info, &at).map(|()| Vec::new()).map_err(NotMoved::Refused)
                     }
-                    Ok((at, false, false)) => self.files.move_to(&self.info, &at, &How::SYSTEM),
+                    Ok((at, false, false)) => self.files.move_to(&self.info, &at, &How::SYSTEM, &carried),
                     Err(error) => Err(NotMoved::Refused(error)),
                 };
                 match moved {
@@ -1177,6 +1308,46 @@ mod tests {
     }
 
     #[test]
+    fn a_file_written_anew_is_what_it_was_and_what_is_empty_of_it_is_not_written() {
+        let dir = scratch("anew");
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        // Something at its start, a long nothing, something in the middle of that
+        // which begins and ends nowhere in particular, and nothing to its end.
+        let mut content = vec![0u8; 5 * ANEW_AT_ONCE + 12_345];
+        let within = 2 * ANEW_AT_ONCE + EMPTY_FOR - 2;
+        content[..3].copy_from_slice(b"abc");
+        content[within..within + 5].copy_from_slice(b"hello");
+        let mut file = File::create(&old).unwrap();
+        file.write_all(b"abc").unwrap();
+        file.seek(SeekFrom::Start(within as u64)).unwrap();
+        file.write_all(b"hello").unwrap();
+        file.set_len(content.len() as u64).unwrap();
+        file.sync_all().unwrap();
+        let written = AtomicU64::new(0);
+        anew(&old, &new, &written).unwrap();
+        assert!(fs::read(&new).unwrap() == content);
+        assert_eq!(written.load(Ordering::Relaxed), content.len() as u64);
+        // Where the disk kept what is empty of the one as nothing, so it does of the
+        // other: and that is how much room is asked for.
+        #[cfg(unix)]
+        if on_disk(&old) < content.len() as u64 / 2 {
+            assert!(on_disk(&new) < content.len() as u64 / 2, "{} of {}", on_disk(&new), content.len());
+        }
+        // One that is something to its end, one that is nothing at all, and one with
+        // nothing in it; and never in the place of what is there.
+        for (name, content) in [("full", vec![7u8; EMPTY_FOR + 1]), ("zeros", vec![0; 3 * EMPTY_FOR]), ("none", vec![])]
+        {
+            let (old, new) = (dir.join(name), dir.join(format!("{name}-anew")));
+            fs::write(&old, &content).unwrap();
+            anew(&old, &new, &written).unwrap();
+            assert!(fs::read(&new).unwrap() == content, "{name}");
+            assert_eq!(anew(&old, &new, &written).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert!(fs::read(&new).unwrap() == content, "{name}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn files_are_taken_to_another_folder_whole_or_not_at_all() {
         let dir = scratch("move");
         let (info, all) = three_files();
@@ -1197,7 +1368,7 @@ mod tests {
         fs::create_dir_all(new.join("three")).unwrap();
         for in_the_way in ["b", "c"] {
             fs::write(at(&new, in_the_way), b"somebody's").unwrap();
-            let refused = files.move_to(&info, &new, &How::SYSTEM);
+            let refused = files.move_to(&info, &new, &How::SYSTEM, &Carried::default());
             assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::AlreadyExists));
             assert!(at(&old, "a").exists() && !at(&new, "a").exists());
             assert_eq!(fs::read(at(&new, in_the_way)).unwrap(), b"somebody's");
@@ -1212,17 +1383,33 @@ mod tests {
                 true => Err(io::Error::from(why)),
                 false => fs::hard_link(old, new),
             };
-            let how = How { link: &not_the_second, rename: &will_not };
-            assert!(matches!(files.move_to(&info, &new, &how), Err(NotMoved::Refused(_))));
+            let how = How { link: &not_the_second, rename: &will_not, ..How::SYSTEM };
+            assert!(matches!(files.move_to(&info, &new, &how, &Carried::default()), Err(NotMoved::Refused(_))));
             assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists());
             assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
         }
 
-        // To another disk, where a file cannot be given a name: written anew, and
-        // taken away from where it was, with the folder that has nothing in it now.
+        // To another disk, where a file cannot be given a name, and which has not the
+        // room for what there is of them: nothing is written there, and it is said.
         let another_disk = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
-        let how = How { link: &another_disk, rename: &will_not };
-        assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
+        let no_room = |_: &Path| Some(29);
+        let how = How { link: &another_disk, rename: &will_not, room: &no_room };
+        let refused = files.move_to(&info, &new, &how, &Carried::default());
+        assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::StorageFull));
+        assert!(at(&old, "a").exists() && !at(&new, "a").exists() && !at(&new, "b").exists());
+        assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        // With just the room, or on a disk that does not say how much it has: written
+        // anew, and taken away from where it was, with the folder that has nothing in
+        // it now. How far it came is all of the two, which is where it is.
+        let (just, unknown) = (|_: &Path| Some(30), |_: &Path| None);
+        let carried = Carried::default();
+        let how = How { link: &another_disk, rename: &will_not, room: &just };
+        assert_eq!(files.move_to(&info, &new, &how, &carried).ok(), Some(Vec::new()));
+        assert_eq!((carried.done.load(Ordering::Relaxed), carried.of.load(Ordering::Relaxed)), (30, 30));
+        assert_eq!(files.move_to(&info, &old, &How::SYSTEM, &carried).ok(), Some(Vec::new()));
+        assert_eq!((carried.done.load(Ordering::Relaxed), carried.of.load(Ordering::Relaxed)), (30, 30));
+        let how = How { link: &another_disk, rename: &will_not, room: &unknown };
+        assert_eq!(files.move_to(&info, &new, &how, &Carried::default()).ok(), Some(Vec::new()));
         assert_eq!(
             (fs::read(at(&new, "a")).unwrap(), fs::read(at(&new, "b")).unwrap()),
             (all[..10].to_vec(), all[10..30].to_vec())
@@ -1237,14 +1424,14 @@ mod tests {
         assert_eq!(fs::read(at(&new, "c")).unwrap(), all[30..]);
 
         // Back, by a second name each; and to where they are, which is nothing to do.
-        assert_eq!(files.move_to(&info, &old, &How::SYSTEM).ok(), Some(Vec::new()));
-        assert_eq!(files.move_to(&info, &old, &How::SYSTEM).ok(), Some(Vec::new()));
+        assert_eq!(files.move_to(&info, &old, &How::SYSTEM, &Carried::default()).ok(), Some(Vec::new()));
+        assert_eq!(files.move_to(&info, &old, &How::SYSTEM, &Carried::default()).ok(), Some(Vec::new()));
         assert!(at(&old, "c").exists() && !new.join("three").exists());
         assert_eq!(read(&mut files, 2, 0, 8).unwrap(), all[32..]);
         // On a disk that gives a file no second name, by the new name in place of
         // the old; and never in the place of something that is there.
-        let how = How { link: &will_not, rename: &renamed };
-        assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
+        let how = How { link: &will_not, rename: &renamed, ..How::SYSTEM };
+        assert_eq!(files.move_to(&info, &new, &how, &Carried::default()).ok(), Some(Vec::new()));
         assert!(at(&new, "a").exists() && at(&new, "c").exists() && !old.join("three").exists());
         fs::write(dir.join("other"), b"somebody's").unwrap();
         assert_eq!(renamed(&at(&new, "a"), &dir.join("other")).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
@@ -1253,7 +1440,7 @@ mod tests {
         // A folder by the name of one of its files is not taken, with all that is in it.
         fs::remove_file(at(&new, "c")).unwrap();
         fs::create_dir_all(at(&new, "c").join("somebody's")).unwrap();
-        let not_a_file = files.move_to(&info, &old, &How::SYSTEM);
+        let not_a_file = files.move_to(&info, &old, &How::SYSTEM, &Carried::default());
         assert!(matches!(not_a_file, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::InvalidInput));
         assert!(at(&new, "a").exists() && !at(&old, "a").exists());
         fs::remove_dir_all(at(&new, "c")).unwrap();
@@ -1265,8 +1452,8 @@ mod tests {
             went.set(went.get() + 1);
             if went.get() == 1 { fs::rename(old, new) } else { Err(io::Error::other("it will not")) }
         };
-        let how = How { link: &will_not, rename: &once };
-        assert!(matches!(files.move_to(&info, &old, &how), Err(NotMoved::Failed(_))));
+        let how = How { link: &will_not, rename: &once, ..How::SYSTEM };
+        assert!(matches!(files.move_to(&info, &old, &how, &Carried::default()), Err(NotMoved::Failed(_))));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1288,16 +1475,16 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(at(&old, "a"), fs::Permissions::from_mode(0o600)).unwrap();
             let another_disk = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
-            let how = How { link: &another_disk, rename: &will_not };
-            assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
+            let how = How { link: &another_disk, rename: &will_not, ..How::SYSTEM };
+            assert_eq!(files.move_to(&info, &new, &how, &Carried::default()).ok(), Some(Vec::new()));
             assert_eq!(fs::metadata(at(&new, "a")).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(files.move_to(&info, &old, &How::SYSTEM).ok(), Some(Vec::new()));
+            assert_eq!(files.move_to(&info, &old, &How::SYSTEM, &Carried::default()).ok(), Some(Vec::new()));
         }
         // So it is on a disk where a file has no second name and none can be given
         // in place of another without taking the place of what may be there.
         let cannot_be_asked = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::Unsupported));
-        let how = How { link: &will_not, rename: &cannot_be_asked };
-        assert_eq!(files.move_to(&info, &new, &how).ok(), Some(Vec::new()));
+        let how = How { link: &will_not, rename: &cannot_be_asked, ..How::SYSTEM };
+        assert_eq!(files.move_to(&info, &new, &how, &Carried::default()).ok(), Some(Vec::new()));
         assert!(at(&new, "c").exists() && !old.join("three").exists());
 
         // Something else takes the name of one of them while the others are taken:
@@ -1310,8 +1497,8 @@ mod tests {
             }
             Ok(())
         };
-        let how = How { link: &taken_meanwhile, rename: &will_not };
-        assert_eq!(files.move_to(&info, &old, &how).ok(), Some(vec![at(&new, "b")]));
+        let how = How { link: &taken_meanwhile, rename: &will_not, ..How::SYSTEM };
+        assert_eq!(files.move_to(&info, &old, &how, &Carried::default()).ok(), Some(vec![at(&new, "b")]));
         assert_eq!(fs::read(at(&new, "b")).unwrap(), b"somebody's, and longer than it was");
         assert!(!at(&new, "a").exists() && !at(&new, "c").exists());
         assert_eq!(fs::read(at(&old, "b")).unwrap(), all[10..30]);

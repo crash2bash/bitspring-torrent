@@ -1435,9 +1435,11 @@ async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_
     leech.set_files(vec![NORMAL, SKIP, HIGHEST]).await.unwrap();
     // When that is said to be done, what was kept apart is where it belongs.
     assert_eq!(kept_apart(&leech_dir), 0);
-    // Three whole pieces of the first, three of the last, and the short one at its end.
+    // Three whole pieces of the first, three of the last, and the short one at its end:
+    // or fewer by now, the one that has them being a moment away.
     let stats = leech.stats();
-    assert_eq!((stats.finished, stats.wanted, stats.left), (false, 8 * 32_768 + 9_552, 6 * 32_768 + 9_552));
+    assert_eq!(stats.wanted, 8 * 32_768 + 9_552);
+    assert!(stats.left <= 6 * 32_768 + 9_552, "{}", stats.left);
     whole(&mut leech).await;
     let stats = leech.stats();
     assert_eq!((stats.have, stats.left, stats.wasted), (12, 0, 0));
@@ -2196,6 +2198,8 @@ async fn the_files_of_a_torrent_are_taken_to_another_folder_and_given_and_read_a
     // To where nothing is: they are there, and not where they were.
     assert_eq!(seed.move_to(&other).await, Ok(Vec::new()));
     assert!(!was.exists() && seed_dir.join("files").exists());
+    // And once they are, no move is said to be under way.
+    until(&mut seed, |stats| stats.moved.is_none()).await;
     // And to where they are, by another name for it, is nothing to do.
     assert_eq!(seed.move_to(other.join("../other")).await, Ok(Vec::new()));
     assert!(other.join("moved/one.bin").exists());
