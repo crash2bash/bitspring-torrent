@@ -47,6 +47,10 @@ public static class Look
 
     public static Brush PromiseBrush(bool alarm) => Brush(alarm ? Alarm : Brass);
 
+    /// <summary>The words where a row's speeds would be: alarm for what is to be put right,
+    /// and quiet for what is waited for.</summary>
+    public static Brush NoteBrush(bool alarm) => Brush(alarm ? Alarm : Mist);
+
     /// <summary>What a torrent is doing, as a glyph of Segoe Fluent Icons.</summary>
     public static string Glyph(TorrentState s) => s switch
     {

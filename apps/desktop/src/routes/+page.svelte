@@ -882,7 +882,7 @@
 <svelte:window {onkeydown} {onpaste} {oncontextmenu} />
 
 {#snippet stateMark(x: TorrentSummary)}
-  <span class="state {tone(x.state)}" title={t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
+  <span class="state {tone(x.state, x.away)}" title={x.away ? t("state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
 {/snippet}
 
 <div
@@ -1093,7 +1093,7 @@
               {/if}
             </span>
             <span class="size figures">{size(x.total_bytes)}</span>
-            <span class="map"><PieceMap pieces={x.pieces} fraction={x.total_bytes > 0 ? x.progress_bytes / x.total_bytes : 0} tone={tone(x.state)} label={t("map.label", { percent: percent(x.progress_bytes, x.total_bytes) })} /></span>
+            <span class="map"><PieceMap pieces={x.pieces} fraction={x.total_bytes > 0 ? x.progress_bytes / x.total_bytes : 0} tone={tone(x.state, x.away)} label={t("map.label", { percent: percent(x.progress_bytes, x.total_bytes) })} /></span>
             <span class="pct figures">{percent(x.progress_bytes, x.total_bytes)}</span>
             {#if x.error}
               <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
@@ -1103,7 +1103,8 @@
               <!-- Why nothing is coming, where speeds of nothing would be. -->
               <span class="problem waits" title={t(`holdup.${x.holdup.why}`)}>{t(`holdup.${x.holdup.why}`)}</span>
             {:else}
-              <span class="down figures">{speed(x.download_speed)}</span>
+              <!-- One that gives while nothing comes keeps its speeds, and says why by the one that is nothing. -->
+              <span class="down figures" title={x.holdup ? t(`holdup.${x.holdup.why}`) : undefined}>{speed(x.download_speed)}</span>
               <span class="up figures">{speed(x.upload_speed)}</span>
               <span class="eta figures">{eta(x.eta_secs)}</span>
               <span class="peers figures">{x.peers_connected || ""}</span>
@@ -1114,7 +1115,7 @@
                 {#if x.download_speed > 0}<span class="down">↓ {speed(x.download_speed)}</span>{/if}
                 {#if x.upload_speed > 0 && x.download_speed === 0}<span class="up">↑ {speed(x.upload_speed)}</span>{/if}
                 {#if x.eta_secs != null}<span>{eta(x.eta_secs)}</span>{/if}
-                {#if x.download_speed === 0 && x.upload_speed === 0}<span>{x.away ? t("state.away") : x.holdup ? t(`holdup.${x.holdup.why}`) : t(`state.${x.state}`)}</span>{/if}
+                {#if x.download_speed === 0 && x.upload_speed === 0 && !x.error && !x.holdup}<span>{t(`state.${x.state}`)}</span>{/if}
               </span>
             </span>
           </div>

@@ -358,9 +358,9 @@
   <div class="pane" role="tabpanel">
     {#if tab === "overview"}
       {#if s.error}
-        <p class="error" title={s.away ? s.error : undefined}><Icon name="alert" size={18} />{s.away ? t("away.waits") : s.error}</p>
+        <p class="error" class:waits={s.away}><Icon name={s.away ? "pause" : "alert"} size={18} />{s.away ? t("away.waits") : s.error}</p>
       {/if}
-      <PieceMap pieces={details.pieces} chosen={details.pieces_chosen} {fraction} tone={tone(s.state)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
+      <PieceMap pieces={details.pieces} chosen={details.pieces_chosen} {fraction} tone={tone(s.state, s.away)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
       <p class="map-note">{t("map.note")}{#if details.pieces_chosen.includes(false)} {t("map.notChosen")}{/if}</p>
       <dl>
         <div>
@@ -778,6 +778,10 @@
     color: var(--alarm);
     user-select: text;
     -webkit-user-select: text;
+  }
+  /* A disk that is away is waited for: nothing is wrong that is to be put right. */
+  .error.waits {
+    color: color-mix(in srgb, var(--porcelain) 62%, var(--slate-800));
   }
 
   dl {

@@ -95,7 +95,7 @@ public sealed class InspectorPanel : Observable
         Size = Format.Size(t.TotalBytes, s);
         Files = d != null ? s.Plural("add.files", d.Files.Count) : "";
         Private = d?.Private ?? false;
-        Tone = Tones.Of(t.State);
+        Tone = t.IsAway ? Tone.Idle : Tones.Of(t.State);
         Running = t.State.IsRunning();
         StateWords = t.IsAway ? s.T("state.away")
             : t.State == TorrentState.Downloading && t.InOrder ? s.T("mac.inOrder")
@@ -131,11 +131,13 @@ public sealed class InspectorPanel : Observable
         else
         {
             PromiseAlarm = false;
-            Promise = t.InOrder && t.State is TorrentState.Downloading or TorrentState.Paused && d is { PlayFile: { } file } && Ahead(d, file) is > 0.005 and var ahead
+            // Why nothing is coming, if nothing is: after how much of a film is there, which
+            // is then all there is of it for now.
+            var holdup = t.Holdup is { } held ? s.T("holdup." + held.Why) : "";
+            var there = t.InOrder && t.State is TorrentState.Downloading or TorrentState.Paused && d is { PlayFile: { } file } && Ahead(d, file) is > 0.005 and var ahead
                 ? s.T("mac.ahead", ("percent", $"{(int)(ahead * 100)} %"))
-                // Why nothing is coming, if nothing is.
-                : t.Holdup is { } holdup ? s.T("holdup." + holdup.Why)
                 : "";
+            Promise = there.Length > 0 && holdup.Length > 0 ? $"{there}. {holdup}" : there + holdup;
         }
 
         FilesCount = d != null ? d.Files.Count.ToString() : "";

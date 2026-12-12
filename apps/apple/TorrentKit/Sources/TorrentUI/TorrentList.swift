@@ -108,7 +108,7 @@ private struct Row: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            StateGlyph(state: t.state)
+            StateGlyph(state: t.state, away: t.isAway)
                 .frame(width: 18)
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text(t.name)
@@ -137,7 +137,9 @@ private struct Row: View {
                 // Why nothing is coming, where speeds of nothing would be.
                 note(s.t("holdup.\(holdup.why)"), Look.mistDim, help: s.t("holdup.\(holdup.why)"))
             } else {
+                // One that gives while nothing comes keeps its speeds, and says why by the one that is nothing.
                 figure(Format.speed(t.downloadSpeed, s), Look.brass).frame(width: columns[.down], alignment: .trailing)
+                    .help(t.holdup.map { s.t("holdup.\($0.why)") } ?? "")
                 if wide { figure(Format.speed(t.uploadSpeed, s), Look.patina).frame(width: columns[.up], alignment: .trailing) }
                 figure(left, Look.mist).frame(width: columns[.eta], alignment: .trailing)
             }
@@ -186,6 +188,8 @@ private struct Row: View {
 /// What a torrent is doing, as a glyph in the colour of its data.
 struct StateGlyph: View {
     let state: TorrentState
+    /// Its disk is away: it is waited for, and nothing is wrong that is to be put right.
+    var away = false
 
     var body: some View {
         Image(systemName: symbol)
@@ -194,7 +198,8 @@ struct StateGlyph: View {
     }
 
     private var symbol: String {
-        switch state {
+        if away { return "externaldrive.badge.xmark" }
+        return switch state {
         case .downloading: "arrow.down"
         case .seeding: "arrow.up"
         case .paused: "pause"
@@ -207,7 +212,8 @@ struct StateGlyph: View {
     }
 
     private var color: Color {
-        switch state {
+        if away { return Look.mist }
+        return switch state {
         case .downloading, .checking: Look.brass
         case .seeding: Look.patina
         case .completed: Look.porcelain

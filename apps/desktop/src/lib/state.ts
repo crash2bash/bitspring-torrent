@@ -8,14 +8,15 @@ export function isRunning(state: TorrentState): boolean {
 }
 
 /** The colour of a torrent's data: brass arriving, patina being given, grey when stopped. */
-export function tone(state: TorrentState): "have" | "give" | "idle" | "alarm" {
+export function tone(state: TorrentState, away = false): "have" | "give" | "idle" | "alarm" {
   switch (state) {
     case "downloading":
       return "have";
     case "seeding":
       return "give";
     case "error":
-      return "alarm";
+      // A disk that is away is waited for: nothing is wrong that is to be put right.
+      return away ? "idle" : "alarm";
     default:
       return "idle";
   }

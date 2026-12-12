@@ -188,7 +188,8 @@ private struct Instrument: View {
     }
 
     private var tone: Color {
-        switch t.state {
+        if t.isAway { return Look.mist }
+        return switch t.state {
         case .downloading, .checking: Look.brass
         case .seeding: Look.patina
         case .error: Look.alarm
@@ -227,11 +228,14 @@ private struct Instrument: View {
     private var promise: (text: String, color: Color)? {
         if t.isAway { return (s.t("away.waits"), Look.mist) }
         if t.state == .error, let e = t.error { return (e, Look.alarm) }
+        // Why nothing is coming, if nothing is: after how much of a film is there, which
+        // is then all there is of it for now.
+        let holdup = t.holdup.map { s.t("holdup.\($0.why)") }
         if t.inOrder, t.state == .downloading || t.state == .paused, let d, let file = d.playFile, let ahead = ahead(d, file: file), ahead > 0.005 {
-            return (s.t("mac.ahead", ["percent": "\(Int(ahead * 100)) %"]), Look.brass)
+            let there = s.t("mac.ahead", ["percent": "\(Int(ahead * 100)) %"])
+            return (holdup.map { "\(there). \($0)" } ?? there, Look.brass)
         }
-        // Why nothing is coming, if nothing is.
-        return t.holdup.map { (s.t("holdup.\($0.why)"), Look.mist) }
+        return holdup.map { ($0, Look.mist) }
     }
 
     /// How much of a file is on disk in one run from its first byte, 0...1.

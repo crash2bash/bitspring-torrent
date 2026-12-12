@@ -2482,10 +2482,13 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
 }
 
 /// Why nothing is coming to a torrent, as a person is told: of one that is downloading
-/// and nothing else. That its pieces are being hashed is no holdup to speak of.
+/// and nothing else. That its pieces are being hashed is no holdup to speak of. Not
+/// while the speed that is said of it is of what came a moment ago: nothing is said to
+/// be coming beside a reason why nothing is, nor a time left by it.
 fn holdup_of(state: TorrentState, stats: &torrent_drive::Stats) -> Option<Holdup> {
     use torrent_core::torrent::Holdup as Core;
-    let (why, count) = match stats.holdup.filter(|_| state == TorrentState::Downloading)? {
+    let nothing_comes = state == TorrentState::Downloading && stats.down_rate as u64 == 0;
+    let (why, count) = match stats.holdup.filter(|_| nothing_comes)? {
         Core::NoPeers => (HoldupWhy::NoPeers, 0),
         Core::NobodyHasIt { pieces } => (HoldupWhy::NobodyHasIt, pieces),
         Core::AllChoking { peers } => (HoldupWhy::AllChoking, peers),

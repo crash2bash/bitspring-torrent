@@ -58,6 +58,7 @@ public sealed class TorrentRow(string id) : Observable
     private string name = "", category = "", size = "", percent = "", down = "", up = "", left = "", problem = "";
     private TorrentState state;
     private Priority priority;
+    private bool away;
     private PieceCells pieces = PieceCells.Empty;
 
     public string Name { get => name; private set => Set(ref name, value); }
@@ -72,14 +73,23 @@ public sealed class TorrentRow(string id) : Observable
             Changed(nameof(Tone));
             Changed(nameof(Quiet));
             Changed(nameof(IsError));
-            Changed(nameof(IsFine));
+            Changed(nameof(NoteAlarm));
         }
     }
-    public Tone Tone => Tones.Of(State);
+    /// <summary>Its disk is away: it is waited for, and nothing is wrong that is to be put
+    /// right.</summary>
+    public bool Away { get => away; private set { if (Set(ref away, value)) { Changed(nameof(Tone)); Changed(nameof(NoteAlarm)); } } }
+    public Tone Tone => Away ? Tone.Idle : Tones.Of(State);
     /// <summary>Paused or waiting: its name is quieter.</summary>
     public bool Quiet => State is TorrentState.Paused or TorrentState.Queued;
     public bool IsError => State == TorrentState.Error;
-    public bool IsFine => State != TorrentState.Error;
+    /// <summary>There are words where the speeds would be (<see cref="Problem"/>): what is
+    /// wrong, or what is waited for.</summary>
+    public bool HasNote => Problem.Length > 0;
+    public bool IsFine => Problem.Length == 0;
+    /// <summary>The words are of something to be put right, and not of something waited
+    /// for.</summary>
+    public bool NoteAlarm => IsError && !Away;
     public Priority Priority { get => priority; private set { if (Set(ref priority, value)) Changed(nameof(HasPriority)); } }
     public bool HasPriority => Priority != Priority.Normal;
     public string Size { get => size; private set => Set(ref size, value); }
@@ -87,7 +97,7 @@ public sealed class TorrentRow(string id) : Observable
     public string Down { get => down; private set => Set(ref down, value); }
     public string Up { get => up; private set => Set(ref up, value); }
     public string Left { get => left; private set => Set(ref left, value); }
-    public string Problem { get => problem; private set => Set(ref problem, value); }
+    public string Problem { get => problem; private set { if (Set(ref problem, value)) { Changed(nameof(HasNote)); Changed(nameof(IsFine)); } } }
     public PieceCells Pieces { get => pieces; private set { if (!value.Same(pieces)) { pieces = value; Changed(); } } }
 
     public void Update(TorrentSummary t, Strings s)
@@ -109,8 +119,13 @@ public sealed class TorrentRow(string id) : Observable
             TorrentState.Downloading => Format.Eta(t.EtaSecs, s),
             _ => "",
         };
-        // Of a disk that is away, in the person's words: it is waited for.
-        Problem = t.IsAway ? s.T("state.away") : t.State == TorrentState.Error ? t.Error ?? s.T("state.error") : "";
+        Away = t.IsAway;
+        // Of a disk that is away, in the person's words: it is waited for. And why nothing
+        // is coming, where speeds of nothing would be.
+        Problem = t.IsAway ? s.T("state.away")
+            : t.State == TorrentState.Error ? t.Error ?? s.T("state.error")
+            : t.Holdup is { } holdup && t.UploadSpeed == 0 ? s.T("holdup." + holdup.Why)
+            : "";
         Pieces = PieceCells.Of(t.Pieces, t.Fraction, Cells, Tones.Lit(t.State));
     }
 }

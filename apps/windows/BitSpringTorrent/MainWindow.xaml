@@ -292,11 +292,11 @@
                                     Text="{x:Bind Problem, Mode=OneWay}"
                                     FontFamily="{StaticResource Text}"
                                     FontSize="13"
-                                    Foreground="{StaticResource AlarmBrush}"
+                                    Foreground="{x:Bind local:Look.NoteBrush(NoteAlarm), Mode=OneWay}"
                                     TextTrimming="CharacterEllipsis"
                                     VerticalAlignment="Center"
                                     ToolTipService.ToolTip="{x:Bind Problem, Mode=OneWay}"
-                                    Visibility="{x:Bind IsError, Mode=OneWay}" />
+                                    Visibility="{x:Bind HasNote, Mode=OneWay}" />
                             </Grid>
                         </DataTemplate>
                     </ListView.ItemTemplate>
