@@ -151,6 +151,11 @@ pub struct Hello {
     pub dht: bool,
     /// The connection is over uTP: it is one that can be reached so.
     pub utp: bool,
+    /// It was told already that we have nothing, by one that asked it what the
+    /// torrent is ([`crate::metadata::Fetch`]) and is its peer still, now that that is
+    /// known: the first thing said is said once (BEP 6). Only of a torrent that has
+    /// nothing: what it has cannot be said first any more.
+    pub told_nothing: bool,
 }
 
 /// A message of ours, owning what it carries.
@@ -827,7 +832,9 @@ impl Torrent {
         if hello.fast && have.all() {
             say(&mut self.out, key, &mut peer, now, Outgoing::HaveAll);
         } else if hello.fast && have.none() {
-            say(&mut self.out, key, &mut peer, now, Outgoing::HaveNone);
+            if !hello.told_nothing {
+                say(&mut self.out, key, &mut peer, now, Outgoing::HaveNone);
+            }
         } else if !have.none() {
             say(&mut self.out, key, &mut peer, now, Outgoing::Bitfield(have.to_wire()));
         }
@@ -1809,8 +1816,9 @@ mod tests {
         Time::from_micros(millis * 1000)
     }
 
-    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false };
-    const OLD: Hello = Hello { fast: false, extended: false, addr: None, dialed: false, dht: false, utp: false };
+    const FAST: Hello =
+        Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false, told_nothing: false };
+    const OLD: Hello = Hello { fast: false, extended: false, ..FAST };
 
     fn empty() -> Torrent {
         Torrent::new(layout(), &Bitfield::new(PIECES), Config::default())
@@ -1935,6 +1943,26 @@ mod tests {
         torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
         drain(&mut torrent);
         assert_eq!(ask(&mut torrent, 0), []);
+    }
+
+    #[test]
+    fn one_that_was_told_we_have_nothing_is_not_told_so_twice_and_is_greeted_all_the_same() {
+        let mut torrent = empty();
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        torrent.peer_connected(PeerKey(2), Hello { told_nothing: true, ..FAST }, at(0));
+        let outputs = drain(&mut torrent);
+        let (new, kept) = (said(&outputs, 1), said(&outputs, 2));
+        assert!(matches!(new[..], [Outgoing::Extended { id: 0, .. }, Outgoing::HaveNone]), "{new:?}");
+        // All we go by is said again, there being more of it than one who asked only
+        // what the torrent is had to say.
+        assert!(matches!(kept[..], [Outgoing::Extended { id: 0, .. }]), "{kept:?}");
+        // What it had said meanwhile is heard as from any other, and it is asked.
+        for key in [1, 2] {
+            torrent.message(PeerKey(key), &Message::HaveAll, at(1));
+            torrent.message(PeerKey(key), &Message::Unchoke, at(1));
+        }
+        let outputs = drain(&mut torrent);
+        assert!(!requests(&outputs, 1).is_empty() && !requests(&outputs, 2).is_empty(), "{outputs:?}");
     }
 
     #[test]
@@ -3427,6 +3455,7 @@ mod tests {
                             dialed: chance.below(2) == 0,
                             dht: chance.below(2) == 0,
                             utp: chance.below(2) == 0,
+                            told_nothing: false,
                         };
                         torrent.peer_connected(key, hello, at(now));
                         there.insert(peer);

@@ -204,6 +204,18 @@ back for nothing. One a peer says has everything is not gone to at all by one th
 that is a stranger's word, and all it costs to be lied to is that we wait for that
 one to come to us.
 
+**One that said what a torrent is, is its peer from then.** Those met while a link's
+torrent is asked of them were greeted by one that could not tell what they said they
+have. What each says meanwhile is kept, all but what is of the description and up to
+128 KiB and a thousand messages of it, and when the torrent's disk is open they are
+its peers and hear it: what they have, whether we may ask them, what they go by.
+They are greeted again with all a torrent goes by, and are not told twice that we
+have nothing, the first thing said being said once. Nobody is let go to be gone to
+again, which takes as long as meeting does and a place with one that may have none
+left by then. Where there is something of the torrent here already, or its files are
+to be read first, they are let go and gone back to, as is one that said more than is
+kept.
+
 **A peer a link names by a name is looked up and gone to.** A magnet link may say
 where peers are (`x.pe`), by a number or by a name. Those by a number are gone to as
 they are; those by a name (`Add::named_peers`) are looked up when the torrent is
@@ -552,6 +564,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   again by its hash alone, with nobody to ask, it is known and whole. It then gives its
   description to a third that has only the hash. A description kept from before that is
   not the torrent's is not believed.
+- A torrent known only by its hash, with one that has it gone to by way of something
+  that counts who comes: it came once, and was asked what the torrent is and for all
+  of it. Where the files were to be read first, twice.
 - Peers written by hand are told of one another, each where it says it listens and none of
   itself; a client told of a peer by a peer goes to it, and has the torrent from a seed it
   heard of no other way. A private torrent's client offers neither lists nor description.
@@ -722,8 +737,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   router it goes whether or not half its places are taken, there being no telling
   there one it asked for from one that asked for it; and when its files are read
   again and found whole, those that were here are gone back to once, whoever they were.
-- Keeping the peers that gave a description: they are let go and gone back to at once,
-  since they were greeted by one who could not read what they said they have.
+- Keeping the peers that gave a description where something of the torrent is here
+  already, or its files are to be read first: they are let go and gone back to, having
+  been told that we have nothing; and looking, while the disk is being opened, at
+  whether those kept are there still, which is seen when it is open.
 - Of peers a magnet link names by a name (`x.pe=host:port`): going to one through a
   proxy that looks names up, which would have the proxy asked to go to a name;
   looking a name up again, when where it led has gone; and letting go of a name

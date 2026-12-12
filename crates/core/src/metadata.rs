@@ -425,7 +425,8 @@ mod tests {
     use super::*;
     use crate::{bencode, ids::Sha1Digest};
 
-    const FAST: Hello = Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false };
+    const FAST: Hello =
+        Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false, told_nothing: false };
 
     fn at(seconds: u64) -> Time {
         Time::from_micros(seconds * 1_000_000)

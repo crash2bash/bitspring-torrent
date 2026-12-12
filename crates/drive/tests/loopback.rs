@@ -687,6 +687,63 @@ async fn strangers_that_talk_nonsense_are_let_go_and_one_that_asks_properly_is_g
     fs::remove_dir_all(leech_dir).unwrap();
 }
 
+/// Somewhere that passes on to `to` whatever comes, and counts how many came.
+async fn passing_on(to: u16) -> (SocketAddr, Arc<Mutex<usize>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (at, came) = (listener.local_addr().unwrap(), Arc::new(Mutex::new(0)));
+    let counted = came.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut from, _) = listener.accept().await.unwrap();
+            *counted.lock().unwrap() += 1;
+            tokio::spawn(async move {
+                let Ok(mut there) = TcpStream::connect(("127.0.0.1", to)).await else { return };
+                let _ = tokio::io::copy_bidirectional(&mut from, &mut there).await;
+            });
+        }
+    });
+    (at, came)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_said_what_a_torrent_is_is_its_peer_from_then_and_is_not_gone_to_again() {
+    let (seed_dir, leech_dir, checked_dir) = (scratch("kept-seed"), scratch("kept-leech"), scratch("kept-checked"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["big.bin"], bytes(4 * 1024 * 1024 + 5, 17))];
+    let torrent = make(&seed_dir.join("files"), "kept", &files, 16 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let seeding = client_hiding(Encryption::Off).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    // The one with everything is gone to by way of somewhere that counts who comes:
+    // once, to be asked what the torrent is, and for all of it after.
+    let (through, came) = passing_on(seeding.port()).await;
+    let leeching = client_hiding(Encryption::Off).await;
+    let link = Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"));
+    let mut leech = leeching.add(Add { peers: vec![through], ..link }).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!(*came.lock().unwrap(), 1);
+    leech.stop().await;
+    same(&seed_dir.join("files/kept"), &leech_dir.join("files/kept"), &files);
+
+    // Where the files are to be read first, nobody is kept waiting while they are:
+    // it is let go, and gone back to.
+    let (through, came) = passing_on(seeding.port()).await;
+    let checking = client_hiding(Encryption::Off).await;
+    let link = Add::magnet(&magnet, checked_dir.join("files"), checked_dir.join("state"));
+    let mut checked = checking.add(Add { peers: vec![through], start: Start::Check, ..link }).await.unwrap();
+    whole(&mut checked).await;
+    assert_eq!(*came.lock().unwrap(), 2);
+    checked.stop().await;
+    same(&seed_dir.join("files/kept"), &checked_dir.join("files/kept"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir, checked_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_known_only_by_its_hash_is_asked_of_peers_and_then_fetched() {
     let (seed_dir, leech_dir) = (scratch("magnet-seed"), scratch("magnet-leech"));
