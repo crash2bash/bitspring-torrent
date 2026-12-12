@@ -875,7 +875,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
   web servers, which are not asked for one; and going on with one known by a
   description kept from another time, which has no more than a link has. A hybrid
-  is spoken of to nobody as the second version it also is.
+  is spoken of to nobody as the second version it also is. One that stands for
+  want of what its pieces are to hash to has its description and does not say so:
+  it is said to be not yet known what it is, its files and how long they are with
+  it. And what every piece is to hash to is held once for every file that has it,
+  where files that are the same have the one tree: thirty-three bytes a piece, of
+  as many pieces as a torrent may have.
+- A torrent that stands still, for its disk or for anything else, is told of to its
+  trackers as one that fetches for as long as it is there, to whom nobody can come.
 - Of streams: fetching first just the parts of a film that say where everything in
   it is, wherever in it they are, which is for something that knows what a film is:
   the end of the file comes early whatever the file is; looking further ahead for one

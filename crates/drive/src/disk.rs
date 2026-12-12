@@ -1103,6 +1103,19 @@ fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
     sum.is_some_and(|sum| Some(sum) == info.piece_hash_v1(piece))
 }
 
+/// How long the longest piece of a torrent is. Where every file begins a piece, which
+/// is in one of the second version only, the first may be all of a short file and
+/// say nothing of those after it, and none may be as long as pieces are said to be:
+/// the longest is as long as the longest file, or as a piece. Anywhere else it is a
+/// piece, or all there is.
+fn longest_piece(info: &Info) -> u64 {
+    let (said, all) = (u64::from(info.piece_length), info.layout.size());
+    match info.v1_pieces {
+        Some(_) => said.min(all),
+        None => said.min(info.files.iter().map(|file| file.length).max().unwrap_or(0)),
+    }
+}
+
 /// Whether these bytes are the piece the torrent says it is: as [`right`] has it, of a
 /// piece that is in one stretch.
 fn right_as_read(info: &Info, piece: u32, bytes: &[u8]) -> bool {
@@ -1145,9 +1158,7 @@ fn read_all(
 ) -> io::Result<(Bitfield, u64)> {
     let pieces = info.piece_count();
     let (mut have, mut hashed) = (Bitfield::new(pieces), 0);
-    // By how long its pieces are at the most: the first may be all of a short file,
-    // where every file begins a piece, and say nothing of those after it.
-    let ahead = (READ_AHEAD / (info.piece_length as usize).max(1)).clamp(1, 2 * hasher_threads());
+    let ahead = (READ_AHEAD / (longest_piece(info) as usize).max(1)).clamp(1, 2 * hasher_threads());
     let (found_out, found) = mpsc::channel::<(u32, bool, Vec<u8>)>();
     let called_off = || {
         let why = "the reading of the torrent's files was called off";
@@ -1374,7 +1385,7 @@ impl Disk {
         let journal = Journal::begin(journal, &id, &have)?;
         // Behind with more waiting than so much, and never with less than two pieces:
         // a piece is hashed whole, and is not written by halves.
-        let most = DISK_BEHIND.max(2 * u64::from(info.piece_length));
+        let most = DISK_BEHIND.max(2 * longest_piece(&info));
         let behind = (behind.clone(), behind.begin(most));
         let mut worker = Worker {
             info: info.clone(),
@@ -1911,6 +1922,42 @@ mod tests {
         files.read(1, 0, &mut out).unwrap();
         assert_eq!(out, all[16..32]);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_longest_piece_is_as_long_as_the_files_let_it_be() {
+        use torrent_core::bencode::Item;
+        let read = |info: Item| Info::from_bytes(&info.encode(), &metainfo::Limits::default()).unwrap().0;
+        let megabyte = 1i64 << 20;
+        // Files end to end: a piece, or all there is where that is less.
+        let first = |length: i64, pieces: usize| {
+            read(Item::dict([
+                ("length", Item::from(length)),
+                ("name", Item::from("one")),
+                ("piece length", Item::from(megabyte)),
+                ("pieces", Item::from(vec![0u8; 20 * pieces])),
+            ]))
+        };
+        assert_eq!((longest_piece(&first(10, 1)), longest_piece(&first(5 * megabyte, 5))), (10, 1 << 20));
+        // Every file beginning a piece: the longest file, or a piece where that is
+        // less, whatever the first of them is.
+        let second = |lengths: &[i64]| {
+            let leaf = |length: &i64| {
+                Item::dict([(
+                    "",
+                    Item::dict([("length", Item::from(*length)), ("pieces root", Item::from(vec![1u8; 32]))]),
+                )])
+            };
+            let tree = lengths.iter().enumerate().map(|(at, length)| (format!("file {at}"), leaf(length)));
+            read(Item::dict([
+                ("file tree", Item::dict(tree)),
+                ("meta version", Item::from(2i64)),
+                ("name", Item::from("many")),
+                ("piece length", Item::from(megabyte)),
+            ]))
+        };
+        assert_eq!(longest_piece(&second(&[100, 20_000, 7])), 20_000);
+        assert_eq!(longest_piece(&second(&[100, 5 * megabyte])), 1 << 20);
     }
 
     #[test]
