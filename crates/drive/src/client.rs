@@ -32,6 +32,7 @@ use tokio::{
 use torrent_core::{
     Bitfield, InfoHash, PeerId, choice, hash,
     magnet::Magnet,
+    merkle::PieceLayers,
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
@@ -1848,7 +1849,12 @@ impl Whole {
             ..shared.config.torrent.clone()
         };
         let missing = layout.size() - have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum::<u64>();
-        let torrent = Torrent::new(layout, have, config);
+        let mut torrent = Torrent::new(layout, have, config);
+        // One of the second version only is asked what the pieces of its files are to
+        // hash to, by whoever has no more than its description: and says.
+        if let Some(layers) = info.piece_layers().filter(|_| info.v1_pieces.is_none()) {
+            torrent.give_hashes(PieceLayers::new(info.piece_length, layers));
+        }
         let mut whole = Whole { info, torrent, disk: Some(disk), air: HashMap::new(), wanted: 0, left: 0, missing };
         // Nobody is connected yet, and nothing is said to anybody for this.
         whole.want(chosen, Time::START);

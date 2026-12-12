@@ -458,6 +458,22 @@ impl Info {
         })
     }
 
+    /// The hashes of the pieces of every file of a v2 torrent that is more than a piece,
+    /// by the file's root, as its `.torrent` file has them in `piece layers`: for
+    /// whoever asks what the pieces of a file are to hash to. `None` where they are
+    /// not known.
+    pub fn piece_layers(&self) -> Option<BTreeMap<Sha256Digest, Vec<Sha256Digest>>> {
+        let pieces = self.v2_pieces.as_ref()?;
+        let mut layers = BTreeMap::new();
+        for (file, entry) in self.files.iter().enumerate() {
+            let of_file = self.layout.pieces_of(file);
+            let Some(root) = entry.pieces_root.filter(|_| of_file.len() > 1) else { continue };
+            let layer = pieces.get(of_file.start as usize..of_file.end as usize)?;
+            layers.entry(root).or_insert_with(|| layer.iter().map(|piece| piece.sum).collect());
+        }
+        Some(layers)
+    }
+
     pub fn piece_count(&self) -> u32 {
         self.layout.piece_count()
     }

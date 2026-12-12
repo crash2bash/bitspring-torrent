@@ -20,7 +20,7 @@ use torrent_core::{
     bencode::Item,
     dht::krpc::{self, Body, Query},
     exchange, hash,
-    ids::InfoHash,
+    ids::{InfoHash, Sha256Digest},
     lsd,
     magnet::Magnet,
     merkle,
@@ -29,8 +29,8 @@ use torrent_core::{
     reach::Trust,
     utp,
     wire::{
-        BlockRequest, Decoder, ExtendedHandshake, Handshake, HolepunchMessage, Message, PexFlags, PexMessage, Reserved,
-        UT_HOLEPUNCH, UT_METADATA, UT_PEX,
+        BlockRequest, Decoder, ExtendedHandshake, Handshake, HashRequest, HolepunchMessage, Message, PexFlags,
+        PexMessage, Reserved, UT_HOLEPUNCH, UT_METADATA, UT_PEX,
     },
 };
 use torrent_drive::{
@@ -780,6 +780,35 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     leech.stop().await;
     drop(leeching);
     same(&seed_dir.join("files/second"), &leech_dir.join("files/second"), &files);
+
+    // One that has no more than its description asks what the pieces of the file
+    // that is more than a few are to hash to, and is told, with nothing more wanted
+    // to prove it: four pieces of two blocks, a tree three layers high. What the
+    // blocks of a piece hash to is not kept, and it is told no.
+    let root = parsed.info.files[0].pieces_root.unwrap();
+    let mut stranger = Stranger::shake(seeding.port(), long.truncated()).await;
+    let pieces = HashRequest { pieces_root: root.0, base_layer: 1, index: 0, length: 4, proof_layers: 0 };
+    let blocks = HashRequest { base_layer: 0, ..pieces };
+    for (request, given) in [(pieces, true), (blocks, false)] {
+        stranger.say(Message::HashRequest(request)).await;
+        loop {
+            let frame = stranger.hear().await.expect("an answer");
+            match Decoder::default().decode(&frame).unwrap().unwrap().0 {
+                Message::Hashes { request: answered, hashes } => {
+                    let hashes: Vec<_> = hashes.as_chunks::<32>().0.iter().map(|hash| Sha256Digest(*hash)).collect();
+                    assert!(given && answered == request && hashes == parsed.piece_layers[&root]);
+                    assert!(merkle::verify_hashes(&root, 3, 1, 0, &hashes, &[]));
+                    break;
+                }
+                Message::HashReject(answered) => {
+                    assert!(!given && answered == request);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    drop(stranger);
 
     // One byte of it another, and its files read again: the piece that byte is in is
     // found wrong and no other, and is fetched again.

@@ -515,7 +515,12 @@ that go by the trees, and is not held against the hashes of the first kind it tu
 out to have, which are another word for what its files are and not theirs. Known by
 a link, or by its description alone, one of the second version is not taken: see
 below. Nor is anything asked of a web server for one, whatever it is doing when it
-is given one.
+is given one. A peer that asks what the pieces of a file are to hash to
+(`hash request`), having no more than the description, is told, with the hashes
+above them that prove it, from a tree over the file's pieces that is made when it is
+first asked for and kept: sixty-four times a second for one peer, and told no after
+that, hashes being as much as a block and asked for by one who need not be let ask
+for blocks.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
@@ -730,7 +735,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   nothing having come for nothing, and the tracker was asked by the first twenty
   bytes of its hash. With one byte of a file another and the files read again, eight
   of nine pieces are here and one piece is fetched. By a link to it, its description
-  is fetched and it stands, saying why.
+  is fetched and it stands, saying why. A peer written by hand that asks the one
+  that has it for the hashes of the four pieces of the first file is given them,
+  and they come to the file's root; asking for the hashes of blocks, it is told no.
 - A folder of seven files, three with nothing in them, made a torrent of with pieces
   of 16 KiB, of 256 KiB and of 64 MiB: the hashes are those of its bytes cut at
   every such length, whoever hashed them. A file listed a byte longer or shorter
@@ -870,7 +877,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is closed meanwhile is closed when the system has given up.
 - Of torrents of the second version only: asking peers what its pieces are to hash
   to, without which one known by a link has its description fetched and stands there,
-  saying why; giving that to a peer that asks, who is told no; saying which block of
+  saying why; giving a peer that asks the hashes of the blocks of a piece, which are
+  not kept, and it is told no: nor is what it is given counted against how fast we
+  give; saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
   web servers, which are not asked for one; and going on with one known by a

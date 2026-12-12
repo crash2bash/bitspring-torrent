@@ -272,8 +272,9 @@ wants nothing gives the turn back at once, so there are never more turns than we
 ## What comes next, in order
 
 1. ~~A torrent that downloads, in simulation.~~ Here: `torrent` and `sim`. Left for when
-   there is something to drive them: the hash trees of v2 asked of peers and served to
-   them, and what `suggest` says acted on.
+   there is something to drive them: the hash trees of v2 asked of peers (the hashes
+   of pieces are given to those that ask, `Torrent::give_hashes`), and what `suggest`
+   says acted on.
 2. ~~The same torrent on a real network.~~ Here: `torrent-drive` (`crates/drive`), which
    has the sockets, the disk and the clock: TCP, HTTP and UDP trackers, pieces hashed in
    memory and written in one go, and a journal of what was written so that a torrent taken
@@ -289,7 +290,8 @@ end of a file that is read while it comes fetched with its beginning, how a trac
 did not answer told one way from another, a node of the DHT going by a number made
 from the address it is seen at, a tracker told when more is wanted after all, and the
 pieces of a torrent that is made hashed on threads of their own, and a torrent of the
-second version only fetched and given from its file. `vendor/README.md` is the list.
+second version only fetched and given from its file, with what its pieces are to
+hash to given to peers that ask. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).
