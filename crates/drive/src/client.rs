@@ -31,8 +31,10 @@ use tokio::{
 };
 use torrent_core::{
     Bitfield, InfoHash, PeerId, choice, hash,
+    ids::Sha256Digest,
+    layout::BLOCK,
     magnet::Magnet,
-    merkle::PieceLayers,
+    merkle::FileTree,
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
@@ -339,6 +341,9 @@ pub(crate) enum Event {
     Dht(Found),
     /// One on the network this machine is on says it has this torrent, there.
     Local(SocketAddr),
+    /// The tree over the pieces of the file with this root was made, for peers that ask
+    /// for hashes of it; or could not be.
+    Tree(Sha256Digest, Option<FileTree>),
     /// Something reads a file of the torrent while it comes.
     Stream(Ask),
     /// Whoever has the torrent says which of its files it wants, or asks about them.
@@ -1852,8 +1857,8 @@ impl Whole {
         let mut torrent = Torrent::new(layout, have, config);
         // One of the second version only is asked what the pieces of its files are to
         // hash to, by whoever has no more than its description: and says.
-        if let Some(layers) = info.piece_layers().filter(|_| info.v1_pieces.is_none()) {
-            torrent.give_hashes(PieceLayers::new(info.piece_length, layers));
+        if info.v1_pieces.is_none() {
+            torrent.give_hashes(info.clone());
         }
         let mut whole = Whole { info, torrent, disk: Some(disk), air: HashMap::new(), wanted: 0, left: 0, missing };
         // Nobody is connected yet, and nothing is said to anybody for this.
@@ -2378,6 +2383,12 @@ impl Running {
             Event::Dht(Found::Peers(peers)) if self.in_the_dht() => self.found(peers, true),
             Event::Dht(Found::Peers(_)) => {}
             Event::Local(addr) => self.came_forward(addr),
+            Event::Tree(root, tree) => {
+                let now = self.now();
+                if let Some(whole) = self.whole() {
+                    whole.torrent.give_tree(root, tree, now);
+                }
+            }
             Event::Dht(Found::Searched { .. }) if !self.in_the_dht() => {}
             Event::Dht(Found::Searched { asked, told }) => {
                 self.searched = Some((asked, told));
@@ -3320,6 +3331,20 @@ impl Running {
                         // piece is wrong, and fetches it again.
                         None => whole.torrent.checked(piece, torrent_core::torrent::Checked::Bad, now),
                     }
+                }
+                // A tree over more pieces than are hashed here, where everything of the
+                // torrent waits meanwhile: it is made on a thread for such things, and
+                // comes as an event like any other. To a torrent whose files were read
+                // again since, it is still the tree of that file.
+                Output::Grow { pieces_root } => {
+                    let (info, events) = (whole.info.clone(), self.events.clone());
+                    tokio::spawn(async move {
+                        let grown = tokio::task::spawn_blocking(move || {
+                            let layer = info.pieces_under(&pieces_root)?.iter().map(|piece| piece.sum).collect();
+                            FileTree::over_pieces(layer, info.piece_length / BLOCK)
+                        });
+                        let _ = events.send(Event::Tree(pieces_root, grown.await.ok().flatten())).await;
+                    });
                 }
                 Output::Save { piece } => {
                     let bytes = u64::from(whole.info.layout.piece_len(piece));

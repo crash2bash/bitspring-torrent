@@ -518,9 +518,12 @@ below. Nor is anything asked of a web server for one, whatever it is doing when 
 is given one. A peer that asks what the pieces of a file are to hash to
 (`hash request`), having no more than the description, is told, with the hashes
 above them that prove it, from a tree over the file's pieces that is made when it is
-first asked for and kept: sixty-four times a second for one peer, and told no after
-that, hashes being as much as a block and asked for by one who need not be let ask
-for blocks.
+first asked for and kept; nothing of it is held before that but what the torrent's
+file said. The tree of a file of more than sixty-five thousand pieces is made on a
+thread for such things, and those that asked meanwhile are answered when it is
+there. Hashes are looked for sixty-four times a second for one peer, who is told no
+after that, and go to it no faster than blocks may, in turn with them: they are as
+much as a block, and are asked for by one who need not be let ask for blocks.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
@@ -878,8 +881,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of torrents of the second version only: asking peers what its pieces are to hash
   to, without which one known by a link has its description fetched and stands there,
   saying why; giving a peer that asks the hashes of the blocks of a piece, which are
-  not kept, and it is told no: nor is what it is given counted against how fast we
-  give; saying which block of
+  not kept, and it is told no; saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
   web servers, which are not asked for one; and going on with one known by a

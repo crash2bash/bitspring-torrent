@@ -436,48 +436,68 @@ impl FileTree {
     }
 }
 
-/// The hashes of the pieces of a torrent's files, of those that are more than a piece:
-/// what a `hash request` is answered from by one that has the torrent's file, or was
-/// given as much by others. The hashes of blocks are not here, and nobody is told them.
+/// The trees over the pieces of a torrent's files, of those that are more than a piece:
+/// what a `hash request` is answered from by one that knows what the pieces of the
+/// files are to hash to. The hashes of blocks are not here, and nobody is told them.
 ///
-/// The tree over a file's pieces is made when it is first asked for, and is there from
-/// then on: twice as much again as the hashes of its pieces, for a file somebody asked
-/// about, and nothing for the others.
+/// A file's tree is put here when it has been made of the hashes of its pieces, and is
+/// here from then on: twice as much as those hashes, for a file somebody asked about.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PieceLayers {
     blocks_per_piece: u32,
-    /// By the file's root: the hashes of its pieces, until its tree is made of them.
-    waiting: BTreeMap<Sha256Digest, Vec<Sha256Digest>>,
+    /// By the file's root.
     grown: BTreeMap<Sha256Digest, FileTree>,
 }
 
 impl PieceLayers {
-    /// Of files by their roots, each with the hashes of its pieces as `piece layers` has
-    /// them. They are taken as they are: that they come to the root is for whoever read
-    /// them to have seen ([`verify_piece_layer`]).
-    pub fn new(piece_length: u32, layers: BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> PieceLayers {
-        PieceLayers { blocks_per_piece: piece_length / BLOCK, waiting: layers, grown: BTreeMap::new() }
+    pub fn new(piece_length: u32) -> PieceLayers {
+        PieceLayers { blocks_per_piece: piece_length / BLOCK, grown: BTreeMap::new() }
+    }
+
+    /// Whether the tree of the file with this root is here.
+    pub fn has(&self, pieces_root: &Sha256Digest) -> bool {
+        self.grown.contains_key(pieces_root)
+    }
+
+    /// Whether a `hash request` could be answered from the tree over a file of so many
+    /// pieces: it keeps to the rules ([`FileTree::prove`]) and asks for nothing below
+    /// the hashes of pieces. Asked before the tree is made, so that a request there is
+    /// no answer to costs no hashing.
+    pub fn may_be_asked(&self, pieces: u64, base_layer: u32, index: u32, length: u32, proof_layers: u32) -> bool {
+        let Some(levels) = levels_of(self.blocks_per_piece) else { return false };
+        let height = levels.saturating_add(height_of(pieces));
+        base_layer >= levels && asked_rightly(height, base_layer, index, length, proof_layers).is_some()
+    }
+
+    /// Makes the tree of a file of the hashes of its pieces, as `piece layers` has them.
+    /// They are taken as they are: that they come to the root is for whoever read them
+    /// to have seen ([`verify_piece_layer`]). This hashes as many times as the file has
+    /// pieces: [`PieceLayers::put`] is for a tree that was made somewhere it may take long.
+    pub fn grow(&mut self, pieces_root: Sha256Digest, layer: Vec<Sha256Digest>) -> bool {
+        match FileTree::over_pieces(layer, self.blocks_per_piece) {
+            Some(tree) => self.put(pieces_root, tree),
+            None => return false,
+        }
+        true
+    }
+
+    /// The tree of the file with this root, made already.
+    pub fn put(&mut self, pieces_root: Sha256Digest, tree: FileTree) {
+        self.grown.insert(pieces_root, tree);
     }
 
     /// The answer to a `hash request` for the file with this root, as [`FileTree::prove`]
-    /// gives it. `None`, which is answered with `hash reject`, for a file that is not
-    /// known or is no more than a piece, for a layer below that of the pieces, and for a
-    /// request that breaks the rules: which is seen before anything is hashed for it.
+    /// gives it. `None`, which is answered with `hash reject`, for a file whose tree is
+    /// not here, for a layer below that of the pieces, and for a request that breaks
+    /// the rules.
     pub fn prove(
-        &mut self,
+        &self,
         pieces_root: &Sha256Digest,
         base_layer: u32,
         index: u32,
         length: u32,
         proof_layers: u32,
     ) -> Option<(Vec<Sha256Digest>, Vec<Sha256Digest>)> {
-        if let Some(layer) = self.waiting.get(pieces_root) {
-            let levels = levels_of(self.blocks_per_piece)?;
-            let height = levels.checked_add(height_of(layer.len() as u64))?;
-            asked_rightly(height, base_layer, index, length, proof_layers).filter(|_| base_layer >= levels)?;
-            let layer = self.waiting.remove(pieces_root)?;
-            self.grown.insert(*pieces_root, FileTree::over_pieces(layer, self.blocks_per_piece)?);
-        }
         self.grown.get(pieces_root)?.prove(base_layer, index, length, proof_layers)
     }
 }
@@ -901,15 +921,17 @@ mod tests {
             let layer = piece_layer(&leaves(blocks), 4);
             let above = FileTree::over_pieces(layer.clone(), 4).unwrap();
             assert_eq!((above.height(), above.root()), (whole.height(), whole.root()), "{blocks} blocks");
-            let layers = BTreeMap::from([(whole.root(), layer)]);
-            let mut kept = PieceLayers::new(4 * BLOCK, layers);
-            // Nothing is made of what is asked for wrongly, or of a file nobody has:
-            // a layer below the pieces', a run that is no power of two, a root unknown.
+            let mut kept = PieceLayers::new(4 * BLOCK);
+            let pieces = layer.len() as u64;
+            // What is asked for wrongly is seen to be before anything is made of it: a
+            // layer below the pieces', a run that is no power of two or begins where
+            // none does, a layer above the root.
             for (base, index, length, proof) in [(0, 0, 2, 0), (1, 0, 2, 0), (2, 0, 3, 0), (2, 1, 2, 0), (9, 0, 2, 0)] {
-                assert_eq!(kept.prove(&whole.root(), base, index, length, proof), None);
+                assert!(!kept.may_be_asked(pieces, base, index, length, proof));
             }
+            assert_eq!((kept.has(&whole.root()), kept.prove(&whole.root(), 2, 0, 2, 0)), (false, None));
+            assert!(kept.grow(whole.root(), layer) && kept.has(&whole.root()));
             assert_eq!(kept.prove(&sha256(b"nobody's"), 2, 0, 2, 0), None);
-            assert!(kept.grown.is_empty() && kept.waiting.len() == 1);
             for base in 0..whole.height() {
                 for length in [2u32, 4, 8] {
                     for index in (0..16).step_by(length as usize) {
@@ -922,11 +944,11 @@ mod tests {
                                 "{blocks}: {base} {index} {length}"
                             );
                             assert_eq!(kept.prove(&whole.root(), base, index, length, proof), from_pieces);
+                            assert_eq!(kept.may_be_asked(pieces, base, index, length, proof), from_pieces.is_some());
                         }
                     }
                 }
             }
-            assert!(kept.waiting.is_empty() && kept.grown.len() == 1);
         }
         // Pieces of no length a torrent has make no tree.
         assert_eq!(FileTree::over_pieces(leaves(3), 3), None);

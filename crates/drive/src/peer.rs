@@ -577,8 +577,9 @@ async fn read<E>(
 }
 
 /// Writes what there is to write, as much at once as has gathered. A block waits its
-/// turn under what may go, and nothing else waits behind it: what is said to a peer
-/// besides blocks is little, and some of it is what keeps blocks coming from it.
+/// turn under what may go, and so do hashes of a file's tree, which are as much as a
+/// block and asked for as cheaply. Nothing else waits behind them: what else is said
+/// to a peer is little, and some of it is what keeps blocks coming from it.
 async fn write<E>(
     mut socket: WriteHalf,
     mut cipher: Option<Rc4>,
@@ -590,33 +591,45 @@ async fn write<E>(
 ) -> String {
     let mut bytes = greeting;
     let mut blocks = Vec::new();
-    // The blocks that wait, in the order they are to go, and the wait of the first.
-    let mut held: VecDeque<(BlockRequest, Vec<u8>)> = VecDeque::new();
+    // What waits, in the order it is to go, and the wait of the first: a block, with
+    // what asked for it, or a message as it is written.
+    let mut held: VecDeque<(Option<BlockRequest>, Vec<u8>)> = VecDeque::new();
     let mut turn: Option<Wait> = None;
-    let put = |bytes: &mut Vec<u8>, blocks: &mut Vec<BlockRequest>, (request, data): (BlockRequest, Vec<u8>)| {
-        encode_piece_header(request.piece, request.begin, data.len() as u32, bytes);
-        bytes.extend_from_slice(&data);
-        blocks.push(request);
+    let put =
+        |bytes: &mut Vec<u8>, blocks: &mut Vec<BlockRequest>, (request, data): (Option<BlockRequest>, Vec<u8>)| {
+            if let Some(request) = request {
+                encode_piece_header(request.piece, request.begin, data.len() as u32, bytes);
+                blocks.push(request);
+            }
+            bytes.extend_from_slice(&data);
+        };
+    let take = |bytes: &mut Vec<u8>, held: &mut VecDeque<(Option<BlockRequest>, Vec<u8>)>, what: ToPeer| match what {
+        ToPeer::Message(message @ Outgoing::Hashes { .. }) => {
+            let mut written = Vec::new();
+            message.as_message().encode(&mut written);
+            held.push_back((None, written));
+        }
+        ToPeer::Message(message) => message.as_message().encode(bytes),
+        ToPeer::Block { request, data } => held.push_back((Some(request), data)),
     };
     loop {
-        // What can go now: every block whose turn it is, and everything else.
+        // What can go now: everything that waits whose turn it is, and everything else.
         loop {
             while turn.is_none()
                 && let Some((_, data)) = held.front()
             {
                 turn = limits.going(data.len());
                 if turn.is_none()
-                    && let Some(block) = held.pop_front()
+                    && let Some(waited) = held.pop_front()
                 {
-                    put(&mut bytes, &mut blocks, block);
+                    put(&mut bytes, &mut blocks, waited);
                 }
             }
             if bytes.len() >= WRITE_AT_ONCE {
                 break;
             }
             match to_write.try_recv() {
-                Ok(ToPeer::Message(message)) => message.as_message().encode(&mut bytes),
-                Ok(ToPeer::Block { request, data }) => held.push_back((request, data)),
+                Ok(what) => take(&mut bytes, &mut held, what),
                 Err(_) => break,
             }
         }
@@ -629,14 +642,13 @@ async fn write<E>(
             };
             tokio::select! {
                 what = to_write.recv() => match what {
-                    Some(ToPeer::Message(message)) => message.as_message().encode(&mut bytes),
-                    Some(ToPeer::Block { request, data }) => held.push_back((request, data)),
+                    Some(what) => take(&mut bytes, &mut held, what),
                     None => return "closed by us".to_owned(),
                 },
                 () = its_turn => {
                     turn = None;
-                    if let Some(block) = held.pop_front() {
-                        put(&mut bytes, &mut blocks, block);
+                    if let Some(waited) = held.pop_front() {
+                        put(&mut bytes, &mut blocks, waited);
                     }
                 }
             }
@@ -778,6 +790,43 @@ mod tests {
         limits.disk.done(disk, 600);
         assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), block);
         assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), has);
+        drop(line);
+    }
+
+    #[tokio::test]
+    async fn hashes_of_a_files_tree_go_no_faster_than_blocks_may_and_nothing_else_waits_behind_them() {
+        use crate::limit::{Pair, SpeedLimits};
+        use tokio::io::AsyncReadExt;
+        use torrent_core::wire::HashRequest;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = listener.local_addr().unwrap();
+        let (theirs, ours) = tokio::join!(TcpStream::connect(there), listener.accept());
+        let (mut theirs, ours) = (theirs.unwrap(), ours.unwrap().0);
+        let reading = Reading { socket: Stream::Tcp(ours), cipher: None, already: Vec::new(), at: 0 };
+        let (events, _heard) = mpsc::channel(8);
+        // Thirty-two thousand bytes a second may go, of this torrent: and each answer
+        // is half a second's worth.
+        let limits = Through::of(Pair::new(SpeedLimits::default()), Pair::new(SpeedLimits::of(0, 32_000)));
+        let line =
+            run(Sock { reading, cipher: None }, Vec::new(), Decoder::new(1 << 20), 8, limits, events, |what| what);
+        let request = HashRequest { pieces_root: [7; 32], base_layer: 1, index: 0, length: 512, proof_layers: 0 };
+        let hashes = |with: u8| Outgoing::Hashes { request, hashes: vec![with; 16_000 - 48 - 5] };
+        let began = std::time::Instant::now();
+        for said in [hashes(1), hashes(2), hashes(3), Outgoing::Have(9)] {
+            line.to_write.try_send(ToPeer::Message(said)).unwrap();
+        }
+        // The first at once, there being nothing before it, and what is no hashes
+        // with it; the others each in its turn, and no sooner.
+        let mut heard = vec![0; 16_000 + 9];
+        timeout(HANDSHAKE_WITHIN, theirs.read_exact(&mut heard)).await.unwrap().unwrap();
+        assert_eq!((heard[4], heard[16_000 - 1], &heard[16_000..]), (22, 1, &[0, 0, 0, 5, 4, 0, 0, 0, 9][..]));
+        assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+        for (with, no_sooner) in [(2, 250), (3, 700)] {
+            let mut heard = vec![0; 16_000];
+            timeout(HANDSHAKE_WITHIN, theirs.read_exact(&mut heard)).await.unwrap().unwrap();
+            assert_eq!((heard[4], heard[16_000 - 1]), (22, with));
+            assert!(began.elapsed() >= Duration::from_millis(no_sooner), "{with}: {:?}", began.elapsed());
+        }
         drop(line);
     }
 

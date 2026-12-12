@@ -458,20 +458,14 @@ impl Info {
         })
     }
 
-    /// The hashes of the pieces of every file of a v2 torrent that is more than a piece,
-    /// by the file's root, as its `.torrent` file has them in `piece layers`: for
-    /// whoever asks what the pieces of a file are to hash to. `None` where they are
-    /// not known.
-    pub fn piece_layers(&self) -> Option<BTreeMap<Sha256Digest, Vec<Sha256Digest>>> {
+    /// What the pieces of the file with this root are to hash to, in a v2 torrent, where
+    /// the file is more than a piece: what its `.torrent` file has for it in `piece
+    /// layers`, for whoever asks. `None` where that is not known, or no file has it.
+    pub fn pieces_under(&self, pieces_root: &Sha256Digest) -> Option<&[V2Piece]> {
         let pieces = self.v2_pieces.as_ref()?;
-        let mut layers = BTreeMap::new();
-        for (file, entry) in self.files.iter().enumerate() {
-            let of_file = self.layout.pieces_of(file);
-            let Some(root) = entry.pieces_root.filter(|_| of_file.len() > 1) else { continue };
-            let layer = pieces.get(of_file.start as usize..of_file.end as usize)?;
-            layers.entry(root).or_insert_with(|| layer.iter().map(|piece| piece.sum).collect());
-        }
-        Some(layers)
+        let file = self.files.iter().position(|file| file.pieces_root.as_ref() == Some(pieces_root))?;
+        let of_file = self.layout.pieces_of(file);
+        pieces.get(of_file.start as usize..of_file.end as usize).filter(|pieces| pieces.len() > 1)
     }
 
     pub fn piece_count(&self) -> u32 {
