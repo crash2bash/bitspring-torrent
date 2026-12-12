@@ -80,13 +80,14 @@ pub struct Check {
     pub finished: SystemTime,
     /// How long the reading took.
     pub took: Duration,
-    /// Bytes read: all of the torrent, wanted or not.
+    /// Bytes read, of files wanted or not: all of the torrent's, but for the pieces
+    /// with a byte in a file that is not there or is cut short, which are not read.
     pub read: u64,
     pub pieces: u32,
     /// Pieces that are here and whole.
     pub good: u32,
     /// Pieces that were written down as here and are not: spoiled, or gone with their
-    /// file. They are fetched again.
+    /// file. Those of them that are wanted are fetched again.
     pub lost: u32,
     pub lost_bytes: u64,
     /// Pieces that are here and whole and were not written down as here: a file put
@@ -101,7 +102,7 @@ pub struct Check {
 }
 
 impl Check {
-    fn of(info: &Info, before: &Bitfield, have: &Bitfield, took: Duration) -> Check {
+    fn of(info: &Info, before: &Bitfield, have: &Bitfield, read: u64, took: Duration) -> Check {
         let layout = &info.layout;
         let bytes =
             |pieces: &mut dyn Iterator<Item = u32>| pieces.map(|piece| u64::from(layout.piece_len(piece))).sum();
@@ -120,7 +121,7 @@ impl Check {
             asked: false,
             finished: SystemTime::now(),
             took,
-            read: layout.size(),
+            read,
             pieces: have.len(),
             good: have.count(),
             lost: lost().count() as u32,
@@ -904,6 +905,7 @@ impl Disk {
                 let mut have = Bitfield::new(pieces);
                 let mut piece_bytes = Vec::new();
                 let mut told = Instant::now();
+                let mut bytes_read = 0;
                 for piece in 0..pieces {
                     if off.load(Ordering::Relaxed) {
                         let why = "the reading of the torrent's files was called off";
@@ -915,16 +917,20 @@ impl Disk {
                     }
                     piece_bytes.resize(info.layout.piece_len(piece) as usize, 0);
                     let read = files.read(piece, 0, &mut piece_bytes).is_ok();
+                    if read {
+                        bytes_read += piece_bytes.len() as u64;
+                    }
                     if read && info.piece_hash_v1(piece) == Some(hash::sha1(&piece_bytes)) {
                         have.set(piece, true);
                     }
                 }
-                // Called off while the last of it was read: as if before.
+                check = Some(Check::of(&info, &before, &have, bytes_read, began.elapsed()));
+                // Called off while the last of it was read, or while it was made out
+                // what the reading came to: as if before, with nothing written down.
                 if off.load(Ordering::Relaxed) {
                     let why = "the reading of the torrent's files was called off";
                     return Err(io::Error::new(io::ErrorKind::Interrupted, why));
                 }
-                check = Some(Check::of(&info, &before, &have, began.elapsed()));
                 have
             }
         };
@@ -1360,7 +1366,18 @@ mod tests {
         let (disk, _, check) = open(false).unwrap();
         disk.close().unwrap();
         let check = check.unwrap();
-        assert_eq!((check.good, check.lost, check.found), (2, 0, 0));
+        assert_eq!((check.good, check.lost, check.found, check.read), (2, 0, 0, 40));
+        // With the last file gone, the piece that is all of it and the one with two
+        // bytes of it are not read at all: the first sixteen bytes are.
+        fs::remove_file(files_in.join("three/c")).unwrap();
+        let (disk, have, check) = open(false).unwrap();
+        disk.close().unwrap();
+        let check = check.unwrap();
+        assert_eq!((have, check.read, check.lost, check.lost_files.clone()), (having(3, &[0]), 16, 1, vec![(2, 8)]));
+        fs::write(files_in.join("three/c"), &all[30..]).unwrap();
+        let (disk, have, check) = open(false).unwrap();
+        disk.close().unwrap();
+        assert_eq!((have, check.unwrap().found), (having(3, &[0, 2]), 1));
         // And believed as it was written down, nothing is said of a reading.
         let off = AtomicBool::new(false);
         let (disk, have, check) =

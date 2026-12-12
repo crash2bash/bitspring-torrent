@@ -355,14 +355,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut trackers = Vec::new();
     let mut searched = None;
     let (mut was_described, mut was_whole) = (false, handle.stats().finished);
-    if let Some(check) = handle.stats().check {
-        let seconds = check.took.as_secs_f64();
-        println!("the files were read in {seconds:.1} s: {} of {} pieces are here", check.good, check.pieces);
-        if check.lost > 0 {
-            let (lost, files) = (check.lost, check.lost_files.len());
-            println!("{lost} pieces that were here are not, in {files} files: they are fetched again");
-        }
-    }
+    let mut read = false;
     let mut let_in = None;
     let mut second = tokio::time::interval(Duration::from_secs(1));
     loop {
@@ -371,6 +364,19 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             _ = second.tick() => {}
         }
         let stats = handle.stats();
+        // Once: of a torrent named by a link, when what it is has come and its files
+        // have been read, which is after it was added.
+        if let Some(check) = stats.check.as_ref().filter(|_| !read) {
+            read = true;
+            let seconds = check.took.as_secs_f64();
+            println!("the files were read in {seconds:.1} s: {} of {} pieces are here", check.good, check.pieces);
+            if check.lost > 0 {
+                let (lost, files) = (check.lost, check.lost_files.len());
+                println!(
+                    "{lost} pieces that were here are not, in {files} files: those that are wanted are fetched again"
+                );
+            }
+        }
         if client.forwarded() != let_in {
             let_in = client.forwarded();
             match let_in {
