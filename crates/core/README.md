@@ -418,7 +418,8 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    of the app's own, under which there is nothing. A torrent kept in a folder under
    that name has each of its files opened, measured and taken away by the app, and
    is written, read through, given to peers and watched there as any is; what is
-   kept of it besides its files is kept where that always is. Nothing is fetched
+   kept of it besides its files is kept where that always is, and for as long as
+   it is kept there no other storage is known by the name. Nothing is fetched
    somewhere else and copied out when it is whole, which is twice the room and
    twice the writing. The files it is given are to be read and written at any place
    in them, as those on the phone's own storage and its card are. What is done by

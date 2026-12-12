@@ -23,9 +23,11 @@
 //! to or from such a folder, nor looked for under other names, nor put there from
 //! another torrent's.
 //!
-//! A torrent whose files are open goes by the storage that was known by the name
-//! when they were first opened, for as long as it runs: whatever is known by the
-//! name after is for those added after.
+//! For as long as a torrent is kept under a name, from when it is added until it
+//! is stopped or taken away, the storage known by that name is the one it was:
+//! another is not known by it meanwhile, nor is it taken back ([`mount`],
+//! [`unmount`]). What is here by one storage's word is never looked for, written
+//! or taken away in another.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -76,6 +78,22 @@ pub trait Storage: Send + Sync {
 pub(crate) struct Bound {
     at: PathBuf,
     storage: Arc<dyn Storage>,
+    /// Kept by whoever goes by it: while anybody does, the name is this storage's.
+    _held: Arc<()>,
+}
+
+/// Keeps the storage a path is under the one known by its name, for as long as
+/// this is kept ([`hold_storage`]).
+pub struct StorageHeld {
+    _bound: Bound,
+}
+
+/// Keeps the storage a path is under the one known by its name for as long as
+/// what this gives is kept, as a torrent that is kept there does: for whoever looks
+/// at what is there before adding one, so that what was looked at is what it is
+/// added to. Nothing, of a path that is under no storage.
+pub fn hold_storage(path: &Path) -> Option<StorageHeld> {
+    Some(StorageHeld { _bound: Bound::of(path)? })
 }
 
 impl Bound {
@@ -87,9 +105,11 @@ impl Bound {
             return None;
         }
         let path = said(path)?;
-        let (at, storage) =
-            mounted.iter().filter(|(at, _)| path.starts_with(at)).max_by_key(|(at, _)| at.components().count())?;
-        Some(Bound { at: at.clone(), storage: storage.clone() })
+        let known = mounted
+            .iter()
+            .filter(|known| path.starts_with(&known.at))
+            .max_by_key(|known| known.at.components().count())?;
+        Some(Bound { at: known.at.clone(), storage: known.storage.clone(), _held: known.held.clone() })
     }
 
     /// The storage, and the part of a path that is under its name: nothing, of a
@@ -99,12 +119,28 @@ impl Bound {
     }
 }
 
-type Mounted = (PathBuf, Arc<dyn Storage>);
+/// A storage, the name it is known by, and what those who go by it keep.
+struct Known {
+    at: PathBuf,
+    storage: Arc<dyn Storage>,
+    held: Arc<()>,
+}
 
-static MOUNTED: RwLock<Vec<Mounted>> = RwLock::new(Vec::new());
+impl Known {
+    /// Whether anybody goes by it now.
+    fn in_use(&self) -> bool {
+        Arc::strong_count(&self.held) > 1
+    }
+}
 
-fn mounted() -> std::sync::RwLockReadGuard<'static, Vec<Mounted>> {
+static MOUNTED: RwLock<Vec<Known>> = RwLock::new(Vec::new());
+
+fn mounted() -> std::sync::RwLockReadGuard<'static, Vec<Known>> {
     MOUNTED.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn in_use() -> io::Error {
+    io::Error::new(io::ErrorKind::ResourceBusy, "torrents are kept in the storage known by this name now")
 }
 
 /// A path as it is said, from the root: nothing is asked of the system, and a name
@@ -120,9 +156,11 @@ fn said(path: &Path) -> Option<PathBuf> {
 
 /// From now, torrents kept in folders under `at` have their files opened by
 /// `storage`. `at` is made a file if nothing is there, and has to be one: see the
-/// module. In place of whatever was known by that name before. For as long as the
-/// process runs, or until it is taken back ([`unmount`]): whoever has torrents there
-/// says so again each time, before they are added.
+/// module. In place of whatever was known by that name before, unless torrents are
+/// kept there now (`io::ErrorKind::ResourceBusy`): they are stopped first. The one
+/// that is known by it already is known by it still. For as long as the process
+/// runs, or until it is taken back ([`unmount`]): whoever has torrents there says
+/// so again each time, before they are added.
 pub fn mount(at: &Path, storage: Arc<dyn Storage>) -> io::Result<()> {
     let wrong = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
     let at = said(at).ok_or_else(|| wrong("a storage is known by a path that goes up nowhere"))?;
@@ -146,19 +184,32 @@ pub fn mount(at: &Path, storage: Arc<dyn Storage>) -> io::Result<()> {
         return Err(wrong("a storage is known by the name of a file, and something else is by this one"));
     }
     let mut mounted = MOUNTED.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-    mounted.retain(|(known, _)| *known != at);
-    mounted.push((at, storage));
+    if let Some(known) = mounted.iter().find(|known| known.at == at) {
+        if std::ptr::addr_eq(Arc::as_ptr(&known.storage), Arc::as_ptr(&storage)) {
+            return Ok(());
+        }
+        if known.in_use() {
+            return Err(in_use());
+        }
+    }
+    mounted.retain(|known| known.at != at);
+    mounted.push(Known { at, storage, held: Arc::new(()) });
     Ok(())
 }
 
 /// Nothing is opened by the storage known by this name any more. Whether there was
-/// one. The file the name is stays: what was kept there is by no path still.
-pub fn unmount(at: &Path) -> bool {
-    let Some(at) = said(at) else { return false };
+/// one. Not while torrents are kept there (`io::ErrorKind::ResourceBusy`): they are
+/// stopped first. The file the name is stays: what was kept there is by no path
+/// still.
+pub fn unmount(at: &Path) -> io::Result<bool> {
+    let Some(at) = said(at) else { return Ok(false) };
     let mut mounted = MOUNTED.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if mounted.iter().any(|known| known.at == at && known.in_use()) {
+        return Err(in_use());
+    }
     let before = mounted.len();
-    mounted.retain(|(known, _)| *known != at);
-    mounted.len() != before
+    mounted.retain(|known| known.at != at);
+    Ok(mounted.len() != before)
 }
 
 /// The storage a path is under, if it is under one, and the part of it that is under
@@ -259,13 +310,27 @@ mod tests {
         assert!(matches!(length_in_storage(&outer.join("a.bin")), Some(Ok(Some(1)))));
         assert!(matches!(anything_in_storage(&outer.join("a")), Some(Ok(false))));
         assert!(length_in_storage(&dir.join("a.bin")).is_none() && anything_in_storage(&dir).is_none());
-        // One that has files open there goes by the storage it found there, whatever
-        // is known by the name after; and by none, for what is not under the name.
+        // While anybody goes by the storage that is known by the name, no other is
+        // known by it, nor is it taken back: but the same is, again.
+        let same: Arc<dyn Storage> = Arc::new(Nothing(1));
+        mount(&outer, same.clone()).unwrap();
         let bound = Bound::of(&outer.join("downloads")).unwrap();
         assert!(Bound::of(&dir.join("made")).is_none() && bound.through(&dir.join("made/x")).is_none());
-        mount(&outer, Arc::new(Nothing(7))).unwrap();
+        let held = hold_storage(&outer.join("elsewhere in it")).unwrap();
+        assert!(hold_storage(&dir.join("made")).is_none());
+        for kept in [Some(bound.clone()), None] {
+            assert_eq!(mount(&outer, Arc::new(Nothing(7))).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+            assert_eq!(unmount(&outer).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+            mount(&outer, same.clone()).unwrap();
+            drop(kept);
+        }
         let still = bound.through(&outer.join("downloads/a.bin")).unwrap();
         assert_eq!((still.0.length(&still.1).unwrap(), still.1), (Some(1), PathBuf::from("downloads/a.bin")));
+        drop(bound);
+        assert_eq!(mount(&outer, Arc::new(Nothing(7))).unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        drop(held);
+        // With nobody going by it, another is.
+        mount(&outer, Arc::new(Nothing(7))).unwrap();
         assert_eq!(which(&outer.join("a.bin")).map(|(is, _)| is), Some(Some(7)));
         mount(&outer, Arc::new(Nothing(1))).unwrap();
         // What is beside it is under none, whatever its name begins with; nor what goes up.
@@ -273,17 +338,18 @@ mod tests {
         assert!(!in_storage(&outer.join("downloads/../../other")));
 
         // One known by a name under another's has what is under its own.
-        MOUNTED.write().unwrap().push((inner.clone(), Arc::new(Nothing(2))));
+        let under = Known { at: inner.clone(), storage: Arc::new(Nothing(2)), held: Arc::new(()) };
+        MOUNTED.write().unwrap().push(under);
         assert_eq!(which(&inner.join("b.bin")), Some((Some(2), PathBuf::from("b.bin"))));
         assert_eq!(which(&outer.join("and/b.bin")), Some((Some(1), PathBuf::from("and/b.bin"))));
-        assert!(unmount(&inner) && !unmount(&inner));
+        assert!(unmount(&inner).unwrap() && !unmount(&inner).unwrap());
         assert_eq!(which(&inner.join("b.bin")), Some((Some(1), PathBuf::from("and/one under/b.bin"))));
 
         // Known by the name again, it is the one said last; taken back, the name
         // stays a file, and what was kept there is by no path.
         mount(&outer, Arc::new(Nothing(3))).unwrap();
         assert_eq!(which(&outer.join("a.bin")).map(|(is, _)| is), Some(Some(3)));
-        assert!(unmount(&outer) && !in_storage(&outer.join("a.bin")) && outer.is_file());
+        assert!(unmount(&outer).unwrap() && !in_storage(&outer.join("a.bin")) && outer.is_file());
         assert!(fs::create_dir_all(outer.join("downloads")).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

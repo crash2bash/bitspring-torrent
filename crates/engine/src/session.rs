@@ -2545,7 +2545,7 @@ mod tests {
         assert!(!something_there(&downloads, None) && !something_there(&downloads, Some(&downloads.join("a"))));
         mount(None);
         assert!(something_there(&downloads, None) && something_there(&downloads, Some(&downloads.join("a"))));
-        assert!(torrent_drive::unmount(&known_as) && !something_there(&downloads, None));
+        assert!(torrent_drive::unmount(&known_as).unwrap() && !something_there(&downloads, None));
         // A folder that may be gone into and not listed is not one with nothing in it.
         #[cfg(unix)]
         {

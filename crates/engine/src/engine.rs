@@ -1027,6 +1027,9 @@ impl Engine {
             of_category.unwrap_or_else(|| settings.download_folder.clone())
         });
         let folder = base.join(&r.subfolder);
+        // Where the folder is not reached by name, whoever opens the files there now is
+        // who opens them when the torrent is added: what is looked at is what is added to.
+        let _held = torrent_drive::hold_storage(&folder);
         // Files of the torrent's names that are there already would be written over wherever
         // they differ from it. That is right for a download left half done and wrong for
         // anything else, and only the person knows which it is.

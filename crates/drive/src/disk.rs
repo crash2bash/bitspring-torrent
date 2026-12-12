@@ -1155,6 +1155,7 @@ impl Files {
             parted: BTreeSet::new(),
         };
         files.paths = Files::places(dir, info, folder, &files.names)?;
+        reached_as_one(dir, &files.paths)?;
         files.apart = files.said_apart(apart);
         files.was_open = vec![false; files.paths.len()];
         // What was kept apart before: each by its name, if it is as long as it should
@@ -1190,7 +1191,9 @@ impl Files {
 
     /// The files are gone by these names from now on.
     fn go_by(&mut self, info: &Info, names: Names) -> io::Result<()> {
-        self.paths = Files::places(&self.dir, info, self.folder, &names)?;
+        let places = Files::places(&self.dir, info, self.folder, &names)?;
+        reached_as_one(&self.dir, &places)?;
+        self.paths = places;
         self.names = names;
         self.open.clear();
         self.was_open = vec![false; self.paths.len()];
@@ -1485,6 +1488,7 @@ impl Files {
     /// it has room for it and those after it, where it can be asked.
     fn move_to(&mut self, info: &Info, to: &Path, how: &How<'_>, carried: &Carried) -> Result<Vec<PathBuf>, NotMoved> {
         let places = Files::places(to, info, self.folder, &self.names).map_err(NotMoved::Refused)?;
+        reached_as_one(to, &places).map_err(NotMoved::Refused)?;
         // What was written is made safe where it is, and nothing is held open by
         // the name it is about to lose. What cannot be made safe is the disk's
         // failing, here as anywhere: it is not written down as safe after.
@@ -1622,6 +1626,7 @@ impl Files {
     /// The folder the files are in is gone to by another name from now on.
     fn known_as(&mut self, info: &Info, to: &Path) -> io::Result<()> {
         let places = Files::places(to, info, self.folder, &self.names)?;
+        reached_as_one(to, &places)?;
         self.open.clear();
         (self.dir, self.paths) = (to.to_owned(), places);
         Ok(())
@@ -1660,22 +1665,23 @@ impl Files {
     /// Takes out of `have` every piece that reaches past the end of a file as it is: a
     /// file that is gone or was cut short does not hold what the journal says it does.
     /// One that whoever opens the files there could not say the length of is neither:
-    /// that is said, and nothing is taken for gone by it.
+    /// that is said, and nothing is taken for gone by it, `have` being whoever
+    /// asked's to throw away.
     fn believe(&self, have: &mut Bitfield) -> io::Result<()> {
-        let mut lengths = Vec::with_capacity(self.paths.len());
-        for path in &self.paths {
-            lengths.push(match path.as_deref().map(|path| (path, self.through(path))) {
-                None => 0,
-                Some((_, Some((storage, within)))) => storage.length(&within)?.unwrap_or(0),
-                Some((path, None)) => fs::metadata(path).map_or(0, |meta| meta.len()),
-            });
-        }
         for (index, path) in self.paths.iter().enumerate() {
-            if path.is_none() {
+            let Some(path) = path else { continue };
+            let extent = self.layout.files()[index];
+            // A file that nothing written down is in is not asked after: what is
+            // kept apart of it is beside the journal, and how long it is says
+            // nothing of that.
+            let in_it = |piece: u32| have.get(piece) && !self.parted.contains(&(piece, index));
+            if !self.layout.pieces_of(index).any(in_it) {
                 continue;
             }
-            let extent = self.layout.files()[index];
-            let length = lengths[index];
+            let length = match self.through(path) {
+                Some((storage, within)) => storage.length(&within)?.unwrap_or(0),
+                None => fs::metadata(path).map_or(0, |meta| meta.len()),
+            };
             if length >= extent.length {
                 continue;
             }
@@ -1718,6 +1724,18 @@ fn none_of(paths: &[Option<PathBuf>], through: &dyn Fn(&Path) -> Option<Through>
 
 /// Whoever opens a file that is not opened by its name, and what it is asked for by.
 type Through = (Arc<dyn storage::Storage>, PathBuf);
+
+/// Says so if a torrent kept in a folder would have a file somewhere that is
+/// reached another way than the folder is: by the name of a storage that is under
+/// a folder reached by name, or by a path that is under one. Its files are all
+/// opened by name or all by one storage, and such a file would be neither.
+fn reached_as_one(dir: &Path, paths: &[Option<PathBuf>]) -> io::Result<()> {
+    if storage::in_storage(dir) || !paths.iter().flatten().any(|path| storage::in_storage(path)) {
+        return Ok(());
+    }
+    let why = "a file of the torrent would be under a name a storage is known by, in a folder that is under none";
+    Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+}
 
 /// Whether not one of a torrent's files is where it would be kept in a folder: as
 /// [`Disk::open`] asks it of a torrent with pieces written down, for whoever knows by

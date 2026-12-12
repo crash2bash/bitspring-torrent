@@ -641,11 +641,15 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     // torrent stands still for it, and nothing that was written down is lost.
     storage.cannot_say.store(true, Relaxed);
     let leeching = client().await;
-    if let Ok(mut leech) = leeching.add(kept(Start::Journal)).await {
-        let stood = until(&mut leech, |stats| stats.error.is_some() || stats.finished).await;
-        assert!(stood.error.is_some_and(|why| why.contains("the card is busy")));
-        leech.stop().await;
-    }
+    let why = match leeching.add(kept(Start::Journal)).await {
+        Ok(mut leech) => {
+            let stood = until(&mut leech, |stats| stats.error.is_some() || stats.finished).await;
+            leech.stop().await;
+            stood.error.unwrap_or_default()
+        }
+        Err(error) => error.to_string(),
+    };
+    assert!(why.contains("the card is busy"), "{why}");
     drop(leeching);
     storage.cannot_say.store(false, Relaxed);
     let leeching = client().await;
@@ -682,10 +686,13 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     let mut leech = leeching.add(kept(Start::Check)).await.unwrap();
     whole(&mut leech).await;
     assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
-    // Whatever is known by the name after, it goes by the one it has its files
-    // open in: here another, that has nothing.
+    // While it is kept there, no other storage is known by the name, nor is this
+    // one taken back: what is here by its word is not looked for in another.
     let another = elsewhere(leech_dir.join("another the person chose"));
-    torrent_drive::mount(&known_as, another.clone()).unwrap();
+    let busy = |refused: std::io::Error| refused.kind() == std::io::ErrorKind::ResourceBusy;
+    assert!(torrent_drive::mount(&known_as, another.clone()).is_err_and(busy));
+    assert!(torrent_drive::unmount(&known_as).is_err_and(busy));
+    torrent_drive::mount(&known_as, storage.clone()).unwrap();
     let third = client().await;
     let mut other = third.add(adding(&torrent, &third_dir, Start::Journal)).await.unwrap();
     whole(&mut other).await;
@@ -694,8 +701,7 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     drop(third);
     same(&chosen.join("downloads/stuff"), &third_dir.join("files/stuff"), &files);
     until(&mut leech, |stats| stats.uploaded == size).await;
-    assert_eq!(another.opened.load(Relaxed), 0);
-    torrent_drive::mount(&known_as, storage.clone()).unwrap();
+    assert!(torrent_drive::mount(&known_as, another.clone()).is_err_and(busy));
 
     // Taken away with its files, they are taken away by whoever opens them there,
     // with the folders that leaves empty: and never the folder it was added to.
@@ -707,9 +713,21 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     assert!(nothing_by_name());
     drop(leeching);
 
+    // A torrent kept in a folder that is reached by name has no file by a name a
+    // storage is known by, nor under one: it would be opened by neither, and what
+    // is by that name is not a file to write a torrent into.
+    let beside = leech_dir.join("by name");
+    let marker = beside.join("files/stuff/two.bin");
+    torrent_drive::mount(&marker, another.clone()).unwrap();
+    let leeching = client().await;
+    assert!(leeching.add(adding(&torrent, &beside, Start::Journal)).await.is_err(), "added over a storage's name");
+    drop(leeching);
+    assert!(torrent_drive::unmount(&marker).unwrap() && fs::metadata(&marker).unwrap().len() == 0);
+    assert_eq!(another.opened.load(Relaxed), 0);
+
     // And with nobody to open the files there any more, nothing is written
     // anywhere for a torrent added there: the name is no folder.
-    assert!(torrent_drive::unmount(&known_as));
+    assert!(torrent_drive::unmount(&known_as).unwrap());
     let leeching = client().await;
     assert!(leeching.add(kept(Start::Journal)).await.is_err(), "added where nothing can be written");
     drop(leeching);

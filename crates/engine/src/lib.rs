@@ -27,7 +27,10 @@ pub use outside::is_local_host;
 /// Folders that are not reached by name, as the one a person chose on a phone is:
 /// whoever opens the files there, and the name it is known by.
 pub mod storage {
-    pub use torrent_drive::{NOT_BY_NAME, Storage, anything_in_storage, in_storage, length_in_storage, mount, unmount};
+    pub use torrent_drive::{
+        NOT_BY_NAME, Storage, StorageHeld, anything_in_storage, hold_storage, in_storage, length_in_storage, mount,
+        unmount,
+    };
 }
 pub use engine::{Engine, Paths};
 pub use model::*;

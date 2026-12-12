@@ -2056,6 +2056,7 @@ impl Client {
             decoder,
             what,
             name,
+            _storage: crate::storage::Bound::of(&dir),
             dir,
             state,
             start,
@@ -3100,6 +3101,10 @@ struct Running {
     decoder: Decoder,
     what: What,
     name: Option<String>,
+    /// The storage its files are kept in, where the folder is not reached by name:
+    /// kept the one known by its name from when the torrent is added until nothing
+    /// more is done with its files, their being taken away included.
+    _storage: Option<crate::storage::Bound>,
     dir: PathBuf,
     state: PathBuf,
     start: Start,

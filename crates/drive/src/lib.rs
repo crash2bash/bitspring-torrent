@@ -36,7 +36,9 @@ pub use make::{Making, Measured, make, measure};
 pub use net::{Network, network};
 pub use peer::{Encryption, Transport};
 pub use portmap::{By, ForwardConfig, Forwarded};
-pub use storage::{NOT_BY_NAME, Storage, anything_in_storage, in_storage, length_in_storage, mount, unmount};
+pub use storage::{
+    NOT_BY_NAME, Storage, StorageHeld, anything_in_storage, hold_storage, in_storage, length_in_storage, mount, unmount,
+};
 pub use stream::FileStream;
 pub use torrent_core::picker::{HIGHEST, NORMAL, Order, SKIP};
 pub use torrent_core::{bitfield::Bitfield, own::OwnAddress, socks::Proxy, torrent::PeerView};
