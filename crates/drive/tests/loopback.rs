@@ -3467,6 +3467,55 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_that_has_to_do_with_nobody_is_looked_at_all_the_same() {
+    let (dir, leech_dir) = (scratch("quiet"), scratch("quiet-leech"));
+    let (tracker, swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(200_000, 71)), (&["b.bin"], bytes(90_000, 72))];
+    let torrent = make(&dir.join("files"), "quiet", &files, 32 * 1024, &[std::slice::from_ref(&tracker)]);
+    // It is here with all of it, found by reading its files, and says how each stands.
+    let seeding = client().await;
+    let mut seed = seeding.add(Add { quiet: true, ..adding(&torrent, &dir, Start::Check) }).await.unwrap();
+    let stats = seed.stats();
+    assert!(stats.finished && stats.left == 0 && stats.trackers.is_empty(), "{stats:?}");
+    let here: Vec<u64> = seed.files().await.unwrap().iter().map(|file| file.here).collect();
+    assert_eq!(here, vec![200_000, 90_000]);
+    // One that goes to it is not answered, and its tracker has heard nothing of it;
+    // nor is anything done with its trackers but to say so.
+    let leeching = client().await;
+    let from: Vec<SocketAddr> = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let alone = || Add { peers: from.clone(), trackers: Vec::new(), ..adding(&torrent, &leech_dir, Start::Journal) };
+    let leech = leeching.add(alone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!((leech.stats().have, seed.stats().peers, seed.stats().uploaded), (0, 0, 0));
+    assert!(swarms.lock().unwrap().told.is_empty());
+    assert!(seed.announce().await.unwrap_err().contains("nobody"));
+    assert!(seed.add_trackers(vec![vec![tracker]]).await.unwrap_err().contains("nobody"));
+    // Its files are read again, and taken to another folder, as any torrent's are.
+    seed.recheck().await.unwrap();
+    timeout(LONG, seed.checked()).await.unwrap().unwrap();
+    assert!(seed.stats().finished && seed.stats().check.is_some());
+    let other = dir.join("other");
+    assert_eq!(seed.move_to(&other).await, Ok(Vec::new()));
+    assert!(fs::read(other.join("quiet/a.bin")).unwrap() == files[0].1);
+    assert!(swarms.lock().unwrap().told.is_empty() && seed.stats().peers == 0);
+    // Stopped, and added to go on, it is a torrent like any other: its tracker
+    // hears of it, and the other has it from this one.
+    seed.stop().await;
+    let going = Add { dir: other, ..adding(&torrent, &dir, Start::Journal) };
+    let mut seed = seeding.add(going).await.unwrap();
+    assert!(seed.stats().finished && seed.stats().trackers.len() == 1);
+    // The other goes to it anew: one that was not answered is not gone to again soon.
+    leech.stop().await;
+    let mut leech = leeching.add(alone()).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut seed, |stats| stats.uploaded == 290_000).await;
+    assert!(!swarms.lock().unwrap().told.is_empty());
+    for dir in [dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrents_files_are_read_behind_it_if_it_is_added_so() {
     let dir = scratch("check-behind");
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_000, 91)), (&["b.bin"], bytes(50_000, 92))];

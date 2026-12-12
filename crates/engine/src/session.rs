@@ -689,6 +689,7 @@ impl Session {
             web_seeds: kept.web_seeds,
             limits: SpeedLimits::default(),
             files: kept.wanted.into(),
+            quiet: false,
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
         *going = Some(handle);

@@ -207,6 +207,17 @@ pub struct Add {
     /// Which of its files are wanted: all of them, unless said otherwise.
     /// [`Handle::set_files`] changes it.
     pub files: Wanted,
+    /// It is here and has to do with nobody: no tracker is asked or told of it,
+    /// nobody of the DHT or near, no web server; no peer is gone to, and one that
+    /// comes is not answered. All else is as of any torrent: its files are read
+    /// ([`Handle::recheck`]), taken to another folder, chosen among and read from,
+    /// and how it stands is said. For one that is stopped and is to be looked at
+    /// still; to have it go on, it is stopped and added without this.
+    ///
+    /// Its trackers are not its own while it stands so: [`Stats::trackers`] has
+    /// none, and nothing is done with them ([`Handle::add_trackers`] and the rest)
+    /// but to say so.
+    pub quiet: bool,
 }
 
 /// Which files of a torrent are wanted.
@@ -241,6 +252,7 @@ impl Add {
             web_seeds: torrent.web_seeds,
             limits: SpeedLimits::default(),
             files: Wanted::All,
+            quiet: false,
         }
     }
 
@@ -265,6 +277,7 @@ impl Add {
             web_seeds: magnet.web_seeds.clone(),
             limits: SpeedLimits::default(),
             files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
+            quiet: false,
         }
     }
 }
@@ -1199,6 +1212,7 @@ impl Client {
             web_seeds,
             limits,
             files,
+            quiet,
         } = add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
@@ -1327,7 +1341,10 @@ impl Client {
             })),
         };
         let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, way);
-        its_trackers.add(trackers);
+        // One that has to do with nobody has no trackers to ask.
+        if !quiet {
+            its_trackers.add(trackers);
+        }
 
         let decoder = match &what {
             What::Here(whole) => Decoder::for_pieces(whole.info.piece_count()),
@@ -1366,6 +1383,7 @@ impl Client {
             disk: 0,
             off,
             told: checking.is_some(),
+            quiet,
             checking,
             again: false,
             check,
@@ -1402,7 +1420,7 @@ impl Client {
         // a name is found to be is somewhere to go, on the word of whoever gave the
         // name. Not where a proxy is to look names up: whoever answers for the name
         // would learn from here that it was asked for.
-        let asked_here = !self.shared.going.proxy.as_deref().is_some_and(|proxy| proxy.names);
+        let asked_here = !quiet && !self.shared.going.proxy.as_deref().is_some_and(|proxy| proxy.names);
         for name in named_peers.into_iter().filter(|_| asked_here).take(MOST_NAMED) {
             let events = events.clone();
             tokio::spawn(async move {
@@ -1430,6 +1448,9 @@ impl Drop for Client {
 /// Who is told which of a torrent's files are still where they were, of those that
 /// were to be there no more.
 type Left = oneshot::Sender<Result<Vec<PathBuf>, String>>;
+
+/// What is said of the trackers of a torrent that has to do with nobody.
+const QUIET: &str = "the torrent has to do with nobody as it stands, and has no trackers";
 
 /// What is wanted of a torrent's trackers.
 pub(crate) enum OfTrackers {
@@ -2291,6 +2312,8 @@ struct Running {
     /// It was added with its files to be read behind it, and it was known what it
     /// is: which is said from the first, and not when they have been read.
     told: bool,
+    /// It has to do with nobody ([`Add::quiet`]).
+    quiet: bool,
     /// What the last reading of its files came to.
     check: Option<Arc<Check>>,
     /// Its files are being taken to another folder.
@@ -2367,6 +2390,11 @@ impl Running {
 
     /// Whether this torrent is one to look for in the DHT: there is a node, and the
     /// torrent is not its tracker's affair alone. One not known yet is looked for.
+    /// It has to do with nobody: it was added so, or it can go no further.
+    fn alone(&self) -> bool {
+        self.quiet || self.error.is_some()
+    }
+
     fn in_the_dht(&self) -> bool {
         self.shared.dht.is_some() && !self.kept_close()
     }
@@ -2377,7 +2405,7 @@ impl Running {
     fn tell_the_network(&mut self) {
         let Some(lsd) = &self.shared.lsd else { return };
         let said = matches!(self.what, What::Here(_));
-        let gone = self.kept_close() || self.error.is_some() || matches!(self.what, What::Still);
+        let gone = self.kept_close() || self.alone() || matches!(self.what, What::Still);
         let command =
             if gone { lsd::Command::Remove(self.swarm) } else { lsd::Command::Add { swarm: self.swarm, said } };
         // How the torrent stands is what is told, and not something that happened once:
@@ -2469,7 +2497,7 @@ impl Running {
     /// it is said only of a torrent known to be anybody's to know of: while only its
     /// hash is known it may yet be its tracker's affair alone, and it is only looked for.
     fn search(&mut self) {
-        let standing = matches!(self.what, What::Still) || self.error.is_some();
+        let standing = matches!(self.what, What::Still) || self.alone();
         if standing || !self.in_the_dht() {
             return;
         }
@@ -3270,6 +3298,9 @@ impl Running {
 
     /// What whoever has the torrent wants of its trackers: how many it was done with.
     fn ask_trackers(&mut self, ask: OfTrackers) -> Result<usize, String> {
+        if self.quiet {
+            return Err(QUIET.to_owned());
+        }
         let done = match ask {
             OfTrackers::Add(tiers) => {
                 if let Some(none) = tiers.iter().flatten().find(|url| !Trackers::is_one(url)) {
@@ -3450,7 +3481,7 @@ impl Running {
             return;
         }
         let opening = matches!(self.what, What::Opening(..));
-        if opening || self.error.is_some() || self.banned.contains(&addr.ip()) {
+        if opening || self.alone() || self.banned.contains(&addr.ip()) {
             return;
         }
         let already = self.lines.iter().find(|(_, conn)| conn.id == theirs.peer_id);
@@ -3660,7 +3691,7 @@ impl Running {
     /// to the torrent a peer that has everything, and is asked as the torrent asks one.
     fn ask_seeds(&mut self) {
         let What::Here(whole) = &self.what else { return };
-        if self.error.is_some() || whole.torrent.is_finished() {
+        if self.alone() || whole.torrent.is_finished() {
             return;
         }
         let mut asking = self.seeds.iter().filter(|seed| seed.asked).count();
@@ -3824,7 +3855,7 @@ impl Running {
     /// whoever sets it says and as other torrents begin and end: it asks for no more
     /// than comes in a few seconds, of its part of what is for them all.
     fn held_to(&mut self) {
-        let fetching = self.error.is_none()
+        let fetching = !self.alone()
             && !self.lines.is_empty()
             && matches!(&self.what, What::Here(whole) if !whole.torrent.is_finished());
         self.fetching.is(fetching);
@@ -3847,7 +3878,7 @@ impl Running {
         let config = &self.shared.config;
         let mut put_off: Vec<(SocketAddr, usize)> = Vec::new();
         while there
-            && self.error.is_none()
+            && !self.alone()
             && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
@@ -3921,7 +3952,7 @@ impl Running {
         let Some(utp) = self.shared.going.utp.clone() else { return };
         // It was tried a moment ago, which is why it is gone to this way: that is not
         // held against it. Being us, or shut out, or here, is.
-        if self.error.is_some()
+        if self.alone()
             || self.banned.contains(&addr.ip())
             || self.passed_over_there(addr)
             || self.dialing.contains_key(&(addr, true))
