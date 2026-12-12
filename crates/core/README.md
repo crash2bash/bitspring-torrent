@@ -379,6 +379,20 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    number it knows a file by; and the reading is of all of it, where the file being
    the very one it was would do.
 
+   A phone's system stops what it will when it will, and has it all started again:
+   so a stop and a start are quick. A torrent that stops makes what was written safe
+   first, and tells its trackers meanwhile; they are waited for after, and by one
+   that has no time (`Engine::shutdown_soon`, `Handle::stop_within`) for no longer
+   than it says, nor is the router. The torrents of a session are stopped all at
+   once, where they were stopped one after another, each for as long as its
+   trackers took. And a journal that says just what is here is taken up as it was
+   left when a torrent's disk is opened (`Journal::as_left`), where it was written
+   anew and made safe each time, which was most of what a start cost: three hundred
+   torrents start in a twentieth of a second where they took near two (the measure
+   is a test that is not run with the others, `a_stop_and_a_start_of_many_torrents_are_timed`).
+   Not yet: storage the person chose on Android, written to directly; and nothing
+   waking the radio that can wait.
+
 ## What it is for
 
 Things users of every client complain of, that an engine can fix and none has:

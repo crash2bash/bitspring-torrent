@@ -1349,22 +1349,52 @@ impl Session {
     /// looked at is looked at no longer. Then the client is closed: nothing is to be
     /// added after.
     pub async fn close(&self) {
+        self.close_within(None).await;
+    }
+
+    /// Closes it as [`Session::close`] does, by one that has no time to speak of, as
+    /// on a phone, whose system stops what it will when it will: what was written is
+    /// made safe and written down as ever, and trackers and the router are told and
+    /// waited for no longer than this ([`torrent_drive::Handle::stop_within`]).
+    pub async fn close_soon(&self, within: Duration) {
+        self.close_within(Some(within)).await;
+    }
+
+    async fn close_within(&self, within: Option<Duration>) {
         // Whatever is being looked at is looked at no longer, and is out of the
         // client before this is done; and nothing is looked at after.
         self.closed.send_replace(true);
         drop(self.looking.write().await);
         let _ = fs::remove_dir_all(self.state.join(KNOWN));
-        for torrent in self.all() {
+        // All of them at once: each has its files to make safe and its trackers to
+        // tell, and one after another is as long as all of them together. Each is
+        // held until all are out: none is put there again meanwhile.
+        let all = self.all();
+        let (mut held, mut stopping) = (Vec::new(), Vec::new());
+        for torrent in &all {
             let mut here = torrent.here.write().await;
             if let Some(Here { handle, .. }) = here.take() {
                 torrent.stopped(handle.stats());
-                handle.stop().await;
+                stopping.push(tokio::spawn(async move {
+                    match within {
+                        Some(within) => handle.stop_within(within).await,
+                        None => handle.stop().await,
+                    }
+                }));
             }
+            held.push(here);
         }
+        for stopped in stopping {
+            let _ = stopped.await;
+        }
+        drop(held);
         self.save();
         // With nothing in it, the client: the router is told we are done, and the DHT
         // writes down whom it knows, for the next start.
-        self.client.close().await;
+        match within {
+            Some(within) => self.client.close_soon(within).await,
+            None => self.client.close().await,
+        }
     }
 
     /// What a torrent is, as it was given or as peers gave it, from what is kept of it:
@@ -2320,6 +2350,127 @@ mod tests {
         assert!(
             seed.stats().finished && !seed.away() && seed.kept().folder == back && seed.kept().found_from.is_none()
         );
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A system that stops what it will gives it no time to say goodbye in: what was
+    /// written is safe at once, and a tracker that is slow to hear is not waited for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn torrents_are_stopped_all_at_once_and_a_tracker_that_does_not_answer_is_not_waited_for() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = scratch("soon");
+        // A tracker that answers each torrent once, and after that hears and says
+        // nothing: as one does that is far away, when the network is going.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tracker = format!("http://{}/announce", listener.local_addr().unwrap());
+        let (asked, stopped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let hears = {
+            let (asked, stopped) = (asked.clone(), stopped.clone());
+            tokio::spawn(async move {
+                let mut kept = Vec::new();
+                loop {
+                    let Ok((mut peer, _)) = listener.accept().await else { return };
+                    let (mut request, mut some) = (Vec::new(), [0; 1024]);
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match peer.read(&mut some).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&some[..read]),
+                            _ => break,
+                        }
+                    }
+                    if String::from_utf8_lossy(&request).contains("event=stopped") {
+                        stopped.fetch_add(1, Ordering::Relaxed);
+                        kept.push(peer);
+                        continue;
+                    }
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    let body = "d8:intervali1800e5:peers0:e";
+                    let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let _ = peer.write_all(answer.as_bytes()).await;
+                }
+            })
+        };
+        let config = Config { local_trackers: true, ..alone() };
+        let state = dir.join("state");
+        let session = Session::start(config.clone(), state.clone()).await.unwrap();
+        let mut seeds = Vec::new();
+        for nth in 0..4u32 {
+            let source = dir.join(format!("files/{nth}"));
+            fs::create_dir_all(&source).unwrap();
+            let bytes: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(nth + 7) >> 3) as u8).collect();
+            fs::write(source.join("a.bin"), &bytes).unwrap();
+            let made = Making { piece_length: 32 * 1024, trackers: vec![vec![tracker.clone()]], ..Making::default() };
+            let (file, read) = torrent_drive::make(&source, made, |_, _| true).unwrap();
+            let new = New { unread: true, trackers: vec![vec![tracker.clone()]], ..new(&file, &read, &source) };
+            seeds.push(session.add(new).await.unwrap().0);
+        }
+        until("the files read and the tracker told", &session, || {
+            seeds.iter().all(|seed| !seed.kept().unread) && asked.load(Ordering::Relaxed) >= 4
+        })
+        .await;
+        let answered = |seed: &Arc<Torrent>| {
+            seed.stats()
+                .trackers
+                .iter()
+                .any(|tracker| matches!(tracker.state, torrent_drive::TrackerState::Answered { .. }))
+        };
+        until("the tracker's answer heard", &session, || seeds.iter().all(answered)).await;
+        // Stopped, with a tenth of a second for whoever is to be told: every one of
+        // them was told, and none was waited for as long as it is given to hear.
+        let began = Instant::now();
+        session.close_soon(Duration::from_millis(100)).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        drop((session, seeds));
+        // And what they had is here the next time, as it was written down.
+        let session = Session::start(config, state).await.unwrap();
+        assert!(session.all().iter().all(|torrent| torrent.stats().finished));
+        until("the trackers told of the stop", &session, || stopped.load(Ordering::Relaxed) >= 4).await;
+        // One after another, and waited for, they would be twenty seconds: together
+        // they are as long as one.
+        let began = Instant::now();
+        session.close().await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(12), "{took:?}");
+        hears.abort();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// How long a stop and a start take, with many torrents: a phone's system stops
+    /// what it will, when it will, and gives it no time to speak of. Said, not held
+    /// to a number: `cargo test -p torrent-engine --release -- --ignored --nocapture a_stop_and`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "a measure, and long"]
+    async fn a_stop_and_a_start_of_many_torrents_are_timed() {
+        let many: usize = std::env::var("MANY").ok().and_then(|many| many.parse().ok()).unwrap_or(300);
+        let dir = scratch("stop-start");
+        let state = dir.join("state");
+        let session = Session::start(alone(), state.clone()).await.unwrap();
+        let mut seeds = Vec::new();
+        for nth in 0..many {
+            let source = dir.join(format!("files/{nth}"));
+            fs::create_dir_all(&source).unwrap();
+            let bytes: Vec<u8> = (0..70_000u32).map(|i| (i.wrapping_mul(nth as u32 + 7) >> 3) as u8).collect();
+            fs::write(source.join("a.bin"), &bytes).unwrap();
+            let made = Making { piece_length: 32 * 1024, ..Making::default() };
+            let (file, read) = torrent_drive::make(&source, made, |_, _| true).unwrap();
+            let (seed, _) = session.add(New { unread: true, ..new(&file, &read, &source) }).await.unwrap();
+            seeds.push(seed);
+        }
+        until("the files read", &session, || seeds.iter().all(|seed| !seed.kept().unread)).await;
+        // A third of them stopped, as some are.
+        for seed in seeds.iter().step_by(3) {
+            session.pause(seed).await;
+        }
+        let began = Instant::now();
+        session.close().await;
+        let stopped = began.elapsed();
+        drop((session, seeds));
+        let began = Instant::now();
+        let session = Session::start(alone(), state).await.unwrap();
+        let started = began.elapsed();
+        let here = session.all().iter().filter(|torrent| torrent.stats().finished).count();
+        println!("{many} torrents: stopped in {stopped:?}, started in {started:?}, {here} whole at once");
         session.close().await;
         fs::remove_dir_all(dir).unwrap();
     }

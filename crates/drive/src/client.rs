@@ -442,7 +442,9 @@ pub(crate) enum Event {
     },
     /// Whoever asked for that would have it given up.
     GiveUpMove,
-    Stop,
+    /// And how long its trackers are waited for at the most, if not for as long as
+    /// they are given to hear it.
+    Stop(Option<Duration>),
     /// Whoever has the torrent wants it stopped and nothing kept of it: nor its
     /// files, if that is said.
     Remove {
@@ -1620,6 +1622,18 @@ impl Client {
     /// closes the port, and tells and writes nothing. Once closed, it is of no use but
     /// to say what it was: torrents in it are to be stopped first.
     pub async fn close(&self) {
+        self.close_within(None).await;
+    }
+
+    /// Closes it as [`Client::close`] does, by one that has no time to speak of: the
+    /// router is told we are done, and waited for no longer than this; what it gave
+    /// us is ours no longer when the time it gave it for is over, if it did not hear.
+    /// What the DHT knows is written down as ever.
+    pub async fn close_soon(&self, router: Duration) {
+        self.close_within(Some(router)).await;
+    }
+
+    async fn close_within(&self, router: Option<Duration>) {
         self.accepting.abort();
         if let Some(watching) = &self.watching {
             watching.abort();
@@ -1629,7 +1643,10 @@ impl Client {
         }
         let mut closing = self.closing.lock().await;
         if let Some(forward) = closing.forward.take() {
-            forward.stop().await;
+            match router {
+                Some(within) => drop(tokio::time::timeout(within, forward.stop()).await),
+                None => forward.stop().await,
+            }
         }
         if let (Some(commands), Some(task)) = (&self.shared.dht, closing.dht.as_mut()) {
             let _ = commands.send(Command::Stop).await;
@@ -1935,6 +1952,7 @@ impl Client {
             dialing: HashMap::new(),
             error: None,
             last_parting: None,
+            parting_within: None,
             rates: Rates::default(),
             disk: 0,
             off,
@@ -2278,7 +2296,17 @@ impl Handle {
     /// Stops it: its trackers are told, and what was written is made safe before this
     /// returns.
     pub async fn stop(self) {
-        let _ = self.events.send(Event::Stop).await;
+        let _ = self.events.send(Event::Stop(None)).await;
+        let _ = self.task.await;
+    }
+
+    /// Stops it as [`Handle::stop`] does, by one that has no time to speak of: what
+    /// was written is made safe before this returns, as ever, and that comes first;
+    /// its trackers are told, and waited for no longer than this. One that has not
+    /// heard by then hears if the client is there long enough after, and else takes
+    /// us for gone when we do not come back to it.
+    pub async fn stop_within(self, trackers: Duration) {
+        let _ = self.events.send(Event::Stop(Some(trackers))).await;
         let _ = self.task.await;
     }
 
@@ -2975,6 +3003,8 @@ struct Running {
     dialing: HashMap<(SocketAddr, bool), Dial>,
     error: Option<String>,
     last_parting: Option<String>,
+    /// How long its trackers are waited for when it stops, if whoever stops it said.
+    parting_within: Option<Duration>,
     rates: Rates,
     /// Which of its disks the torrent has: one more each time its files are read again.
     disk: u32,
@@ -3464,7 +3494,10 @@ impl Running {
             Event::Peers(answer) => drop(answer.send(self.peers())),
             Event::Seeds(true, urls, answer) => drop(answer.send(self.add_seeds(urls))),
             Event::Seeds(false, urls, answer) => drop(answer.send(Ok(self.remove_seeds(&urls)))),
-            Event::Stop => return false,
+            Event::Stop(within) => {
+                self.parting_within = within;
+                return false;
+            }
             Event::Remove { files, answer } => {
                 self.removing = Some((files, answer));
                 return false;
@@ -4827,7 +4860,9 @@ impl Running {
             let _ = lsd.send(lsd::Command::Remove(self.swarm)).await;
         }
         self.lines.clear();
-        self.trackers.part().await;
+        // The trackers are told from now, and are waited for when what was written
+        // is safe: that is not kept waiting for a tracker that is slow to hear.
+        let parting = self.trackers.parting();
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
         // What the disk still has to say is heard while it is waited for: it waits
@@ -4866,6 +4901,10 @@ impl Running {
         }
         while let Ok(event) = coming.try_recv() {
             self.moved(Some(event));
+        }
+        match self.parting_within {
+            Some(within) => drop(tokio::time::timeout(within, parting).await),
+            None => parting.await,
         }
         if let Some((files, answer)) = self.removing.take() {
             let (state, swarm, dir, folder) = (self.state.clone(), self.swarm, self.dir.clone(), self.folder);

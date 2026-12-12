@@ -809,10 +809,14 @@ impl Trackers {
         self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
-    /// Waits for the tiers to have said what they say last, the torrent having stopped.
-    pub async fn part(&mut self) {
-        for tier in self.tiers.drain(..) {
-            let _ = tier.await;
+    /// The tiers saying what they say last, the torrent having stopped: to be waited
+    /// for, by whoever has the time. They say it whether they are waited for or not.
+    pub fn parting(&mut self) -> impl Future<Output = ()> + Send + 'static {
+        let tiers = std::mem::take(&mut self.tiers);
+        async move {
+            for tier in tiers {
+                let _ = tier.await;
+            }
         }
     }
 }

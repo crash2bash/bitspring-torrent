@@ -2422,6 +2422,45 @@ impl Journal {
         have
     }
 
+    /// The journal as it was left, to be added to, where it says just what is here:
+    /// each piece once, and nothing after. Nothing is written for it, and nothing
+    /// made safe, which is the most of what it costs to open the disk of a torrent
+    /// whose files are as they were left: and a phone's system stops what it will,
+    /// and has it all started again, torrent after torrent.
+    ///
+    /// It is the file itself that is read, and not what a name in its place leads
+    /// to; and it is not open after: it is opened when there is something to add,
+    /// if it is that very file still, and as long ([`Journal::write_down`]). So
+    /// only where a file can be known again ([`which`]).
+    fn as_left(path: &Path, id: &[u8; 20], have: &Bitfield) -> Option<Journal> {
+        if !cfg!(unix) {
+            return None;
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let mut file = options.open(path).ok()?;
+        let is = file.metadata().ok().filter(|is| is.is_file())?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).ok()?;
+        let (salt, entries) = (Journal::salt(id), bytes.get(HEADER..)?);
+        if bytes[..HEADER] != header(id, have.len()) || entries.len() != 8 * have.count() as usize {
+            return None;
+        }
+        // As many as are here, each of them here, and none twice: all of them, then.
+        let mut said = Bitfield::new(have.len());
+        for found in entries.as_chunks::<8>().0 {
+            let piece = u32::from_le_bytes([found[0], found[1], found[2], found[3]]);
+            if piece >= have.len() || *found != entry(piece, salt) || !have.get(piece) || said.get(piece) {
+                return None;
+            }
+            said.set(piece, true);
+        }
+        let (length, which) = (bytes.len() as u64, which(&is));
+        Some(Journal { file: None, path: path.to_owned(), length, which, salt, pending: Vec::new() })
+    }
+
     /// Writes the journal anew with what is here and nothing else, in place of the old one
     /// all at once, and leaves it open to be added to.
     fn begin(path: &Path, id: &[u8; 20], have: &Bitfield) -> io::Result<Journal> {
@@ -2991,7 +3030,12 @@ impl Disk {
         // What was kept apart of a file that is wanted now goes where it belongs.
         files.choose(apart)?;
         let beside = journal.parent().map(Path::to_owned);
-        let journal = Journal::begin(journal, &id, &have)?;
+        // As it was left, where that is what is here: of a torrent that was not read
+        // anew, and has every file it had.
+        let journal = match Journal::as_left(journal, &id, &have).filter(|_| start == Start::Journal) {
+            Some(as_left) => as_left,
+            None => Journal::begin(journal, &id, &have)?,
+        };
         // Behind with more waiting than so much, and never with less than two pieces:
         // a piece is hashed whole, and is not written by halves.
         let most = DISK_BEHIND.max(2 * longest_piece(&info));
@@ -3779,10 +3823,13 @@ mod tests {
         written(&disk, 1);
         rested(&disk);
         assert_eq!(Journal::read(&journal, &ID, 3).ones().collect::<Vec<_>>(), [0, 1]);
-        // Closed as it rests, it is closed; and what it had is here the next time.
+        // Closed as it rests, it is closed; and what it had is here the next time,
+        // with the journal as it was left: that very file, where one can be known.
         disk.close().unwrap();
+        let was = which(&fs::metadata(&journal).unwrap());
         let (disk, have, _) = open(said.clone()).unwrap();
         assert_eq!(have.ones().collect::<Vec<_>>(), [0, 1]);
+        assert!(cfg!(not(unix)) || which(&fs::metadata(&journal).unwrap()) == was);
         // A journal that is not as it was left when the disk rested is not added
         // to: the disk says so, and does no more.
         fs::write(&journal, b"something else in its place").unwrap();
@@ -4658,6 +4705,48 @@ mod tests {
         drop(Journal::begin(&path, &ID, &having(100, &[0, 3])).unwrap());
         assert_eq!(fs::metadata(&path).unwrap().len(), HEADER as u64 + 16);
         assert_eq!(Journal::read(&path, &ID, 100), having(100, &[0, 3]));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_journal_that_says_just_what_is_here_is_taken_up_as_it_was_left() {
+        let dir = scratch("as-left");
+        let path = dir.join("a.journal");
+        let mut journal = Journal::begin(&path, &ID, &having(100, &[5])).unwrap();
+        journal.pending.push(6);
+        journal.write_down().unwrap();
+        drop(journal);
+        let good = fs::read(&path).unwrap();
+        // Nothing is written for it, and it is not open: it is added to after.
+        let mut journal = Journal::as_left(&path, &ID, &having(100, &[5, 6])).unwrap();
+        assert!(journal.file.is_none() && fs::read(&path).unwrap() == good);
+        journal.pending.push(7);
+        journal.write_down().unwrap();
+        drop(journal);
+        assert_eq!(Journal::read(&path, &ID, 100), having(100, &[5, 6, 7]));
+        // Not one that says more than is here, or less, or other pieces; nor one of
+        // another torrent, or of one with more pieces.
+        fs::write(&path, &good).unwrap();
+        let as_left = |id: &[u8; 20], have: Bitfield| Journal::as_left(&path, id, &have).is_some();
+        assert!(as_left(&ID, having(100, &[5, 6])));
+        assert!(!as_left(&ID, having(100, &[5])) && !as_left(&ID, having(100, &[5, 6, 7])));
+        assert!(!as_left(&ID, having(100, &[5, 7])) && !as_left(&ID, having(100, &[])));
+        assert!(!as_left(&[9; 20], having(100, &[5, 6])) && !as_left(&ID, having(101, &[5, 6])));
+        // Nor one with anything after what it says, or that says a piece twice.
+        let salt = Journal::salt(&ID);
+        fs::write(&path, [&good[..], &[0; 8]].concat()).unwrap();
+        assert!(!as_left(&ID, having(100, &[5, 6])) && !as_left(&ID, having(100, &[0, 5, 6])));
+        fs::write(&path, [&good[..], &entry(5, salt)].concat()).unwrap();
+        assert!(!as_left(&ID, having(100, &[5, 6])) && !as_left(&ID, having(100, &[5, 6, 7])));
+        fs::write(&path, &good[..good.len() - 3]).unwrap();
+        assert!(!as_left(&ID, having(100, &[5, 6])) && !as_left(&ID, having(100, &[5])));
+        // Nor what a name in its place leads to; nor is there one where there is none.
+        fs::write(&path, &good).unwrap();
+        let link = dir.join("b.journal");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(Journal::as_left(&link, &ID, &having(100, &[5, 6])).is_none());
+        assert!(Journal::as_left(&dir.join("none.journal"), &ID, &having(100, &[])).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 

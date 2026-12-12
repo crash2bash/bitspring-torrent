@@ -796,6 +796,17 @@ impl Engine {
 
     /// Stops the session, writing resume data. The engine is of no use after it.
     pub async fn shutdown(&self) {
+        self.shutdown_within(None).await;
+    }
+
+    /// [`Engine::shutdown`], by one that has no time to speak of: a phone's system stops
+    /// what it will when it will. What was written is made safe and written down as ever;
+    /// trackers and the router are told, and waited for no longer than this.
+    pub async fn shutdown_soon(&self, within: Duration) {
+        self.shutdown_within(Some(within)).await;
+    }
+
+    async fn shutdown_within(&self, within: Option<Duration>) {
         // First, so nothing is started or stopped by the queue on the way out.
         self.stopped.store(true, Ordering::Relaxed);
         // A move under way is called off: what was moved is put back, and files that
@@ -808,7 +819,10 @@ impl Engine {
         }
         let _round = self.keeping.lock().await;
         self.count(true);
-        self.session.close().await;
+        match within {
+            Some(within) => self.session.close_soon(within).await,
+            None => self.session.close().await,
+        }
     }
 
     // ---------------------------------------------------------------- reading
