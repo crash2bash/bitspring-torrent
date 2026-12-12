@@ -672,12 +672,9 @@ impl Session {
         let was_given = kept.given;
         let info = tokio::task::spawn_blocking(move || read_given(&given, hash, was_given));
         let info = info.await.map_err(|e| e.to_string())??;
-        // Files that were to be read are read before anything is fetched over them.
-        // Of one whose file is here, as it runs, and not waited for: it is asked
-        // below, at once. Of one that is known by its hash, by the client, when it is
-        // known what it is; which is at once, and is waited for, if that was kept
-        // from another time.
-        let start = if kept.unread && info.is_none() { Start::Check } else { Start::Journal };
+        // Files that were to be read are read before anything is fetched over them,
+        // behind the torrent, which is added meanwhile and says how far that has come.
+        let start = if kept.unread { Start::CheckInBackground } else { Start::Journal };
         let add = Add {
             info: info.map(Arc::new),
             info_hash: hash,
@@ -694,13 +691,6 @@ impl Session {
             files: kept.wanted.into(),
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
-        if kept.unread
-            && start == Start::Journal
-            && let Err(why) = handle.recheck().await
-        {
-            handle.stop().await;
-            return Err(why);
-        }
         *going = Some(handle);
         torrent.kept.lock().unwrap().paused = false;
         Ok(())

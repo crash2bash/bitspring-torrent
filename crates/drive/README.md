@@ -330,7 +330,11 @@ it: it stands as it stood before. What a reading came to is said from then on
 begun with: how long it took, how many bytes were held against the hashes, how many pieces are here and whole, how many were
 written down as here and are not (spoiled, or gone with their file), which files
 those are in and how many bytes of each, and how many are here that were not
-written down, as a file somebody put there is.
+written down, as a file somebody put there is. A torrent added with
+`Start::CheckInBackground` is added at once, and its files are read behind it, with
+nobody connected until they have been: for whoever has many to add and somebody
+watching, to whom it is said how far each has come. Files that cannot be opened are
+then said by the torrent, which stands still, and not by the adding of it.
 
 **The files are taken to another folder, whole or not at all.** `Handle::move_to`
 keeps a torrent's files in another folder from now on, and takes those there are

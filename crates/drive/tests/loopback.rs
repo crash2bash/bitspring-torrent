@@ -3467,6 +3467,39 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrents_files_are_read_behind_it_if_it_is_added_so() {
+    let dir = scratch("check-behind");
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_000, 91)), (&["b.bin"], bytes(50_000, 92))];
+    let torrent = make(&dir.join("files"), "behind", &files, 32 * 1024, &[]);
+    // It is added, and has what is in its files when they have been read: which is
+    // said as any reading of them is, with what it came to.
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &dir, Start::CheckInBackground)).await.unwrap();
+    assert_eq!(seed.stats().name.as_deref(), Some("behind"));
+    whole(&mut seed).await;
+    let stats = seed.stats();
+    assert!(stats.check.is_some() && stats.checking.is_none() && stats.downloaded == 0, "{stats:?}");
+    // And another has it from this one, which is a torrent like any other after.
+    let leech_dir = scratch("check-behind-leech");
+    let leeching = client().await;
+    let from = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers: from, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+
+    // Files that cannot be opened: of one that waits for them to be read, the
+    // adding says so; of one that does not, the torrent does, and stands still.
+    let other = client().await;
+    let inside = |start| Add { state: dir.join("files/behind/kept"), ..adding(&torrent, &dir, start) };
+    assert!(other.add(inside(Start::Check)).await.is_err());
+    let mut refused = other.add(inside(Start::CheckInBackground)).await.unwrap();
+    let stats = until(&mut refused, |stats| stats.error.is_some()).await;
+    assert!(stats.checking.is_none() && !stats.finished, "{stats:?}");
+    for dir in [dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_of_many_files_has_them_straight_in_the_folder_given_if_that_is_asked() {
     let (seed_dir, dir) = (scratch("own-folder-seed"), scratch("own-folder"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one", "a.bin"], bytes(100_000, 81)), (&["b.bin"], bytes(70_000, 82))];

@@ -696,6 +696,12 @@ pub enum Start {
     /// Whatever is in the files is read and hashed, and the journal written anew: for
     /// files that came from somewhere else.
     Check,
+    /// As [`Start::Check`], and not waited for: the torrent is added at once, and its
+    /// files are read behind it, with nobody connected until they have been. How far
+    /// that has come is said as it goes, and what it came to when it is done; and if
+    /// the files cannot be opened, that is said by the torrent, which stands still,
+    /// and not by the adding of it.
+    CheckInBackground,
 }
 
 /// Where in the folder given a torrent of many files has them.
@@ -1581,7 +1587,7 @@ impl Disk {
                 files.believe(&mut have);
                 have
             }
-            Start::Check => {
+            Start::Check | Start::CheckInBackground => {
                 let began = Instant::now();
                 // What was written down as here, to say afterwards what of it is not.
                 let before = Journal::read(journal, &id, pieces);

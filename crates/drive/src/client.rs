@@ -803,6 +803,12 @@ fn checked(info: &Info, only_v2: bool) -> bool {
     }
 }
 
+/// A torrent's disk as it is when the torrent is added: open, or to be opened behind it.
+enum Opened {
+    Now(Disk, Bitfield, Option<Check>),
+    Later(Open),
+}
+
 /// What the disk of a torrent is opened with.
 struct Open {
     swarm: [u8; 20],
@@ -1250,21 +1256,33 @@ impl Client {
                 };
                 let info = info.filter(|info| checked(info, only_v2)).or_else(|| kept().map(Arc::new));
                 let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
-                let with =
-                    Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard: false, behind };
+                // Files that are read behind the torrent are heard of as they are:
+                // it is there to hear. Otherwise nobody is, until it is added.
+                let heard = start == Start::CheckInBackground;
+                let with = Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind };
+                if heard {
+                    return Ok(Some((info, Opened::Later(with))));
+                }
                 let opened = open(info.clone(), with);
-                opened.map(|(disk, have, check)| Some((info, disk, have, check)))
+                opened.map(|(disk, have, check)| Some((info, Opened::Now(disk, have, check))))
             })
         };
         let opened = match opening.await {
             Ok(opened) => opened,
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
-        let mut check = None;
+        let (mut check, mut checking) = (None, None);
         let what = match opened {
-            Ok(Some((info, disk, have, found))) => {
+            Ok(Some((info, Opened::Now(disk, have, found)))) => {
                 check = found.map(Arc::new);
                 What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files)))
+            }
+            // Its files are read from now, behind it: it is as one whose description
+            // has just come, and goes on from there when they have been.
+            Ok(Some((info, Opened::Later(with)))) => {
+                checking = Some((0, info.piece_count()));
+                let opened = info.clone();
+                What::Opening(info, tokio::task::spawn_blocking(move || open(opened, with)))
             }
             Ok(None) => {
                 let fetch = Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port));
@@ -1278,6 +1296,7 @@ impl Client {
         // What it is called is what its description calls it, whatever the link said.
         let name = match &what {
             What::Here(whole) => Some(whole.info.name.clone()),
+            What::Opening(info, _) => Some(info.name.clone()),
             _ => name,
         };
         let (left, whole, wants_no_more) = match &what {
@@ -1346,7 +1365,7 @@ impl Client {
             rates: Rates::default(),
             disk: 0,
             off,
-            checking: None,
+            checking,
             again: false,
             check,
             moving: None,
@@ -3060,7 +3079,7 @@ impl Running {
         // those of a torrent that is its tracker's affair alone: they were told that
         // its description may be asked of us, which it may not, and to take that
         // back is more than to greet them anew.
-        if self.start == Start::Check || info.private {
+        if self.start != Start::Journal || info.private {
             self.go_back_to(self.lines.keys().copied().collect());
         }
         let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
@@ -3078,7 +3097,7 @@ impl Running {
         });
         // Its files are read from now, if they are to be, and not from when it is
         // first said how far that has come.
-        self.checking = (self.start == Start::Check).then(|| (0, info.piece_count()));
+        self.checking = (self.start != Start::Journal).then(|| (0, info.piece_count()));
         self.what = What::Opening(info, opening);
         self.tell_the_network();
         self.tell();
