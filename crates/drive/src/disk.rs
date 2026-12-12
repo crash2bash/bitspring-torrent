@@ -196,11 +196,12 @@ pub(crate) struct Carried {
 
 /// How a file is given a second name, and how one name in place of another where no
 /// file can have two: neither ever in the place of something that is there. And how
-/// much room there is on the disk a folder is on, if the system says.
+/// much room there is on the disk a folder is on, and in how much at a time it is
+/// given out, if the system says.
 struct How<'a> {
     link: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
     rename: &'a dyn Fn(&Path, &Path) -> io::Result<()>,
-    room: &'a dyn Fn(&Path) -> Option<u64>,
+    room: &'a dyn Fn(&Path) -> Option<(u64, u64)>,
 }
 
 impl How<'_> {
@@ -210,11 +211,11 @@ impl How<'_> {
 
 /// How many bytes can be written on the disk a folder is on, by one who is nobody in
 /// particular; nothing where the system has no way to be asked that is here.
-fn room_at(folder: &Path) -> Option<u64> {
+fn room_at(folder: &Path) -> Option<(u64, u64)> {
     #[cfg(unix)]
     {
         let said = rustix::fs::statvfs(folder).ok()?;
-        Some(said.f_bavail.saturating_mul(said.f_frsize))
+        Some((said.f_bavail.saturating_mul(said.f_frsize), said.f_frsize))
     }
     #[cfg(not(unix))]
     {
@@ -225,21 +226,21 @@ fn room_at(folder: &Path) -> Option<u64> {
 
 /// How much of a disk a file takes: what is empty in it takes none, where the system
 /// says how much is not. A small file that is said to take nothing is kept among the
-/// names, as some disks keep them, and takes what it is long.
-fn on_disk(path: &Path) -> u64 {
+/// names, as some disks keep them, and takes what it is long. On a disk that gives
+/// itself out `unit` bytes at a time it takes whole ones of those: a byte takes one.
+fn on_disk(path: &Path, unit: u64) -> u64 {
     let Ok(is) = fs::metadata(path) else { return 0 };
     #[cfg(unix)]
-    {
+    let taken = {
         const AMONG_THE_NAMES: u64 = 4096;
         match std::os::unix::fs::MetadataExt::blocks(&is).saturating_mul(512) {
             0 if is.len() <= AMONG_THE_NAMES => is.len(),
             taken => is.len().min(taken),
         }
-    }
+    };
     #[cfg(not(unix))]
-    {
-        is.len()
-    }
+    let taken = is.len();
+    taken.div_ceil(unit.max(1)).saturating_mul(unit.max(1))
 }
 
 /// Takes one file to where it is to be: by a second name, or written anew where the
@@ -254,7 +255,7 @@ fn taken(
     written: &AtomicU64,
 ) -> io::Result<Gone> {
     use io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
-    let mut anew = || room().and_then(|()| anew(old, new, written)).map(|()| Gone::Anew);
+    let mut anew = || room().and_then(|()| anew(old, new, written)).map(|_| Gone::Anew);
     match (how.link)(old, new) {
         Ok(()) => Ok(Gone::Named),
         // Something came to be there since it was looked at: it is not ours.
@@ -296,18 +297,85 @@ fn renamed(old: &Path, new: &Path) -> io::Result<()> {
 const ANEW_AT_ONCE: usize = 1 << 20;
 /// What is nothing but zeros for so long, in a file written anew, is not written.
 const EMPTY_FOR: usize = 64 * 1024;
+/// How much of what is read is looked at at a time, to see whether it is anything.
+const LOOKED_AT: usize = 4096;
+
+/// The system does not say where there is something in a file, or what it says is
+/// not to be gone by.
+struct Unsaid;
+
+/// Where, from `at` on, there next is something in a file that the disk keeps what
+/// is empty of as nothing, or that there is nothing more to its end: asked of the
+/// system, which knows without reading it. The file is left there to be read from.
+fn something_from(file: &File, at: u64) -> Result<Option<u64>, Unsaid> {
+    #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
+    match rustix::fs::seek(file, rustix::fs::SeekFrom::Data(at)) {
+        Ok(there) if there >= at => Ok(Some(there)),
+        Err(rustix::io::Errno::NXIO) => Ok(None),
+        _ => Err(Unsaid),
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    {
+        let _ = (file, at);
+        Err(Unsaid)
+    }
+}
+
+/// Whether a disk keeps some of a file as nothing: it takes less than it is long.
+fn has_what_is_empty(file: &File) -> bool {
+    #[cfg(unix)]
+    {
+        let taken = |is: &fs::Metadata| std::os::unix::fs::MetadataExt::blocks(is).saturating_mul(512);
+        file.metadata().is_ok_and(|is| taken(&is) < is.len())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        false
+    }
+}
+
+/// Leaves so much of a file that is being written as nothing, the next of it being
+/// at `next`: passed over if it is long, and written as the zeros it is if not. How
+/// many were written is what is given.
+fn left_empty(into: &mut File, empty: u64, next: u64) -> io::Result<u64> {
+    static NOTHING: [u8; EMPTY_FOR] = [0; EMPTY_FOR];
+    match usize::try_from(empty) {
+        Ok(0) => Ok(0),
+        Ok(short) if short < EMPTY_FOR => into.write_all(&NOTHING[..short]).map(|()| empty),
+        _ => into.seek(SeekFrom::Start(next)).map(|_| 0),
+    }
+}
 
 /// Writes what is in one file into another that has nothing in it. What is nothing
-/// but zeros for long enough is not written but passed over, and reads as zeros
-/// all the same: so a file with half of it still to come takes no more of the new
-/// disk than it did of the old, and is no longer in the writing than what is in it.
-/// `written` is told of every byte that is there, written or not.
-fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<()> {
+/// but zeros for long enough is not written but passed over, wherever in the file it
+/// begins and ends, and reads as zeros all the same: so a file with half of it still
+/// to come takes no more of the new disk than it did of the old. Nor is it read,
+/// where the disk it is on keeps it as nothing and the system says where that is: so
+/// such a file is no longer in the writing than what is in it. `written` is told of
+/// every byte that is there, written or not; how many were written is what is given.
+fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u64> {
     let mut read = vec![0; ANEW_AT_ONCE];
-    let (mut at, mut passed_over) = (0u64, false);
+    let mut put = 0u64;
+    // How far into the file this has come, and how much just before that is nothing
+    // and has been neither written nor passed over yet.
+    let (mut at, mut empty) = (0u64, 0u64);
+    let mut asked = has_what_is_empty(from);
     loop {
-        // As much as there is room for, or all there is: so that what is empty is
-        // told from what is not by the same measure wherever it lies.
+        if asked {
+            let there = match something_from(from, at) {
+                Ok(Some(there)) => there,
+                Ok(None) => from.metadata()?.len().max(at),
+                Err(Unsaid) => {
+                    asked = false;
+                    from.seek(SeekFrom::Start(at))?
+                }
+            };
+            empty += there - at;
+            written.fetch_add(there - at, Ordering::Release);
+            at = there;
+        }
+        // As much as there is room for, or all there is.
         let mut length = 0;
         while length < read.len() {
             match from.read(&mut read[length..]) {
@@ -320,29 +388,42 @@ fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<(
         if length == 0 {
             break;
         }
-        for part in read[..length].chunks(EMPTY_FOR) {
+        // What is something is written as one, with whatever short nothing lies in
+        // it; a long nothing ends it, and is counted on into the next reading.
+        let (mut begun, mut ends) = (None, 0);
+        for (nth, part) in read[..length].chunks(LOOKED_AT).enumerate() {
+            let begins = nth * LOOKED_AT;
             if part.iter().all(|byte| *byte == 0) {
-                passed_over = true;
-            } else {
-                if std::mem::take(&mut passed_over) {
-                    into.seek(SeekFrom::Start(at))?;
-                }
-                into.write_all(part)?;
+                empty += part.len() as u64;
+                continue;
             }
-            at += part.len() as u64;
-            written.fetch_add(part.len() as u64, Ordering::Relaxed);
+            if begun.is_none() || empty >= EMPTY_FOR as u64 {
+                if let Some(begun) = begun {
+                    into.write_all(&read[begun..ends])?;
+                    put += (ends - begun) as u64;
+                }
+                put += left_empty(into, empty, at + begins as u64)?;
+                begun = Some(begins);
+            }
+            (empty, ends) = (0, begins + part.len());
         }
+        if let Some(begun) = begun {
+            into.write_all(&read[begun..ends])?;
+            put += (ends - begun) as u64;
+        }
+        at += length as u64;
+        written.fetch_add(length as u64, Ordering::Release);
     }
     // What is empty at its end is its all the same: it is as long as it was.
-    if passed_over {
+    if empty > 0 {
         into.set_len(at)?;
     }
-    Ok(())
+    Ok(put)
 }
 
 /// Writes a file anew under another name, which nothing has, for whom the old one
 /// was for and nobody else, and makes it safe. `written` is told how far it has come.
-fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<()> {
+fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<u64> {
     let from = File::open(old)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -353,7 +434,8 @@ fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<()> {
         true => into.set_permissions(from.metadata()?.permissions()),
         false => Ok(()),
     };
-    let done = like(&into).and_then(|()| copied(&from, &mut into, written)).and_then(|()| into.sync_all());
+    let done = like(&into).and_then(|()| copied(&from, &mut into, written));
+    let done = done.and_then(|put| into.sync_all().map(|()| put));
     if done.is_err() {
         // Half of it there is nothing there; and it is ours, having been made here.
         drop(into);
@@ -732,27 +814,29 @@ impl Files {
             }
         }
         let length = |path: &Path| fs::metadata(path).map_or(0, |is| is.len());
-        carried.done.store(0, Ordering::Relaxed);
+        // Of how many before how far: whoever reads the one after the other never has
+        // something of nothing.
         carried.of.store(moves.iter().map(|(old, _)| length(old)).sum(), Ordering::Relaxed);
+        carried.done.store(0, Ordering::Release);
         let mut gone: Vec<(&PathBuf, &PathBuf, Gone, Mark)> = Vec::new();
         let mut failed = None;
         let mut asked_of_room = false;
         for (at, (old, new)) in moves.iter().copied().enumerate() {
             let (before, all_of_it) = (carried.done.load(Ordering::Relaxed), length(old));
             // Asked once, of the first that is written anew, for it and all after
-            // it: they go where it goes. A disk that says nothing is not held to it.
+            // it: they go where it goes. Each takes whole ones of what that disk
+            // gives itself out in. A disk that says nothing is not held to it.
             let mut room = || {
                 if std::mem::replace(&mut asked_of_room, true) {
                     return Ok(());
                 }
-                let needed: u64 = moves[at..].iter().map(|(old, _)| on_disk(old)).sum();
-                match new.parent().and_then(|folder| (how.room)(folder)) {
-                    Some(room) if room < needed => {
-                        let what = format!("{needed} bytes are to be written there, and there is room for {room}");
-                        Err(io::Error::new(io::ErrorKind::StorageFull, what))
-                    }
-                    _ => Ok(()),
+                let Some((room, unit)) = new.parent().and_then(|folder| (how.room)(folder)) else { return Ok(()) };
+                let needed: u64 = moves[at..].iter().map(|(old, _)| on_disk(old, unit)).sum();
+                if room < needed {
+                    let what = format!("{needed} bytes are to be written there, and there is room for {room}");
+                    return Err(io::Error::new(io::ErrorKind::StorageFull, what));
                 }
+                Ok(())
             };
             let made = new.parent().map_or(Ok(()), fs::create_dir_all);
             // What it is now: it is not taken away later if it is another by then.
@@ -761,7 +845,7 @@ impl Files {
                 .and_then(|was| Ok((taken(old, new, how, &mut room, &carried.done)?, was)));
             // However it went there, all of it is there now.
             if taken.is_ok() {
-                carried.done.store(before + all_of_it, Ordering::Relaxed);
+                carried.done.store(before + all_of_it, Ordering::Release);
             }
             match taken {
                 Ok((went, was)) => gone.push((old, new, went, was)),
@@ -1312,9 +1396,11 @@ mod tests {
         let dir = scratch("anew");
         let (old, new) = (dir.join("old"), dir.join("new"));
         // Something at its start, a long nothing, something in the middle of that
-        // which begins and ends nowhere in particular, and nothing to its end.
-        let mut content = vec![0u8; 5 * ANEW_AT_ONCE + 12_345];
-        let within = 2 * ANEW_AT_ONCE + EMPTY_FOR - 2;
+        // which begins and ends nowhere in particular, and nothing to its end. Long
+        // enough for a disk that keeps as nothing only what is long to keep it so,
+        // which is when the system is asked where there is something.
+        let mut content = vec![0u8; 40 * ANEW_AT_ONCE + 12_345];
+        let within = 36 * ANEW_AT_ONCE + EMPTY_FOR - 2;
         content[..3].copy_from_slice(b"abc");
         content[within..within + 5].copy_from_slice(b"hello");
         let mut file = File::create(&old).unwrap();
@@ -1324,15 +1410,51 @@ mod tests {
         file.set_len(content.len() as u64).unwrap();
         file.sync_all().unwrap();
         let written = AtomicU64::new(0);
-        anew(&old, &new, &written).unwrap();
+        // What is written of it is what is something in it, and little more.
+        let put = anew(&old, &new, &written).unwrap();
         assert!(fs::read(&new).unwrap() == content);
         assert_eq!(written.load(Ordering::Relaxed), content.len() as u64);
+        assert!((8..=4 * LOOKED_AT as u64).contains(&put), "{put}");
         // Where the disk kept what is empty of the one as nothing, so it does of the
         // other: and that is how much room is asked for.
-        #[cfg(unix)]
-        if on_disk(&old) < content.len() as u64 / 2 {
-            assert!(on_disk(&new) < content.len() as u64 / 2, "{} of {}", on_disk(&new), content.len());
+        if on_disk(&old, 1) < content.len() as u64 / 2 {
+            assert!(on_disk(&new, 1) < content.len() as u64 / 2, "{} of {}", on_disk(&new, 1), content.len());
         }
+        // Nothing that lies across where one reading ends and the next begins, with
+        // something on both sides of it, in a file that is all on the disk: passed
+        // over as it would be anywhere, all of it that is looked at as nothing.
+        let (old, new) = (dir.join("across"), dir.join("across-anew"));
+        let mut content = vec![9u8; 2 * ANEW_AT_ONCE + 77];
+        content[ANEW_AT_ONCE - 40_000..ANEW_AT_ONCE + 40_000].fill(0);
+        fs::write(&old, &content).unwrap();
+        written.store(0, Ordering::Relaxed);
+        let put = anew(&old, &new, &written).unwrap();
+        assert!(fs::read(&new).unwrap() == content);
+        assert_eq!(written.load(Ordering::Relaxed), content.len() as u64);
+        assert_eq!(put, (content.len() - 18 * LOOKED_AT) as u64);
+        // One just short of long enough is written, zeros and all.
+        content[ANEW_AT_ONCE - 40_000..ANEW_AT_ONCE - 8_000].fill(9);
+        let (old, new) = (dir.join("short"), dir.join("short-anew"));
+        fs::write(&old, &content).unwrap();
+        assert_eq!(anew(&old, &new, &written).unwrap(), content.len() as u64);
+        assert!(fs::read(&new).unwrap() == content);
+        // And something and nothing by turns, short and long, as they fall: it is
+        // what it was, to the byte.
+        let (old, new) = (dir.join("turns"), dir.join("turns-anew"));
+        let (mut content, mut chance) = (Vec::new(), 0x2545_f491_4f6c_dd1du64);
+        let mut next = |most: u64| {
+            chance = chance.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            ((chance >> 33) % most) as usize + 1
+        };
+        while content.len() < 3 * ANEW_AT_ONCE {
+            let something = next(20_000);
+            content.extend((0..something).map(|at| (at % 251) as u8 + 1));
+            let nothing = if next(4) == 1 { 50_000 + next(150_000) } else { next(9_000) };
+            content.resize(content.len() + nothing, 0);
+        }
+        fs::write(&old, &content).unwrap();
+        anew(&old, &new, &written).unwrap();
+        assert!(fs::read(&new).unwrap() == content);
         // One that is something to its end, one that is nothing at all, and one with
         // nothing in it; and never in the place of what is there.
         for (name, content) in [("full", vec![7u8; EMPTY_FOR + 1]), ("zeros", vec![0; 3 * EMPTY_FOR]), ("none", vec![])]
@@ -1392,16 +1514,23 @@ mod tests {
         // To another disk, where a file cannot be given a name, and which has not the
         // room for what there is of them: nothing is written there, and it is said.
         let another_disk = |_: &Path, _: &Path| Err(io::Error::from(io::ErrorKind::CrossesDevices));
-        let no_room = |_: &Path| Some(29);
+        let no_room = |_: &Path| Some((29, 1));
         let how = How { link: &another_disk, rename: &will_not, room: &no_room };
         let refused = files.move_to(&info, &new, &how, &Carried::default());
         assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::StorageFull));
         assert!(at(&old, "a").exists() && !at(&new, "a").exists() && !at(&new, "b").exists());
         assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        // Nor with room for the bytes of them and not for the two files they are in,
+        // on a disk that gives itself out in more at a time than either is long.
+        let two_short = |_: &Path| Some((8191, 4096));
+        let how = How { link: &another_disk, rename: &will_not, room: &two_short };
+        let refused = files.move_to(&info, &new, &how, &Carried::default());
+        assert!(matches!(refused, Err(NotMoved::Refused(error)) if error.kind() == io::ErrorKind::StorageFull));
+        assert!(at(&old, "a").exists() && !at(&new, "a").exists());
         // With just the room, or on a disk that does not say how much it has: written
         // anew, and taken away from where it was, with the folder that has nothing in
         // it now. How far it came is all of the two, which is where it is.
-        let (just, unknown) = (|_: &Path| Some(30), |_: &Path| None);
+        let (just, unknown) = (|_: &Path| Some((30, 1)), |_: &Path| None);
         let carried = Carried::default();
         let how = How { link: &another_disk, rename: &will_not, room: &just };
         assert_eq!(files.move_to(&info, &new, &how, &carried).ok(), Some(Vec::new()));

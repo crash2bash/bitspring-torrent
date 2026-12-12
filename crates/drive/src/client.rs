@@ -2973,8 +2973,9 @@ impl Running {
         stats.checking = self.checking;
         stats.check = self.check.clone();
         stats.moved = self.moving.as_ref().map(|carried| {
-            let so_far = |count: &std::sync::atomic::AtomicU64| count.load(Ordering::Relaxed);
-            (so_far(&carried.done), so_far(&carried.of))
+            // How far before of how many: so that something is never of nothing.
+            let done = carried.done.load(Ordering::Acquire);
+            (done, carried.of.load(Ordering::Relaxed))
         });
         // While its files are read again, a tracker is told what it was told before:
         // what is left is not known, and is not said to be nothing or everything.

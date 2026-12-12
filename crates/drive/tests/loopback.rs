@@ -435,6 +435,8 @@ async fn a_torrent_goes_from_one_client_to_another_and_is_not_checked_when_taken
     let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
     whole(&mut leech).await;
     assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    // The tracker hears of it before it stops: one that never did is told nothing.
+    until(&mut leech, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. })).await;
     leech.stop().await;
     // One that started whole completes nothing.
     assert_eq!(
