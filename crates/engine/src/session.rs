@@ -144,6 +144,12 @@ pub(crate) struct Kept {
     /// are not fetched anew. Not so once its files were read and nothing was found.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub had: bool,
+    /// Its files were found in another folder than they were kept in, which is the
+    /// one it is kept in now, and have not been read there yet: where they were
+    /// kept before, and whether they were to be read then. Gone back to, if the
+    /// files that were found are not its own; and nothing, once they were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub found_from: Option<(PathBuf, bool)>,
     #[serde(default)]
     pub stood: Stood,
 }
@@ -619,6 +625,7 @@ impl Session {
             unread,
             named_before,
             had,
+            found_from: None,
             stood,
         };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
@@ -981,7 +988,10 @@ impl Session {
         // read: it is taken out, to be put there anew. So is one whose files may be by
         // other names than they are looked for by: they are given these first, which
         // is done as it is put there.
+        // And one with files that are somewhere by other names: they are looked for
+        // as it is put there, before what is written down of them is written over.
         let anew = torrent.kept().named_before || here.as_ref().is_some_and(|is| is.handle.stats().error.is_some());
+        let anew = anew || (torrent.kept().had && self.somewhere(torrent).await);
         if anew && let Some(Here { handle, .. }) = here.take() {
             torrent.stopped(handle.stats());
             handle.stop().await;
@@ -1148,6 +1158,7 @@ impl Session {
                 // has nothing anywhere: so it stands from now, whatever is written
                 // of how it stood before, for a run that ends without stopping it.
                 (kept.unread, kept.had, changed) = (false, stats.have > 0, true);
+                kept.found_from = None;
                 kept.stood = Stood::of(&stats);
             } else if !kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
                 // A reading nobody here asked for, as of files that were found to be
@@ -1173,6 +1184,15 @@ impl Session {
     /// started by this: what it wants is not here to tell. To be called now and then.
     pub async fn come_back(self: &Arc<Self>) {
         let mut standing = Vec::new();
+        for torrent in self.all() {
+            // Files that were found in another folder, and read, and are not its own:
+            // it is kept where it was again, with nothing written where they are.
+            let not_them = torrent.stats().error.as_deref().is_some_and(torrent_drive::not_them);
+            if not_them && torrent.kept().found_from.is_some() {
+                let (session, torrent) = (self.clone(), torrent.clone());
+                let _ = through(async move { session.back_where_it_was(&torrent).await }).await;
+            }
+        }
         for torrent in self.all() {
             let stands = torrent.error().is_some() || torrent.stats().error.is_some();
             match stands.then(|| torrent.kept()).filter(|kept| kept.had) {
@@ -1229,6 +1249,26 @@ impl Session {
         }
     }
 
+    /// Has a torrent be kept in the folder its files were in before they were found
+    /// in another ([`Kept::found_from`]), as it was then.
+    async fn back_where_it_was(&self, torrent: &Torrent) {
+        let mut here = torrent.here.write().await;
+        let Some((folder, unread)) = torrent.kept().found_from.filter(|_| self.ours(torrent)) else { return };
+        if let Some(Here { handle, .. }) = here.take() {
+            torrent.stopped(handle.stats());
+            handle.stop().await;
+        }
+        tracing::info!("{}: the files found in {} are not its own", torrent.id(), torrent.kept().folder.display());
+        {
+            let mut kept = torrent.kept.lock().unwrap();
+            (kept.folder, kept.unread, kept.found_from) = (folder, unread, None);
+        }
+        let quiet = torrent.paused();
+        let _ = self.put_held(&mut here, torrent, Vec::new(), quiet, false).await;
+        drop(here);
+        self.save();
+    }
+
     /// What is known of the other torrents of the list, for what is theirs on the disk.
     fn others(&self, torrent: &Torrent) -> Vec<Other> {
         let other = |other: &Arc<Torrent>| {
@@ -1256,6 +1296,12 @@ impl Session {
             }
             *sought = Some(Instant::now());
         }
+        self.somewhere(torrent).await
+    }
+
+    /// Whether files of a torrent that are not where they are kept are found
+    /// somewhere. Nothing is changed by this.
+    async fn somewhere(&self, torrent: &Torrent) -> bool {
         let (kept, hash, given, described) =
             (torrent.kept(), torrent.hash, self.given(&torrent.hash), self.state.join(KEPT));
         let others = self.others(torrent);
@@ -1417,48 +1463,86 @@ impl Session {
         // now. Files that may be by other names are not looked for by their own.
         let (had, had_once) = (kept.had && !read, kept.had);
         let (mut folder, by_its_own, described) = (kept.folder.clone(), !kept.named_before, self.state.join(KEPT));
-        let (wanted, others) = (Wanted::from(kept.wanted.clone()), self.others(torrent));
-        let reading = tokio::task::spawn_blocking(move || {
-            let given = read_given_whole(&given, hash, was_given)?;
-            // Of one that was given by a link, by what peers said it is, if they have.
-            let said = match &given {
-                Some(_) => None,
-                None => torrent_drive::described(&described, hash),
-            };
-            let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
-            // Files of one that had them, that are not where they are kept: by
-            // another name, or in another folder, they are the torrent's files
-            // still, and are known by what is in them. Looked for before they are
-            // taken for gone, and fetched again beside themselves; and what is found
-            // is gone by from now. It is out of the client, this torrent.
-            let mut found = None;
-            if let (true, Some(info)) = (had_once && by_its_own, info) {
+        let wanted = Wanted::from(kept.wanted.clone());
+        let reading = {
+            let (folder, described, wanted) = (folder.clone(), described.clone(), wanted.clone());
+            tokio::task::spawn_blocking(move || {
+                let given = read_given_whole(&given, hash, was_given)?;
+                // Of one that was given by a link, by what peers said it is, if they have.
+                let said = match &given {
+                    Some(_) => None,
+                    None => torrent_drive::described(&described, hash),
+                };
+                let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
+                // Whether a file of one that had them is not where it is kept, and
+                // something like it is somewhere: which is seldom, and is all that is
+                // asked of most.
+                let looked = match (had_once && by_its_own, info) {
+                    (true, Some(info)) => {
+                        torrent_drive::found_again(&described, hash, info, &folder, Folder::Own, &wanted, Vec::new)
+                    }
+                    _ => Ok(None),
+                };
+                Ok::<_, String>((given, said, looked.ok().flatten().is_some()))
+            })
+        };
+        let (mut given, mut said, may_be) = reading.await.map_err(|e| e.to_string())??;
+        // Files of one that had them, that are not where they are kept: by another
+        // name, or in another folder, they are the torrent's files still, and are
+        // known by what is in them. Looked for before they are taken for gone, and
+        // fetched again beside themselves: now with what is the other torrents' own,
+        // which is not this one's whatever is in it. It is out of the client, this one.
+        let mut found = None;
+        if may_be {
+            let others = self.others(torrent);
+            let (folder, described, wanted) = (folder.clone(), described.clone(), wanted.clone());
+            let looking = tokio::task::spawn_blocking(move || {
+                let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
                 let not = || own(others, &described);
-                let looked = torrent_drive::found_again(&described, hash, info, &folder, Folder::Own, &wanted, not);
+                let looked = info
+                    .map(|info| torrent_drive::found_again(&described, hash, info, &folder, Folder::Own, &wanted, not));
                 // Not in another folder than whoever asked for them to be read said
                 // they are in: by other names there, if they are.
-                found = looked.ok().flatten().filter(|found| !read || found.folder.is_none()).filter(|found| {
-                    let named = torrent_drive::name_files(&described, hash, &found.names);
-                    named.inspect_err(|e| tracing::warn!("the names its files were found by are not kept: {e}")).is_ok()
-                });
-            }
-            if let Some(now) = found.as_ref().and_then(|found| found.folder.clone()) {
-                folder = now;
-            }
-            let named = torrent_drive::named(&described, hash);
-            let one_file = info.map(|info| one_file(info, &named));
-            let file = one_file.clone().flatten().filter(|_| by_its_own).map(|file| folder.join(file));
-            let away = had && !something_there(&folder, file.as_deref());
-            Ok::<_, String>((given, one_file, away, found))
-        });
-        let (given, one_file, away, found) = reading.await.map_err(|e| e.to_string())??;
+                let found =
+                    looked.and_then(|looked| looked.ok().flatten()).filter(|found| !read || found.folder.is_none());
+                // That what was found could not be written down is said, and the
+                // torrent is not put there: as it is, what it had of the files would
+                // be taken for lost. Another time, then.
+                if let Some(found) = &found {
+                    torrent_drive::name_files(&described, hash, &found.names, found.folder.is_some())
+                        .map_err(|e| format!("where its files were found could not be written down: {e}"))?;
+                }
+                Ok::<_, String>((given, said, found))
+            });
+            (given, said, found) = looking.await.map_err(|e| e.to_string())??;
+        }
+        if let Some(now) = found.as_ref().and_then(|found| found.folder.clone()) {
+            folder = now;
+        }
+        let looking = {
+            let (folder, names) = (folder.clone(), found.as_ref().map(|found| found.names.clone()));
+            tokio::task::spawn_blocking(move || {
+                let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
+                // By the names they were found by, which are not gone by yet.
+                let named = names.unwrap_or_else(|| torrent_drive::named(&described, hash));
+                let one_file = info.map(|info| one_file(info, &named));
+                let file = one_file.clone().flatten().filter(|_| by_its_own).map(|file| folder.join(file));
+                let away = had && !something_there(&folder, file.as_deref());
+                (given, one_file, away)
+            })
+        };
+        let (given, one_file, away) = looking.await.map_err(|e| e.to_string())?;
         *torrent.one_file.lock().unwrap() = one_file;
         if let Some(found) = found {
             // They are read before they are believed, as any that came from somewhere
-            // else: found by what two pieces of each are, which is not all of it.
+            // else: found by what two pieces of each are, which is not all of it. And
+            // are the torrent's from when they have been read, and are what it had.
             {
                 let mut kept_so = torrent.kept.lock().unwrap();
                 if let Some(folder) = &found.folder {
+                    // Where they were kept, to go back to if these are not its own.
+                    let was = (kept_so.folder.clone(), kept_so.unread);
+                    kept_so.found_from.get_or_insert(was);
                     kept_so.folder.clone_from(folder);
                 }
                 kept_so.unread = true;
@@ -2161,6 +2245,69 @@ mod tests {
         assert_eq!(session.named(&seed), [(0, way("One, as I call it.bin"))]);
         session.come_back().await;
         assert!(!seed.away() && seed.kept().folder == shared);
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// What is found is the torrent's when it has been read and is what the torrent
+    /// had: a folder that is like it as far as was looked, and is not it, is left as
+    /// it is, and the torrent is kept where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn files_that_are_like_a_torrents_and_are_not_its_own_are_left_as_they_are() {
+        let dir = scratch("not-them");
+        let (source, state) = (dir.join("seed/as it came"), dir.join("seed/state"));
+        fs::create_dir_all(source.join("deep")).unwrap();
+        let (first, second): (Vec<u8>, Vec<u8>) = (
+            (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 11) as u8).collect(),
+            (0..90_000u32).map(|i| (i % 241) as u8).collect(),
+        );
+        fs::write(source.join("a.bin"), &first).unwrap();
+        fs::write(source.join("deep/b.bin"), &second).unwrap();
+        let (file, read) =
+            torrent_drive::make(&source, Making { piece_length: 32 * 1024, ..Making::default() }, |_, _| true).unwrap();
+        let session = Session::start(alone(), state).await.unwrap();
+        let (seed, _) = session.add(New { unread: true, ..new(&file, &read, &source) }).await.unwrap();
+        until("the files read", &session, || !seed.kept().unread).await;
+
+        // A file given another name while it stands stopped, and its files asked to
+        // be read: looked for first, and not read as gone.
+        session.pause(&seed).await;
+        fs::rename(source.join("a.bin"), source.join("first.bin")).unwrap();
+        session.recheck(&seed).await.unwrap();
+        until("the files read again", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished && seed.paused(), "{:?}", seed.stats().have);
+        assert_eq!(session.named(&seed), [(0, PathBuf::from("first.bin"))]);
+
+        // Its folder taken far away, and beside where it was a folder with files by
+        // the same names, as long, and the same at both ends: found, and read, and
+        // not the torrent's. Nothing is written there, and it is kept where it was.
+        let (like_it, far) = (dir.join("seed/a look-alike"), dir.join("far/away"));
+        let mut nearly = first.clone();
+        nearly[100_000..140_000].fill(0);
+        fs::create_dir_all(like_it.join("deep")).unwrap();
+        fs::write(like_it.join("first.bin"), &nearly).unwrap();
+        fs::write(like_it.join("deep/b.bin"), &second).unwrap();
+        fs::create_dir_all(far.parent().unwrap()).unwrap();
+        fs::rename(&source, &far).unwrap();
+        session.resume(&seed).await.unwrap();
+        assert_eq!((seed.kept().folder, seed.kept().found_from), (like_it.clone(), Some((source.clone(), false))));
+        let not_them = |seed: &Torrent| seed.stats().error.as_deref().is_some_and(torrent_drive::not_them);
+        until("the files found read", &session, || not_them(&seed)).await;
+        session.come_back().await;
+        assert!(seed.away() && seed.kept().folder == source && seed.kept().found_from.is_none() && !seed.kept().unread);
+        assert!(fs::read(like_it.join("first.bin")).unwrap() == nearly && !source.exists());
+        // Nor is it found again: the torrent waits for its files.
+        session.come_back().await;
+        assert!(seed.away() && seed.kept().folder == source, "{:?} {:?}", seed.error(), seed.kept().folder);
+        assert!(seed.kept().stood.finished, "what it had is what is written down of it still");
+        // Its own, beside where it was, is.
+        let back = dir.join("seed/its own again");
+        fs::rename(&far, &back).unwrap();
+        session.come_back().await;
+        until("its own found and read", &session, || !seed.kept().unread && seed.stats().check.is_some()).await;
+        assert!(
+            seed.stats().finished && !seed.away() && seed.kept().folder == back && seed.kept().found_from.is_none()
+        );
         session.close().await;
         fs::remove_dir_all(dir).unwrap();
     }

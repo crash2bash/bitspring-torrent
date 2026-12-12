@@ -893,16 +893,13 @@ impl Engine {
             None => as_kept.get(index).copied().unwrap_or(true),
         };
         // By the name each has now, of those whoever has them gave another: where it is.
-        let named: std::collections::HashMap<usize, PathBuf> = self.session.named(&torrent).into_iter().collect();
+        let named = self.session.named(&torrent);
         let files: Vec<FileEntry> = info
             .iter()
             .flat_map(|info| info.files.iter().enumerate())
             .filter(|(_, f)| !f.padding)
             .map(|(index, f)| {
-                let path = match named.get(&index) {
-                    Some(way) => way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"),
-                    None => f.path.join("/"),
-                };
+                let path = path_now(&named, index, &f.path);
                 FileEntry {
                     index,
                     kind: media::kind(&path),
@@ -2104,7 +2101,10 @@ impl Engine {
             return Ok(folder);
         }
         let info = self.infos.lock().unwrap().get(id).cloned().context("what the torrent is, is not known yet")?;
-        place_in(&folder, info.files.iter().filter(|f| !f.padding).map(|f| f.path.join("/")), path)
+        // By the names the details give them by, which are those they have now.
+        let named = self.session.named(&t);
+        let files = info.files.iter().enumerate().filter(|(_, f)| !f.padding);
+        place_in(&folder, files.map(|(index, f)| path_now(&named, index, &f.path)), path)
             .with_context(|| format!("no such file or folder in the torrent: {path}"))
     }
 
@@ -2802,6 +2802,15 @@ fn tracker_entry(tracker: &Tracker, paused: bool) -> TrackerEntry {
 /// A path inside a torrent with `/` between folders, whatever the OS writes.
 /// Where `path` is under `folder`, if it is one of `files` (paths with `/` between
 /// folders) or a folder of them.
+/// The path of a file of a torrent as it is now, with `/` between folders: by the name
+/// whoever has it gave it, if they did, and else by its own.
+fn path_now(named: &[(usize, PathBuf)], index: usize, own: &[String]) -> String {
+    match named.iter().find(|(file, _)| *file == index) {
+        Some((_, way)) => way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"),
+        None => own.join("/"),
+    }
+}
+
 fn place_in(folder: &Path, mut files: impl Iterator<Item = String>, path: &str) -> Option<PathBuf> {
     files
         .any(|file| file == path || file.strip_prefix(path).is_some_and(|rest| rest.starts_with('/')))

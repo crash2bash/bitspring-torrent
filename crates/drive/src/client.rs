@@ -753,7 +753,11 @@ fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info, Folder
         being_written(torrent.clone()),
         disk::unread_mark(&journal),
         disk::names_path(&journal),
-        disk::names_path(&journal).with_extension("names-new"),
+        being_written(disk::names_path(&journal)),
+        disk::found_path(&journal),
+        being_written(disk::found_path(&journal)),
+        disk::not_path(&journal),
+        being_written(disk::not_path(&journal)),
     ];
     for kept in [journal.clone(), description, torrent].into_iter().chain(unfinished) {
         match std::fs::remove_file(&kept) {
@@ -835,19 +839,30 @@ pub fn found_again(
     disk::found_again(dir, &journal, info, &swarm, folder, &apart, not, &AtomicBool::new(false))
 }
 
-/// Has files of a torrent that is not running be gone by other names than their own
-/// from now on ([`found_again`]): each the way to it from the folder the torrent's
-/// files are in, and all of them, those not said being by their own. It is written
-/// down with it that the torrent's files are to be read before they are believed,
-/// which is done by whoever next adds it to have to do with anybody.
-pub fn name_files(state: &Path, hash: InfoHash, names: &[(usize, PathBuf)]) -> io::Result<()> {
+/// Has files of a torrent that is not running be gone by the names they were found
+/// by ([`found_again`]): each the way to it from the folder the torrent's files are
+/// in, and all of them, those not said being by their own; and `folder`, that it is
+/// in another folder they were found, which is the one the torrent is added with
+/// from now. They are gone by to be read first, which is done by whoever next adds
+/// the torrent to have to do with anybody; and from when they have been read, if
+/// what was written down of them is in them. A file that is not the torrent's by
+/// that is left as it is, and is not found again; and of a folder that has one such,
+/// the torrent says so and stands still ([`not_them`]), with nothing written there.
+pub fn name_files(state: &Path, hash: InfoHash, names: &[(usize, PathBuf)], folder: bool) -> io::Result<()> {
     let not_a_name = || io::Error::new(io::ErrorKind::InvalidInput, "a file's name is not one to write to");
     let mut by = disk::Names::new();
     for (file, way) in names {
         let way: Option<Vec<String>> = way.iter().map(|part| part.to_str().map(str::to_owned)).collect();
         by.insert(*file, way.ok_or_else(not_a_name)?);
     }
-    disk::name(&journal_path(state, &hash.id()), &by)
+    disk::name(&journal_path(state, &hash.id()), &by, folder)
+}
+
+/// Whether what a torrent stands still for ([`Stats::error`]) is that the folder its
+/// files were found in ([`name_files`]) has files that are not its own: it is to be
+/// added with the folder its files were in before.
+pub fn not_them(why: &str) -> bool {
+    why.contains(disk::NOT_THEM)
 }
 
 /// The names a torrent's files are by, of those that are not by their own

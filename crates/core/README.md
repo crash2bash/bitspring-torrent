@@ -359,11 +359,19 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    the one the torrent's files are in, is known by how long it is and by the
    torrent's own hashes of the first and last piece of it that are here; and where not one of them is
    there, the folders beside it are looked at for the torrent's folder by another
-   name. What is found is gone by from then: the names beside the journal
-   (`<hash>.names`), the folder in the list. The files are read against the hashes
-   before they are believed, and the torrent goes on, with nothing fetched again.
-   A torrent that stands still for its files is looked for so now and then. No file
-   that is another torrent's own is taken, and nothing is looked at outside the
+   name. A file that did not all come is as long as what came of it, and is looked
+   for by that. What is found is gone by to be read, and no more (`<hash>.found`):
+   it is the torrent's from when it has been read and every piece that was written
+   down of it is in it, and is then gone by from then on (`<hash>.names`, and the
+   folder in the list). Until then nothing is written to it, and nothing of it is
+   taken away with the torrent. A file that is like the torrent's at both ends and
+   is not it is left as it is, and a folder with one such is not the torrent's:
+   the torrent is kept where it was, and what was found is not found again
+   (`<hash>.not`). The torrent goes on, with nothing fetched again.
+   A torrent that stands still for its files is looked for so now and then, and one
+   whose files are asked to be read is looked for first. No file that is another
+   torrent's own is taken, whatever name its folder is come to by; no name that
+   leads to a folder somewhere else is gone through; and nothing is looked at outside the
    folder the files were in and the one it is in. Not yet: a file with no piece to
    itself; files taken somewhere else altogether, which the system could say by the
    number it knows a file by; and the reading is of all of it, where the file being
