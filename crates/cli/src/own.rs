@@ -224,7 +224,9 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     });
     let _ = std::fs::remove_file(&beside);
     written.with_context(|| format!("writing {}", out.display()))?;
-    let mib = info.layout.size() as f64 / (1024.0 * 1024.0);
+    // Of the files, and not of the filler between them that a torrent of both
+    // versions has in its list.
+    let mib = info.total_size() as f64 / (1024.0 * 1024.0);
     let files = info.files.iter().filter(|file| !file.padding).count();
     println!(
         "{}: {files} files, {mib:.1} MiB in {} pieces of {} KiB",

@@ -182,7 +182,10 @@ of their names, and are refused in another. Each begins a piece, and where nobod
 says how long pieces are that is counted. One of both versions at once is made the
 same way, with a list of its files besides and the hashes of pieces as the first
 version has them: over the files end to end with filler after each that does not
-end a piece, but the last, which is what the reader holds the two halves to. Pieces are a power of two and no
+end a piece, but the last, which is what the reader holds the two halves to. A
+file of its own where the filler is said to be (`.pad`) is refused, and so is one
+file in a folder called as the folder is, which the trees alone would say is in no
+folder. Pieces are a power of two and no
 less than a block, and when nobody says how long, the shortest that makes no more
 than some two thousand of them, up to sixteen megabytes.
 

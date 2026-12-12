@@ -158,6 +158,10 @@ struct Trees {
     layers: BTreeMap<Sha256Digest, Vec<Sha256Digest>>,
 }
 
+/// The folder filler is said to be in, in the list of a torrent of both versions: as
+/// others call it. It is nowhere on a disk.
+const FILLER: &str = ".pad";
+
 /// What filler is: noughts.
 static NOUGHTS: [u8; BLOCK as usize] = [0; BLOCK as usize];
 
@@ -221,6 +225,24 @@ impl Maker {
         let too_deep = |(path, _): &&(Vec<String>, u64)| path.len() > limits.bencode.depth;
         let in_a_tree = plan.has_trees() && !plan.single_file;
         if let Some((path, _)) = plan.files.iter().filter(|_| in_a_tree).find(too_deep) {
+            return Err(Error::Name(path.join("/")));
+        }
+        // One file in a folder, called what the folder is, is in a tree what a file
+        // in no folder is: whoever reads the trees alone would have it elsewhere
+        // than whoever reads the list, in a torrent of both.
+        if let [(path, _)] = &plan.files[..]
+            && in_a_tree
+            && path[..] == [plan.name.clone()]
+        {
+            return Err(Error::Name(plan.name.clone()));
+        }
+        // And in one of both, the filler that is put in the list is called by where
+        // a file of its own might be: to one that does not know filler for what it
+        // is, two things would be one file. No file of the plan is there.
+        let where_filler_is = |(path, _): &&(Vec<String>, u64)| path.first().is_some_and(|first| first == FILLER);
+        if let Some((path, _)) =
+            plan.files.iter().filter(|_| plan.both_versions && !plan.single_file).find(where_filler_is)
+        {
             return Err(Error::Name(path.join("/")));
         }
         for pair in plan.files.windows(2).filter(|_| in_a_tree) {
@@ -426,7 +448,7 @@ impl Maker {
                 let over = length % u64::from(plan.piece_length);
                 if over > 0 && last.is_some_and(|last| at < last) {
                     let filler = u64::from(plan.piece_length) - over;
-                    let path = Item::list([Item::from(".pad"), Item::from(filler.to_string().as_str())]);
+                    let path = Item::list([Item::from(FILLER), Item::from(filler.to_string().as_str())]);
                     files.push(Item::dict([("attr", Item::from("p")), ("length", count(filler)), ("path", path)]));
                 }
             }
@@ -878,7 +900,12 @@ mod tests {
         assert_eq!(made(&[(&["b"], 1), (&["a"], 1)]), Err(Error::Order("a".to_owned())));
         let filler = "_____padding_file_0_if you see this file, please update to BitComet 0.85 or above____";
         assert!(made(&[(&[filler], 6), (&["a"], 5)]).is_err());
-        assert_eq!(made(&[(&[".pad", "16379"], 6), (&["a"], 5), (&["b"], 5)]), Ok(()));
+        // Nor is a file of its own where the filler is said to be; nor one file in a
+        // folder called as the folder is, which its trees would say is in none.
+        let in_its_way = made(&[(&[".pad", "16379"], 6), (&["a"], 5), (&["b"], 5)]);
+        assert_eq!(in_its_way, Err(Error::Name(".pad/16379".to_owned())));
+        assert_eq!(made(&[(&["things"], 5)]), Err(Error::Name("things".to_owned())));
+        assert_eq!(made(&[(&[".padded"], 6), (&["a", ".pad"], 5), (&["things"], 5)]), Ok(()));
     }
 
     #[test]
