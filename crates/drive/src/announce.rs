@@ -1142,6 +1142,11 @@ impl Tier {
             self.asked_next(Some(due.at));
             let waited = sleep_until(due.at);
             tokio::pin!(waited);
+            // When it is asked for what it last heard being so no longer, if that is
+            // sooner than it is asked anyway: apart from that, to be taken back when
+            // what it last heard is so again.
+            let mut news: Option<Instant> = None;
+            let sooner = |due: &Due, news: Option<Instant>| news.map_or(due.at, |news| news.min(due.at));
             loop {
                 tokio::select! {
                     () = &mut waited => break,
@@ -1183,13 +1188,16 @@ impl Tier {
                         if phase == Phase::Paused && !said_paused && reached {
                             waited.as_mut().reset(due.for_news(Instant::now()));
                             self.asked_next(Some(due.at));
-                        } else if reached && matches!(phase, Phase::Paused | Phase::Fetching) {
+                        } else {
                             // Not for what it was last told already: wanted again and
-                            // wanted no more in a moment is no news to it.
-                            if (phase == Phase::Paused) != heard_paused {
-                                waited.as_mut().reset(due.by_hand(Instant::now()));
-                                self.asked_next(Some(due.at));
-                            }
+                            // wanted no more in a moment is no news to it, and it is
+                            // asked when it was to be asked before that.
+                            let changed = reached
+                                && matches!(phase, Phase::Paused | Phase::Fetching)
+                                && (phase == Phase::Paused) != heard_paused;
+                            news = changed.then(|| due.soonest.max(Instant::now()));
+                            waited.as_mut().reset(sooner(&due, news));
+                            self.asked_next(Some(sooner(&due, news)));
                         }
                     }
                     changed = self.word.changed() => {
@@ -1198,8 +1206,9 @@ impl Tier {
                         }
                         let word = *self.word.borrow_and_update();
                         if word.asked != heard.asked {
-                            waited.as_mut().reset(due.by_hand(Instant::now()));
-                            self.asked_next(Some(due.at));
+                            due.by_hand(Instant::now());
+                            waited.as_mut().reset(sooner(&due, news));
+                            self.asked_next(Some(sooner(&due, news)));
                         }
                         let fewer = word.list != heard.list;
                         heard = word;

@@ -403,7 +403,8 @@ asks for as few peers as one that is whole. When more is wanted after all, a tra
 that last heard that no more is fetched is told so, with the regular word, as soon as
 it may be asked by hand: at once where it was asked a minute ago or longer, which is
 how it mostly is, and no sooner than it said. So is having all that is wanted again,
-after the first time. What is wanted and in a moment wanted no more is no news to it.
+after the first time. What is wanted and wanted no more before it was told is no news to
+it: it is asked when it was to be asked before that, and not for this.
 A tracker that first hears of the torrent when it is whole is not told that it
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
@@ -694,10 +695,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
   does not pay.
 - `cargo test -p torrent-drive --test loopback -- --ignored one_that_wants_more`: one
-  that has the one file it wants, and has said so, wants the other, which nobody has:
-  the tracker hears the regular word a minute after it was last asked, and not in
-  the first five seconds; wanting it no more a moment later, it hears nothing in the
-  next three. It takes over a minute, and is run by its name.
+  that has the one file it wants, and has said so, wants the other, which nobody has,
+  and two seconds later wants it no more: the tracker hears nothing, then or when a
+  minute has gone since it was asked. Wanting it then, the tracker hears the regular
+  word at once; wanting it no more, `paused` a minute after that and not in the first
+  three seconds. It takes over two minutes, and is run by its name.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture half_a`: half a
   gibibyte between two clients arrives at 1360 MiB/s and is safe on the disk at 1140 MiB/s
   in the open, and at 643 and 588 MiB/s hidden: the cipher is a byte at a time, on each
