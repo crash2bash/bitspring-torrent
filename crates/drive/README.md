@@ -199,6 +199,18 @@ back for nothing. One a peer says has everything is not gone to at all by one th
 that is a stranger's word, and all it costs to be lied to is that we wait for that
 one to come to us.
 
+**No more peers of a torrent are at one address than may be.**
+`Config::peers_from_one_address` is how many: four, unless it is said otherwise,
+whatever their ports and whichever way they came or were gone to. Several people may
+be behind one address, and all of them are welcome; but one who is there alone is
+not to have every place there is by coming often enough. Over IPv6 it is a network
+of somebody's that is counted, by its first sixty-four bits, an address in it being
+there for the asking. One too many that comes is let go without a word; one too many
+that is heard of is not gone to, and is when it is heard of again, if there is room
+then. And of those that have come and are still saying who they are, for whatever
+torrent, eight at once are from one place and no more: one that comes and says
+nothing, as often as it likes, keeps out that many of the sixty-four and not all.
+
 **A file is read while it comes.** `Handle::stream` gives a file of the torrent as
 something to read and to go about in (`FileStream`), for whatever plays it: the
 engine's own address for players, or anything else. What it asks for and is here is
@@ -574,6 +586,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - One that has a torrent whole, started after one that wants it and knows of nobody,
   is told of that one by the tracker of both and goes to it: all of it is there, and
   the two part; told of it again, the first does not go back.
+- Of three that come from one address to a client that will have two from one, the
+  third is let go without a word, and a fourth is taken when one of the two has gone;
+  told of three at one address, the same client goes to two.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -616,9 +631,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   again by another peer when the first that was asked says nothing at all; and going
   through a hole before a peer has failed to be reached, where it is told of as one
   that cannot be.
-- No more than so many peers from one address, over TCP or uTP: those that come are
-  held in bounds all together (so many saying who they are at once, so many to a
-  torrent), and not each address by itself.
+- Of peers at one address: how many of all the torrents together, each torrent
+  counting its own; those behind one address told from one that is there alone,
+  which nobody outside can; and over uTP, how many are being answered from one
+  place before they are known to be where they say.
 - Going to a peer over the other of TCP and uTP when whoever answers over the one is
   not the peer: the two are one port, and are taken to be one peer's.
 - Of uTP: packets as long as the way takes (they are 1232 bytes, which every way

@@ -2073,6 +2073,70 @@ async fn how_it_stands_with_each_peer_is_said_while_a_torrent_comes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_more_peers_of_a_torrent_are_at_one_address_than_may_be_that_came_or_were_gone_to() {
+    let (seed_dir, leech_dir) = (scratch("crowd-seed"), scratch("crowd-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], bytes(100_000, 12))];
+    let torrent = make(&seed_dir.join("files"), "crowded", &files, 32 * 1024, &[]);
+    let swarm = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash.v1().unwrap().0;
+    let two_from_one = async || {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, peers_from_one_address: 2, ..Config::default() }).await
+    };
+    let seeding = two_from_one().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let port = seeding.port();
+
+    // Two come from this machine, each somebody else by its name and its port, and
+    // are peers. A third from here is let go without a word, whoever it says it is.
+    let mut first = Stranger::shake_as(port, swarm, b'a').await;
+    first.say(Message::HaveNone).await;
+    let mut second = Stranger::shake_as(port, swarm, b'b').await;
+    second.say(Message::HaveNone).await;
+    until(&mut seed, |stats| stats.peers == 2).await;
+    let greeting = |who: u8| {
+        let mut ours = Vec::new();
+        Handshake { reserved: Reserved::ours(false, false), info_hash: swarm, peer_id: PeerId([who; 20]) }
+            .encode(&mut ours);
+        ours
+    };
+    let mut third = Stranger::come(port).await;
+    third.stream.write_all(&greeting(b'c')).await.unwrap();
+    let mut said = Vec::new();
+    timeout(LONG, third.stream.read_to_end(&mut said)).await.expect("the end").ok();
+    assert_eq!((said, seed.stats().peers), (Vec::new(), 2));
+    // One of the two goes, and there is a place for one from here again.
+    drop(first);
+    until(&mut seed, |stats| stats.peers == 1).await;
+    let mut fourth = Stranger::shake_as(port, swarm, b'd').await;
+    fourth.say(Message::HaveNone).await;
+    until(&mut seed, |stats| stats.peers == 2).await;
+    drop((second, fourth));
+    seed.stop().await;
+
+    // And of three at one address that it is told of, one that fetches goes to two:
+    // the third is not gone to while those two are, though they say nothing yet.
+    let mut there = Vec::new();
+    for _ in 0..3 {
+        there.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    let peers = there.iter().map(|listener| listener.local_addr().unwrap()).collect();
+    let leeching = two_from_one().await;
+    let leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    let mut came = Vec::new();
+    for listener in &there[..2] {
+        came.push(timeout(LONG, listener.accept()).await.expect("one that goes to it").unwrap());
+    }
+    assert!(timeout(Duration::from_millis(300), there[2].accept()).await.is_err());
+    assert_eq!(leech.stats().peers, 0);
+    leech.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_that_has_everything_goes_to_those_it_hears_of_who_have_not_heard_of_it() {
     let (seed_dir, leech_dir) = (scratch("goes-seed"), scratch("goes-leech"));
     let (tracker, swarms) = http_tracker().await;

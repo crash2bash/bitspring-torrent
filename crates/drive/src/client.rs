@@ -70,6 +70,12 @@ pub struct Config {
     pub most_peers: usize,
     /// The most peers being reached at once, for one torrent.
     pub dials_at_once: usize,
+    /// The most peers of one torrent that are at one address, whatever their ports and
+    /// whichever way they came or were gone to; over IPv6, in one network of
+    /// somebody's (its first sixty-four bits), where an address costs nothing. Several
+    /// people may be behind one address, and all of them are welcome; but one who is
+    /// there alone is not to have every place there is by coming often enough.
+    pub peers_from_one_address: usize,
     /// How each torrent is to behave.
     pub torrent: torrent_core::torrent::Config,
     /// The node of the DHT, if there is to be one: at the port peers come to, over UDP.
@@ -120,6 +126,7 @@ impl Default for Config {
             listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
             dials_at_once: 8,
+            peers_from_one_address: 4,
             torrent: torrent_core::torrent::Config::default(),
             dht: None,
             encryption: Encryption::default(),
@@ -445,6 +452,52 @@ const UDP_HELD: usize = 4 << 20;
 /// How many peers that came may be saying who they are at once. More are not let in:
 /// each is a socket held for as long as it says nothing.
 const GREETINGS_AT_ONCE: usize = 64;
+/// And how many of them from one place: one that comes and says nothing, as often as
+/// it likes, keeps out no more than that many of the others.
+const GREETINGS_FROM_ONE: usize = 8;
+
+/// Where a peer is, for counting those of one place: its address, and over IPv6 the
+/// network it is in, whoever has one address there having as many as they like.
+fn place(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX))),
+        ip => ip,
+    }
+}
+
+/// Those that came and are saying who they are, by where they came from.
+#[derive(Clone, Default)]
+struct Greeting(Arc<Mutex<HashMap<IpAddr, usize>>>);
+
+/// One of them: it is counted until this is dropped.
+struct Greeted {
+    from: IpAddr,
+    all: Greeting,
+}
+
+impl Greeting {
+    /// One more from there, unless there are as many as may be already.
+    fn one_more(&self, from: IpAddr, most: usize) -> Option<Greeted> {
+        let from = place(from);
+        let mut counts = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let count = counts.get(&from).copied().unwrap_or(0);
+        if count >= most {
+            return None;
+        }
+        counts.insert(from, count + 1);
+        Some(Greeted { from, all: self.clone() })
+    }
+}
+
+impl Drop for Greeted {
+    fn drop(&mut self) {
+        let mut counts = self.all.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match counts.get_mut(&self.from) {
+            Some(count) if *count > 1 => *count -= 1,
+            _ => drop(counts.remove(&self.from)),
+        }
+    }
+}
 /// How many events wait for a torrent's task before those who bring them wait themselves.
 const EVENTS: usize = 4096;
 /// How many messages wait to be written to a peer before it is taken for one that does
@@ -736,6 +789,7 @@ impl Client {
             });
         }
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
+        let greeting = Greeting::default();
         let accepting = tokio::spawn({
             let shared = shared.clone();
             async move {
@@ -752,12 +806,13 @@ impl Client {
                         continue;
                     };
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
+                    let Some(one) = greeting.one_more(addr.ip(), GREETINGS_FROM_ONE) else { continue };
                     let shared = shared.clone();
                     tokio::spawn(async move {
                         // One that comes hidden names its torrent by a hash of its hash.
                         let which = |name: &[u8; 20]| shared.named().get(name).copied();
                         let greeted = peer::greeted(stream, shared.config.encryption, which).await;
-                        drop(turn);
+                        drop((turn, one));
                         let Ok((stream, theirs)) = greeted else { return };
                         let torrent = shared.torrents().get(&theirs.info_hash).cloned();
                         if let Some(torrent) = torrent {
@@ -1784,6 +1839,16 @@ impl Running {
         self.network_owed = matches!(lsd.try_send(command), Err(mpsc::error::TrySendError::Full(_)));
     }
 
+    /// How many peers are where this one is: those that are here, and, if it is asked,
+    /// those being gone to as well. A web server is no peer, for this.
+    fn from_there(&self, ip: IpAddr, with_those_gone_to: bool) -> usize {
+        let there = place(ip);
+        let here = self.lines.values().filter(|conn| conn.seed.is_none() && place(conn.addr.ip()) == there).count();
+        let gone_to = self.dialing.keys().filter(|(addr, _)| with_those_gone_to && place(addr.ip()) == there);
+        // One gone to in the common way and through a hole at once is one peer.
+        here + gone_to.map(|(addr, _)| *addr).collect::<HashSet<_>>().len()
+    }
+
     /// Whether there is no use in going to a peer just heard of: it is being gone to,
     /// or is here, or was tried a moment ago, or is nobody to go to.
     fn no_use_going(&self, addr: SocketAddr) -> bool {
@@ -2638,7 +2703,9 @@ impl Running {
             }
             self.part(key);
         }
-        if self.lines.len() >= self.shared.config.most_peers {
+        // No place for one more, or none for one more from where this one is.
+        let config = &self.shared.config;
+        if self.lines.len() >= config.most_peers || self.from_there(addr.ip(), false) >= config.peers_from_one_address {
             return;
         }
         let key = PeerKey(self.next_key);
@@ -2996,7 +3063,10 @@ impl Running {
             // wants nothing, by one that wants nothing either: not gone to for that.
             let idle = !fetching
                 && self.tried.get(&addr).is_some_and(|tried| tried.idle && tried.at.elapsed() < tried.rest(false));
+            // Or as many are where it is as may be, with those being gone to there: it
+            // is gone to when it is heard of again, if there is room for it then.
             if idle
+                || self.from_there(addr.ip(), true) >= config.peers_from_one_address
                 || self.banned.contains(&addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
@@ -3289,6 +3359,34 @@ mod tests {
         assert!(
             !a_node_is_for("[2001:4860::7]:6881".parse().unwrap()) && !a_node_is_for("[::1]:6881".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn those_of_one_place_are_counted_together_and_no_more_of_them_say_who_they_are_at_once_than_may() {
+        // Over IPv4 a place is an address, however it is written; over IPv6 it is a
+        // network of somebody's, in which an address is to be had for the asking.
+        let v4 = |last: u8| IpAddr::from([10, 0, 0, last]);
+        let v6 = |network: u16, host: u16| IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, host));
+        assert_eq!(place(v4(1)), v4(1));
+        assert_ne!(place(v4(1)), place(v4(2)));
+        assert_eq!(place(IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped())), v4(1));
+        assert_eq!(place(v6(1, 1)), place(v6(1, 2)));
+        assert_ne!(place(v6(1, 1)), place(v6(2, 1)));
+
+        // Two from one place and no third, while those two are there; one from
+        // elsewhere all the same. When one of the two is done there is room for another.
+        let greeting = Greeting::default();
+        let first = greeting.one_more(v6(1, 1), 2).unwrap();
+        let second = greeting.one_more(v6(1, 2), 2).unwrap();
+        assert!(greeting.one_more(v6(1, 3), 2).is_none());
+        assert!(greeting.one_more(v6(2, 3), 2).is_some());
+        drop(first);
+        let third = greeting.one_more(v6(1, 3), 2).unwrap();
+        assert!(greeting.one_more(v6(1, 4), 2).is_none());
+        // Nothing is kept of a place nobody is at, nor of one nobody may come from.
+        drop((second, third));
+        assert!(greeting.one_more(v4(1), 0).is_none());
+        assert!(greeting.0.lock().unwrap().is_empty());
     }
 
     #[test]
