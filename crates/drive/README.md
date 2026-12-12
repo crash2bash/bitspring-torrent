@@ -571,7 +571,7 @@ that reads. Asked for one of the second version only (`Making::second_version`,
 BEP 52), it makes that: every file with the root of a tree of the hashes of its own
 blocks, and the hashes of the pieces of each that is more than a piece beside the
 description, as whoever fetches it is to have them. Its blocks are hashed by the
-thread that reads, which is some 1.5 GiB a second where the pieces of one of the
+thread that reads, which is some 2.4 GiB a second where the pieces of one of the
 first version are hashed at ten. `bst own make` does it from the command line
 (`--v2` for the second version), and writes over nothing that is there.
 
@@ -759,7 +759,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   with pieces of 256 KiB and of 4 MiB alike (an M4 Max, four threads hashing). One
   thread reading and hashing made it at 2,700 MiB/s. A disk that reads slower than
   that is what it waits for, and is not hurried by this. One of the second version,
-  with pieces of 4 MiB, at 1,500 MiB/s: its blocks are hashed by the thread that
+  with pieces of 4 MiB, at 2,400 MiB/s: its blocks are hashed by the thread that
   reads.
 - A torrent of the second version only, of six files with pieces of two blocks: a
   file of three pieces and a block, one that is a piece of a block and some, one of

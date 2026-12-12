@@ -173,6 +173,12 @@ impl Maker {
         // One of the second version has its files in the order of their names, which
         // is the order their bytes are fed in: fed in another, every file would be
         // given another's hashes.
+        // And each in no more folders than a torrent is read through: it is a tree
+        // of them that is written, as deep as the deepest.
+        let too_deep = |(path, _): &&(Vec<String>, u64)| path.len() > limits.bencode.depth;
+        if let Some((path, _)) = plan.files.iter().filter(|_| plan.second_version).find(too_deep) {
+            return Err(Error::Name(path.join("/")));
+        }
         for pair in plan.files.windows(2).filter(|_| plan.second_version && !plan.single_file) {
             let [(one, _), (other, _)] = pair else { continue };
             match one.cmp(other) {
@@ -213,23 +219,30 @@ impl Maker {
     }
 
     /// Roots and hashes of pieces that are nobody's, for a torrent of the second
-    /// version as long as this one: every hash of a piece noughts, and the roots what
-    /// those come to, as whoever reads it will see to.
+    /// version as long as this one: the hashes of each file's pieces all the same,
+    /// those of no two files alike, and the roots what they come to, as whoever
+    /// reads it will see to. No two files are one here, as no two that differ are
+    /// when they are hashed: what is read is as long as the torrent can come to be.
     fn stand_ins(&self) -> (Vec<Option<Sha256Digest>>, BTreeMap<Sha256Digest, Vec<Sha256Digest>>) {
-        let nought = Sha256Digest([0; 32]);
         let levels = merkle::piece_layer_height(self.plan.piece_length).unwrap_or(0);
-        let (mut of_so_many, mut layers) = (BTreeMap::new(), BTreeMap::new());
-        let root = |(_, length): &(Vec<String>, u64)| match length.div_ceil(u64::from(self.plan.piece_length)) {
-            0 => None,
-            1 => Some(nought),
-            pieces => Some(*of_so_many.entry(pieces).or_insert_with(|| {
-                let layer = vec![nought; usize::try_from(pieces).unwrap_or(usize::MAX)];
-                let root = merkle::root_of_layer(&layer, levels);
-                layers.insert(root, layer);
-                root
-            })),
+        let mut layers = BTreeMap::new();
+        let root = |(at, (_, length)): (usize, &(Vec<String>, u64))| {
+            // Which file it is, and never what stands where a tree has nothing:
+            // that is noughts, at the height of a piece of one block.
+            let mut its_own = [0xff; 32];
+            its_own[..8].copy_from_slice(&(at as u64).to_be_bytes());
+            match length.div_ceil(u64::from(self.plan.piece_length)) {
+                0 => None,
+                1 => Some(Sha256Digest(its_own)),
+                pieces => {
+                    let layer = vec![Sha256Digest(its_own); usize::try_from(pieces).unwrap_or(usize::MAX)];
+                    let root = merkle::root_of_layer(&layer, levels);
+                    layers.insert(root, layer);
+                    Some(root)
+                }
+            }
         };
-        let roots = self.plan.files.iter().map(root).collect();
+        let roots = self.plan.files.iter().enumerate().map(root).collect();
         (roots, layers)
     }
 
@@ -480,7 +493,11 @@ impl Trees {
             // A file of no more than a piece is that piece, and its tree is as tall
             // as its own blocks make it: no hash of a piece is kept of it.
             let alone = (over && self.layer.is_empty()).then(|| merkle::file_root(&self.blocks));
-            if let (true, None, Some(piece)) = (whole, alone, merkle::piece_root(&self.blocks, per_piece)) {
+            // Hashed when the piece is whole, and not at every block of it.
+            if whole
+                && alone.is_none()
+                && let Some(piece) = merkle::piece_root(&self.blocks, per_piece)
+            {
                 self.layer.push(piece);
             }
             if whole {
@@ -645,6 +662,23 @@ mod tests {
         assert!(made(&[(&["a"], 1), (&["a", "b"], 1)]).is_err());
         assert_eq!(made(&[(&["things"], 1)]), Err(Error::Name("things".to_owned())));
         assert_eq!(made(&[(&["a"], 1), (&["a.b"], 1), (&["b", "a"], 1)]), Ok(()));
+        // Pieces of one block, where a file of three pieces and one of four are told
+        // apart before anything is hashed as they are after; and two files of as
+        // many pieces are not one file.
+        let blocks = BLOCK as usize;
+        let of_blocks: [(&[&str], u64); 3] =
+            [(&["a"], 3 * BLOCK as u64), (&["b"], 4 * BLOCK as u64), (&["c"], 3 * BLOCK as u64)];
+        let mut maker = Maker::new(Plan { second_version: true, ..plan(&of_blocks) }, &Limits::default()).unwrap();
+        maker.feed(&all[..10 * blocks]).unwrap();
+        let (_, torrent) = maker.finish().unwrap();
+        let roots: Vec<_> = torrent.info.files.iter().map(|file| file.pieces_root).collect();
+        let root =
+            |from: usize, to: usize| Some(merkle::file_root(&merkle::leaves_of(&all[from * blocks..to * blocks])));
+        assert_eq!(roots, [root(0, 3), root(3, 7), root(7, 10)]);
+        assert_eq!(torrent.info.v2_pieces.as_ref().map(Vec::len), Some(10));
+        // A file so far down in folders that it would not be read is not written.
+        let deep: Vec<&str> = vec!["d"; 200];
+        assert_eq!(made(&[(&deep, 1)]), Err(Error::Name(deep.join("/"))));
         // As many pieces as its files have, each of which begins one.
         let limits = Limits { max_pieces: 2, ..Limits::default() };
         let many = Plan { second_version: true, ..plan(&[(&["a"], 1), (&["b"], 1), (&["c"], 1)]) };
