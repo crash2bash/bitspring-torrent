@@ -1802,10 +1802,13 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
     let torrent = make(&seed_dir.join("files"), "seen", &files, 16 * 1024, &tiers);
     // The tracker says where it saw each of them, and each tells the other where it
     // sees it: the one is taken at its word, and the other is one peer's, which is
-    // counted, and would be believed with a second's.
+    // counted, and would be believed with a second's. Both are for showing: nobody
+    // is passed over on the word of either.
     let (seeding, leeching) = (client().await, client().await);
     let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
     whole(&mut seed).await;
+    // The tracker knows of the one before the other asks it who there is.
+    until(&mut seed, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. })).await;
     let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
     whole(&mut leech).await;
     let here: IpAddr = [127, 0, 0, 1].into();

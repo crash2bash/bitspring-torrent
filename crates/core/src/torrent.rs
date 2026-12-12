@@ -411,8 +411,6 @@ struct Peer {
     sent_us: Sometimes,
     /// It has said where its node of the DHT is; it is heard once.
     told_of_node: bool,
-    /// Where it last said it sees us: said on, when it says another.
-    sees_us_at: Option<IpAddr>,
 }
 
 impl Peer {
@@ -817,7 +815,6 @@ impl Torrent {
             asked_of_us: Sometimes::default(),
             sent_us: Sometimes::default(),
             told_of_node: false,
-            sees_us_at: None,
         };
         if hello.extended {
             // And where we see it, which it may not know: it is behind a router as
@@ -989,10 +986,8 @@ impl Torrent {
                         peer.upload_only_id = change;
                     }
                     peer.greeted = true;
-                    if let Some(ip) = theirs.your_ip.map(|ip| ip.to_canonical())
-                        && peer.sees_us_at != Some(ip)
-                    {
-                        peer.sees_us_at = Some(ip);
+                    // Each time it says so: what is not heard again is forgotten.
+                    if let Some(ip) = theirs.your_ip.map(|ip| ip.to_canonical()) {
                         self.out.push_back(Output::SeenAt { from: key, ip });
                     }
                     if !peer.dialed
@@ -1938,7 +1933,7 @@ mod tests {
         // As the address it would be gone to at; and nothing where nobody knows.
         assert_eq!(greeting(&outputs, 1).your_ip, "198.51.100.4".parse().ok());
         assert_eq!(greeting(&outputs, 2).your_ip, None);
-        // What it says of us is passed on once, and again when it says something else.
+        // What it says of us is passed on, each time it says it.
         let says = |torrent: &mut Torrent, ip: &str| {
             let theirs = ExtendedHandshake { your_ip: ip.parse().ok(), ..ExtendedHandshake::default() };
             torrent.message(PeerKey(1), &Message::Extended { id: 0, payload: &theirs.encode() }, at(1));
@@ -1946,8 +1941,7 @@ mod tests {
         };
         let seen = |ip: &str| vec![Output::SeenAt { from: PeerKey(1), ip: ip.parse().unwrap() }];
         assert_eq!(says(&mut torrent, "203.0.113.7"), seen("203.0.113.7"));
-        assert_eq!(says(&mut torrent, "203.0.113.7"), []);
-        assert_eq!(says(&mut torrent, "::ffff:203.0.113.7"), []);
+        assert_eq!(says(&mut torrent, "::ffff:203.0.113.7"), seen("203.0.113.7"));
         assert_eq!(says(&mut torrent, "nothing"), []);
         assert_eq!(says(&mut torrent, "2001:db8::7"), seen("2001:db8::7"));
     }
