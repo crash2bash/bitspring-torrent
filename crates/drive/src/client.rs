@@ -325,7 +325,7 @@ pub(crate) enum Event {
         addr: SocketAddr,
         /// Through a hole in its router ([`Running::punch`]).
         punched: bool,
-        result: Result<(Sock, Handshake), peer::Unmet>,
+        result: Result<(Sock, Handshake, peer::Hiding), peer::Unmet>,
     },
     /// Peers heard of.
     Found(Vec<SocketAddr>),
@@ -1610,11 +1610,16 @@ impl InTheOpen {
         self.since.get(&addr).is_some_and(|since| now.saturating_duration_since(*since) < IN_THE_OPEN_FOR)
     }
 
-    /// It was gone to and is here: hidden, or not.
-    fn met(&mut self, addr: SocketAddr, hidden: bool, now: Instant) {
-        if hidden {
-            self.since.remove(&addr);
-            return;
+    /// It was gone to and is here: this is what came of asking it to hide, if it
+    /// was asked. Of one that was not, nothing is known that was not known.
+    fn met(&mut self, addr: SocketAddr, hiding: peer::Hiding, now: Instant) {
+        match hiding {
+            peer::Hiding::Agreed => {
+                self.since.remove(&addr);
+                return;
+            }
+            peer::Hiding::NotAsked => return,
+            peer::Hiding::WouldNot => {}
         }
         if self.since.len() >= MOST_IN_THE_OPEN {
             self.since.retain(|_, since| now.saturating_duration_since(*since) < IN_THE_OPEN_FOR);
@@ -1925,14 +1930,12 @@ impl Running {
         here + gone_to.map(|(addr, _)| *addr).collect::<HashSet<_>>().len()
     }
 
-    /// How a peer is gone to: asked to hide, where that is how it is set up, unless it
-    /// was asked lately and would not.
-    fn hiding(&self, addr: SocketAddr) -> Encryption {
+    /// Whether a peer is gone to in the open first, and asked to hide only if in the
+    /// open it is nobody: it was asked lately and would not. Which is the order of
+    /// the two and no more, and only where either may be (`Encryption::Preferred`).
+    fn open_first(&self, addr: SocketAddr) -> bool {
         let in_the_open = self.shared.in_the_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match self.shared.config.encryption {
-            Encryption::Preferred if in_the_open.would_not(normalised(addr), Instant::now()) => Encryption::Off,
-            as_set_up => as_set_up,
-        }
+        in_the_open.would_not(normalised(addr), Instant::now())
     }
 
     /// Whether there is no use in going to a peer just heard of: it is being gone to,
@@ -2182,7 +2185,13 @@ impl Running {
             // One that was called off meanwhile is not taken up, though it got through.
             Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
                 (None, _) => {}
-                (Some(dial), Ok((stream, theirs))) => {
+                (Some(dial), Ok((stream, theirs, hiding))) => {
+                    // One that was asked to hide and would not is not asked first again
+                    // for a while, by any torrent, whatever becomes of it here.
+                    let in_the_open = &self.shared.in_the_open;
+                    let mut in_the_open = in_the_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    in_the_open.met(normalised(addr), hiding, Instant::now());
+                    drop(in_the_open);
                     // Reached the one way, it is not wanted the other.
                     if let Some(other) = self.dialing.remove(&(addr, !punched)) {
                         other.task.abort();
@@ -2754,12 +2763,6 @@ impl Running {
     /// A peer and we have shaken hands, or it has and we are about to.
     fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
         let addr = normalised(addr);
-        // One that was asked to hide and is here in the open would not: it is not
-        // asked again for a while, by any torrent, whatever becomes of it here.
-        if we_went && self.shared.config.encryption == Encryption::Preferred {
-            let mut in_the_open = self.shared.in_the_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            in_the_open.met(addr, stream.hidden(), Instant::now());
-        }
         if theirs.peer_id == self.shared.peer_id {
             if we_went {
                 // Ourselves, by an address somebody gave us: not one to go to again,
@@ -3184,10 +3187,10 @@ impl Running {
                 continue;
             }
             self.queued.remove(&addr);
-            let (events, ours, encryption) = (self.events.clone(), self.ours(addr), self.hiding(addr));
-            let going = self.shared.going.clone();
+            let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
+            let (going, open_first) = (self.shared.going.clone(), self.open_first(addr));
             let task = tokio::spawn(async move {
-                let result = peer::dial(addr, ours, encryption, going).await;
+                let result = peer::dial(addr, ours, encryption, open_first, going).await;
                 let _ = events.send(Event::Dialed { addr, punched: false, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
@@ -3230,10 +3233,11 @@ impl Running {
         if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
         }
-        let (events, ours, encryption) = (self.events.clone(), self.ours(addr), self.hiding(addr));
+        let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
+        let open_first = self.open_first(addr);
         let going = Going { tcp: false, utp: Some(utp), proxy: None };
         let task = tokio::spawn(async move {
-            let result = peer::dial(addr, ours, encryption, going).await;
+            let result = peer::dial(addr, ours, encryption, open_first, going).await;
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
         });
         let stranger = !self.vouched.contains(&addr);
@@ -3456,25 +3460,27 @@ mod tests {
         let after = |hours: u64| began + Duration::from_secs(hours * 60 * 60);
         let mut open = InTheOpen::default();
         assert!(!open.would_not(at(1, 1), after(0)));
-        open.met(at(1, 1), false, after(0));
+        open.met(at(1, 1), peer::Hiding::WouldNot, after(0));
         assert!(open.would_not(at(1, 1), after(1)));
         assert!(!open.would_not(at(1, 2), after(1)) && !open.would_not(at(2, 1), after(1)));
-        // Gone to in the open meanwhile, as it then is, it is remembered no longer for
-        // that: a day from when it was found out it is asked again.
-        open.met(at(1, 1), false, after(23));
+        // Gone to in the open meanwhile, as it then is, and not asked: nothing is known
+        // of it that was not, and a day from when it was found out it is asked again.
+        open.met(at(1, 1), peer::Hiding::NotAsked, after(23));
+        open.met(at(1, 2), peer::Hiding::NotAsked, after(23));
+        assert!(!open.would_not(at(1, 2), after(23)));
         assert!(open.would_not(at(1, 1), after(23)) && !open.would_not(at(1, 1), after(24)));
         // Asked again, it would not again; and when it does, that is that.
-        open.met(at(1, 1), false, after(24));
+        open.met(at(1, 1), peer::Hiding::WouldNot, after(24));
         assert!(open.would_not(at(1, 1), after(47)));
-        open.met(at(1, 1), true, after(47));
+        open.met(at(1, 1), peer::Hiding::Agreed, after(47));
         assert!(!open.would_not(at(1, 1), after(47)) && open.since.is_empty());
         // No more are remembered than so many, and those of a day ago make room.
         for port in 0..=MOST_IN_THE_OPEN as u16 {
-            open.met(at(9, 1 + port), false, after(50));
+            open.met(at(9, 1 + port), peer::Hiding::WouldNot, after(50));
         }
         assert_eq!(open.since.len(), MOST_IN_THE_OPEN);
         assert!(!open.would_not(at(9, 1 + MOST_IN_THE_OPEN as u16), after(50)));
-        open.met(at(8, 1), false, after(74));
+        open.met(at(8, 1), peer::Hiding::WouldNot, after(74));
         assert!(open.would_not(at(8, 1), after(75)));
         assert_eq!(open.since.len(), 1);
     }

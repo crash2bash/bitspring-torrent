@@ -362,16 +362,30 @@ pub(crate) struct Unmet {
     pub reached: bool,
 }
 
+/// What came of asking a peer that was gone to, to hide what goes between us.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hiding {
+    /// It was asked and agreed, to hide or to go through the asking and then not.
+    Agreed,
+    /// It was asked and would not, or did not know how: it is here in the open.
+    WouldNot,
+    /// It was not asked: it was gone to in the open, and that was enough.
+    NotAsked,
+}
+
 /// Reaches a peer and shakes hands: ours first, as the one who came. Hidden if it may be
-/// and the peer will; in the open if it may be and the peer will not.
+/// and the peer will; in the open if it may be and the peer will not. Or the other way
+/// about, where either may be and it is said that this one would not, lately
+/// (`open_first`): in the open, and hidden if in the open it says nothing we know.
 pub(crate) async fn dial(
     addr: SocketAddr,
     ours: Handshake,
     encryption: Encryption,
+    open_first: bool,
     going: Going,
-) -> Result<(Sock, Handshake), Unmet> {
+) -> Result<(Sock, Handshake, Hiding), Unmet> {
     let reached = AtomicBool::new(false);
-    let met = shaken(addr, ours, encryption, going, &reached).await;
+    let met = shaken(addr, ours, encryption, open_first, going, &reached).await;
     met.map_err(|_| Unmet { reached: reached.load(Ordering::Relaxed) })
 }
 
@@ -379,13 +393,17 @@ async fn shaken(
     addr: SocketAddr,
     ours: Handshake,
     encryption: Encryption,
+    open_first: bool,
     going: Going,
     reached: &AtomicBool,
-) -> io::Result<(Sock, Handshake)> {
+) -> io::Result<(Sock, Handshake, Hiding)> {
     let same_torrent = |theirs: Handshake| {
         if theirs.info_hash == ours.info_hash { Ok(theirs) } else { Err(other("it answered for another torrent")) }
     };
-    if encryption != Encryption::Off {
+    // Each way of going to it says one of three things: it is met; it is there and
+    // this way is not how it is met, which the other may be; or there is no meeting
+    // it, whichever way it is gone to.
+    let hidden = async || -> io::Result<io::Result<(Sock, Handshake)>> {
         let mut stream = timeout(HANDSHAKE_WITHIN, reach(addr, &going)).await.map_err(too_late)??;
         reached.store(true, Ordering::Relaxed);
         // Through the cipher only, if nothing is to be in the open; else as the peer likes.
@@ -394,26 +412,66 @@ async fn shaken(
             Ok(Ok(agreed)) => {
                 let mut sock = Sock::agreed(stream, agreed);
                 let theirs = timeout(HANDSHAKE_WITHIN, sock.reading.handshake()).await.map_err(too_late)??;
-                return Ok((sock, same_torrent(theirs)?));
+                Ok(Ok((sock, same_torrent(theirs)?)))
             }
-            // It is there and will not hide, or does not know how: then not at all, or
-            // in the open, by a connection made anew.
-            Ok(Err(error)) if encryption == Encryption::Required => return Err(error),
-            Err(late) if encryption == Encryption::Required => return Err(too_late(late)),
-            _ => {}
+            // It is there and will not hide, or does not know how.
+            Ok(Err(error)) => Ok(Err(error)),
+            Err(late) => Ok(Err(too_late(late))),
         }
-    }
-    let shake = async {
-        let mut stream = reach(addr, &going).await?;
-        reached.store(true, Ordering::Relaxed);
-        let mut bytes = Vec::with_capacity(HANDSHAKE_LEN);
-        ours.encode(&mut bytes);
-        stream.write_all(&bytes).await?;
-        let mut sock = Sock::in_the_open(stream, Vec::new());
-        let theirs = sock.reading.handshake().await?;
-        Ok((sock, same_torrent(theirs)?))
     };
-    timeout(HANDSHAKE_WITHIN, shake).await.map_err(too_late)?
+    let open = async || -> io::Result<io::Result<(Sock, Handshake)>> {
+        let was_reached = reached.load(Ordering::Relaxed);
+        let shake = async {
+            let mut stream = reach(addr, &going).await?;
+            reached.store(true, Ordering::Relaxed);
+            let mut bytes = Vec::with_capacity(HANDSHAKE_LEN);
+            ours.encode(&mut bytes);
+            // It is there, and takes nothing or says nothing we know: in the open.
+            if let Err(error) = stream.write_all(&bytes).await {
+                return Ok(Err(error));
+            }
+            let mut sock = Sock::in_the_open(stream, Vec::new());
+            match sock.reading.handshake().await {
+                Ok(theirs) => Ok(Ok((sock, same_torrent(theirs)?))),
+                Err(error) => Ok(Err(error)),
+            }
+        };
+        match timeout(HANDSHAKE_WITHIN, shake).await {
+            Ok(shaken) => shaken,
+            // Too long in getting there is not being there; too long in answering,
+            // by one that was got to this time, is saying nothing.
+            Err(late) if reached.load(Ordering::Relaxed) && !was_reached => Ok(Err(too_late(late))),
+            Err(late) => Err(too_late(late)),
+        }
+    };
+    let (sock, theirs, hiding) = match (encryption, open_first) {
+        (Encryption::Off, _) => {
+            let (sock, theirs) = open().await??;
+            (sock, theirs, Hiding::NotAsked)
+        }
+        (Encryption::Required, _) => {
+            let (sock, theirs) = hidden().await??;
+            (sock, theirs, Hiding::Agreed)
+        }
+        // Then in the open, by a connection made anew.
+        (Encryption::Preferred, false) => match hidden().await? {
+            Ok((sock, theirs)) => (sock, theirs, Hiding::Agreed),
+            Err(_) => {
+                let (sock, theirs) = open().await??;
+                (sock, theirs, Hiding::WouldNot)
+            }
+        },
+        // It would not, the last time; if in the open it is nobody, it is asked after
+        // all: it may be one that will have nothing else by now, or somebody else.
+        (Encryption::Preferred, true) => match open().await? {
+            Ok((sock, theirs)) => (sock, theirs, Hiding::NotAsked),
+            Err(_) => {
+                let (sock, theirs) = hidden().await??;
+                (sock, theirs, Hiding::Agreed)
+            }
+        },
+    };
+    Ok((sock, theirs, hiding))
 }
 
 /// Hears who a peer that came to us is, and for which torrent: in the open, or hidden,
@@ -793,17 +851,61 @@ mod tests {
                 drop(stream);
             }
         });
-        for encryption in [Encryption::Off, Encryption::Preferred, Encryption::Required] {
-            let unmet = dial(there, ours, encryption, tcp.clone()).await.err().expect("nobody to meet");
+        for (encryption, open_first) in [Encryption::Off, Encryption::Preferred, Encryption::Required]
+            .into_iter()
+            .zip([false, true])
+            .chain([(Encryption::Preferred, false), (Encryption::Required, false)])
+        {
+            let unmet = dial(there, ours, encryption, open_first, tcp.clone()).await.err().expect("nobody to meet");
             assert!(unmet.reached, "{encryption:?}");
         }
         closes.abort();
         let _ = closes.await;
-        for encryption in [Encryption::Off, Encryption::Required] {
-            let unmet = dial(there, ours, encryption, tcp.clone()).await.err().expect("nobody there");
+        for (encryption, open_first) in
+            [(Encryption::Off, false), (Encryption::Required, false), (Encryption::Preferred, true)]
+        {
+            let unmet = dial(there, ours, encryption, open_first, tcp.clone()).await.err().expect("nobody there");
             assert!(!unmet.reached, "{encryption:?}");
         }
         asking.stop().await;
         answering.stop().await;
+    }
+
+    #[tokio::test]
+    async fn one_gone_to_is_asked_to_hide_first_or_after_and_what_came_of_asking_is_said() {
+        let ours = Handshake { reserved: Reserved([0; 8]), info_hash: [7; 20], peer_id: PeerId([1; 20]) };
+        let tcp = Going { tcp: true, utp: None, proxy: None };
+        // Whoever is gone to takes what comes as it is set up to, hidden or in the
+        // open or either; and the one that goes will have either, in the order said.
+        for (takes, open_first, came_of_asking, hidden) in [
+            (Encryption::Off, false, Hiding::WouldNot, false),
+            (Encryption::Off, true, Hiding::NotAsked, false),
+            (Encryption::Preferred, false, Hiding::Agreed, true),
+            (Encryption::Preferred, true, Hiding::NotAsked, false),
+            // One that will have nothing in the open is asked after all, by one
+            // that went in the open first because it would not hide the last time.
+            (Encryption::Required, false, Hiding::Agreed, true),
+            (Encryption::Required, true, Hiding::Agreed, true),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let there = listener.local_addr().unwrap();
+            let answering = tokio::spawn(async move {
+                let (events, _heard) = mpsc::channel(8);
+                let mut here = Vec::new();
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let which = |name: &[u8; 20]| (*name == mse::named(&[7; 20])).then_some([7; 20]);
+                    let Ok((sock, theirs)) = greeted(Stream::Tcp(stream), takes, which).await else { continue };
+                    let mut greeting = Vec::new();
+                    Handshake { peer_id: PeerId([2; 20]), ..theirs }.encode(&mut greeting);
+                    let decoder = Decoder::new(1 << 20);
+                    here.push(run(sock, greeting, decoder, 8, Through::nothing(), events.clone(), |what| what));
+                }
+            });
+            let met = dial(there, ours, Encryption::Preferred, open_first, tcp.clone()).await;
+            let (sock, theirs, hiding) = met.unwrap_or_else(|_| panic!("{takes:?}, {open_first}: nobody is met"));
+            assert_eq!((theirs.peer_id, hiding, sock.hidden()), (PeerId([2; 20]), came_of_asking, hidden), "{takes:?}");
+            answering.abort();
+        }
     }
 }
