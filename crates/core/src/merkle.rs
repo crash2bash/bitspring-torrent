@@ -169,6 +169,15 @@ pub fn verify_piece_layer(layer: &[Sha256Digest], piece_length: u32, pieces_root
     !layer.is_empty() && root_of_layer(layer, height) == *pieces_root
 }
 
+/// What the blocks of one piece hash up to: its entry in the piece layer, for a file of
+/// more than a piece. `block_hashes` are of all the blocks the piece has, as for
+/// [`verify_piece`]. `None` for blocks that are no piece's.
+pub fn piece_root(block_hashes: &[Sha256Digest], blocks_per_piece: u32) -> Option<Sha256Digest> {
+    let levels = levels_of(blocks_per_piece)?;
+    let fits = !block_hashes.is_empty() && block_hashes.len() <= blocks_per_piece as usize;
+    fits.then(|| climb(block_hashes, 0, levels))
+}
+
 /// Whether the blocks of one piece hash up to its entry in the piece layer. `block_hashes`
 /// are of all the blocks the piece has: fewer than `blocks_per_piece` for the last piece of
 /// a file, where zero leaves take the place of the rest. (Given all of

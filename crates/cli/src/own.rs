@@ -9,7 +9,7 @@
 //!     bst own [the same] [--every-tracker] [--one-tier] [--no-ipv6] ...
 //!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
-//!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
+//!                  [--private] [--source WORD] [--comment TEXT] [--hidden] [--v2] FILE-OR-FOLDER
 //!
 //! A torrent named by a magnet link, or by its hash alone, is asked of peers first: what
 //! it is, is kept in `--state`, and is asked for once.
@@ -74,7 +74,9 @@
 //! writes it beside where we are as `NAME.torrent`, or to `--out`: never over a file
 //! that is there. Pieces are as long as `--piece` says, in KiB and a power of two, or as
 //! suits how much there is. The trackers named with `--tracker` stand in for one another;
-//! after `--tier` come others, which are asked as well as those before it.
+//! after `--tier` come others, which are asked as well as those before it. With `--v2` it
+//! is a torrent of the second version only (BEP 52), which those that know the first
+//! alone cannot read.
 //!
 //! Downloads the torrent into `--downloads` (the folder we are in, if not given; the journal
 //! goes in `--state`, or a folder of the user's own that the system keeps for programs), printing how it stands every second, and goes
@@ -169,6 +171,7 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--comment" => making.comment = Some(said("something to say")?),
             "--private" => making.private = true,
             "--hidden" => making.hidden = true,
+            "--v2" => making.second_version = true,
             other if other.starts_with("--") => anyhow::bail!("bst own make does not know {other}"),
             other if path.is_some() => {
                 anyhow::bail!("bst own make makes a torrent of one file or folder, and {other} is another")
@@ -230,6 +233,9 @@ async fn make(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     );
     if let Some(hash) = torrent.info_hash.v1() {
         println!("its hash is {}", torrent_core::ids::to_hex(&hash.0));
+    }
+    if let Some(hash) = torrent.info_hash.v2() {
+        println!("its hash of the second version is {}", torrent_core::ids::to_hex(&hash.0));
     }
     println!("written to {}", out.display());
     Ok(())

@@ -35,7 +35,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `limit` | How fast, at the most: what is to go is counted and told how long to wait, in turn and never refused; how much may be owing under a limit, and how long a peer may then be kept waiting by us |
 | `metainfo` | Reading a `.torrent` file: v1, v2 and hybrid, with everything old torrents do; and what every piece of a v2 one is to hash to, whether its blocks come to that |
 | `magnet` | Magnet links: hex and base32 hashes, v2 hashes, trackers, web seeds, chosen files |
-| `make` | Making a torrent: of what its files are called and how long they are, and the bytes of them fed in their order, whose pieces it hashes, or the hashes of its pieces in theirs, from whoever hashed them elsewhere. What it makes it reads again as any torrent is read, and gives out only what says what was meant |
+| `make` | Making a torrent, of the first version or of the second only: of what its files are called and how long they are, and the bytes of them fed in their order, whose pieces it hashes, or the hashes of its pieces in theirs, from whoever hashed them elsewhere. What it makes it reads again as any torrent is read, and gives out only what says what was meant |
 | `hash`, `merkle` | SHA-1 and SHA-256 of pieces as their blocks arrive; the hash trees of v2 |
 | `wire` | The messages peers exchange, read in place from the buffer they arrived in |
 | `picker` | Which block to ask which peer for |
@@ -173,7 +173,12 @@ hashed and again when all of them are: a name that the reader would have to make
 safe, or move out of another's way, is not what was meant, and is refused by the
 reader's own rules and not by a copy of them. So is a file by a name the reader
 takes for filler, a tracker or web server whose address it would leave out, and a
-torrent that is its trackers' affair alone and names none. Pieces are a power of two and no
+torrent that is its trackers' affair alone and names none. One of the second version
+only is made where that is asked for: of each file a tree of the hashes of its
+blocks, grown as the bytes are fed and no more of it held than a piece's worth of
+blocks and the file's pieces, and read back as any other, which is where what is
+beside the description is held against the roots in it. Its files are in the order
+of their names, and are refused in another. Pieces are a power of two and no
 less than a block, and when nobody says how long, the shortest that makes no more
 than some two thousand of them, up to sixteen megabytes.
 

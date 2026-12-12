@@ -59,6 +59,11 @@ pub struct Making {
     /// Files and folders whose names begin with a dot are taken as well: they are what
     /// programs leave about for themselves, and are left out unless this is said.
     pub hidden: bool,
+    /// A torrent of the second version only (BEP 52): each file with a tree of hashes
+    /// of its own, so that the same file is the same in every torrent it is in, and a
+    /// wrong block is known for what it is. Those that know the first version alone
+    /// cannot read it.
+    pub second_version: bool,
 }
 
 /// Makes a torrent of the file or folder at `path`: the bytes of its file, and the
@@ -70,7 +75,8 @@ pub struct Making {
 ///
 /// This reads all of the files: not for a thread that has anything else to do. It
 /// reads, and the pieces are hashed by the threads that hash pieces for every torrent
-/// there is, several at once; where pieces are longer than 32 MiB, by this one.
+/// there is, several at once; where pieces are longer than 32 MiB, by this one, and
+/// by this one the blocks of a torrent of the second version.
 pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool) -> io::Result<(Vec<u8>, Metainfo)> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name = name.ok_or_else(|| bad(format!("{} has no name a torrent can have", path.display())))?.to_owned();
@@ -85,6 +91,7 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
         name,
         files: found.iter().map(|found| (found.parts.clone(), found.length)).collect(),
         single_file,
+        second_version: making.second_version,
         piece_length: making.piece_length,
         private: making.private,
         source: making.source,
@@ -103,7 +110,9 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
     // As many pieces as may be read and not hashed yet: those that hash have twice
     // as many as they are to take from, and no more is held than a disk reads ahead.
     let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
-    match ahead < 2 {
+    // One of the second version is hashed a block at a time into the trees of its
+    // files, which is done where the files are fed.
+    match ahead < 2 || making.second_version {
         true => here(&mut maker, &mut reading, &mut told)?,
         false => elsewhere(&mut maker, &mut reading, &mut told, ahead)?,
     }
@@ -451,7 +460,7 @@ fn listed(folder: &Path, hidden: bool, most: usize) -> io::Result<Vec<Found>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use torrent_core::hash;
+    use torrent_core::{hash, merkle, metainfo::Version};
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("torrent-drive-make-{}-{name}", std::process::id()));
@@ -474,14 +483,15 @@ mod tests {
             file.write_all(&megabyte).unwrap();
         }
         drop(file);
-        for piece_length in [1 << 18, 1 << 22] {
-            let making = Making { piece_length, ..Making::default() };
+        for (piece_length, second_version) in [(1 << 18, false), (1 << 22, false), (1 << 22, true)] {
+            let making = Making { piece_length, second_version, ..Making::default() };
             let began = std::time::Instant::now();
             let (_, torrent) = make(&dir.join("much.bin"), making, |_, _| true).unwrap();
             let took = began.elapsed();
             let pieces = torrent.info.piece_count();
             let fast = (much >> 20) as f64 / took.as_secs_f64();
-            println!("{pieces} pieces of {} KiB in {took:.2?}: {fast:.0} MiB a second", piece_length >> 10);
+            let of = if second_version { " of the second version" } else { "" };
+            println!("{pieces} pieces of {} KiB{of} in {took:.2?}: {fast:.0} MiB a second", piece_length >> 10);
         }
         fs::remove_dir_all(dir).unwrap();
     }
@@ -632,6 +642,19 @@ mod tests {
         assert_eq!(torrent.info.v1_pieces.as_deref(), Some(&hashes[..]));
         assert_eq!((torrent.info.name.as_str(), torrent.comment.as_deref()), ("things", Some("of things")));
         assert_eq!(told.last(), Some(&(50_007, 50_007)));
+
+        // Of the second version: the same files by the same names, each with the
+        // root of the tree of its own blocks, and the pieces of the one that is
+        // more than a piece beside the description.
+        let second = Making { second_version: true, ..making.clone() };
+        let (written, of_trees) = make(&folder, second, |_, _| true).unwrap();
+        assert_eq!(Metainfo::from_bytes(&written, &Limits::default()).unwrap(), of_trees);
+        let root = |bytes: &[u8]| (!bytes.is_empty()).then(|| merkle::file_root(&merkle::leaves_of(bytes)));
+        let read: Vec<_> = of_trees.info.files.iter().map(|file| (file.path.join("/"), file.pieces_root)).collect();
+        let named = |name: &str, bytes: &[u8]| (name.to_owned(), root(bytes));
+        assert_eq!(read, [named("b.bin", &b), named("empty", &[]), named("sub/a.bin", &a), named("sub/deeper/c", &c)]);
+        assert_eq!((of_trees.info.version, of_trees.info.v1_pieces.is_none()), (Version::V2, true));
+        assert_eq!((of_trees.info.piece_count(), of_trees.info.v2_pieces.as_ref().map(Vec::len)), (5, Some(5)));
 
         // What is hidden as well, if that is asked for; and the same torrent every time.
         let with_hidden = Making { hidden: true, ..making.clone() };

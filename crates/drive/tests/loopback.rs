@@ -764,6 +764,10 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
     let InfoHash::V2(long) = parsed.info_hash else { panic!("{:?}", parsed.info_hash) };
     assert_eq!((parsed.info.piece_count(), parsed.info.v1_pieces.is_none()), (9, true));
+    // One made of the same files is the same torrent.
+    let making = Making { second_version: true, piece_length: 32 * 1024, ..Making::default() };
+    let (_, made) = torrent_drive::make(&seed_dir.join("files/second"), making, |_, _| true).unwrap();
+    assert_eq!((made.info_hash, &made.info.v2_pieces), (parsed.info_hash, &parsed.info.v2_pieces));
 
     // The one that has the files reads them and finds them whole, by the hashes of
     // their blocks; the other fetches them, and has them as they are.
