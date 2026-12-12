@@ -1951,6 +1951,11 @@ impl Engine {
         let mut line = Vec::new();
         let mut seats = Vec::new();
         for t in self.all() {
+            // Nothing more is started by the queue on the way out, nor is its place
+            // in the line another.
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let id = t.id();
             let care = self.book.get(&id);
             let stats = t.stats();

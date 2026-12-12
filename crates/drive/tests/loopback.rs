@@ -3329,13 +3329,18 @@ async fn a_torrent_nobody_has_is_given_a_web_server_while_it_runs_and_one_taken_
     assert!(leech.stats().seeds.is_empty());
     assert_eq!(leech.remove_web_seeds(vec![liar.clone()]).await, Ok(0));
     // What it was asked before it was found out, it may hear a moment after: how
-    // many times it was asked is counted when that is all.
+    // many times it was asked is counted when that is all. It is no torrent's now,
+    // and is asked no more by any: the count comes to rest, or that is what is wrong.
+    let mut rounds = 0;
     let so_far = loop {
         let so_far = asked_of_the_liar.lock().unwrap().len();
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if asked_of_the_liar.lock().unwrap().len() == so_far {
+        let asked = asked_of_the_liar.lock().unwrap();
+        if asked.len() == so_far {
             break so_far;
         }
+        rounds += 1;
+        assert!(rounds < 25, "one that was taken away is asked still: {asked:?}");
     };
     assert!(so_far > 0);
     assert_eq!(leech.add_web_seeds(vec![liar.clone(), liar.clone()]).await, Ok(1));

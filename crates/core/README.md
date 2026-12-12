@@ -385,7 +385,8 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    no time says how long it has (`Engine::shutdown_soon`, `Client::hurry`): from
    then nothing of the network is waited for past that, by any torrent that stops
    or is stopping already, nor is the router; they are told all the same, and
-   trackers left hearing it are silent if the torrent is here again first. The
+   a tracker left hearing it is silent if the torrent is here again and asks it
+   first. The
    torrents of a session are stopped all at once, where they were stopped one
    after another, each for as long as its trackers took. And a journal that says just what is here is taken up as it was
    left when a torrent's disk is opened (`Journal::as_left`), where it was written

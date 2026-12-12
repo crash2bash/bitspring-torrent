@@ -81,6 +81,8 @@ enum Router {
     HalfSilent,
     /// Gives the one asked for over TCP, and the one after it over UDP.
     AnotherOverUdp,
+    /// Gives the one asked for, and says nothing when told it is done with.
+    SilentWhenDone,
 }
 
 /// A router that knows NAT-PMP, on this machine. What it was asked is kept.
@@ -97,6 +99,7 @@ async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>
             let answer = match request[..] {
                 [0, 0] => vec![0, 128, 0, 0, 0, 0, 0, 9, 203, 0, 113, 7],
                 [0, 1, ..] if does == Router::HalfSilent => continue,
+                [0, 1 | 2, 0, 0, _, _, _, _, 0, 0, 0, 0] if does == Router::SilentWhenDone => continue,
                 [0, op @ (1 | 2), 0, 0, i0, i1, e0, e1, l0, l1, l2, l3] => {
                     let external = u16::from_be_bytes([e0, e1]);
                     let another =
@@ -110,6 +113,71 @@ async fn nat_pmp_router(does: Router) -> (SocketAddrV4, Arc<Mutex<Vec<Vec<u8>>>>
         }
     });
     (at, kept)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_has_no_time_does_not_wait_for_its_router_which_is_told_all_the_same() {
+    let (router, asked) = nat_pmp_router(Router::SilentWhenDone).await;
+    let (group, _nobody) = a_network_of_this_machine().await;
+    let forward = ForwardConfig { natpmp: Some(router), ssdp: group, interface: Some(HERE) };
+    let client = Arc::new(asking(forward, true).await);
+    let port = client.port();
+    let_in(&client).await;
+    let is_done = |request: &Vec<u8>| request.len() == 12 && request[8..] == [0; 4];
+    let told_done =
+        |asked: &Mutex<Vec<Vec<u8>>>| asked.lock().unwrap().iter().filter(|request| is_done(request)).count();
+    let until = async |what: &str, is: &dyn Fn() -> bool| {
+        let waiting = async {
+            while !is() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(LONG, waiting).await.unwrap_or_else(|_| panic!("it never came to: {what}"));
+    };
+
+    // It is being closed, and waits for its router, which says nothing, when there
+    // is no more time: said while it waits, by one that is not kept waiting for
+    // having said it, and it waits no longer.
+    let closing = {
+        let client = client.clone();
+        tokio::spawn(async move { client.close().await })
+    };
+    until("the router told we are done, of both", &|| told_done(&asked) >= 2).await;
+    let began = std::time::Instant::now();
+    client.hurry(Duration::from_millis(100));
+    let said = began.elapsed();
+    timeout(LONG, closing).await.expect("in half a minute").unwrap();
+    let took = began.elapsed();
+    assert!(said < Duration::from_millis(500) && took < Duration::from_millis(1500), "{said:?} {took:?}");
+    drop(client);
+    // The router is told all the same, again as one that has not answered is.
+    let (so_far, mark) = (told_done(&asked), asked.lock().unwrap().len());
+    until("the router told again", &|| told_done(&asked) > so_far).await;
+
+    // And one that comes to the same port meanwhile asks for it when that is over:
+    // nothing it is given is taken back by what was still giving the port back.
+    let again = async {
+        loop {
+            let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+            let dht = Some(DhtConfig { one_per_address: false, ..DhtConfig::default() });
+            let listen = SocketAddr::from((HERE, port));
+            match Client::start(Config { listen, torrent, dht, forward: Some(forward), ..Config::default() }).await {
+                Ok(client) => return client,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    let second = timeout(LONG, again).await.expect("the port free again in half a minute");
+    let_in(&second).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = asked.lock().unwrap()[mark..].to_vec();
+    let asked_again = after.iter().position(|request| request.len() == 12 && !is_done(request)).expect("asked again");
+    assert!(after[asked_again..].iter().all(|request| !is_done(request)), "{after:?}");
+    second.hurry(Duration::ZERO);
+    second.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

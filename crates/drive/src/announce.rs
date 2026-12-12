@@ -594,13 +594,17 @@ pub(crate) struct Trackers {
     found: Found,
     /// How they are gone to, and which of them are.
     way: Way,
-    tiers: Vec<JoinHandle<()>>,
+    tiers: Vec<(Vec<String>, JoinHandle<()>)>,
     /// The number of the next tier.
     next: usize,
     board: watch::Sender<Board>,
     /// How many tiers have been kept, each with a place of its own on the board.
     kept: u64,
 }
+
+/// A tier that was left saying that the torrent stopped: its trackers, and what has
+/// it say no more.
+pub type Left = (Vec<String>, tokio::task::AbortHandle);
 
 impl Trackers {
     pub fn new(
@@ -643,6 +647,7 @@ impl Trackers {
             let its = |tracker: &&mut Tracker| tracker.tier == tier && urls.contains(&tracker.url);
             states.iter_mut().filter(its).for_each(|tracker| tracker.kept = place.id);
         }
+        let its = urls.clone();
         let tier = Tier {
             urls,
             tier,
@@ -665,7 +670,7 @@ impl Trackers {
             place,
         };
         let found = self.found.clone();
-        self.tiers.push(tokio::spawn(tier.keep(move |peers| found(peers))));
+        self.tiers.push((its, tokio::spawn(tier.keep(move |peers| found(peers)))));
     }
 
     /// Whether this is something a tracker can be asked at.
@@ -677,7 +682,7 @@ impl Trackers {
     /// taken away. A tracker the torrent has already is not taken twice. Gives how many
     /// were new.
     pub fn add(&mut self, tiers: Vec<Vec<String>>) -> usize {
-        self.tiers.retain(|tier| !tier.is_finished());
+        self.tiers.retain(|(_, tier)| !tier.is_finished());
         let mut new = 0;
         for tier in tiers {
             let mut urls = Vec::new();
@@ -720,7 +725,7 @@ impl Trackers {
     /// Whether it was done: not if it is none of the torrent's, or there is no such
     /// tier.
     pub fn set_tier(&mut self, url: &str, to: usize) -> bool {
-        self.tiers.retain(|tier| !tier.is_finished());
+        self.tiers.retain(|(_, tier)| !tier.is_finished());
         let (tier, alone) = {
             let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let Some(at) = states.iter().position(|tracker| tracker.url == url) else { return false };
@@ -811,13 +816,14 @@ impl Trackers {
 
     /// The tiers saying what they say last, the torrent having stopped: to be waited
     /// for, by whoever has the time. They say it whether they are waited for or not;
-    /// and with them what has each say no more, for whoever would have them silent
-    /// after all, as when the torrent is here again before they have said it.
-    pub fn parting(&mut self) -> (impl Future<Output = ()> + Send + 'static, Vec<tokio::task::AbortHandle>) {
+    /// and with them, by the trackers each has, what has it say no more, for whoever
+    /// would have it silent after all, as when the torrent is here again and asks
+    /// those very trackers before it has said it.
+    pub fn parting(&mut self) -> (impl Future<Output = ()> + Send + 'static, Vec<Left>) {
         let tiers = std::mem::take(&mut self.tiers);
-        let silent = tiers.iter().map(JoinHandle::abort_handle).collect();
+        let silent = tiers.iter().map(|(urls, tier)| (urls.clone(), tier.abort_handle())).collect();
         let said = async move {
-            for tier in tiers {
+            for (_, tier) in tiers {
                 let _ = tier.await;
             }
         };

@@ -2423,13 +2423,21 @@ mod tests {
         stopping.await.unwrap();
         let took = began.elapsed();
         assert!(took < Duration::from_secs(3), "{took:?}");
+        // Told all the same, each of them, by a client that is there long enough
+        // after: which one that is let go of at once may not be.
+        for _ in 0..1200 {
+            if stopped.load(Ordering::Relaxed) >= 4 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(stopped.load(Ordering::Relaxed), 4, "the trackers told of the stop");
         seeds[0].kept.lock().unwrap().paused = false;
         session.save();
         drop((session, seeds));
         // And what they had is here the next time, as it was written down.
         let session = Session::start(config, state).await.unwrap();
         assert!(session.all().iter().all(|torrent| torrent.stats().finished));
-        until("the trackers told of the stop", &session, || stopped.load(Ordering::Relaxed) >= 4).await;
         until("the trackers told of the start", &session, || asked.load(Ordering::Relaxed) >= 8).await;
         until("the trackers' answers heard", &session, || session.all().iter().all(answered)).await;
         // One after another, and waited for, they would be twenty seconds: together

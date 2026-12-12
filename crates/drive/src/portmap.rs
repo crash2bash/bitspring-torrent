@@ -124,27 +124,44 @@ fn hold(held: &mut Vec<Held>, one: Held) -> bool {
 
 pub(crate) struct Forwarding {
     pub state: watch::Receiver<Option<Forwarded>>,
-    stop: Option<oneshot::Sender<()>>,
+    stop: Option<oneshot::Sender<watch::Sender<()>>>,
     task: JoinHandle<()>,
+    port: u16,
+}
+
+/// Those telling a router we are done at a port, each for as long as it is telling
+/// it: what is here for as long as that goes on, and gone with it. One that would be
+/// let in at that port waits for them, or what they take back would be what it was
+/// just given: it is the same port, of the same address, to the router.
+static LEAVING: std::sync::Mutex<Vec<(u16, watch::Receiver<()>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Waits until nobody is telling a router we are done at `port`.
+async fn left(port: u16) {
+    let leaving: Vec<watch::Receiver<()>> = {
+        let mut leaving = LEAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        leaving.retain(|(_, told)| told.has_changed().is_ok());
+        leaving.iter().filter(|(at, _)| *at == port).map(|(_, told)| told.clone()).collect()
+    };
+    for mut told in leaving {
+        while told.changed().await.is_ok() {}
+    }
 }
 
 impl Forwarding {
-    /// Tells the router we are done, and waits until it is told, or until `by` if
-    /// that is sooner: it is told all the same, if what tells it is there for long
-    /// enough after, and it is not for this to stop that.
-    pub async fn stop_by(mut self, by: Option<std::time::Instant>) {
+    /// Tells the router we are done, and waits until it is told, or until the moment
+    /// `no_later` says if that is sooner, which may be said while this waits: it is
+    /// told all the same, if what tells it is there for long enough after, and it is
+    /// not for this to stop that.
+    pub async fn stop_by(mut self, mut no_later: watch::Receiver<Option<std::time::Instant>>) {
         if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
+            // Known to be telling it before this is back, for whoever comes next.
+            let (telling, told) = watch::channel(());
+            LEAVING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((self.port, told));
+            let _ = stop.send(telling);
         }
-        match by {
-            None => drop((&mut self.task).await),
-            Some(by) => {
-                let by = tokio::time::Instant::from_std(by);
-                if tokio::time::timeout_at(by, &mut self.task).await.is_err() {
-                    // Let go of, and not called off as one that is dropped is.
-                    drop(std::mem::replace(&mut self.task, tokio::spawn(async {})));
-                }
-            }
+        if !crate::client::done_by(&mut self.task, None, &mut no_later).await {
+            // Let go of, and not called off as one that is dropped is.
+            drop(std::mem::replace(&mut self.task, tokio::spawn(async {})));
         }
     }
 }
@@ -538,12 +555,22 @@ async fn release(net: Net, held: Held, port: u16) {
 /// as well, and goes on asking for as long as the client is there.
 pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, udp: bool) -> Forwarding {
     let (state, watched) = watch::channel(None);
-    let (stop, mut stopped) = oneshot::channel();
+    let (stop, mut stopped) = oneshot::channel::<watch::Sender<()>>();
     let task = tokio::spawn(async move {
         let mut held = Vec::new();
-        loop {
+        // Held for as long as the router is being told we are done.
+        let mut telling = None;
+        // Not while one before us is still giving this port back.
+        tokio::select! {
+            told = &mut stopped => telling = told.ok(),
+            () = left(port) => {}
+        }
+        while telling.is_none() {
             let wait = tokio::select! {
-                _ = &mut stopped => break,
+                told = &mut stopped => {
+                    telling = told.ok();
+                    break;
+                }
                 answer = attempt(&net, &config, trust, port, udp, &mut held) => match answer {
                     Ok((forwarded, lasts)) => {
                         state.send_replace(Some(forwarded));
@@ -556,22 +583,26 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
                 },
             };
             tokio::select! {
-                _ = &mut stopped => break,
+                told = &mut stopped => {
+                    telling = told.ok();
+                    break;
+                }
                 _ = sleep(wait) => {}
             }
         }
         // Each is told at once, so that one that is slow to answer does not keep the
         // others from hearing; and none is waited for long.
-        let mut telling: Vec<JoinHandle<()>> =
+        let mut each: Vec<JoinHandle<()>> =
             held.into_iter().map(|held| tokio::spawn(release(net.clone(), held, port))).collect();
         let told = async {
-            for one in &mut telling {
+            for one in &mut each {
                 let _ = one.await;
             }
         };
         if timeout(LEFT_WITHIN, told).await.is_err() {
-            telling.iter().for_each(JoinHandle::abort);
+            each.iter().for_each(JoinHandle::abort);
         }
+        drop(telling);
     });
-    Forwarding { state: watched, stop: Some(stop), task }
+    Forwarding { state: watched, stop: Some(stop), task, port }
 }
