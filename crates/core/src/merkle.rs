@@ -28,7 +28,7 @@
 //!   layer, and the hashes that prove they belong under the root. See [`prove`] and
 //!   [`verify_hashes`] for which.
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{collections::BTreeMap, ops::Range, sync::OnceLock};
 
 use sha2::{Digest, Sha256};
 
@@ -509,6 +509,75 @@ impl PieceLayers {
     ) -> Option<(Vec<Sha256Digest>, Vec<Sha256Digest>)> {
         self.grown.get(pieces_root)?.prove(base_layer, index, length, proof_layers)
     }
+
+    /// The pieces that have to be read to answer a `hash request` for hashes of the
+    /// blocks of a file of so many pieces, more than one, and so many blocks: counted
+    /// from the file's first. Nobody keeps the hashes of blocks, and they are made of
+    /// the blocks again: of the pieces what is asked for is in, or, where that is
+    /// less than a piece, of all of its piece, whose other blocks prove it as far as
+    /// the piece's own hash. `None` for a request that breaks the rules
+    /// ([`FileTree::prove`]), and for one that begins past the file's last block.
+    pub fn pieces_to_read(
+        &self,
+        pieces: u64,
+        blocks: u64,
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    ) -> Option<Range<u64>> {
+        let levels = levels_of(self.blocks_per_piece)?;
+        asked_rightly(levels.saturating_add(height_of(pieces)), 0, index, length, proof_layers)?;
+        let (index, per_piece) = (u64::from(index), u64::from(self.blocks_per_piece));
+        if index >= blocks {
+            return None;
+        }
+        let first = index / per_piece;
+        let end = (index + u64::from(length)).div_ceil(per_piece).min(pieces);
+        Some(first..end.max(first + 1))
+    }
+
+    /// The answer to a `hash request` for hashes of the blocks of the file with this
+    /// root, as [`FileTree::prove`] gives it: `leaves` are the hashes of the blocks of
+    /// the pieces [`PieceLayers::pieces_to_read`] said, all of them, and `first` is
+    /// the first of those pieces. What proves them above a piece's own hash is in the
+    /// tree over the file's pieces, which has to be here; below it, in `leaves`.
+    pub fn prove_blocks(
+        &self,
+        pieces_root: &Sha256Digest,
+        first: u64,
+        leaves: &[Sha256Digest],
+        index: u32,
+        length: u32,
+        proof_layers: u32,
+    ) -> Option<(Vec<Sha256Digest>, Vec<Sha256Digest>)> {
+        let tree = self.grown.get(pieces_root)?;
+        let spread = asked_rightly(tree.height(), 0, index, length, proof_layers)?;
+        let index = u64::from(index);
+        // Where a block is among those that were read, if it is one of them.
+        let from = first.checked_mul(u64::from(self.blocks_per_piece))?;
+        let read = |block: u64| block.checked_sub(from).and_then(|at| usize::try_from(at).ok());
+        // A block past the end of the file is the padding it is.
+        let leaf = |block: u64| read(block).and_then(|at| leaves.get(at)).copied().unwrap_or(ZERO);
+        let hashes = (index..index + u64::from(length)).map(leaf).collect();
+        let uncle = |up: u32| {
+            let node = (index >> up) ^ 1;
+            if up >= tree.base {
+                return tree.node(up, node);
+            }
+            // Within the piece: of the blocks under it that the file has.
+            let (begin, end) = (read(node << up)?, read((node + 1) << up)?);
+            Some(climb(leaves.get(begin.min(leaves.len())..end.min(leaves.len()))?, 0, up))
+        };
+        Some((hashes, (spread..=proof_layers).map(uncle).collect::<Option<_>>()?))
+    }
+}
+
+/// Whether a `hash request` for hashes of the blocks of a file that is one piece, of so
+/// many blocks, keeps to the rules ([`FileTree::prove`]) and begins at a block the file
+/// has. Such a file's tree is over its own blocks and no taller, and [`prove`] answers
+/// from the hashes of all of them.
+pub fn blocks_may_be_asked(blocks: u64, index: u32, length: u32, proof_layers: u32) -> bool {
+    u64::from(index) < blocks && asked_rightly(height_of(blocks), 0, index, length, proof_layers).is_some()
 }
 
 /// The answer to a `hash request` from the hashes of all the file's blocks: see
@@ -919,6 +988,43 @@ mod tests {
         assert_eq!(tree.prove(1, 2, 2, 2), None);
         assert_eq!(tree.prove(2, 0, 2, 1), None);
         assert_eq!(tree.prove(0, 0, 8, 3), None);
+    }
+
+    #[test]
+    fn the_hashes_of_blocks_are_proved_from_the_pieces_they_are_in_as_from_the_whole_tree() {
+        // Pieces of four blocks; a file of five pieces and three blocks of a sixth.
+        let leaves: Vec<Sha256Digest> = (0..23u32).map(|block| sha256(&block.to_be_bytes())).collect();
+        let whole = FileTree::new(leaves.clone());
+        let (root, height) = (whole.root(), whole.height());
+        let mut layers = PieceLayers::new(4 * BLOCK);
+        assert!(layers.grow(root, piece_layer(&leaves, 4)));
+        let mut answered = 0;
+        for length in [2u32, 4, 8, 16, 32] {
+            for index in (0..32).step_by(length as usize) {
+                for proof_layers in 0..height {
+                    let read = layers.pieces_to_read(6, 23, index, length, proof_layers);
+                    let right = whole.prove(0, index, length, proof_layers).filter(|_| index < 23);
+                    assert_eq!(read.is_some(), right.is_some(), "{index} {length} {proof_layers}");
+                    let Some(read) = read else { continue };
+                    // No more is read than what is asked for is in, or one piece.
+                    let most = u64::from(length.div_ceil(4).max(1));
+                    assert!(read.start == u64::from(index / 4) && read.end - read.start <= most && read.end <= 6);
+                    let of_those = &leaves[read.start as usize * 4..(read.end as usize * 4).min(23)];
+                    let proved = layers.prove_blocks(&root, read.start, of_those, index, length, proof_layers);
+                    assert_eq!(proved, right, "{index} {length} {proof_layers}");
+                    let (hashes, uncles) = proved.unwrap();
+                    assert!(verify_hashes(&root, height, 0, index, &hashes, &uncles) || proof_layers + 1 < height);
+                    answered += 1;
+                }
+            }
+        }
+        assert!(answered > 50);
+        // Not of a file whose tree is not here, nor from blocks that were not read.
+        assert_eq!(layers.prove_blocks(&ZERO, 0, &leaves[..4], 0, 4, 0), None);
+        assert_eq!(layers.prove_blocks(&root, 2, &leaves[8..12], 4, 2, 4), None);
+        // A file that is one piece is asked for the hashes of its own blocks, where it has them.
+        assert!(blocks_may_be_asked(3, 0, 4, 1) && blocks_may_be_asked(3, 2, 2, 1) && !blocks_may_be_asked(3, 4, 4, 0));
+        assert!(!blocks_may_be_asked(3, 0, 4, 2) && !blocks_may_be_asked(1, 0, 2, 0));
     }
 
     #[test]

@@ -19,6 +19,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
+    ops::Range,
     sync::Arc,
     time::Duration,
 };
@@ -29,7 +30,7 @@ use crate::{
     ids::Sha256Digest,
     layout::{BLOCK, Block, Layout},
     limit,
-    merkle::{FileTree, PieceLayers},
+    merkle::{self, FileTree, PieceLayers},
     metadata,
     metainfo::Info,
     pace::{self, Allowance, Pace, Tuning},
@@ -49,6 +50,13 @@ pub const HASHES_A_SECOND: u32 = 64;
 /// The most pieces a file has whose tree is made when a peer first asks about it: as
 /// many hashes, between one message and the next. See [`Torrent::give_hashes`].
 pub const GROWN_AT_ONCE: usize = 1 << 16;
+
+/// For how many requests at once, of all peers together, pieces are read to make the
+/// hashes of their blocks of: nobody keeps those, and each such answer is as much as
+/// eight megabytes read and hashed, or a piece where that is more, for forty bytes
+/// from one who need not be let ask for blocks. One peer has one at a time, and after
+/// it no hashes of any kind for the rest of that second.
+pub const LEAVES_AT_ONCE: usize = 2;
 
 /// The most requests for hashes that wait, of all peers together, for the trees of files
 /// that are being made elsewhere: whoever asks beyond that is told no.
@@ -70,6 +78,10 @@ enum Asked {
     /// The hashes asked for and after them those that prove them.
     Given(Vec<u8>),
     No,
+    /// The hashes of blocks, which are made of these pieces when they have been read.
+    Read {
+        pieces: Range<u32>,
+    },
     /// It is answered when the file's tree has been made; which is asked for now, if
     /// `grow`.
     Wait {
@@ -81,9 +93,21 @@ impl Hashes {
     fn asked(&mut self, peer: PeerKey, request: HashRequest) -> Asked {
         let HashRequest { pieces_root, base_layer, index, length, proof_layers } = request;
         let root = Sha256Digest(pieces_root);
+        // The hashes of blocks, where those are not the hashes of pieces: made of
+        // what is read, and proved by the tree over the file's pieces, but for a
+        // file that is one piece and has no such tree.
+        let read = match base_layer == 0 && self.info.piece_length > BLOCK {
+            true => match self.to_read(&request) {
+                Some((pieces, true)) => return Asked::Read { pieces },
+                Some((pieces, false)) => Some(pieces),
+                None => return Asked::No,
+            },
+            false => None,
+        };
         if !self.trees.has(&root) {
             let Some(pieces) = self.info.pieces_under(&root) else { return Asked::No };
-            if !self.trees.may_be_asked(pieces.len() as u64, base_layer, index, length, proof_layers) {
+            let may = self.trees.may_be_asked(pieces.len() as u64, base_layer, index, length, proof_layers);
+            if read.is_none() && !may {
                 return Asked::No;
             }
             if pieces.len() > GROWN_AT_ONCE {
@@ -96,7 +120,51 @@ impl Hashes {
             }
             self.trees.grow(root, pieces.iter().map(|piece| piece.sum).collect());
         }
-        self.proved(&request).map_or(Asked::No, Asked::Given)
+        match read {
+            Some(pieces) => Asked::Read { pieces },
+            None => self.proved(&request).map_or(Asked::No, Asked::Given),
+        }
+    }
+
+    /// The pieces of the torrent that hold what a request for the hashes of a file's
+    /// blocks asks for, and whether the file is that one piece and no more. `None`
+    /// for a request there is no answer to.
+    fn to_read(&self, request: &HashRequest) -> Option<(Range<u32>, bool)> {
+        let HashRequest { pieces_root, index, length, proof_layers, .. } = *request;
+        let has =
+            |file: &&crate::metainfo::File| file.length > 0 && file.pieces_root == Some(Sha256Digest(pieces_root));
+        let (at, file) = self.info.files.iter().enumerate().find(|(_, file)| has(file))?;
+        let (of_file, blocks) = (self.info.layout.pieces_of(at), file.length.div_ceil(u64::from(BLOCK)));
+        match of_file.len() {
+            0 => None,
+            1 => merkle::blocks_may_be_asked(blocks, index, length, proof_layers).then_some((of_file, true)),
+            many => {
+                let within = self.trees.pieces_to_read(many as u64, blocks, index, length, proof_layers)?;
+                let piece = |within: u64| u32::try_from(within).ok()?.checked_add(of_file.start);
+                Some((piece(within.start)?..piece(within.end)?, false))
+            }
+        }
+    }
+
+    /// The answer to a request for the hashes of blocks, of the hashes of the blocks
+    /// of the pieces that were read for it: all of them, or there is none.
+    fn proved_of(&self, request: &HashRequest, leaves: &[Sha256Digest]) -> Option<Vec<u8>> {
+        let HashRequest { pieces_root, index, length, proof_layers, .. } = *request;
+        let (pieces, alone) = self.to_read(request)?;
+        let blocks: usize = pieces.clone().map(|piece| self.info.layout.blocks_in(piece) as usize).sum();
+        if leaves.len() != blocks {
+            return None;
+        }
+        let (asked, proof) = match alone {
+            true => merkle::prove(leaves, 0, index, length, proof_layers)?,
+            false => {
+                let root = Sha256Digest(pieces_root);
+                let at = self.info.files.iter().position(|file| file.pieces_root == Some(root) && file.length > 0)?;
+                let first = u64::from(pieces.start.checked_sub(self.info.layout.pieces_of(at).start)?);
+                self.trees.prove_blocks(&root, first, leaves, index, length, proof_layers)?
+            }
+        };
+        Some(asked.iter().chain(&proof).flat_map(|hash| hash.0).collect())
     }
 
     fn proved(&self, request: &HashRequest) -> Option<Vec<u8>> {
@@ -310,6 +378,14 @@ pub enum Output {
     Grow {
         pieces_root: Sha256Digest,
     },
+    /// Read these pieces, which are here, and give the hashes of their blocks, in their
+    /// order, with [`Torrent::give_leaves`]: a peer asked for hashes of blocks, which
+    /// nobody keeps. If they cannot be read, that is said there too.
+    Leaves {
+        peer: PeerKey,
+        request: HashRequest,
+        pieces: Range<u32>,
+    },
     /// The piece is wrong: let go of its blocks. If `remember`, keep a hash of each first:
     /// when the piece comes right, the blocks that are then different are the ones that
     /// were wrong, and [`Checked::Good`] says which.
@@ -495,6 +571,8 @@ struct Peer {
     described: u32,
     /// How many times it has had hashes of a file's tree looked for, since when.
     hashes_given: (Time, u32),
+    /// Pieces are being read to make the hashes of their blocks of, for it.
+    leaves_owed: bool,
     /// What it has been told of the other peers.
     told: Told,
     /// The number it wants word of holes to be made sent under, if it knows of them.
@@ -554,6 +632,8 @@ pub struct Torrent {
     /// What the pieces of its files are to hash to, for peers that ask (BEP 52): of a v2
     /// torrent, where that is known; and the trees made of it so far.
     hashes: Option<Hashes>,
+    /// For how many requests pieces are being read to make the hashes of their blocks.
+    leaves_read: usize,
 }
 
 fn say(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time, message: Outgoing) {
@@ -593,6 +673,7 @@ impl Torrent {
             scratch: Vec::new(),
             punch: Punch::default(),
             hashes: None,
+            leaves_read: 0,
         }
     }
 
@@ -621,14 +702,61 @@ impl Torrent {
         if let Some(tree) = tree {
             hashes.trees.put(pieces_root, tree);
         }
+        let made = hashes.trees.has(&pieces_root);
         for (key, request) in hashes.growing.remove(&pieces_root).unwrap_or_default() {
-            let Some(peer) = self.peers.get_mut(&key) else { continue };
-            let answer = match hashes.proved(&request) {
-                Some(hashes) => Outgoing::Hashes { request, hashes },
-                None => Outgoing::HashReject(request),
-            };
-            say(&mut self.out, key, peer, now, answer);
+            match (made, self.peers.get_mut(&key)) {
+                // As it would have been, had the tree been here when it asked.
+                (true, _) => self.hashes_asked(key, request, now),
+                (false, Some(peer)) => say(&mut self.out, key, peer, now, Outgoing::HashReject(request)),
+                (false, None) => {}
+            }
         }
+    }
+
+    /// A peer asked for hashes of a file's tree, and may be answered: with them, with
+    /// a no, when the tree has been made, or when pieces have been read.
+    fn hashes_asked(&mut self, key: PeerKey, request: HashRequest, now: Time) {
+        let asked = match &mut self.hashes {
+            Some(hashes) => hashes.asked(key, request),
+            None => Asked::No,
+        };
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        match asked {
+            Asked::Given(hashes) => say(&mut self.out, key, peer, now, Outgoing::Hashes { request, hashes }),
+            Asked::No => say(&mut self.out, key, peer, now, Outgoing::HashReject(request)),
+            Asked::Wait { grow: false } => {}
+            Asked::Wait { grow: true } => {
+                self.out.push_back(Output::Grow { pieces_root: Sha256Digest(request.pieces_root) })
+            }
+            // Of pieces that are here, for one peer one at a time and for few at once:
+            // it is a good deal to read for the asking.
+            Asked::Read { pieces } => {
+                let here = pieces.clone().all(|piece| self.picker.have().get(piece));
+                if here && !peer.leaves_owed && self.leaves_read < LEAVES_AT_ONCE {
+                    peer.leaves_owed = true;
+                    peer.hashes_given.1 = HASHES_A_SECOND;
+                    self.leaves_read += 1;
+                    self.out.push_back(Output::Leaves { peer: key, request, pieces });
+                } else {
+                    say(&mut self.out, key, peer, now, Outgoing::HashReject(request));
+                }
+            }
+        }
+    }
+
+    /// The hashes of the blocks of the pieces that were to be read ([`Output::Leaves`]),
+    /// in their order; or none, if they could not be. To be said for every one that
+    /// was asked for, whether or not the peer is here still.
+    pub fn give_leaves(&mut self, key: PeerKey, request: HashRequest, leaves: Option<Vec<Sha256Digest>>, now: Time) {
+        self.leaves_read = self.leaves_read.saturating_sub(1);
+        let proved = leaves.and_then(|leaves| self.hashes.as_ref()?.proved_of(&request, &leaves));
+        let Some(peer) = self.peers.get_mut(&key) else { return };
+        peer.leaves_owed = false;
+        let answer = match proved {
+            Some(hashes) => Outgoing::Hashes { request, hashes },
+            None => Outgoing::HashReject(request),
+        };
+        say(&mut self.out, key, peer, now, answer);
     }
 
     /// The next thing for the driver to do, if there is one. To be emptied after every
@@ -944,6 +1072,7 @@ impl Torrent {
             metadata_id: None,
             described: 0,
             hashes_given: (now, 0),
+            leaves_owed: false,
             told: Told::default(),
             holepunch_id: None,
             asked_of_us: Sometimes::default(),
@@ -1227,17 +1356,9 @@ impl Torrent {
                 }
                 let looked_for = peer.hashes_given.1 < HASHES_A_SECOND;
                 peer.hashes_given.1 += u32::from(looked_for);
-                let asked = match self.hashes.as_mut().filter(|_| looked_for) {
-                    Some(hashes) => hashes.asked(key, request),
-                    None => Asked::No,
-                };
-                match asked {
-                    Asked::Given(hashes) => say(&mut self.out, key, peer, now, Outgoing::Hashes { request, hashes }),
-                    Asked::No => say(&mut self.out, key, peer, now, Outgoing::HashReject(request)),
-                    Asked::Wait { grow: false } => {}
-                    Asked::Wait { grow: true } => {
-                        self.out.push_back(Output::Grow { pieces_root: Sha256Digest(request.pieces_root) })
-                    }
+                match looked_for {
+                    true => self.hashes_asked(key, request, now),
+                    false => say(&mut self.out, key, peer, now, Outgoing::HashReject(request)),
                 }
             }
         }
@@ -3378,6 +3499,140 @@ mod tests {
     }
 
     #[test]
+    fn the_hashes_of_blocks_are_made_of_pieces_read_for_whoever_asks_a_few_at_a_time() {
+        use crate::{
+            make::{Maker, Plan},
+            merkle, metainfo,
+        };
+        // Pieces of four blocks. A file of four pieces, two blocks and a hundred bytes
+        // of a fifth; and one of three blocks, which is one piece.
+        let content: Vec<u8> = (0..(18 + 3) * BLOCK as usize + 100).map(|at| (at * 31 % 251) as u8).collect();
+        let (a, b) = content.split_at(18 * BLOCK as usize + 100);
+        let plan = Plan {
+            name: "two".to_owned(),
+            files: vec![(vec!["a".to_owned()], a.len() as u64), (vec!["b".to_owned()], b.len() as u64)],
+            piece_length: 4 * BLOCK,
+            second_version: true,
+            ..Plan::default()
+        };
+        let mut maker = Maker::new(plan, &metainfo::Limits::default()).unwrap();
+        maker.feed(&content).unwrap();
+        let info = Arc::new(maker.finish().unwrap().1.info);
+        let (of_a, of_b) = (merkle::leaves_of(a), merkle::leaves_of(b));
+        let (root_a, root_b) = (info.files[0].pieces_root.unwrap(), info.files[1].pieces_root.unwrap());
+        let having = |have: Bitfield| {
+            let mut torrent = Torrent::new(Arc::new(info.layout.clone()), &have, Config::default());
+            torrent.give_hashes(info.clone());
+            for peer in 1..=4 {
+                torrent.peer_connected(PeerKey(peer), FAST, at(0));
+            }
+            drain(&mut torrent);
+            torrent
+        };
+        let mut torrent = having(Bitfield::full(6));
+        let asking = |root: Sha256Digest, index, length, proof_layers| HashRequest {
+            pieces_root: root.0,
+            base_layer: 0,
+            index,
+            length,
+            proof_layers,
+        };
+        let ask = |torrent: &mut Torrent, peer: u32, request: HashRequest, now: Time| {
+            torrent.message(PeerKey(peer), &Message::HashRequest(request), now);
+            let mut answers = drain(torrent);
+            assert_eq!(answers.len(), 1, "{answers:?}");
+            answers.remove(0)
+        };
+        let no = |peer: u32, request: HashRequest| Output::Send {
+            peer: PeerKey(peer),
+            message: Outgoing::HashReject(request),
+        };
+        // What is given with the hashes of the blocks of the pieces that were read
+        // comes to the root, and is those of the blocks asked for.
+        let given = |torrent: &mut Torrent, peer: u32, request: HashRequest, leaves: &[Sha256Digest], now: Time| {
+            torrent.give_leaves(PeerKey(peer), request, Some(leaves.to_vec()), now);
+            let mut answers = said(&drain(torrent), peer);
+            assert_eq!(answers.len(), 1);
+            let Outgoing::Hashes { request: answered, hashes } = answers.remove(0) else { panic!("told no") };
+            assert_eq!(answered, request);
+            let hashes: Vec<Sha256Digest> = hashes.as_chunks::<32>().0.iter().map(|hash| Sha256Digest(*hash)).collect();
+            let (asked, proof) = hashes.split_at(request.length as usize);
+            let (root, height) = if request.pieces_root == root_a.0 { (root_a, 5) } else { (root_b, 2) };
+            assert!(merkle::verify_hashes(&root, height, 0, request.index, asked, proof));
+            asked.to_vec()
+        };
+        // The file's tree is five layers high: a piece of it, all the way to the root.
+        let piece = asking(root_a, 4, 4, 4);
+        let read = Output::Leaves { peer: PeerKey(1), request: piece, pieces: 1..2 };
+        assert_eq!(ask(&mut torrent, 1, piece, at(0)), read);
+        assert_eq!(given(&mut torrent, 1, piece, &of_a[4..8], at(0)), of_a[4..8]);
+        // Two blocks of a piece: all of the piece is read, which proves them.
+        let two = asking(root_a, 6, 2, 4);
+        assert_eq!(
+            ask(&mut torrent, 1, two, at(1000)),
+            Output::Leaves { peer: PeerKey(1), request: two, pieces: 1..2 }
+        );
+        assert_eq!(given(&mut torrent, 1, two, &of_a[4..8], at(1000)), of_a[6..8]);
+        // Two pieces at once; and the last, which is three blocks and no more.
+        let pieces = asking(root_a, 8, 8, 4);
+        let read = Output::Leaves { peer: PeerKey(1), request: pieces, pieces: 2..4 };
+        assert_eq!(ask(&mut torrent, 1, pieces, at(2000)), read);
+        assert_eq!(given(&mut torrent, 1, pieces, &of_a[8..16], at(2000)), of_a[8..16]);
+        let last = asking(root_a, 16, 4, 4);
+        assert_eq!(
+            ask(&mut torrent, 1, last, at(3000)),
+            Output::Leaves { peer: PeerKey(1), request: last, pieces: 4..5 }
+        );
+        let asked = given(&mut torrent, 1, last, &of_a[16..], at(3000));
+        assert_eq!((&asked[..3], asked[3]), (&of_a[16..], merkle::pad_hash(0)));
+        // The file that is one piece: its tree is over its own three blocks.
+        let alone = asking(root_b, 0, 4, 1);
+        assert_eq!(
+            ask(&mut torrent, 1, alone, at(4000)),
+            Output::Leaves { peer: PeerKey(1), request: alone, pieces: 5..6 }
+        );
+        let asked = given(&mut torrent, 1, alone, &of_b, at(4000));
+        assert_eq!((&asked[..3], asked[3]), (&of_b[..], merkle::pad_hash(0)));
+
+        // Not past the end of the file, nor as nobody may ask.
+        for none in
+            [asking(root_a, 20, 4, 0), asking(root_a, 2, 4, 0), asking(root_a, 0, 4, 5), asking(root_b, 4, 4, 0)]
+        {
+            assert_eq!(ask(&mut torrent, 1, none, at(5000)), no(1, none));
+        }
+        // One at a time for one peer, and nothing more of any hashes in the second it
+        // asked in, answered or not; for two at once in all.
+        assert!(matches!(ask(&mut torrent, 1, piece, at(6000)), Output::Leaves { .. }));
+        assert_eq!(ask(&mut torrent, 1, two, at(6500)), no(1, two));
+        assert!(matches!(ask(&mut torrent, 2, piece, at(6500)), Output::Leaves { .. }));
+        assert_eq!(ask(&mut torrent, 3, piece, at(6500)), no(3, piece));
+        given(&mut torrent, 1, piece, &of_a[4..8], at(6600));
+        let of_pieces = HashRequest { base_layer: 2, ..asking(root_a, 0, 2, 0) };
+        assert_eq!(ask(&mut torrent, 1, of_pieces, at(6900)), no(1, of_pieces));
+        let answer = ask(&mut torrent, 1, of_pieces, at(7000));
+        assert!(matches!(answer, Output::Send { message: Outgoing::Hashes { .. }, .. }));
+        assert!(matches!(ask(&mut torrent, 3, piece, at(7000)), Output::Leaves { .. }));
+        // One that went before its pieces were read is told nothing, and another has
+        // its turn; one whose pieces could not be read, or were not all read, is told no.
+        torrent.peer_closed(PeerKey(2), at(8000));
+        drain(&mut torrent);
+        torrent.give_leaves(PeerKey(2), piece, Some(of_a[4..8].to_vec()), at(8000));
+        assert_eq!(drain(&mut torrent), []);
+        assert!(matches!(ask(&mut torrent, 4, piece, at(8000)), Output::Leaves { .. }));
+        torrent.give_leaves(PeerKey(3), piece, None, at(8000));
+        torrent.give_leaves(PeerKey(4), piece, Some(of_a[4..7].to_vec()), at(8000));
+        assert_eq!(drain(&mut torrent), [no(3, piece), no(4, piece)]);
+
+        // Of pieces that are not here nobody is given anything.
+        let mut have = Bitfield::full(6);
+        have.set(1, false);
+        let mut torrent = having(have);
+        assert_eq!(ask(&mut torrent, 1, piece, at(0)), no(1, piece));
+        assert_eq!(ask(&mut torrent, 1, asking(root_a, 0, 8, 4), at(0)), no(1, asking(root_a, 0, 8, 4)));
+        assert!(matches!(ask(&mut torrent, 1, asking(root_a, 8, 4, 4), at(0)), Output::Leaves { .. }));
+    }
+
+    #[test]
     fn the_hashes_of_a_files_pieces_are_given_to_whoever_asks_and_no_oftener_than_may_be() {
         use crate::merkle;
         // A file of five pieces of two blocks: its tree is four layers high, and the
@@ -3419,10 +3674,10 @@ mod tests {
         // Two of it, with the two above that prove them.
         let some = asking(1, 2, 2, 2);
         assert_eq!(proved(ask(&mut torrent, some, at(0)), some, root, 4), layer[2..4]);
-        // Not of another file, nor the hashes of blocks, which are not kept, nor
-        // what is asked for as nobody may.
+        // Not of another file, nor what is asked for as nobody may, of pieces or
+        // of blocks.
         let other = HashRequest { pieces_root: [9; 32], ..all };
-        for none in [other, asking(0, 0, 2, 3), asking(1, 1, 2, 2), asking(1, 0, 8, 3)] {
+        for none in [other, asking(0, 0, 2, 4), asking(0, 10, 2, 0), asking(1, 1, 2, 2), asking(1, 0, 8, 3)] {
             assert_eq!(ask(&mut torrent, none, at(0)), Outgoing::HashReject(none));
         }
         // Looked for so many times a second and no more, found or not; another peer

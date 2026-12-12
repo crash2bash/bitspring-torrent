@@ -429,7 +429,7 @@ impl Swarm {
                 // Everybody here is connected to whom they are going to be.
                 Output::Peers { .. } | Output::Node { .. } | Output::Lied { .. } | Output::Punch { .. } => {}
                 // No torrent here is asked for hashes it would have to give.
-                Output::SeenAt { .. } | Output::Grow { .. } => {}
+                Output::SeenAt { .. } | Output::Grow { .. } | Output::Leaves { .. } => {}
                 Output::Discard { piece, remember } => {
                     let blocks = this.kept.remove(&piece);
                     if let Some(blocks) = blocks.filter(|_| remember) {

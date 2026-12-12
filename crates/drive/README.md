@@ -546,7 +546,16 @@ there. Hashes are looked for sixty-four times a second for one peer, who is told
 after that, and go to it no faster than blocks may, in turn with them: they are as
 much as a block, and are asked for by one who need not be let ask for blocks. No
 more than sixteen answers wait for their turn to go to one peer, which is told no
-to what it asks meanwhile.
+to what it asks meanwhile. One that asks for the hashes of blocks, which nobody
+keeps, is given them of pieces that are here: the pieces what it asks for is in are
+read by the disk in its turn, or all of the one piece where it asks for less than
+that, their blocks are hashed there, and the answer is those with what proves them,
+within the piece of the blocks beside them and above it of the tree over the file's
+pieces. That is as much as eight megabytes read for forty bytes of asking, or a
+piece where that is more: it is done for two requests at once, of all peers
+together, and for one peer one at a time, which gets no hashes of any kind for the
+rest of the second it asked in; whoever asks beyond that is told no. It is what
+one who has a piece that is wrong asks, to know which block of it is the wrong one.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
@@ -918,9 +927,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not answered for, which the system is asked and goes on asking after
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
-- Of torrents of the second version only: giving a peer that
-  asks the hashes of the blocks of a piece, which are not kept, and it is told no;
-  saying which block of
+- Of torrents of the second version only: saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
   and web servers, which are not asked for one. A hybrid

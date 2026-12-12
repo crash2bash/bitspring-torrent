@@ -2423,6 +2423,13 @@ impl Running {
                     whole.torrent.checked(piece, result, now);
                 }
             }
+            // Whether or not the peer is here still: the torrent counts those it has
+            // asked for.
+            Event::Disk(_, Done::Leaves { peer, request, leaves }) => {
+                if let Some(whole) = self.whole() {
+                    whole.torrent.give_leaves(peer, request, Some(leaves), now);
+                }
+            }
             Event::Disk(_, Done::Read { peer, request, data }) => {
                 let full = self
                     .lines
@@ -3482,6 +3489,9 @@ impl Running {
             match output {
                 Output::Send { peer, message } => self.say(peer, message),
                 Output::Upload { peer, request } => whole.ask(Job::Read { peer, request }),
+                // The disk reads them in its turn, behind what was asked of it before,
+                // and hashes their blocks on its own thread.
+                Output::Leaves { peer, request, pieces } => whole.ask(Job::Leaves { peer, request, pieces }),
                 Output::Check { piece } => {
                     let blocks: Option<Vec<Held>> =
                         whole.air.remove(&piece).and_then(|blocks| blocks.into_iter().collect());

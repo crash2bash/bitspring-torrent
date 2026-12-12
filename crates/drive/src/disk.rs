@@ -16,6 +16,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -33,7 +34,7 @@ use torrent_core::{
     metainfo::{self, Info},
     picker::PeerKey,
     torrent::Checked,
-    wire::BlockRequest,
+    wire::{BlockRequest, HashRequest},
 };
 
 use crate::limit::{Behind, DISK_BEHIND};
@@ -66,6 +67,9 @@ pub(crate) enum Job {
     Discard { piece: u32, remember: bool },
     /// Read a block a peer asked for.
     Read { peer: PeerKey, request: BlockRequest },
+    /// Read these pieces, which are here, and hash every block of them: a peer asked
+    /// for hashes of blocks, which nobody keeps.
+    Leaves { peer: PeerKey, request: HashRequest, pieces: Range<u32> },
     /// Which files are wanted has changed: `apart` says of each whether it is not.
     /// `answer` hears when what was kept apart of those wanted now is in them.
     Choose { apart: Vec<bool>, answer: oneshot::Sender<Result<(), String>> },
@@ -153,6 +157,13 @@ pub(crate) enum Done {
         peer: PeerKey,
         request: BlockRequest,
         data: Vec<u8>,
+    },
+    /// The hashes of the blocks of the pieces that were to be read for a peer, in
+    /// their order.
+    Leaves {
+        peer: PeerKey,
+        request: HashRequest,
+        leaves: Vec<Sha256Digest>,
     },
     /// The files are being read to find what of the torrent is here: so many pieces
     /// have been, of so many.
@@ -1532,6 +1543,15 @@ impl Worker {
                 let mut data = vec![0; request.length as usize];
                 self.files.read(request.piece, request.begin, &mut data)?;
                 Ok(Some(Done::Read { peer, request, data }))
+            }
+            Job::Leaves { peer, request, pieces } => {
+                let mut leaves = Vec::new();
+                for piece in pieces {
+                    let mut data = vec![0; self.info.layout.piece_len(piece) as usize];
+                    self.files.read(piece, 0, &mut data)?;
+                    leaves.extend(data.chunks(BLOCK as usize).map(hash::sha256));
+                }
+                Ok(Some(Done::Leaves { peer, request, leaves }))
             }
             Job::Move { to, answer, carried } => {
                 // The journals are not kept anywhere under where a torrent writes:

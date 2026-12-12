@@ -788,20 +788,33 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     // One that has no more than its description asks what the pieces of the file
     // that is more than a few are to hash to, and is told, with nothing more wanted
     // to prove it: four pieces of two blocks, a tree three layers high. What the
-    // blocks of a piece hash to is not kept, and it is told no.
+    // blocks of a piece hash to is not kept: the piece is read for it, and the
+    // hashes of its two blocks come with what proves them to the root. Of a piece
+    // the file has not, it is told no.
     let root = parsed.info.files[0].pieces_root.unwrap();
     let mut stranger = Stranger::shake(seeding.port(), long.truncated()).await;
     let pieces = HashRequest { pieces_root: root.0, base_layer: 1, index: 0, length: 4, proof_layers: 0 };
-    let blocks = HashRequest { base_layer: 0, ..pieces };
-    for (request, given) in [(pieces, true), (blocks, false)] {
+    let blocks = HashRequest { base_layer: 0, index: 2, length: 2, proof_layers: 2, ..pieces };
+    let past = HashRequest { index: 8, ..blocks };
+    let of_blocks = merkle::leaves_of(&files[0].1);
+    for (request, given) in [(pieces, true), (blocks, true), (past, false)] {
         stranger.say(Message::HashRequest(request)).await;
         loop {
             let frame = stranger.hear().await.expect("an answer");
             match Decoder::default().decode(&frame).unwrap().unwrap().0 {
                 Message::Hashes { request: answered, hashes } => {
                     let hashes: Vec<_> = hashes.as_chunks::<32>().0.iter().map(|hash| Sha256Digest(*hash)).collect();
-                    assert!(given && answered == request && hashes == parsed.piece_layers[&root]);
-                    assert!(merkle::verify_hashes(&root, 3, 1, 0, &hashes, &[]));
+                    assert!(given && answered == request);
+                    match request.base_layer {
+                        1 => {
+                            assert_eq!(hashes, parsed.piece_layers[&root]);
+                            assert!(merkle::verify_hashes(&root, 3, 1, 0, &hashes, &[]));
+                        }
+                        _ => {
+                            assert_eq!((&hashes[..2], hashes.len()), (&of_blocks[2..4], 4));
+                            assert!(merkle::verify_hashes(&root, 3, 0, 2, &hashes[..2], &hashes[2..]));
+                        }
+                    }
                     break;
                 }
                 Message::HashReject(answered) => {
