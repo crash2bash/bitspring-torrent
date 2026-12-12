@@ -50,7 +50,7 @@ use torrent_core::{
 use crate::{
     announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
-    disk::{Carried, Check, Disk, Done, Folder, Held, Job, Start},
+    disk::{self, Carried, Check, Disk, Done, Folder, Held, Job, Start},
     limit::{Behind, Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
@@ -218,6 +218,18 @@ pub struct Add {
     /// none, and nothing is done with them ([`Handle::add_trackers`] and the rest)
     /// but to say so.
     pub quiet: bool,
+    /// Something of it was where its files are kept, by whoever adds it: files of it
+    /// that were found there, or pieces another journal than this client's had. If not
+    /// one of its files is there when its disk is opened, they are somewhere else, as
+    /// on a disk that is not there now, and it is not opened: nothing is made where
+    /// they were, nothing is read as nothing, and the journal is not written over. The
+    /// adding says so, or the torrent, which stands still, if its files are read behind
+    /// it ([`Start::CheckInBackground`]): at the moment they would be, which may be
+    /// long after it was added. A journal with pieces written down says as much of
+    /// itself, where it is believed ([`Start::Journal`]); this says it where the
+    /// files are to be read. Not of the reading that is asked for later
+    /// ([`Handle::recheck`]), by one who says where the files are now.
+    pub had: bool,
 }
 
 /// Which files of a torrent are wanted.
@@ -253,6 +265,7 @@ impl Add {
             limits: SpeedLimits::default(),
             files: Wanted::All,
             quiet: false,
+            had: false,
         }
     }
 
@@ -278,6 +291,7 @@ impl Add {
             limits: SpeedLimits::default(),
             files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
             quiet: false,
+            had: false,
         }
     }
 }
@@ -894,6 +908,9 @@ struct Open {
     heard: bool,
     /// Told how much the disk has been given and has yet to write.
     behind: Arc<Behind>,
+    /// It had files where they are kept ([`Add::had`]): it is not opened with none of
+    /// them there.
+    had: bool,
 }
 
 /// Of how many torrents at once the files are read through to find what of each is
@@ -971,7 +988,13 @@ fn in_turn<T: Send + 'static>(
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, start, folder, chosen, events, disk, off, heard, behind } = with;
+    let Open { swarm, dir, state, start, folder, chosen, events, disk, off, heard, behind, had } = with;
+    // Asked here, on the thread that opens it and at the moment it does: which is
+    // after its turn has come to be read, if it waited for one, and not when it
+    // was added.
+    if had && disk::none_there(&dir, &info, folder)? {
+        return Err(io::Error::new(io::ErrorKind::NotFound, disk::FILES_AWAY));
+    }
     let journal = journal_path(&state, &swarm);
     let report = move |done| match done {
         // How far it has come is said to whoever is listening, and not waited with.
@@ -1361,6 +1384,7 @@ impl Client {
             limits,
             files,
             quiet,
+            had,
         } = add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
@@ -1426,7 +1450,7 @@ impl Client {
                 // Files that are read behind the torrent are heard of as they are:
                 // it is there to hear. Otherwise nobody is, until it is added.
                 let heard = start == Start::CheckInBackground;
-                let with = Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind };
+                let with = Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind, had };
                 if heard {
                     return Ok(Some((info, Opened::Later(with))));
                 }
@@ -1521,6 +1545,7 @@ impl Client {
             state,
             start,
             folder,
+            had,
             swarm,
             only_v2,
             undescribed: None,
@@ -2439,6 +2464,8 @@ struct Running {
     state: PathBuf,
     start: Start,
     folder: Folder,
+    /// [`Add::had`].
+    had: bool,
     swarm: [u8; 20],
     /// It is known by the longer hash of the second version and no other.
     only_v2: bool,
@@ -3297,7 +3324,8 @@ impl Running {
         if self.start != Start::Journal || info.private {
             self.go_back_to(self.lines.keys().copied().collect());
         }
-        let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
+        let (swarm, state, opened, with) =
+            (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start, self.had));
         // What it is, is kept whether or not its files are ever read: one that is
         // stopped while it waits its turn to be has not to ask its peers again.
         let described = opened.clone();
@@ -3324,7 +3352,7 @@ impl Running {
     }
 
     /// What the torrent's disk is opened with, now.
-    fn open_with(&self, start: Start) -> Open {
+    fn open_with(&self, start: Start, had: bool) -> Open {
         Open {
             swarm: self.swarm,
             dir: self.dir.clone(),
@@ -3337,6 +3365,7 @@ impl Running {
             off: self.off.clone(),
             heard: true,
             behind: self.limits.disk.clone(),
+            had,
         }
     }
 
@@ -3395,7 +3424,7 @@ impl Running {
         self.before.wasted += whole.torrent.wasted();
         // What the disk it had says from here on is of a torrent that is no more.
         self.disk += 1;
-        let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check));
+        let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check, false));
         let opened = info.clone();
         // All that was asked of the disk is done, and safe, before the files are
         // read: what could not be made safe may read as if it were, being in the

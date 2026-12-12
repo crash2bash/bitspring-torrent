@@ -3504,8 +3504,36 @@ async fn what_was_written_down_is_kept_when_none_of_a_torrents_files_is_there() 
     let stats = here.stats();
     assert!(stats.have > 0 && stats.left > 0 && !stats.finished, "{stats:?}");
     here.stop().await;
-    // And gone for good, its files are read when that is asked: there is nothing.
+    // Gone again, and to be read by one who says it had files there: it is not, in
+    // its turn or behind it, and nothing is made where they were. A torrent of one
+    // file has none either, in a folder that is there: as where a disk was.
     fs::rename(&kept, &away).unwrap();
+    let had = |start| Add { had: true, ..adding(&torrent, &dir, start) };
+    let refused = one.add(had(Start::Check)).await.err().unwrap();
+    assert!(refused.to_string().contains("had files"), "{refused}");
+    let mut here = one.add(had(Start::CheckInBackground)).await.unwrap();
+    let stats = until(&mut here, |stats| stats.error.is_some()).await;
+    assert!(stats.error.unwrap().contains("had files") && stats.check.is_none());
+    here.stop().await;
+    assert!(!kept.exists());
+    let content = bytes(70_000, 83);
+    let pieces: Vec<u8> = content.chunks(32 * 1024).flat_map(|piece| hash::sha1(piece).0).collect();
+    let info = Item::dict([
+        ("length", Item::from(content.len() as i64)),
+        ("name", Item::from("alone.bin")),
+        ("piece length", Item::from(32 * 1024i64)),
+        ("pieces", Item::from(pieces)),
+    ]);
+    let alone = Item::dict([("info", info)]).encode();
+    fs::write(dir.join("alone.away"), &content).unwrap();
+    let refused = one.add(Add { had: true, ..adding(&alone, &dir, Start::Check) }).await.err().unwrap();
+    assert!(refused.to_string().contains("had files") && !dir.join("files/alone.bin").exists(), "{refused}");
+    // Each with something of it there is read as any other.
+    fs::rename(dir.join("alone.away"), dir.join("files/alone.bin")).unwrap();
+    let mut here = one.add(Add { had: true, ..adding(&alone, &dir, Start::CheckInBackground) }).await.unwrap();
+    whole(&mut here).await;
+    here.stop().await;
+    // And gone for good, its files are read when that is asked: there is nothing.
     let here = one.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
     assert_eq!((here.stats().have, here.stats().left), (0, 150_000));
     here.stop().await;

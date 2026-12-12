@@ -1868,7 +1868,8 @@ impl Engine {
             // The session's count starts over with every start of the torrent.
             let given = if running { stats.uploaded } else { 0 };
             count.give(given);
-            if running && stats.finished {
+            // Not one that stands still, as for its disk being away: it seeds nothing.
+            if running && stats.finished && !broken(t, &stats) {
                 count.seeded_ms += round_ms;
             }
         }
@@ -1904,7 +1905,9 @@ impl Engine {
     async fn stop_seeding(&self) {
         for t in self.all() {
             let stats = t.stats();
-            if t.paused() || !stats.finished {
+            // One that stands still is not stopped for having seeded enough: it is not
+            // seeding, and one that waits for its disk would not go on when that is back.
+            if t.paused() || !stats.finished || broken(&t, &stats) {
                 continue;
             }
             let id = t.id();
@@ -1944,6 +1947,11 @@ impl Engine {
                     }
                     rechecking.remove(&id);
                 }
+            }
+            // Its disk is away: it is as the queue left it when that is back, in the line
+            // if it was held there.
+            if broken && t.away() {
+                continue;
             }
             if stats.finished || broken {
                 // Nothing left to wait for. One the queue had stopped goes on to seed.
@@ -3060,6 +3068,57 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("waited too long for {what}");
+    }
+
+    /// A disk taken away between two runs, with a torrent on it that seeds: it is said to
+    /// be away and is not stopped, for that or for having seeded long enough, which it does
+    /// not do meanwhile; and it seeds again by itself when the disk is back.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torrent_whose_disk_is_away_is_said_to_be_and_seeds_again_when_it_is_back() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-away", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, disk, elsewhere) = (dir.join("state"), dir.join("disk"), dir.join("elsewhere"));
+        let gift = disk.join("Gift");
+        std::fs::create_dir_all(&gift).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(gift.join("film.mkv"), vec![5; 300_000]).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.seed_minutes = Some(1);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let first = |e: &Engine| e.snapshot().torrents.first().map(|t| (t.state, t.away));
+
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        let new = NewTorrent { path: gift.to_string_lossy().into_owned(), seed: true, ..Default::default() };
+        let made = engine.create_torrent(new).await.unwrap();
+        until("the files it was made of to be read", || first(&engine) == Some((TorrentState::Seeding, false))).await;
+        engine.shutdown().await;
+        drop(engine);
+
+        // It has seeded an hour of the minute it is to, by what is written of it; and
+        // the disk is away when the next run starts.
+        Book::open(state.join("torrents.json")).change(&made.id, |care| care.seeded_secs = 3600);
+        std::fs::rename(&disk, &elsewhere).unwrap();
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        for _ in 0..2 {
+            engine.keep_order().await;
+            let row = engine.snapshot().torrents.into_iter().next().unwrap();
+            assert_eq!((row.state, row.away, row.progress_bytes), (TorrentState::Error, true, 300_000), "{:?}", row.error);
+            assert!(!engine.torrent(&made.id).unwrap().paused() && !disk.exists());
+        }
+        // It is back: the torrent seeds, which is when it is seen to have seeded enough.
+        std::fs::rename(&elsewhere, &disk).unwrap();
+        engine.keep_order().await;
+        until("it to have seeded enough", || first(&engine) == Some((TorrentState::Completed, false))).await;
+        let row = engine.snapshot().torrents.into_iter().next().unwrap();
+        assert!(row.seeded_enough && row.error.is_none() && row.progress_bytes == 300_000, "{row:?}");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two engines on this machine, and a torrent the one makes of files it has and the

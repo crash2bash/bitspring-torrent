@@ -200,8 +200,8 @@ export interface TorrentSummary {
   tags: string[];
   state: TorrentState;
   error: string | null;
-  /** It stands still because the folder its files are in is not there (a disk that is
-   * away); it goes on by itself when the folder is back. */
+  /** It stands still because nothing of its files is where they are kept (a disk that
+   * is away); it is as it was by itself when they are back. */
   away?: boolean;
   progress_bytes: number;
   total_bytes: number;

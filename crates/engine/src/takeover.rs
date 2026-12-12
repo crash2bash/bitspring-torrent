@@ -42,7 +42,7 @@ use torrent_drive::{NORMAL, SKIP};
 
 use crate::{
     before::{self, Left},
-    session::{New, Session, Stood, Want, keep_whole},
+    session::{self, New, Session, Stood, Want, keep_whole},
 };
 
 /// The folder that engine kept its list in, inside the state folder.
@@ -65,8 +65,8 @@ pub(crate) struct TakenOver {
     /// Files given the name this engine keeps them by.
     pub renamed: usize,
     /// Those added stopped whether or not they were left so, each by its hash, and why:
-    /// a file of it could not be given its name for what is there by it, and it is not
-    /// started until that is gone.
+    /// its files could not be given their names, for what is there by one or for what
+    /// cannot be looked at, and it is not started until they can be.
     #[serde(default)]
     pub stopped: Vec<(String, String)>,
     /// Those that could not be added.
@@ -158,13 +158,13 @@ pub(crate) async fn take_over(
         };
         let not = |why: String, again: bool| NotAdded { hash: id.clone(), why, again };
         let not_added = match prepared {
-            Ok(Ok(Prepared { new, named })) => {
+            Ok(Ok(Prepared { new, named, stopped })) => {
                 done.renamed += named.renamed();
                 let folder = new.folder.clone();
                 match session.add(new).await {
                     Ok((_, false)) => {
                         done.added += 1;
-                        if let (Named::InTheWay(..), Some(why)) = (&named, named.why_not(&folder)) {
+                        if let (true, Some(why)) = (stopped, named.why_not(&folder)) {
                             tracing::warn!("{id}: added stopped: {why}");
                             done.stopped.push((id.clone(), why));
                         }
@@ -223,6 +223,9 @@ pub(crate) async fn take_over(
 struct Prepared {
     new: New,
     named: Named,
+    /// It is added stopped for its files not having come to their names, whether or
+    /// not it was left so.
+    stopped: bool,
 }
 
 /// Why a torrent that was left is not added, and whether it may be another time.
@@ -253,10 +256,11 @@ fn prepare(left: Left, old: &Path, levels: &BTreeMap<usize, u8>) -> Result<Prepa
             wanted: only(usize::MAX),
             peers: Vec::new(),
             unread: true,
-            stood: None,
+            // Nothing is known of what it had: it is not waited for where nothing is.
+            stood: Some(Stood::default()),
             named_before: false,
         };
-        return Ok(Prepared { new, named: Named::All(0) });
+        return Ok(Prepared { new, named: Named::All(0), stopped: false });
     };
     let never = |why: String| Not { why, again: false };
     let read = Metainfo::from_bytes(&file, &Limits::default())
@@ -277,27 +281,41 @@ fn prepare(left: Left, old: &Path, levels: &BTreeMap<usize, u8>) -> Result<Prepa
             Want::All
         }
     };
-    let named = names.map_or(Named::All(0), |names| name_as_kept(&left.folder, &names, &read.info));
     let had = left.bits(old).ok().flatten().and_then(|bits| before::had(&bits, read.info.piece_count()));
+    let stood = stood(&read.info, &wanted, had.as_deref());
+    // One that had something, with nothing where its files are kept: they are on a
+    // disk that is away, by whatever names, and are given these when it is back.
+    let away = stood.have > 0 && !session::something_there(&left.folder, None);
+    let named = match names {
+        None => Named::All(0),
+        Some(_) if away => Named::NotThere(0),
+        Some(names) => name_as_kept(&left.folder, &names, &read.info),
+    };
+    // One whose files cannot be given their names is not started, for what would be
+    // written over or fetched beside them: it is stopped, and says why when it is
+    // started. Not one of which nothing is where its files are kept: that is a disk
+    // that is away, and it waits for it, stopped or not ([`Session::come_back`]).
+    let stopped = match named {
+        Named::All(_) => false,
+        Named::InTheWay(..) => true,
+        Named::NotThere(_) => session::something_there(&left.folder, None),
+    };
     let new = New {
-        stood: Some(stood(&read.info, &wanted, had.as_deref())),
+        stood: Some(stood),
         torrent: Some(file),
         hash,
         name: None,
         trackers: left.trackers,
         web_seeds: left.web_seeds.unwrap_or(read.web_seeds),
         folder: left.folder,
-        // One with a file that cannot be given its name for what is there by it is not
-        // started, for what would be written over: it is stopped, and says why when it
-        // is started. (One whose folder is not there waits for it, stopped or not.)
-        paused: left.paused || matches!(named, Named::InTheWay(..)),
+        paused: left.paused || stopped,
         wanted,
         peers: Vec::new(),
         // Which pieces are here is that engine's word: the files are read.
         unread: true,
         named_before: !matches!(named, Named::All(_)),
     };
-    Ok(Prepared { new, named })
+    Ok(Prepared { new, named, stopped })
 }
 
 /// What is `wanted` of a torrent's `files`, with how much each of those that are not
@@ -1101,10 +1119,10 @@ mod tests {
 
         // The one whose disk is away is not stopped: it waits for it, and nothing of it
         // is fetched meanwhile to wherever a folder of that name can be made.
-        assert!(!away.paused() && away.away() && away.error().is_some_and(|why| why.contains("is not there")));
+        assert!(!away.paused() && away.away() && away.error().is_some_and(|why| why.contains("are not where")));
         session.come_back().await;
         let why = session.resume(&away).await.unwrap_err();
-        assert!(why.contains("is not there"), "{why}");
+        assert!(why.contains("are not where"), "{why}");
         assert!(!away.paused() && away.away() && away.kept().named_before && !dir.join("away").exists());
 
         // Started, it says what is in the way, and nothing is written over that.
@@ -1127,6 +1145,44 @@ mod tests {
         assert_eq!(fs::read(not_there.join(&is)).unwrap(), vec![1; 10_000]);
         session.come_back().await;
         assert!(!away.away() && away.error().is_none());
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Not a disk that is away: a folder that is there, and cannot be looked into.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_whose_files_cannot_be_looked_at_is_taken_over_stopped_and_stays_in_the_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("shut");
+        let (state, old) = (dir.join("state"), dir.join("state").join(BEFORE));
+        let cyrillic: &[u8] = b"\xcf\xf0\xe8\xe2\xe5\xf2.txt";
+        let torrent = torrent_of(b"shut", &[(&[b"in", cyrillic], vec![3; 10_000])], 16_384);
+        let was = names_before(&torrent).unwrap().remove(0).remove(1);
+        let is = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info.files[0].path[1].clone();
+        assert_ne!(was, is);
+        let folder = dir.join("files");
+        fs::create_dir_all(folder.join("in")).unwrap();
+        fs::write(folder.join("in").join(&was), vec![3; 10_000]).unwrap();
+        let shut = |mode| fs::set_permissions(folder.join("in"), fs::Permissions::from_mode(mode)).unwrap();
+        shut(0o000);
+        let id = left_as(&old, 0, &torrent, &folder, false, &[0b1000_0000]);
+
+        let session = Session::start(alone(), state.join("list")).await.unwrap();
+        let done = take_over(&session, &state, as_any_other).await.unwrap();
+        assert_eq!((done.added, done.not_added.len(), done.stopped.len()), (1, 0, 1), "{done:?}");
+        let taken = session.get(&id).unwrap();
+        assert!(taken.paused() && taken.kept().named_before && !taken.away());
+        // Started so, it says why not, and is in the list still, stopped.
+        assert!(session.resume(&taken).await.is_err());
+        session.come_back().await;
+        assert!(taken.paused() && !taken.away() && session.get(&id).is_some());
+        // And when it can be looked into, its files are given their names and read.
+        shut(0o755);
+        session.resume(&taken).await.unwrap();
+        until("its files to be read", &session, || !taken.kept().unread).await;
+        assert!(taken.stats().finished && !taken.kept().named_before);
+        assert_eq!(fs::read(folder.join("in").join(&is)).unwrap(), vec![3; 10_000]);
         session.close().await;
         fs::remove_dir_all(dir).unwrap();
     }

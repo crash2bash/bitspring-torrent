@@ -1195,15 +1195,7 @@ impl Files {
     /// can be read, which a link to nowhere or a folder by its name is not. Not
     /// being let look is not there being nothing, and is said as it is.
     fn none_there(&self) -> io::Result<bool> {
-        for path in self.paths.iter().flatten() {
-            match fs::metadata(path) {
-                Ok(is) if is.is_file() => return Ok(false),
-                Ok(_) => {}
-                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(true)
+        none_of(&self.paths)
     }
 
     /// Whether any of these pieces has something of it in one of the torrent's
@@ -1256,6 +1248,26 @@ impl Files {
     }
 }
 
+/// Whether not one of these is there, as a file that can be read.
+fn none_of(paths: &[Option<PathBuf>]) -> io::Result<bool> {
+    for path in paths.iter().flatten() {
+        match fs::metadata(path) {
+            Ok(is) if is.is_file() => return Ok(false),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether not one of a torrent's files is where it would be kept in a folder: as
+/// [`Disk::open`] asks it of a torrent with pieces written down, for whoever knows by
+/// something else that a torrent had files there ([`crate::Add::had`]).
+pub(crate) fn none_there(dir: &Path, info: &Info, folder: Folder) -> io::Result<bool> {
+    none_of(&Files::places(dir, info, folder)?)
+}
+
 // ---- The journal ----
 
 /// What is said of a file that was written to and is not there to be written to again.
@@ -1264,6 +1276,9 @@ const FILE_GONE: &str = "a file of the torrent is gone from where it was written
 /// What is said of a torrent that has pieces written down and none of its files.
 pub(crate) const FILES_GONE: &str =
     "pieces of the torrent are written down as here, and none of its files is where they were kept";
+
+/// What is said of a torrent that is said to have had files, and has none of them.
+pub(crate) const FILES_AWAY: &str = "the torrent had files where they were kept, and none of its files is there";
 
 const MAGIC: &[u8; 8] = b"BSTJRNL1";
 const HEADER: usize = 32;

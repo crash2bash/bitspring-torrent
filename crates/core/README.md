@@ -316,10 +316,13 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    were in `vendor/`.
 5. **What no other engine does** (below). Here so far, of what the engine did not have
    already: a disk that went away is a state (`session.rs` in `crates/engine`). A
-   torrent that stands still with the folder its files are in gone is away, not
-   stopped and not broken: it keeps what it had, nothing of it is read as nothing or
-   fetched anew to wherever a folder of that name can be made, and when the folder is
-   there again it goes on by itself.
+   torrent that had something, and has nothing where its files are kept (its folder
+   gone, or left with nothing in it where a disk was; or its file, of a torrent of
+   one) is away, not broken, and not stopped for it: it keeps what it had, nothing of
+   it is read as nothing or fetched anew to wherever a folder of that name can be
+   made, and when its files are there again it is as it was by itself. The driver
+   asks the same of each of its files at the moment its disk is opened (`Add::had`),
+   which may be long after it was added, if it waits its turn to be read.
 
 ## What it is for
 

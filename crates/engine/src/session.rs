@@ -37,9 +37,9 @@ use crate::takeover::{self, Named};
 
 /// The list, in the folder the session is given.
 const LIST: &str = "list.json";
-/// What is said of a torrent that has something, whose files are to be read, and whose
-/// folder is not there: they are not read as nothing.
-const AWAY: &str = "the folder its files are in is not there, with what it has of them: it goes on when the folder is";
+/// What is said of a torrent that had something, and has nothing where its files are
+/// kept: they are not read as nothing, nor fetched anew.
+const AWAY: &str = "its files are not where they are kept, as on a disk that is away: it goes on when they are there";
 /// The folder there that the torrents' files, as they were given, are kept in; and the
 /// one the engine under this keeps what it writes down in.
 const GIVEN: &str = "given";
@@ -130,6 +130,14 @@ pub(crate) struct Kept {
     /// given these before they are next read, and this stays so until they could be.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub named_before: bool,
+    /// Something of it is where its files are kept, as far as is known: it had pieces,
+    /// or files by its names were found there when it was added. How it last stood
+    /// ([`Kept::stood`]) does not say this of one whose files are being read, which
+    /// has nothing until they have been. Of such a torrent, files that are not there
+    /// are somewhere else, as on a disk that is away ([`Session::come_back`]), and
+    /// are not fetched anew. Not so once its files were read and nothing was found.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub had: bool,
     #[serde(default)]
     pub stood: Stood,
 }
@@ -198,9 +206,12 @@ pub(crate) struct Torrent {
     error: Mutex<Option<String>>,
     /// It was taken out of the list: whoever holds it still does nothing with it.
     gone: AtomicBool,
-    /// It stands still, and the folder its files are in was not there when that was
-    /// last looked at ([`Session::come_back`]): a disk that is away.
+    /// It stands still, and nothing of its files was where they are kept when that
+    /// was last looked at ([`Session::come_back`]): a disk that is away.
     away: AtomicBool,
+    /// Where its file is, if it is a torrent of one file and not of a folder of them:
+    /// known from when it was last put in the client.
+    one_file: Mutex<Option<PathBuf>>,
     /// What the last reading of its files had come to when this one was asked for:
     /// it is this one that is waited for, and not that one taken for it.
     read_before: Mutex<Option<Arc<Check>>>,
@@ -227,8 +238,10 @@ struct Here {
 }
 
 impl Torrent {
-    fn of(kept: Kept) -> Option<Torrent> {
+    fn of(mut kept: Kept) -> Option<Torrent> {
         let hash = kept.hash()?;
+        // A list written before this was: what it had, it had.
+        kept.had |= kept.stood.have > 0;
         let last = Stats {
             name: kept.name.clone(),
             described: kept.stood.described,
@@ -249,6 +262,7 @@ impl Torrent {
             error: Mutex::default(),
             gone: AtomicBool::new(false),
             away: AtomicBool::new(false),
+            one_file: Mutex::default(),
             read_before: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
             in_order: AtomicBool::new(false),
@@ -277,9 +291,10 @@ impl Torrent {
         self.error.lock().unwrap().clone()
     }
 
-    /// Whether it stands still for the folder its files are in not being there: the disk
-    /// they are on is away, most likely. It is not stopped, and goes on by itself when
-    /// the folder is there again ([`Session::come_back`]), with what it had.
+    /// Whether it stands still for its files not being where they are kept, having had
+    /// something of them: the disk they are on is away, most likely. It is not stopped
+    /// for that, and is as it was by itself when they are there again
+    /// ([`Session::come_back`]), with what it had.
     pub fn away(&self) -> bool {
         self.away.load(Ordering::Relaxed)
     }
@@ -308,9 +323,24 @@ impl Torrent {
         format!("the torrent is not to be had as it stands: {why}")
     }
 
+    /// Its one file, where that is what is looked for to tell whether its files are
+    /// where they are kept ([`something_there`]): not of one whose files may be by
+    /// other names than their own.
+    fn mark(&self, kept: &Kept) -> Option<PathBuf> {
+        self.one_file.lock().unwrap().clone().filter(|_| !kept.named_before)
+    }
+
     /// It is out of the client, as it stood then.
     fn stopped(&self, mut stats: Stats) {
-        self.kept.lock().unwrap().stood = Stood::of(&stats);
+        {
+            let mut kept = self.kept.lock().unwrap();
+            kept.had |= stats.have > 0;
+            // One whose disk would not open knows nothing of what it has: what was
+            // written down of that is not written over with nothing.
+            if !(stats.error.is_some() && stats.have < kept.stood.have) {
+                kept.stood = Stood::of(&stats);
+            }
+        }
         // What it came to is counted as gone before, and not again as it stands.
         let mut before = self.before.lock().unwrap();
         (before.0, before.1) = (before.0 + stats.downloaded, before.1 + stats.uploaded);
@@ -560,6 +590,9 @@ impl Session {
         let order = self.next.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1));
         let order = order.map_err(|_| "there is no number left for another torrent")?;
         // Stopped until it has been started.
+        // Its files are to be read, and nothing says it had none of them: they were
+        // found where it is added. Or they may be by other names than its own.
+        let had = named_before || (unread && stood.as_ref().is_none_or(|stood| stood.have > 0));
         let (paused_until_started, stood) = (true, stood.unwrap_or_default());
         let kept = Kept {
             order,
@@ -574,6 +607,7 @@ impl Session {
             given,
             unread,
             named_before,
+            had,
             stood,
         };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
@@ -1099,7 +1133,12 @@ impl Session {
                 (check, _) => check.is_some(),
             };
             if kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
-                (kept.unread, changed) = (false, true);
+                // What the reading found is what it has, and if that is nothing, it
+                // has nothing anywhere.
+                (kept.unread, kept.had, changed) = (false, stats.have > 0, true);
+            }
+            if stats.have > 0 && stats.error.is_none() && !kept.had {
+                (kept.had, changed) = (true, true);
             }
         }
         if changed {
@@ -1107,35 +1146,58 @@ impl Session {
         }
     }
 
-    /// Looks at the torrents that stand still though they are not stopped, for whether
-    /// the folder their files are in is there: one whose folder is not, is away
-    /// ([`Torrent::away`]), and when the folder is there again it is started anew, with
-    /// what it had: as when a disk that was taken away is put back. One that stands
-    /// still with its folder there is not started by this: what it wants is not here to
-    /// tell. To be called now and then.
+    /// Looks at the torrents that stand still and had something, for whether anything
+    /// of their files is where they are kept: one of which nothing is, is away
+    /// ([`Torrent::away`]), and when something is there again it is put in the client
+    /// anew, to go on or stopped as it was, with what it had: as when a disk that was
+    /// taken away is put back. One that stands still with its files there is not
+    /// started by this: what it wants is not here to tell. To be called now and then.
     pub async fn come_back(self: &Arc<Self>) {
         let mut standing = Vec::new();
         for torrent in self.all() {
-            let stands = !torrent.paused() && (torrent.error().is_some() || torrent.stats().error.is_some());
-            match stands {
-                true => standing.push((torrent.kept().folder, torrent)),
-                false => torrent.away.store(false, Ordering::Relaxed),
+            let stands = torrent.error().is_some() || torrent.stats().error.is_some();
+            match stands.then(|| torrent.kept()).filter(|kept| kept.had) {
+                Some(kept) => standing.push((kept.folder.clone(), torrent.mark(&kept), torrent)),
+                None => torrent.away.store(false, Ordering::Relaxed),
             }
         }
         if standing.is_empty() {
             return;
         }
-        let folders: Vec<PathBuf> = standing.iter().map(|(folder, _)| folder.clone()).collect();
-        let looked = tokio::task::spawn_blocking(move || folders.iter().map(|folder| folder.is_dir()).collect());
+        let places: Vec<_> = standing.iter().map(|(folder, file, _)| (folder.clone(), file.clone())).collect();
+        let looked = tokio::task::spawn_blocking(move || {
+            places.iter().map(|(folder, file)| something_there(folder, file.as_deref())).collect()
+        });
         let Ok::<Vec<bool>, _>(there) = looked.await else { return };
-        for ((folder, torrent), there) in standing.into_iter().zip(there) {
+        // Each of them would write the whole list: it is written once, after them all.
+        let mut many = None;
+        for ((folder, _, torrent), there) in standing.into_iter().zip(there) {
             let was_away = torrent.away.swap(!there, Ordering::Relaxed);
             if was_away && there {
-                tracing::info!("{}: {} is there again", torrent.id(), folder.display());
-                if let Err(why) = self.resume(&torrent).await {
-                    tracing::warn!("{}: not started: {why}", torrent.id());
-                }
+                many.get_or_insert_with(|| self.many());
+                tracing::info!("{}: its files are in {} again", torrent.id(), folder.display());
+                let (session, torrent) = (self.clone(), torrent.clone());
+                let _ = through(async move { session.put_again(&torrent, &folder).await }).await;
             }
+        }
+        if many.take().is_some() {
+            self.save();
+        }
+    }
+
+    /// Puts a torrent that stands still in the client anew, stopped or not as it is:
+    /// if it stands still yet, and its files are kept where they were when that was
+    /// looked at. Whoever stopped or started it meanwhile, or took its files elsewhere,
+    /// has said how it is to be.
+    async fn put_again(&self, torrent: &Torrent, folder: &Path) {
+        let mut here = torrent.here.write().await;
+        let stands = torrent.error().is_some() || here.as_ref().is_some_and(|is| is.handle.stats().error.is_some());
+        if !self.ours(torrent) || !stands || torrent.kept().folder != folder {
+            return;
+        }
+        let quiet = torrent.paused();
+        if let Err(why) = self.put_held(&mut here, torrent, Vec::new(), quiet, false).await {
+            tracing::warn!("{}: not started: {why}", torrent.id());
         }
     }
 
@@ -1217,11 +1279,11 @@ impl Session {
         let put = self.put_there(here, torrent, peers, quiet, read).await;
         // One that cannot be started for its disk being away is not stopped for that:
         // it waits for the disk, and is started when that is back.
-        let waits = !quiet && put.as_ref().is_err_and(|why| why == AWAY);
-        if put.is_ok() || quiet || waits {
+        let away = put.as_ref().is_err_and(|why| why == AWAY);
+        if put.is_ok() || quiet || away {
             torrent.kept.lock().unwrap().paused = quiet;
         }
-        torrent.away.store(waits, Ordering::Relaxed);
+        torrent.away.store(away, Ordering::Relaxed);
         *torrent.error.lock().unwrap() = put.clone().err();
         put
     }
@@ -1257,17 +1319,21 @@ impl Session {
             return Ok(());
         }
         let was_given = kept.given;
-        // Files that are to be read, of a torrent that had something of them, in a folder
-        // that is not there: the disk they are on is away, and they are not read as
-        // nothing, to be fetched anew wherever a folder of that name can be made. Not
-        // where the reading was asked for, by one who says where they are now.
-        let had = kept.unread && !read && kept.stood.have > 0;
-        let folder = kept.folder.clone();
+        // One that had something, and has nothing where its files are kept: they are
+        // somewhere else, as on a disk that is away, and it is not put there, to read
+        // them as nothing and fetch them anew wherever a folder of that name can be
+        // made. Not where the reading was asked for, by one who says where they are
+        // now. Files that may be by other names are not looked for by their own.
+        let had = kept.had && !read;
+        let (folder, by_its_own) = (kept.folder.clone(), !kept.named_before);
         let reading = tokio::task::spawn_blocking(move || {
-            let away = had && !folder.is_dir();
-            read_given_whole(&given, hash, was_given).map(|given| (given, away))
+            let given = read_given_whole(&given, hash, was_given)?;
+            let one_file = given.as_ref().and_then(|(info, _)| one_file(&folder, info));
+            let away = had && !something_there(&folder, one_file.as_deref().filter(|_| by_its_own));
+            Ok::<_, String>((given, one_file, away))
         });
-        let (given, away) = reading.await.map_err(|e| e.to_string())??;
+        let (given, one_file, away) = reading.await.map_err(|e| e.to_string())??;
+        *torrent.one_file.lock().unwrap() = one_file;
         if away {
             return Err(AWAY.to_owned());
         }
@@ -1277,14 +1343,13 @@ impl Session {
         // given those they are kept by here, before they are looked for by these: or
         // they would be taken for missing, and fetched again beside themselves. By the
         // torrent's file, which was seen to be this torrent's. Where they cannot be,
-        // for what is there by a name already or for the folder not being there, the
+        // for what is there by a name already or for what cannot be looked at, the
         // torrent is not started: it would write over what is not its own, or fetch
-        // what it has to wherever the folder can be made.
+        // what it has beside it.
         if let (true, Some(info), Some(file)) = (kept.named_before, &info, file) {
             let (info, folder) = (info.clone(), kept.folder.clone());
-            let named =
-                tokio::task::spawn_blocking(move || (takeover::named_as_kept(&file, &info, &folder), folder.is_dir()));
-            let (named, folder_there) = named.await.map_err(|e| e.to_string())?;
+            let named = tokio::task::spawn_blocking(move || takeover::named_as_kept(&file, &info, &folder));
+            let named = named.await.map_err(|e| e.to_string())?;
             {
                 // Files that came to their names are read before they are believed,
                 // whatever was written down of the torrent meanwhile.
@@ -1292,9 +1357,6 @@ impl Session {
                 kept.named_before = !matches!(named, Named::All(_));
                 kept.unread |= named.renamed() > 0;
                 unread = kept.unread;
-            }
-            if matches!(named, Named::NotThere(_)) && !folder_there {
-                return Err(AWAY.to_owned());
             }
             if let Some(why) = named.why_not(&kept.folder) {
                 return Err(why);
@@ -1318,6 +1380,9 @@ impl Session {
             limits: *torrent.limits.lock().unwrap(),
             files: kept.wanted.into(),
             quiet,
+            // Asked again when its disk is opened, of each of its files: which may be
+            // long after this, if it waits its turn to be read.
+            had,
         };
         let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
         if torrent.in_order() {
@@ -1449,6 +1514,26 @@ fn tiers_as_kept(tiers: Vec<Vec<String>>) -> Vec<Vec<String>> {
         }
     }
     kept
+}
+
+/// Where the file of a torrent of one file is kept, in the folder it is given: as the
+/// client has it, which keeps such a file straight in the folder.
+fn one_file(folder: &Path, info: &Info) -> Option<PathBuf> {
+    let file = info.files.iter().find(|file| !file.padding)?;
+    info.single_file.then(|| file.path.iter().fold(folder.to_owned(), |at, part| at.join(part)))
+}
+
+/// Whether something is where a torrent's files are kept: its file, of a torrent of
+/// one file; or else its folder with anything in it. A folder with nothing in it is
+/// what a disk that was taken away may leave where it was; and one that cannot be
+/// looked into has nothing in it that can be read. This is one look, to be had of
+/// every torrent that stands still, now and then: whether each of its files is there
+/// is asked by the client when its disk is opened ([`Add::had`]).
+pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
+    match file {
+        Some(file) => fs::metadata(file).is_ok(),
+        None => fs::read_dir(folder).is_ok_and(|mut in_it| in_it.next().is_some()),
+    }
 }
 
 /// Does something to the end, whether or not whoever asked waits for it.
@@ -1595,6 +1680,13 @@ mod tests {
         assert!(seed.away() && !seed.paused() && !disk.exists());
         session.come_back().await;
         assert!(seed.away() && stands(&seed) && !disk.exists());
+        // Nor where a folder with nothing in it is left by its name, as where a disk
+        // was: started, it waits still, and nothing is put there.
+        fs::create_dir_all(&source).unwrap();
+        session.come_back().await;
+        assert!(session.resume(&seed).await.unwrap_err().contains("are not where"));
+        assert!(seed.away() && !seed.paused() && fs::read_dir(&source).unwrap().next().is_none());
+        fs::remove_dir_all(&disk).unwrap();
         // It is back: the torrent goes on by itself, with what it had, and reads nothing
         // again, having it written down.
         fs::rename(&elsewhere, &disk).unwrap();
@@ -1604,16 +1696,56 @@ mod tests {
         session.come_back().await;
         assert!(!seed.away());
 
-        // Its files gone from a folder that is there is not a disk that is away: it
-        // stands still and is not started again and again.
+        // Stopped, and started with its disk away: it is not stopped for that, and
+        // goes on when the disk is back, as one that was running.
+        session.pause(&seed).await;
+        fs::rename(&disk, &elsewhere).unwrap();
+        assert!(session.resume(&seed).await.unwrap_err().contains("are not where"));
+        assert!(seed.away() && !seed.paused() && !disk.exists());
+        // Stopped while it is away, it is stopped when the disk is back: it stands as
+        // it stood, and says nothing of a disk any more.
+        session.pause(&seed).await;
+        assert!(seed.away() && seed.paused() && stands(&seed));
+        fs::rename(&elsewhere, &disk).unwrap();
+        session.come_back().await;
+        assert!(seed.paused() && !stands(&seed) && !seed.away() && seed.stats().have == pieces);
+        session.resume(&seed).await.unwrap();
+        assert!(seed.stats().finished && seed.stats().check.is_none());
+
+        // Its files gone from a folder that has something in it is not a disk that is
+        // away: it stands still, and is not started again and again.
+        session.pause(&seed).await;
+        fs::write(source.join("other.txt"), b"something else").unwrap();
+        fs::remove_file(source.join("a.bin")).unwrap();
+        assert!(session.resume(&seed).await.unwrap_err().contains("none of its files"));
+        session.come_back().await;
+        assert!(!seed.away() && stands(&seed) && seed.paused() && !source.join("a.bin").exists());
+        session.remove(&seed, false).await.unwrap();
+        let content: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(source.join("a.bin"), &content).unwrap();
+
+        // One added stopped where files by its names are, which are to be read before
+        // anything else: nothing is known of what it has, and started with its disk
+        // away it is not read as nothing either.
+        let found = New { unread: true, paused: true, ..new(&file, &read, &source) };
+        let (seed, _) = session.add(found).await.unwrap();
+        assert!(seed.paused() && seed.kept().had && seed.stats().have == 0);
+        fs::rename(&disk, &elsewhere).unwrap();
+        assert!(session.resume(&seed).await.unwrap_err().contains("are not where"));
+        assert!(seed.away() && !seed.paused() && !disk.exists());
+        fs::rename(&elsewhere, &disk).unwrap();
+        session.come_back().await;
+        until("the files read", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished && !stands(&seed));
+        // Read where its files are no more, when that is asked, it has nothing: and
+        // is no more one that had something, to wait for it.
         session.pause(&seed).await;
         fs::remove_file(source.join("a.bin")).unwrap();
-        let _ = session.resume(&seed).await;
-        until("it to stand still", &session, || stands(&seed)).await;
-        session.come_back().await;
-        assert!(!seed.away() && stands(&seed));
+        session.recheck(&seed).await.unwrap();
+        until("the files read", &session, || !seed.kept().unread).await;
+        assert!(!seed.kept().had && seed.stats().have == 0 && !stands(&seed));
         session.remove(&seed, false).await.unwrap();
-        fs::write(source.join("a.bin"), (0..200_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
+        fs::write(source.join("a.bin"), &content).unwrap();
 
         // One whose files are to be read, and that had something: not read as nothing
         // while its disk is away, whether it is added so or started so.
@@ -1622,8 +1754,8 @@ mod tests {
             Stood { described: true, pieces, have: pieces, size: 200_000, wanted: 200_000, left: 0, finished: true };
         let unread = New { unread: true, stood: Some(had), ..new(&file, &read, &source) };
         let (seed, _) = session.add(unread).await.unwrap();
-        assert!(seed.away() && !seed.paused() && seed.error().is_some_and(|why| why.contains("is not there")));
-        assert!(session.resume(&seed).await.unwrap_err().contains("is not there") && !disk.exists());
+        assert!(seed.away() && !seed.paused() && seed.error().is_some_and(|why| why.contains("are not where")));
+        assert!(session.resume(&seed).await.unwrap_err().contains("are not where") && !disk.exists());
         assert_eq!((seed.stats().have, seed.kept().unread), (pieces, true));
         // And at the next run, the same; until the disk is back, and they are read.
         session.close().await;
@@ -1748,15 +1880,19 @@ mod tests {
         drop((leech, leeching));
         // With its files not where they were kept, as on a disk that is not there,
         // it is in the list and says so, as it last stood: nothing is made there,
-        // it is not started, and what was written down of it is not written over.
+        // and what was written down of it is not written over. It is stopped as it
+        // was; and started so it waits for them, which is not to be stopped
+        // ([`Session::come_back`]).
         let away = dir.join("leech/away");
         fs::rename(&fetched, &away).unwrap();
         let leeching = Session::start(alone(), dir.join("leech/state")).await.unwrap();
         let leech = leeching.get(&id).unwrap();
-        assert!(leech.paused() && leech.error().unwrap().contains("none of its files") && !fetched.exists());
+        assert!(leech.paused() && leech.error().unwrap().contains("are not where") && !fetched.exists());
         assert_eq!((leech.stats().finished, leech.stats().have), (true, stood.pieces));
-        assert!(leeching.resume(&leech).await.is_err() && leech.paused() && !fetched.exists());
-        assert!(leeching.move_to(&leech, away.clone()).await.unwrap_err().contains("none of its files"));
+        assert!(leeching.move_to(&leech, away.clone()).await.unwrap_err().contains("are not where"));
+        assert!(leeching.resume(&leech).await.is_err() && !leech.paused() && leech.away() && !fetched.exists());
+        leeching.pause(&leech).await;
+        assert!(leech.paused() && leech.stats().have == stood.pieces && !fetched.exists());
         // Read as they are now, when that is asked, there are none, and it has
         // nothing; put back and read again, it has all of it. Stopped throughout.
         leeching.recheck(&leech).await.unwrap();
