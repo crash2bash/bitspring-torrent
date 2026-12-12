@@ -1377,6 +1377,9 @@ struct Heard {
     hello: Hello,
     frames: Vec<Vec<u8>>,
     bytes: usize,
+    /// It has been told that we have nothing: which is not so of one met as what the
+    /// torrent is came, what was to be said to it being said no more.
+    told_nothing: bool,
 }
 
 /// Whether something a peer said while it was asked what the torrent is, is for the
@@ -1385,6 +1388,15 @@ struct Heard {
 fn for_the_torrent(message: &torrent_core::wire::Message<'_>) -> bool {
     use torrent_core::wire::Message;
     !matches!(message, Message::KeepAlive | Message::Piece { .. } | Message::Extended { id: 1.., .. })
+}
+
+/// Whether a peer asks for a piece of the description. One that asks while the
+/// torrent's disk is being opened has nobody to say yes or no to it: the torrent
+/// answers when it is here.
+fn asks_what_it_is(message: &torrent_core::wire::Message<'_>) -> bool {
+    use torrent_core::wire::{Message, MetadataMessage};
+    let Message::Extended { id: metadata::OUR_ID, payload } = message else { return false };
+    matches!(MetadataMessage::decode(payload), Ok(MetadataMessage::Request { .. }))
 }
 
 /// Where a peer that has gone was.
@@ -2170,7 +2182,7 @@ impl Running {
                 }
                 // Its disk is being opened, for the first time: it hears this then.
                 (Ok(Some((message, _))), What::Opening(..)) => {
-                    if for_the_torrent(&message) {
+                    if for_the_torrent(&message) || asks_what_it_is(&message) {
                         self.hear(key, frame);
                     }
                 }
@@ -2541,8 +2553,11 @@ impl Running {
             self.out_of_the_dht();
         }
         // Where its files are to be read first, which may be long, nobody is kept
-        // waiting for it: they are let go, and gone back to first of all.
-        if self.start == Start::Check {
+        // waiting for it: they are let go, and gone back to first of all. So are
+        // those of a torrent that is its tracker's affair alone: they were told that
+        // its description may be asked of us, which it may not, and to take that
+        // back is more than to greet them anew.
+        if self.start == Start::Check || info.private {
             self.go_back_to(self.lines.keys().copied().collect());
         }
         self.name = Some(info.name.clone());
@@ -2809,7 +2824,7 @@ impl Running {
         if !whole.torrent.have().none() {
             return self.go_back_to(keys);
         }
-        let mut gone = Vec::new();
+        let (mut gone, mut wrong) = (Vec::new(), Vec::new());
         for key in keys {
             let Some(conn) = self.lines.get_mut(&key) else { continue };
             // One that said more than was kept: it is asked again what it has.
@@ -2817,19 +2832,29 @@ impl Running {
                 gone.push(key);
                 continue;
             };
-            whole.torrent.peer_connected(key, Hello { told_nothing: true, ..heard.hello }, now);
-            for frame in &heard.frames {
-                if let Ok(Some((message, _))) = self.decoder.decode(frame) {
+            whole.torrent.peer_connected(key, Hello { told_nothing: heard.told_nothing, ..heard.hello }, now);
+            // What is no message of this torrent, as long a list of what it has as
+            // no torrent of so few pieces has, is the end of it here as it is of
+            // one that says it now.
+            let understood = heard.frames.iter().all(|frame| match self.decoder.decode(frame) {
+                Ok(Some((message, _))) => {
                     whole.torrent.message(key, &message, now);
+                    true
                 }
-            }
-            if !conn.we_went
+                _ => false,
+            });
+            if !understood {
+                wrong.push(key);
+            } else if !conn.we_went
                 && let Some(listens) = whole.torrent.listens_at(key)
             {
                 conn.listens = Some(listens);
             }
         }
         self.go_back_to(gone);
+        for key in wrong {
+            self.part(key);
+        }
     }
 
     /// Lets peers go to be gone back to, first of all: they are known to be there.
@@ -2933,7 +2958,7 @@ impl Running {
         };
         // Met while it is asked what the torrent is, what it says is kept for the torrent.
         let asking = matches!(self.what, What::Asking(_));
-        let heard = asking.then(|| Heard { hello, frames: Vec::new(), bytes: 0 });
+        let heard = asking.then(|| Heard { hello, frames: Vec::new(), bytes: 0, told_nothing: false });
         let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id: theirs.peer_id, seed: None, heard };
         self.lines.insert(key, conn);
         let now = self.now();
@@ -2968,6 +2993,14 @@ impl Running {
             };
             match (conn.seed, conn.listens) {
                 (Some(seed), _) => self.seed_over(seed, false),
+                // One that said what the torrent is, and went while its disk was
+                // being opened: it is gone back to first of all, as all of them were
+                // when none was kept. It may be the only one there is.
+                (None, Some(listens)) if matches!(self.what, What::Opening(..)) => {
+                    if self.queued.insert(listens) {
+                        self.known.push_front(listens);
+                    }
+                }
                 // Where it can be gone to, which is not where one that came came from.
                 (None, Some(listens)) => self.leave_alone(listens, false, conn.stranger, idle),
                 (None, None) => {}
@@ -2983,10 +3016,15 @@ impl Running {
 
     /// Says something to a peer; one that is not reading what it is told is let go.
     fn say(&mut self, peer: PeerKey, message: torrent_core::torrent::Outgoing) {
-        let full =
-            self.lines.get(&peer).is_some_and(|conn| conn.line.to_write.try_send(ToPeer::Message(message)).is_err());
-        if full {
-            self.part(peer);
+        let Some(conn) = self.lines.get_mut(&peer) else { return };
+        let nothing = matches!(message, torrent_core::torrent::Outgoing::HaveNone);
+        if conn.line.to_write.try_send(ToPeer::Message(message)).is_err() {
+            return self.part(peer);
+        }
+        // That we have nothing is said once: the torrent, when it is here, does not
+        // say it again to one it was said to.
+        if let (true, Some(heard)) = (nothing, &mut conn.heard) {
+            heard.told_nothing = true;
         }
     }
 

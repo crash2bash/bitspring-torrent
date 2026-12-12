@@ -213,8 +213,10 @@ They are greeted again with all a torrent goes by, and are not told twice that w
 have nothing, the first thing said being said once. Nobody is let go to be gone to
 again, which takes as long as meeting does and a place with one that may have none
 left by then. Where there is something of the torrent here already, or its files are
-to be read first, they are let go and gone back to, as is one that said more than is
-kept.
+to be read first, or it is its tracker's affair alone, they are let go and gone back
+to, as is one that said more than is kept. One that goes while the disk is being
+opened is gone back to as well, first of all: it may be the only one there is. One
+that asks for the description meanwhile is answered when the torrent is here.
 
 **A peer a link names by a name is looked up and gone to.** A magnet link may say
 where peers are (`x.pe`), by a number or by a name. Those by a number are gone to as
@@ -738,9 +740,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   there one it asked for from one that asked for it; and when its files are read
   again and found whole, those that were here are gone back to once, whoever they were.
 - Keeping the peers that gave a description where something of the torrent is here
-  already, or its files are to be read first: they are let go and gone back to, having
-  been told that we have nothing; and looking, while the disk is being opened, at
-  whether those kept are there still, which is seen when it is open.
+  already, or its files are to be read first, or it is private: they are let go and
+  gone back to, having been told that we have nothing, or that its description may be
+  asked of us. And of those kept: as long a message is read from one as from one that
+  is asked what a torrent is, a megabyte, before it is seen to be no message of a
+  torrent of so few pieces, where one met after is held to less from the first.
 - Of peers a magnet link names by a name (`x.pe=host:port`): going to one through a
   proxy that looks names up, which would have the proxy asked to go to a name;
   looking a name up again, when where it led has gone; and letting go of a name
