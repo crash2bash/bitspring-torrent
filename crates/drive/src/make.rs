@@ -18,7 +18,7 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use torrent_core::{
@@ -65,7 +65,8 @@ pub struct Making {
 /// torrent as it is read from them.
 ///
 /// `progress` is told how many bytes have been hashed, of how many, a megabyte at a
-/// time, and says whether to go on.
+/// time, and says whether to go on. It is asked so with as many as it last heard of
+/// too, where a disk or those that hash are waited for.
 ///
 /// This reads all of the files: not for a thread that has anything else to do. It
 /// reads, and the pieces are hashed by the threads that hash pieces for every torrent
@@ -98,7 +99,7 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
     let mut reading = Reading { path, found: &found, way, next: 0, open: None };
     // The files with nothing in them that come first, or are all there is.
     reading.settle()?;
-    let mut told = Told { progress, size: maker.size(), last: 0 };
+    let mut told = Told { progress, size: maker.size(), last: 0, asked: Instant::now() };
     // As many pieces as may be read and not hashed yet: those that hash have twice
     // as many as they are to take from, and no more is held than a disk reads ahead.
     let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
@@ -118,8 +119,9 @@ fn bad(what: impl ToString) -> io::Error {
 struct Told<P> {
     progress: P,
     size: u64,
-    /// How much was hashed when it was last told.
+    /// How much was hashed when it was last told, and when that was.
     last: u64,
+    asked: Instant,
 }
 
 impl<P: FnMut(u64, u64) -> bool> Told<P> {
@@ -129,10 +131,19 @@ impl<P: FnMut(u64, u64) -> bool> Told<P> {
         if !anyway && fed != self.size && fed - self.last < AT_ONCE as u64 {
             return Ok(());
         }
-        self.last = fed;
+        (self.last, self.asked) = (fed, Instant::now());
         match (self.progress)(fed, self.size) {
             true => Ok(()),
             false => Err(io::Error::new(io::ErrorKind::Interrupted, "making the torrent was called off")),
+        }
+    }
+
+    /// Nothing more is hashed, and something was waited for: asked whether to go on,
+    /// if it was not for some time.
+    fn waited(&mut self, fed: u64) -> io::Result<()> {
+        match self.asked.elapsed() >= ASKED_EVERY {
+            true => self.go_on(fed, true),
+            false => Ok(()),
         }
     }
 }
@@ -167,14 +178,21 @@ where
     // Those hashed before one that comes before them, and which piece is waited for.
     let (mut done, mut next) = (BTreeMap::new(), 0u32);
     // One piece more is hashed: what it was read into, for the next to be read into.
-    let mut hashed = || -> io::Result<Vec<u8>> {
+    // Waited for, or only if there is one already.
+    let mut hashed = |wait: bool| -> io::Result<Option<Vec<u8>>> {
+        let nobody = || io::Error::other("nobody hashes any more");
         let (piece, hash, bytes) = loop {
-            match found.recv_timeout(ASKED_EVERY) {
-                Ok(made) => break made,
+            match (wait, found.recv_timeout(if wait { ASKED_EVERY } else { Duration::ZERO })) {
+                (_, Ok(made)) => break made,
+                (_, Err(mpsc::RecvTimeoutError::Disconnected)) => return Err(nobody()),
                 // Those that hash may have much to hash before it, of other
                 // torrents: whoever asked may call it off meanwhile.
-                Err(mpsc::RecvTimeoutError::Timeout) => told.go_on(maker.fed(), true)?,
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("nobody hashes any more")),
+                (true, Err(mpsc::RecvTimeoutError::Timeout)) => told.go_on(maker.fed(), true)?,
+                // And while a disk is waited for, which may be as long.
+                (false, Err(mpsc::RecvTimeoutError::Timeout)) => {
+                    told.waited(maker.fed())?;
+                    return Ok(None);
+                }
             }
         };
         done.insert(piece, hash);
@@ -183,19 +201,28 @@ where
             next += 1;
             told.go_on(maker.fed(), false)?;
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     };
     let mut spare: Vec<Vec<u8>> = Vec::new();
     let (mut waiting, mut piece, mut at) = (0, 0u32, 0u64);
     while at < size {
         while waiting >= ahead {
-            spare.push(hashed()?);
+            spare.extend(hashed(true)?);
             waiting -= 1;
         }
         let length = (size - at).min(piece_length);
         let mut bytes = spare.pop().unwrap_or_default();
         bytes.resize(length as usize, 0);
-        reading.fill(&mut bytes)?;
+        // A megabyte at a time, and what is hashed meanwhile heard of between: a long
+        // piece is long in the reading, on a slow disk, and whoever asked is not left
+        // without a word for that long, nor unable to call it off.
+        for part in bytes.chunks_mut(AT_ONCE) {
+            reading.fill(part)?;
+            while let Some(back) = hashed(false)? {
+                spare.push(back);
+                waiting -= 1;
+            }
+        }
         // By this thread, where there is none to do it: and heard of as the others are.
         if let Err(bytes) = hashed_elsewhere(piece, bytes, &found_out) {
             let _ = found_out.send((piece, hash::sha1(&bytes), bytes));
@@ -203,7 +230,7 @@ where
         (waiting, piece, at) = (waiting + 1, piece + 1, at + length);
     }
     for _ in 0..waiting {
-        hashed()?;
+        hashed(true)?;
     }
     Ok(())
 }
@@ -460,6 +487,35 @@ mod tests {
     }
 
     #[test]
+    fn whoever_asked_is_told_a_megabyte_at_a_time_and_of_all_of_it_and_when_something_was_waited_for() {
+        let (megabyte, size) = (AT_ONCE as u64, 3 * AT_ONCE as u64 + 5);
+        let mut heard = Vec::new();
+        let mut told = Told {
+            progress: |done: u64, of: u64| {
+                heard.push((done, of));
+                done != 7
+            },
+            size,
+            last: 0,
+            asked: Instant::now(),
+        };
+        // Not of less than a megabyte more than it last heard of, but of the last.
+        for fed in [100, megabyte - 1, megabyte, megabyte + 5, 2 * megabyte + 4, 2 * megabyte + megabyte / 2, size] {
+            told.go_on(fed, false).unwrap();
+        }
+        // Of as much again when it is to be asked anyway; and when something was
+        // waited for, not sooner than some time after it was last asked.
+        told.go_on(size, true).unwrap();
+        told.waited(size).unwrap();
+        told.asked = Instant::now().checked_sub(ASKED_EVERY).unwrap();
+        told.waited(size).unwrap();
+        // One that says not to go on is taken at its word.
+        assert_eq!(told.go_on(7, true).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        let all = [megabyte, 2 * megabyte + 4, size, size, size, 7].map(|done| (done, size));
+        assert_eq!(heard, all);
+    }
+
+    #[test]
     fn pieces_hashed_by_other_threads_make_the_torrent_that_one_thread_makes_of_them() {
         let dir = scratch("threads");
         let folder = dir.join("much");
@@ -496,10 +552,10 @@ mod tests {
             assert_eq!(lengths, files.iter().map(|(_, bytes)| bytes.len() as u64).collect::<Vec<u64>>());
             let hashes: Vec<u8> = all.chunks(piece_length).flat_map(|piece| hash::sha1(piece).0).collect();
             assert_eq!(torrent.info.v1_pieces.as_deref(), Some(&hashes[..]), "pieces of {piece_length}");
-            // Told a megabyte at a time or more, and of all of it at the last.
+            // Told of more each time, or of as much where something was waited for,
+            // and of all of it at the last.
             assert_eq!(told.last(), Some(&(size, size)));
-            let apart = |pair: &[(u64, u64)]| pair[1].0 - pair[0].0 >= AT_ONCE as u64 || pair[1].0 == size;
-            assert!(told.len() >= 3 && told.windows(2).all(apart), "{told:?}");
+            assert!(told.len() >= 3 && told.windows(2).all(|pair| pair[0].0 <= pair[1].0), "{told:?}");
             // Called off when some of it is hashed, it stops there.
             let mut asked = 0;
             let making = Making { piece_length: piece_length as u32, ..Making::default() };
@@ -575,7 +631,7 @@ mod tests {
         let hashes: Vec<u8> = all.chunks(16_384).flat_map(|piece| hash::sha1(piece).0).collect();
         assert_eq!(torrent.info.v1_pieces.as_deref(), Some(&hashes[..]));
         assert_eq!((torrent.info.name.as_str(), torrent.comment.as_deref()), ("things", Some("of things")));
-        assert_eq!(told, [(50_007, 50_007)]);
+        assert_eq!(told.last(), Some(&(50_007, 50_007)));
 
         // What is hidden as well, if that is asked for; and the same torrent every time.
         let with_hidden = Making { hidden: true, ..making.clone() };

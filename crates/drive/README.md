@@ -512,8 +512,9 @@ is not waited on. The making stops at any of these. What begins with a dot is le
 for, being what programs leave about for themselves. A file that is not as long
 when it has been read as when it was listed stops the making: the lengths are in
 the torrent, and one that is wrong puts every file after it in the wrong place. It
-says how far it has got, a megabyte at a time, and can be called off. The thread that
-makes it reads, a piece at a time and in the order of the files, which is the order a
+says how far it has got, a megabyte at a time, and can be called off: then, and while
+a hash or a megabyte of a long piece is waited for longer than a twentieth of a
+second. The thread that makes it reads, a piece at a time and in the order of the files, which is the order a
 disk gives them fastest in; the pieces are hashed by the threads that hash pieces for
 every torrent there is, several at once, and their hashes put in the order of the
 pieces. As many as twice those threads are read and not hashed yet, and no more than
