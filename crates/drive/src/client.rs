@@ -393,6 +393,9 @@ struct Shared {
     /// Where peers were gone to through holes, by any torrent: they all go by the one
     /// socket, and it is the place that is not to be sent to at every peer's word.
     holes: Mutex<Holes>,
+    /// Those that were asked to hide what goes between us and would not, whichever
+    /// torrent found it out: it is the peer that will not, for any of them.
+    in_the_open: Mutex<InTheOpen>,
     /// How fast, at the most, for all the torrents together.
     limits: Arc<Pair>,
     /// How many torrents are fetching: what may come is for them all, and each asks
@@ -776,6 +779,7 @@ impl Client {
             lsd: to_the_network,
             going,
             holes: Mutex::default(),
+            in_the_open: Mutex::default(),
             limits,
             fetching: AtomicUsize::new(0),
             own: Mutex::default(),
@@ -1585,6 +1589,44 @@ impl Holes {
     }
 }
 
+/// How long one that would not hide is gone to in the open without being asked to
+/// again: it may know how by then, or it may be somebody else that is there.
+const IN_THE_OPEN_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// The most of them remembered.
+const MOST_IN_THE_OPEN: usize = 4096;
+
+/// Peers that were asked to hide what goes between us and would not, or did not know
+/// how, and were then gone to in the open: which is a connection made for nothing and
+/// let go, each time, and as long a wait as a peer that says nothing is given. They
+/// are gone to in the open from the first, for a while.
+#[derive(Default)]
+struct InTheOpen {
+    since: HashMap<SocketAddr, Instant>,
+}
+
+impl InTheOpen {
+    /// Whether it would not hide, lately.
+    fn would_not(&self, addr: SocketAddr, now: Instant) -> bool {
+        self.since.get(&addr).is_some_and(|since| now.saturating_duration_since(*since) < IN_THE_OPEN_FOR)
+    }
+
+    /// It was gone to and is here: hidden, or not.
+    fn met(&mut self, addr: SocketAddr, hidden: bool, now: Instant) {
+        if hidden {
+            self.since.remove(&addr);
+            return;
+        }
+        if self.since.len() >= MOST_IN_THE_OPEN {
+            self.since.retain(|_, since| now.saturating_duration_since(*since) < IN_THE_OPEN_FOR);
+        }
+        // One that is remembered is not asked again until it has been forgotten:
+        // from when it was found out, and not from when it was last gone to.
+        if self.since.len() < MOST_IN_THE_OPEN && !self.would_not(addr, now) {
+            self.since.insert(addr, now);
+        }
+    }
+}
+
 impl Tried {
     /// How long it is left alone, by one that wants something of the torrent or by one
     /// that does not: twice as long each time it is tried. And one that wanted nothing
@@ -1881,6 +1923,16 @@ impl Running {
         let gone_to = self.dialing.keys().filter(|(addr, _)| with_those_gone_to && place(addr.ip()) == there);
         // One gone to in the common way and through a hole at once is one peer.
         here + gone_to.map(|(addr, _)| *addr).collect::<HashSet<_>>().len()
+    }
+
+    /// How a peer is gone to: asked to hide, where that is how it is set up, unless it
+    /// was asked lately and would not.
+    fn hiding(&self, addr: SocketAddr) -> Encryption {
+        let in_the_open = self.shared.in_the_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match self.shared.config.encryption {
+            Encryption::Preferred if in_the_open.would_not(normalised(addr), Instant::now()) => Encryption::Off,
+            as_set_up => as_set_up,
+        }
     }
 
     /// Whether there is no use in going to a peer just heard of: it is being gone to,
@@ -2702,6 +2754,12 @@ impl Running {
     /// A peer and we have shaken hands, or it has and we are about to.
     fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
         let addr = normalised(addr);
+        // One that was asked to hide and is here in the open would not: it is not
+        // asked again for a while, by any torrent, whatever becomes of it here.
+        if we_went && self.shared.config.encryption == Encryption::Preferred {
+            let mut in_the_open = self.shared.in_the_open.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            in_the_open.met(addr, stream.hidden(), Instant::now());
+        }
         if theirs.peer_id == self.shared.peer_id {
             if we_went {
                 // Ourselves, by an address somebody gave us: not one to go to again,
@@ -3126,7 +3184,7 @@ impl Running {
                 continue;
             }
             self.queued.remove(&addr);
-            let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
+            let (events, ours, encryption) = (self.events.clone(), self.ours(addr), self.hiding(addr));
             let going = self.shared.going.clone();
             let task = tokio::spawn(async move {
                 let result = peer::dial(addr, ours, encryption, going).await;
@@ -3172,7 +3230,7 @@ impl Running {
         if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
         }
-        let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
+        let (events, ours, encryption) = (self.events.clone(), self.ours(addr), self.hiding(addr));
         let going = Going { tcp: false, utp: Some(utp), proxy: None };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, going).await;
@@ -3389,6 +3447,36 @@ mod tests {
         }
         assert_eq!(seeds.len(), MOST_SEEDS_KEPT);
         assert_eq!(seeds.iter().filter(|seed| !seed.away).count(), MOST_SEEDS);
+    }
+
+    #[test]
+    fn one_that_would_not_hide_is_not_asked_to_again_for_a_day_and_one_that_hides_after_all_is() {
+        let at = |last: u8, port: u16| SocketAddr::from(([203, 0, 113, last], port));
+        let began = Instant::now();
+        let after = |hours: u64| began + Duration::from_secs(hours * 60 * 60);
+        let mut open = InTheOpen::default();
+        assert!(!open.would_not(at(1, 1), after(0)));
+        open.met(at(1, 1), false, after(0));
+        assert!(open.would_not(at(1, 1), after(1)));
+        assert!(!open.would_not(at(1, 2), after(1)) && !open.would_not(at(2, 1), after(1)));
+        // Gone to in the open meanwhile, as it then is, it is remembered no longer for
+        // that: a day from when it was found out it is asked again.
+        open.met(at(1, 1), false, after(23));
+        assert!(open.would_not(at(1, 1), after(23)) && !open.would_not(at(1, 1), after(24)));
+        // Asked again, it would not again; and when it does, that is that.
+        open.met(at(1, 1), false, after(24));
+        assert!(open.would_not(at(1, 1), after(47)));
+        open.met(at(1, 1), true, after(47));
+        assert!(!open.would_not(at(1, 1), after(47)) && open.since.is_empty());
+        // No more are remembered than so many, and those of a day ago make room.
+        for port in 0..=MOST_IN_THE_OPEN as u16 {
+            open.met(at(9, 1 + port), false, after(50));
+        }
+        assert_eq!(open.since.len(), MOST_IN_THE_OPEN);
+        assert!(!open.would_not(at(9, 1 + MOST_IN_THE_OPEN as u16), after(50)));
+        open.met(at(8, 1), false, after(74));
+        assert!(open.would_not(at(8, 1), after(75)));
+        assert_eq!(open.since.len(), 1);
     }
 
     #[test]

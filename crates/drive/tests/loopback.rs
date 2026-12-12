@@ -1055,6 +1055,69 @@ enum Gives {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_would_not_hide_is_gone_to_in_the_open_from_the_first_by_the_next_torrent() {
+    let dir = scratch("in-the-open");
+    let made = |name: &str, seed: u64| {
+        let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(100_000, seed))];
+        make(&dir.join(name), name, &files, 32 * 1024, &[])
+    };
+    let (first, second) = (made("first", 1), made("second", 2));
+
+    // A peer that knows nothing of hiding: one that comes with anything but the
+    // protocol's own first words is let go, and one that comes with them is greeted,
+    // for whatever torrent it names. It keeps how each began.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let there = listener.local_addr().unwrap();
+    let began: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let kept = began.clone();
+    tokio::spawn(async move {
+        let mut here = Vec::new();
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0; 68];
+            if stream.read_exact(&mut greeting[..20]).await.is_err() {
+                continue;
+            }
+            let in_the_open = greeting[0] == 19 && &greeting[1..20] == b"BitTorrent protocol";
+            kept.lock().unwrap().push(in_the_open);
+            if in_the_open && stream.read_exact(&mut greeting[20..]).await.is_ok() {
+                let theirs = Handshake::decode(&greeting).unwrap().unwrap();
+                let mut ours = Vec::new();
+                Handshake { reserved: Reserved::ours(false, false), peer_id: PeerId([b'q'; 20]), ..theirs }
+                    .encode(&mut ours);
+                stream.write_all(&ours).await.unwrap();
+                here.push(stream);
+            }
+        }
+    });
+    let how_each_began = async |so_many: usize| {
+        let all = async {
+            while began.lock().unwrap().len() < so_many {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(LONG, all).await.expect("in a minute");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        began.lock().unwrap().clone()
+    };
+
+    // It is asked to hide, will not, and is gone to in the open: twice gone to.
+    let client = client().await;
+    let from =
+        |torrent: &[u8], name: &str| Add { peers: vec![there], ..adding(torrent, &dir.join(name), Start::Journal) };
+    let mut one = client.add(from(&first, "one")).await.unwrap();
+    until(&mut one, |stats| stats.peers == 1).await;
+    assert_eq!(how_each_began(2).await, [false, true]);
+    // The next torrent that is told of it does not ask: it goes in the open at once.
+    let mut other = client.add(from(&second, "other")).await.unwrap();
+    until(&mut other, |stats| stats.peers == 1).await;
+    assert_eq!(how_each_began(3).await, [false, true, true]);
+    one.stop().await;
+    other.stop().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_come_over_ipv6_at_the_port_they_come_to_over_ipv4_by_tcp_and_by_utp() {
     let seed_dir = scratch("ipv6-seed");
     let content = bytes(1_000_000, 23);

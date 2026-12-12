@@ -65,8 +65,10 @@ has told of them since. A torrent that is stopped is no longer looked for or spo
 **What goes between peers is hidden where the peer will have it so.** `Config::encryption`
 is `Preferred` unless said otherwise: a peer we go to is asked to hide first
 (`torrent_core::mse`), our handshake going with the exchange so that nothing in the open
-says what this is, and gone to again in the open if it will not; a peer that comes is
-taken either way, told apart by its first twenty bytes. `Required` has nothing in the
+says what this is, and gone to again in the open if it will not; one that would not
+is gone to in the open from the first for a day after, by any torrent, and is not
+kept waiting, each time, for as long as a peer that says nothing is given. A peer
+that comes is taken either way, told apart by its first twenty bytes. `Required` has nothing in the
 open, `Off` nothing hidden. One that comes hidden names its torrent by a hash of its
 hash, and must greet for the torrent the key was agreed for. `Stats::hidden` is how many
 of a torrent's peers it is so with; `bst own --encryption off|preferred|required`.
@@ -604,6 +606,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - One that has only a link, which says where a peer is by the name this machine has
   for itself, has the torrent of it; through a proxy that looks names up the same
   link leads to nobody, and neither the proxy nor anybody else is asked anything.
+- A peer that knows nothing of hiding is gone to twice by the first torrent told of
+  it, hidden and then in the open, and once by the next, in the open from the first.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -678,7 +682,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   on Android, the lock an app must hold for what is sent to everybody to reach it at
   all, which is the app's to take. And a real network: it was tried on this machine
   alone, and not yet beside another client.
-- Remembering which peers will not hide: each is asked to, every time it is gone to.
+- Of peers that will not hide: remembering them when the client is closed and
+  opened again, and telling one that would not from one that somebody between us
+  kept from it, which nobody at either end can.
 - Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
   (BEP 42), and the real network. Everything above was measured on this machine; no
   router outside has been asked anything yet.
