@@ -372,7 +372,12 @@ in; and when it is asked next (`Tracker::next`): of one that answered, when it s
 to ask again; where none of a tier did, of the one that is tried first, when that
 is; and sooner than either if it is asked for by hand, which is said then. Of the
 others of its tier nothing is said, whether they are asked at all being as that one
-answers. One that has all it wants and not all there is says `paused` in place of the
+answers. Of one that did not answer it is said how, apart from why in words
+(`Failure`): where it is could not be found, which of one that is no more is so from
+then on; it was not asked, being where a torrent may send nobody, or not in a way
+that is asked from here; there was no getting to it, or it said nothing in time;
+what came back is no answer of a tracker; or it understood and said no, in its own
+words. One that has all it wants and not all there is says `paused` in place of the
 regular word (BEP 21), for a tracker to count it with neither those that have it all
 nor those still fetching: when it comes to be so, the first time, and no sooner than
 the tracker said it may be asked, if it said; and as its first word, in place of
@@ -682,6 +687,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the end; none of the end twice by one that reads near it, and none by one that has
   read to it; with four pieces a reader may wait for, the two, one of the end and one
   more.
+- A tracker that says no, one that says what no tracker says, one whose server
+  answers 502, one at a port nobody is at, one on this machine where that is not said
+  to be asked, what is no address of a tracker, one over UDP with a proxy set, and
+  one behind a proxy that is not there: each is said to have not answered in its
+  own way. A name that is nobody's was not looked up for it: only this machine's
+  name is, in a test.
 - Of 250 pieces, two with a bit wrong and seven cut off at the end of the file: every
   one is come to in turn, those are found not to be here and the rest to be, and what
   could not be read is not counted as hashed.
@@ -807,9 +818,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   tier, is asked next, which is not known until its turn comes; what of the tiers
   is asked changed while a client runs, which is set when it is started; one in
   reserve asked once
-  when it is asked for by name; and telling apart, of one that
-  will not answer, the address that could not be found from the tracker that said
-  no.
+  when it is asked for by name; and telling, through a proxy that looks names up,
+  the name that is nobody's from the tracker there is no getting to, which the
+  proxy does not say; nor is one that could not be found asked any less often
+  for it.
 - Of chosen files: telling a tracker at once that more is wanted after all, by one
   that had said it has all it wants, which it hears with the next regular word, as
   does the next tracker of a tier, asked because the first did not answer, if more

@@ -280,7 +280,8 @@ wants nothing gives the turn back at once, so there are never more turns than we
    (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), trackers on this machine or a network of somebody's own asked only where that is said, of their tiers what is said to be asked, where we are seen from outside, with a peer that is ourselves not gone to (`own`), a port for peers over IPv6, peers held back while the disk is behind, one that has everything going to those it hears of, no more peers at one address than may be, peers a link names by a name looked up, one that would not hide not asked to again for a day, when each tracker is asked next,
 a tracker told `paused` by one that has all it wants and not all there is, one that
 said what a torrent is kept as its peer, pieces hashed on threads of their own, and the
-end of a file that is read while it comes fetched with its beginning. `vendor/README.md` is the list.
+end of a file that is read while it comes fetched with its beginning, and how a tracker
+did not answer told one way from another. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

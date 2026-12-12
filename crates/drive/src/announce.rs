@@ -241,8 +241,7 @@ impl Way {
     /// Goes to a tracker over TCP, at an address that was looked at: by the one gone
     /// to and no other, a name being somewhere else the next time it is asked after
     /// if whoever has it likes.
-    async fn reach(&self, host: &str, port: u16, path: &str) -> Result<TcpStream, String> {
-        let said = |error: io::Error| error.to_string();
+    async fn reach(&self, host: &str, port: u16, path: &str) -> Result<TcpStream, Unanswered> {
         // A proxy that looks names up is given the name, and where that leads is not
         // ours to see: what can be told of it is told by how it looks, which keeps
         // out what a torrent names in passing. One who means to get in has a name
@@ -256,16 +255,18 @@ impl Way {
                 // here, and is not given it whatever may be asked otherwise.
                 Err(_) if ends_in_a_number(host) => false,
                 Err(_) if self.local => true,
-                Err(_) if !a_trackers_by_its_look(path) => return Err(NOT_A_TRACKERS.to_owned()),
+                Err(_) if !a_trackers_by_its_look(path) => return Err(not_asked(NOT_A_TRACKERS)),
                 Err(_) => !local_by_its_look(host),
             };
             if !may {
-                return Err(NOT_FOR_US.to_owned());
+                return Err(not_asked(NOT_FOR_US));
             }
-            return through(proxy, To::Name(host, port)).await.map_err(said);
+            // Whether the name is anybody's is the proxy's to find, and it does not
+            // say which it was that there was no getting to.
+            return through(proxy, To::Name(host, port)).await.map_err(unreached);
         }
-        let mut found = lookup_host((host, port)).await.map_err(said)?.peekable();
-        let mut why = if found.peek().is_some() { NOT_FOR_US } else { "its name is nobody's" }.to_owned();
+        let mut found = lookup_host((host, port)).await.map_err(not_found)?.peekable();
+        let mut why = if found.peek().is_some() { not_asked(NOT_FOR_US) } else { not_found(NOBODYS) };
         // So many of those that may be asked, however many that may not come before.
         for addr in found.filter(|addr| self.may(addr.ip())).take(MOST_ADDRESSES) {
             let reached = match &self.proxy {
@@ -276,21 +277,25 @@ impl Way {
                 Ok(stream) => return Ok(stream),
                 // The next of its addresses, where there was no getting to this one;
                 // none of them where the proxy is not there or will not let us in.
-                Err((true, error)) => why = error.to_string(),
-                Err((false, error)) => return Err(error.to_string()),
+                Err((true, error)) => why = unreached(error),
+                Err((false, error)) => return Err(unreached(error)),
             }
         }
         Err(why)
     }
 }
 
-async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>, way: &Way) -> Result<Vec<u8>, String> {
-    let said = |error: io::Error| error.to_string();
+async fn fetch(
+    url: &HttpUrl<'_>,
+    request: &[u8],
+    tls: Option<&TlsConnector>,
+    way: &Way,
+) -> Result<Vec<u8>, Unanswered> {
     let stream = way.reach(url.host, url.port, url.path).await?;
     if !url.secure {
-        return talk(stream, request).await.map_err(said);
+        return talk(stream, request).await.map_err(unreached);
     }
-    talk(secured(stream, url.host, tls).await?, request).await.map_err(said)
+    talk(secured(stream, url.host, tls).await.map_err(unreached)?, request).await.map_err(unreached)
 }
 
 async fn over_http(
@@ -299,25 +304,25 @@ async fn over_http(
     tracker_id: Option<&[u8]>,
     tls: Option<&TlsConnector>,
     way: &Way,
-) -> Result<Answer, String> {
+) -> Result<Answer, Unanswered> {
     let mut url = url.to_owned();
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
-        let parsed = HttpUrl::parse(&url).ok_or("not an address of a tracker")?;
+        let parsed = HttpUrl::parse(&url).ok_or_else(|| not_asked(NO_ADDRESS))?;
         let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
         let bytes = fetch(&parsed, &request, tls, way).await?;
         let scheme = if parsed.secure { "https" } else { "http" };
-        match tracker::http_reply(&bytes).map_err(|error| error.to_string())? {
-            HttpReply::Body(body) => return tracker::http_answer(&body).map_err(|error| error.to_string()),
+        match tracker::http_reply(&bytes)? {
+            HttpReply::Body(body) => return Ok(tracker::http_answer(&body)?),
             HttpReply::Moved(to) if to.starts_with('/') => url = format!("{scheme}://{}{to}", parsed.host_line()),
             // What was asked in secret, a passkey with it, is not asked again in the open.
             HttpReply::Moved(to) if parsed.secure && !HttpUrl::parse(&to).is_some_and(|to| to.secure) => {
-                return Err("it has moved to where nothing is secret".to_owned());
+                return Err(not_asked("it has moved to where nothing is secret"));
             }
             HttpReply::Moved(to) => url = to,
         }
     }
-    Err("it has moved too many times".to_owned())
+    Err(unreached("it has moved too many times"))
 }
 
 /// Sends a packet and waits for its answer, twice if need be.
@@ -325,38 +330,38 @@ async fn exchange<T>(
     socket: &UdpSocket,
     packet: impl Fn(u32) -> Vec<u8>,
     read: impl Fn(&[u8], u32) -> Result<T, tracker::Error>,
-) -> Result<T, String> {
+) -> Result<T, Unanswered> {
     let mut answer = vec![0; udp::LONGEST_PACKET];
     for attempt in 0..UDP_TRIES {
         let transaction = chance() as u32;
-        socket.send(&packet(transaction)).await.map_err(|error| error.to_string())?;
+        socket.send(&packet(transaction)).await.map_err(unreached)?;
         let until = Instant::now() + UDP_WITHIN * 2u32.pow(attempt);
         loop {
             let length = match timeout_at(until, socket.recv(&mut answer)).await {
                 Err(_) => break,
-                Ok(Err(error)) => return Err(error.to_string()),
+                Ok(Err(error)) => return Err(unreached(error)),
                 Ok(Ok(length)) => length,
             };
             match read(&answer[..length], transaction) {
                 Ok(read) => return Ok(read),
                 // An answer to what was asked before and given up on.
                 Err(tracker::Error::AnotherTransaction) => {}
-                Err(error) => return Err(error.to_string()),
+                Err(error) => return Err(error.into()),
             }
         }
     }
-    Err("no answer".to_owned())
+    Err(unreached(NO_ANSWER))
 }
 
-async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, String> {
-    let (host, port) = tracker::udp_host(url).ok_or("not an address of a tracker")?;
-    let mut found = lookup_host((host, port)).await.map_err(|error| error.to_string())?.peekable();
-    found.peek().ok_or("its name is nobody's")?;
+async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, Unanswered> {
+    let (host, port) = tracker::udp_host(url).ok_or_else(|| not_asked(NO_ADDRESS))?;
+    let mut found = lookup_host((host, port)).await.map_err(not_found)?.peekable();
+    found.peek().ok_or_else(|| not_found(NOBODYS))?;
     // The address asked is one that was looked at, each time the name is looked up.
-    let addr = found.find(|addr| way.may(addr.ip())).ok_or(NOT_FOR_US)?;
+    let addr = found.find(|addr| way.may(addr.ip())).ok_or_else(|| not_asked(NOT_FOR_US))?;
     let ours: SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-    let socket = UdpSocket::bind(ours).await.map_err(|error| error.to_string())?;
-    socket.connect(addr).await.map_err(|error| error.to_string())?;
+    let socket = UdpSocket::bind(ours).await.map_err(unreached)?;
+    socket.connect(addr).await.map_err(unreached)?;
     let connection = exchange(&socket, |transaction| udp::connect(transaction).to_vec(), udp::connected).await?;
     let packet = |transaction| udp::announce(connection, transaction, announce).to_vec();
     exchange(&socket, packet, |packet, transaction| udp::announced(packet, transaction, addr.is_ipv6())).await
@@ -368,17 +373,73 @@ pub(crate) async fn ask(
     announce: &Announce,
     tracker_id: Option<&[u8]>,
     way: &Way,
-) -> Result<Answer, String> {
+) -> Result<Answer, Unanswered> {
     if tracker::udp_host(url).is_some() {
         // What is to go through a proxy goes through it or not at all: asked from
         // here, it would be told where we are, which the proxy is there to keep.
         if way.proxy.is_some() {
-            return Err("a tracker over UDP is not asked through a proxy".to_owned());
+            return Err(not_asked("a tracker over UDP is not asked through a proxy"));
         }
         over_udp(url, announce, way).await
     } else {
         let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None, way)).await;
-        asked.unwrap_or_else(|_| Err("no answer".to_owned()))
+        asked.unwrap_or_else(|_| Err(unreached(NO_ANSWER)))
+    }
+}
+
+const NO_ANSWER: &str = "no answer";
+const NO_ADDRESS: &str = "not an address of a tracker";
+const NOBODYS: &str = "its name is nobody's";
+
+/// How a tracker did not answer, as far as one way is told from another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    /// Where it is could not be found: its name is nobody's, or there was nobody to
+    /// say whose it is, which is what a machine with no network finds of every name.
+    /// A tracker that is no more is found so from then on.
+    NotFound,
+    /// It was not asked: it is not where a torrent may send us, or not in a way that
+    /// is asked from here. Asking again finds the same until what may be asked changes.
+    NotAsked,
+    /// There was no getting to it, or to the proxy before it; it said nothing in
+    /// time, or was not shown to be the one it is said to be. Through a proxy that
+    /// looks names up, a name that is nobody's is found so too: the proxy does not
+    /// say which it was.
+    Unreached,
+    /// What came back is no answer of a tracker: something else is at its address,
+    /// or its server is in the way.
+    NotUnderstood,
+    /// It understood and said no, in its own words: the torrent is not one of its,
+    /// or we are not let in.
+    Refused,
+}
+
+/// A tracker that did not answer: how, and why in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unanswered {
+    pub how: Failure,
+    pub why: String,
+}
+
+fn not_found(why: impl ToString) -> Unanswered {
+    Unanswered { how: Failure::NotFound, why: why.to_string() }
+}
+
+fn not_asked(why: impl ToString) -> Unanswered {
+    Unanswered { how: Failure::NotAsked, why: why.to_string() }
+}
+
+fn unreached(why: impl ToString) -> Unanswered {
+    Unanswered { how: Failure::Unreached, why: why.to_string() }
+}
+
+impl From<tracker::Error> for Unanswered {
+    fn from(error: tracker::Error) -> Unanswered {
+        let how = match error {
+            tracker::Error::Refused(_) => Failure::Refused,
+            _ => Failure::NotUnderstood,
+        };
+        Unanswered { how, why: error.to_string() }
     }
 }
 
@@ -418,8 +479,8 @@ pub enum TrackerState {
         leechers: Option<u32>,
         warning: Option<String>,
     },
-    /// It did not, or would not: why.
-    Failed(String),
+    /// It did not, or would not: how, and why in words.
+    Failed(Failure, String),
 }
 
 /// What a tracker is told of how far the torrent is.
@@ -486,11 +547,6 @@ impl Due {
         self.at = self.at.min(self.soonest.max(now));
         self.at
     }
-}
-
-/// Whether a tracker understood and said no, by what is said of why it did not answer.
-fn refused(why: &str) -> bool {
-    why.starts_with("the tracker refused: ")
 }
 
 type Found = Arc<dyn Fn(Vec<SocketAddr>) + Send + Sync>;
@@ -815,13 +871,13 @@ impl Tier {
     /// was never a word of all of them, and over UDP has no number written down, is
     /// told the regular word in its place, and from then on. What is left is said to
     /// be left either way.
-    async fn tell(&mut self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+    async fn tell(&mut self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, Unanswered> {
         if event != Event::Paused || self.plain.iter().any(|plain| plain == url) {
             let event = if event == Event::Paused { Event::None } else { event };
             return self.say(url, event, tracker_id).await;
         }
         match self.say(url, Event::Paused, tracker_id).await {
-            Err(why) if refused(&why) => {
+            Err(unanswered) if unanswered.how == Failure::Refused => {
                 let told = self.say(url, Event::None, tracker_id).await;
                 if told.is_ok() {
                     self.plain.push(url.to_owned());
@@ -832,7 +888,7 @@ impl Tier {
         }
     }
 
-    async fn say(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+    async fn say(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, Unanswered> {
         let Counters { uploaded, downloaded, left } = *self.counters.borrow();
         // One with nothing left to fetch asks who is there as well, and for fewer: it
         // goes to those that cannot come to it (`Running::dial`).
@@ -878,7 +934,7 @@ impl Tier {
                 // The first taken away meanwhile, whichever of them was being asked.
                 Err(_) if !self.urls.first().is_some_and(|first| self.listed(first)) => return Err(true),
                 // A stand-in taken away while it was asked: the next is asked as ever.
-                Err(why) => self.note(&url, TrackerState::Failed(why)),
+                Err(Unanswered { how, why }) => self.note(&url, TrackerState::Failed(how, why)),
             }
         }
         Err(false)
@@ -1285,12 +1341,61 @@ mod tests {
 
     #[test]
     fn a_tracker_that_said_no_is_told_from_one_that_did_not_answer() {
-        assert!(refused(&tracker::Error::Refused("no such word".to_owned()).to_string()));
-        assert!(refused(&tracker::Error::Refused(String::new()).to_string()));
-        for other in [tracker::Error::NotAnAnswer("too short"), tracker::Error::Status(500)] {
-            assert!(!refused(&other.to_string()), "{other}");
+        for said_no in ["no such word", ""] {
+            let unanswered = Unanswered::from(tracker::Error::Refused(said_no.to_owned()));
+            assert_eq!(unanswered.how, Failure::Refused);
+            assert_eq!(unanswered.why, format!("the tracker refused: {said_no}"));
         }
-        assert!(!refused("no answer"));
+        for other in [tracker::Error::NotAnAnswer("too short"), tracker::Error::Status(500)] {
+            assert_eq!(Unanswered::from(other.clone()).how, Failure::NotUnderstood, "{other}");
+        }
+    }
+
+    /// Something at a port of this machine that answers whoever comes with what it
+    /// is given, once for each, and hangs up.
+    async fn answering(with: &'static [&'static [u8]]) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for answer in with {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut asked = [0; 4096];
+                let _ = stream.read(&mut asked).await;
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn how_a_tracker_did_not_answer_is_told_one_way_from_another() {
+        let here = Way { local: true, ..Way::default() };
+        let how = async |url: &str, way: &Way| ask(url, &told(), None, way).await.unwrap_err();
+        // It said no; it said what no tracker says; its server said something else.
+        let port = answering(&[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\n\r\nd14:failure reason13:not one of use",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let url = format!("http://127.0.0.1:{port}/announce");
+        let refused = how(&url, &here).await;
+        assert_eq!((refused.how, refused.why.as_str()), (Failure::Refused, "the tracker refused: not one of us"));
+        assert_eq!(how(&url, &here).await.how, Failure::NotUnderstood);
+        assert_eq!(how(&url, &here).await.how, Failure::NotUnderstood);
+        // Nobody is at a port that was somebody's and is let go: there is no getting to it.
+        let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        assert_eq!(how(&format!("http://127.0.0.1:{gone}/announce"), &here).await.how, Failure::Unreached);
+        // On this machine, where a torrent may send nobody unless it is said it may;
+        // what is no address of a tracker; over UDP where all goes through a proxy.
+        assert_eq!(how(&url, &Way::default()).await, not_asked(NOT_FOR_US));
+        assert_eq!(how("udp://127.0.0.1:9/announce", &Way::default()).await, not_asked(NOT_FOR_US));
+        assert_eq!(how("http://a b/", &here).await, not_asked(NO_ADDRESS));
+        let proxy = Proxy::parse("socks5://127.0.0.1:1").unwrap();
+        let through = Way { proxy: Some(Arc::new(proxy)), ..here.clone() };
+        assert_eq!(how("udp://127.0.0.1:9/announce", &through).await.how, Failure::NotAsked);
+        // And no getting to the proxy is no getting to what is behind it.
+        assert_eq!(how(&url, &through).await.how, Failure::Unreached);
     }
 
     #[test]
@@ -1329,10 +1434,11 @@ mod tests {
         assert_eq!(over_http(&within, &told(), None, Some(&believing), &here).await.unwrap().peers.len(), 1);
         let moved = format!("https://localhost:{port}/moved");
         let refused = over_http(&moved, &told(), None, Some(&believing), &here).await.unwrap_err();
-        assert_eq!(refused, "it has moved to where nothing is secret");
+        assert_eq!(refused, not_asked("it has moved to where nothing is secret"));
         // Where that is not said, it is not asked: nor where only this machine is
         // believed about itself, by a name that is this machine's.
-        assert_eq!(over_http(&url, &told(), None, Some(&believing), &Way::default()).await.unwrap_err(), NOT_FOR_US);
+        let unasked = over_http(&url, &told(), None, Some(&believing), &Way::default()).await.unwrap_err();
+        assert_eq!(unasked, not_asked(NOT_FOR_US));
         let trusting = Way { trust: Trust { this_machine: true }, ..Way::default() };
         assert_eq!(over_http(&url, &told(), None, Some(&believing), &trusting).await.unwrap().peers.len(), 1);
 
@@ -1342,20 +1448,21 @@ mod tests {
         let proxy = Proxy::parse("socks5h://127.0.0.1:1").unwrap();
         let through = Way { proxy: Some(Arc::new(proxy)), ..Way::default() };
         for path in ["/", "/admin?do=announce", "/an/nounce", "/x.announce"] {
-            assert_eq!(through.reach("tracker.example", 80, path).await.unwrap_err(), NOT_A_TRACKERS, "{path}");
+            let unasked = through.reach("tracker.example", 80, path).await.unwrap_err();
+            assert_eq!(unasked, not_asked(NOT_A_TRACKERS), "{path}");
         }
         for path in ["/announce", "/announce.php?passkey=1", "/key/Announce", "/tracker.php/key/announce?x=/"] {
             let refused = through.reach("tracker.example", 80, path).await.unwrap_err();
-            assert!(refused != NOT_A_TRACKERS && refused != NOT_FOR_US, "{path}: {refused}");
+            assert_eq!(refused.how, Failure::Unreached, "{path}: {refused:?}");
         }
-        assert_eq!(through.reach("router.lan", 80, "/announce").await.unwrap_err(), NOT_FOR_US);
-        assert_eq!(through.reach("192.168.1.1", 80, "/announce").await.unwrap_err(), NOT_FOR_US);
+        assert_eq!(through.reach("router.lan", 80, "/announce").await.unwrap_err(), not_asked(NOT_FOR_US));
+        assert_eq!(through.reach("192.168.1.1", 80, "/announce").await.unwrap_err(), not_asked(NOT_FOR_US));
         let locally = Way { local: true, ..through.clone() };
         let refused = locally.reach("router.lan", 80, "/admin").await.unwrap_err();
-        assert!(refused != NOT_A_TRACKERS && refused != NOT_FOR_US, "{refused}");
+        assert_eq!(refused.how, Failure::Unreached, "{refused:?}");
 
         // As the system has it, a certificate nobody signed is nobody's: nothing is asked.
         let unvouched = ask(&url, &told(), None, &here).await.unwrap_err();
-        assert!(!unvouched.is_empty() && unvouched != "no answer", "{unvouched}");
+        assert!(unvouched.how == Failure::Unreached && unvouched.why != NO_ANSWER, "{unvouched:?}");
     }
 }

@@ -92,8 +92,8 @@ use torrent_core::{
     torrent::Holdup,
 };
 use torrent_drive::{
-    Add, By, Client, Config, DhtConfig, Encryption, ForwardConfig, LsdConfig, Making, Proxy, ROUTERS, Start, Stats,
-    TrackerState, Transport, Wanted,
+    Add, By, Client, Config, DhtConfig, Encryption, Failure, ForwardConfig, LsdConfig, Making, Proxy, ROUTERS, Start,
+    Stats, TrackerState, Transport, Wanted,
 };
 
 fn why(holdup: Holdup) -> String {
@@ -468,7 +468,15 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                             println!("    and says: {warning}");
                         }
                     }
-                    TrackerState::Failed(why) => println!("  {} did not answer: {why}{again}", tracker.url),
+                    TrackerState::Failed(how, why) => {
+                        let how = match how {
+                            Failure::NotFound => "was not found",
+                            Failure::NotAsked => "was not asked",
+                            Failure::Refused => "said no",
+                            Failure::Unreached | Failure::NotUnderstood => "did not answer",
+                        };
+                        println!("  {} {how}: {why}{again}", tracker.url)
+                    }
                 }
             }
             trackers = stats.trackers.clone();

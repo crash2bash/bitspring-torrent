@@ -31,8 +31,8 @@ use torrent_core::{
     },
 };
 use torrent_drive::{
-    Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, OwnAddress, Proxy,
-    SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    Add, Client, Config, DhtConfig, Encryption, Failure, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, OwnAddress,
+    Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -522,7 +522,7 @@ async fn a_tracker_that_is_not_there_does_not_keep_one_that_is_from_being_asked(
     let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
     whole(&mut leech).await;
     let stats = leech.stats();
-    assert!(matches!(stats.trackers[0].state, TrackerState::Failed(_)), "{:?}", stats.trackers);
+    assert!(matches!(stats.trackers[0].state, TrackerState::Failed(..)), "{:?}", stats.trackers);
     assert!(
         matches!(stats.trackers[1].state, TrackerState::Answered { peers: 1, seeders: Some(1), .. }),
         "{:?}",
@@ -1895,13 +1895,13 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     let from = Add { peers: vec![where_it_is], ..adding(&torrent, &leech_dir, Start::Journal) };
     let mut leech = leeching.add(from).await.unwrap();
     whole(&mut leech).await;
-    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
     let stats = until(&mut leech, |stats| {
         matches!(stats.trackers[0].state, TrackerState::Answered { .. }) && stats.trackers[1..].iter().all(failed)
     })
     .await;
-    let TrackerState::Failed(why) = &stats.trackers[2].state else { unreachable!() };
-    assert!(why.contains("where a torrent may send nobody"), "{why}");
+    let TrackerState::Failed(how, why) = &stats.trackers[2].state else { unreachable!() };
+    assert!(*how == Failure::NotAsked && why.contains("where a torrent may send nobody"), "{how:?}: {why}");
     assert!(asked.lock().unwrap().iter().all(|to| !to.starts_with("localhost")));
     // The proxy was asked to go to the peer and to the tracker over HTTP, and the
     // tracker saw what came from it; the tracker over UDP was not asked at all, there
@@ -1910,7 +1910,8 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     let went: Vec<String> = asked.lock().unwrap().clone();
     assert!(went.contains(&where_it_is.to_string()) && went.contains(&tracker_at), "{went:?}");
     assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port() && told.event == "started"));
-    let why = TrackerState::Failed("a tracker over UDP is not asked through a proxy".to_owned());
+    let why = "a tracker over UDP is not asked through a proxy".to_owned();
+    let why = TrackerState::Failed(Failure::NotAsked, why);
     assert_eq!(stats.trackers[1].state, why);
     assert!(others.lock().unwrap().told.is_empty());
     leech.stop().await;
@@ -1922,8 +1923,8 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     let from = Add { peers: vec![where_it_is], ..adding(&torrent, &out_dir, Start::Journal) };
     let mut outside = shut_out.add(from).await.unwrap();
     let stats = until(&mut outside, |stats| failed(&stats.trackers[0])).await;
-    let TrackerState::Failed(why) = &stats.trackers[0].state else { unreachable!() };
-    assert!(why.contains("would not let us in"), "{why}");
+    let TrackerState::Failed(how, why) = &stats.trackers[0].state else { unreachable!() };
+    assert!(*how == Failure::Unreached && why.contains("would not let us in"), "{how:?}: {why}");
     // Long enough for the peer it was told of to have been gone to, had it been.
     tokio::time::sleep(Duration::from_millis(500)).await;
     let stats = outside.stats();
@@ -1994,7 +1995,7 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     let one = with(Tiers { every_tracker: false, every_tier: false }).await;
     let trackers = vec![vec![gone.clone()], vec![second.clone()], vec![third.clone()]];
     let mut leech = one.add(Add { trackers, ..adding(&torrent, &one_dir, Start::Journal) }).await.unwrap();
-    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
     let stats = until(&mut leech, |stats| failed(&stats.trackers[0]) && answered(&stats.trackers[1])).await;
     assert_eq!(stats.trackers[2].state, TrackerState::NotAsked);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2203,7 +2204,7 @@ async fn when_a_tracker_is_asked_next_is_said_of_one_that_answered_and_of_one_th
     // tried in half a minute; when the other is, if it is, is as that one answers,
     // and nothing is said of it. The one that answers said half an hour, and that is
     // when. Until each has been asked, nothing is said of any.
-    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
     let stats = until(&mut seed, |stats| match &stats.trackers[..] {
         [first, second, third] => {
             let tried_again = first.next.is_some() || second.next.is_some();
@@ -2244,7 +2245,7 @@ async fn a_tracker_on_this_machine_is_asked_only_where_it_is_said_that_such_may_
     let trackers = vec![vec![over_http.clone()], vec![over_udp.clone()], vec![by_name]];
     let mut leech = strict.add(Add { trackers, ..adding(&torrent, &dir, Start::Journal) }).await.unwrap();
     let not_for_us = "where a torrent may send nobody";
-    let failed = |tracker: &Tracker| matches!(&tracker.state, TrackerState::Failed(why) if why.contains(not_for_us));
+    let failed = |tracker: &Tracker| matches!(&tracker.state, TrackerState::Failed(_, why) if why.contains(not_for_us));
     until(&mut leech, |stats| stats.trackers.len() == 3 && stats.trackers.iter().all(failed)).await;
     assert!(swarms.lock().unwrap().told.is_empty() && others.lock().unwrap().told.is_empty());
     leech.stop().await;
