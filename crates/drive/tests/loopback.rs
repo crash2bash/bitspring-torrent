@@ -2299,6 +2299,18 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     let mut leech = every.add(Add { trackers, ..adding(&torrent, &all_dir, Start::Journal) }).await.unwrap();
     let stats = until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
     assert_eq!((stats.trackers.len(), stats.trackers[0].tier, stats.trackers[1].tier), (2, 0, 0));
+    // One of them asked for by hand, by its name: it is asked when it may be, which
+    // is a minute after it was last, and the other when it was to be anyway, which
+    // is in half an hour. One that is none of the torrent's is not asked for.
+    let in_seconds = |tracker: &Tracker| {
+        tracker.next.map(|next| next.saturating_duration_since(std::time::Instant::now()).as_secs())
+    };
+    until(&mut leech, |stats| stats.trackers.iter().all(|tracker| tracker.next.is_some())).await;
+    assert_eq!(leech.announce_to(second.clone()).await, Ok(1));
+    let stats = until(&mut leech, |stats| in_seconds(&stats.trackers[1]).is_some_and(|seconds| seconds <= 60)).await;
+    assert!(matches!(in_seconds(&stats.trackers[0]), Some(1700..=1800)), "{:?}", stats.trackers);
+    let nobodys = leech.announce_to("http://127.0.0.1:1/announce".to_owned()).await;
+    assert!(nobodys.unwrap_err().ends_with("is none of the torrent's trackers"));
     // One of them put in a tier of its own, and back: each time whoever asked it tells
     // it we are leaving before whoever asks it next tells it we have started, so that
     // the last it hears is that we are there.

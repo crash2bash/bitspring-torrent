@@ -1353,6 +1353,8 @@ pub(crate) enum OfTrackers {
     /// This one is put in that tier, counted from 0 as the tiers stand.
     Tier(String, usize),
     Now,
+    /// This one is asked now, and no other.
+    One(String),
 }
 
 /// A torrent that is running.
@@ -1478,6 +1480,16 @@ impl Handle {
     /// say: it is asked then. Says how many trackers the torrent has.
     pub async fn announce(&self) -> Result<usize, String> {
         self.of_trackers(OfTrackers::Now).await
+    }
+
+    /// Asks one of the torrent's trackers now, by its address as the torrent has it
+    /// ([`Stats::trackers`]), and none of the others: no sooner than it may be asked,
+    /// as when all are ([`Handle::announce`]). It is its tier that is asked: the
+    /// tracker itself where it is the one the tier uses, or each is asked by itself;
+    /// where it stands in for another, that one, and it only if that does not answer.
+    /// Says how many are asked, which is one; or that it is none of the torrent's.
+    pub async fn announce_to(&self, url: String) -> Result<usize, String> {
+        self.of_trackers(OfTrackers::One(url)).await
     }
 
     /// How it stands with each of the torrent's peers now, in the order they were
@@ -3182,6 +3194,8 @@ impl Running {
             }
             OfTrackers::Now if self.trackers.announce() => self.trackers.list().len(),
             OfTrackers::Now => return Err("the torrent has no trackers".to_owned()),
+            OfTrackers::One(url) if self.trackers.announce_to(&url) => 1,
+            OfTrackers::One(url) => return Err(format!("{url} is none of the torrent's trackers")),
         };
         self.tell();
         Ok(done)

@@ -532,6 +532,9 @@ struct Word {
     asked: u64,
     /// Some were taken off the list.
     list: u64,
+    /// One of them is to be asked now, by hand: which is not said here, a word that
+    /// is heard late being the last of those said meanwhile.
+    named: u64,
 }
 
 /// When a tier is asked next, and how soon it may be.
@@ -579,6 +582,9 @@ pub(crate) struct Trackers {
     phase: watch::Receiver<Phase>,
     states: Arc<Mutex<Vec<Tracker>>>,
     word: watch::Sender<Word>,
+    /// The trackers asked for by hand, each by its name, that the tiers they are of
+    /// have not heard of yet.
+    named: Arc<Mutex<Vec<String>>>,
     /// Given the peers a tracker names.
     found: Found,
     /// How they are gone to, and which of them are.
@@ -609,6 +615,7 @@ impl Trackers {
             phase,
             states,
             word,
+            named: Arc::default(),
             found: Arc::new(found),
             way,
             tiers: Vec::new(),
@@ -646,6 +653,7 @@ impl Trackers {
             counters: self.counters.clone(),
             phase: self.phase.clone(),
             word: self.word.subscribe(),
+            named: self.named.clone(),
             states: self.states.clone(),
             way: self.way.clone(),
             board: self.board.subscribe(),
@@ -757,6 +765,8 @@ impl Trackers {
             states.retain(|tracker| !urls.contains(&tracker.url));
             were - states.len()
         };
+        // One asked for by its name and gone before its tier heard is not asked for.
+        self.named.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|url| !urls.contains(url));
         if gone > 0 {
             self.word.send_modify(|word| word.list += 1);
         }
@@ -771,6 +781,22 @@ impl Trackers {
             self.word.send_modify(|word| word.asked += 1);
         }
         any
+    }
+
+    /// One of the trackers is asked by hand, by its name: the tier it is of is asked
+    /// as it is when all are, now or as soon as it may be, and no other. Not if it
+    /// is none of the torrent's.
+    pub fn announce_to(&self, url: &str) -> bool {
+        let one = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).iter().any(|it| it.url == url);
+        if one {
+            let mut named = self.named.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !named.iter().any(|named| named == url) {
+                named.push(url.to_owned());
+            }
+            drop(named);
+            self.word.send_modify(|word| word.named += 1);
+        }
+        one
     }
 
     /// How it stands with each, in the order they came.
@@ -814,6 +840,7 @@ struct Tier {
     counters: watch::Receiver<Counters>,
     phase: watch::Receiver<Phase>,
     word: watch::Receiver<Word>,
+    named: Arc<Mutex<Vec<String>>>,
     states: Arc<Mutex<Vec<Tracker>>>,
     way: Way,
     board: watch::Receiver<Board>,
@@ -821,6 +848,15 @@ struct Tier {
 }
 
 impl Tier {
+    /// Whether one of its trackers was asked for by hand, by its name, since this was
+    /// last looked at: which it is from now heard to have been.
+    fn asked_by_name(&self) -> bool {
+        let mut named = self.named.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let were = named.len();
+        named.retain(|url| !self.urls.contains(url));
+        named.len() != were
+    }
+
     /// Whether this is the tracker at `url` as this keeping of the tier has it.
     fn mine(&self, tracker: &Tracker, url: &str) -> bool {
         tracker.tier == self.tier && tracker.url == url && tracker.kept == self.place.id
@@ -1139,6 +1175,7 @@ impl Tier {
             };
             // What was asked for by hand while it was being asked is answered by that.
             heard.asked = self.word.borrow().asked;
+            self.asked_by_name();
             self.asked_next(Some(due.at));
             let waited = sleep_until(due.at);
             tokio::pin!(waited);
@@ -1205,7 +1242,10 @@ impl Tier {
                             return;
                         }
                         let word = *self.word.borrow_and_update();
-                        if word.asked != heard.asked {
+                        // Both looked at: one asked for by its name is heard of
+                        // whether or not all of them were asked for as well.
+                        let by_name = self.asked_by_name();
+                        if word.asked != heard.asked || by_name {
                             due.by_hand(Instant::now());
                             waited.as_mut().reset(sooner(&due, news));
                             self.asked_next(Some(sooner(&due, news)));

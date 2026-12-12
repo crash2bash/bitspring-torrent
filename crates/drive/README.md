@@ -410,7 +410,9 @@ is told the torrent has started as the first was; a tier with none left is no ti
 `Handle::announce` asks them all now, for more peers when there are too few: each
 tier at once if it may be, and otherwise when it may, which is as soon as its
 tracker said, or a minute after it was last asked if it said nothing. Asking twice
-is asking once. `Stats::trackers` says how it stands with each and which tier it is
+is asking once. `Handle::announce_to` asks one of them so, by its address, and none
+of the others: the tier it is of is asked, which is the tracker itself where it is
+the one its tier uses or each is asked by itself. `Stats::trackers` says how it stands with each and which tier it is
 in; and when it is asked next (`Tracker::next`): of one that answered, when it said
 to ask again; where none of a tier did, of the one that is tried first, when that
 is; and sooner than either if it is asked for by hand, which is said then. Of the
@@ -1054,7 +1056,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   tier, is asked next, which is not known until its turn comes; what of the tiers
   is asked changed while a client runs, which is set when it is started; one in
   reserve asked once
-  when it is asked for by name; and telling, through a proxy that looks names up,
+  when it is asked for by name, where it is its tier that is asked, as it would be
+  anyway (`Handle::announce_to`); and telling, through a proxy that looks names up,
   the name that is nobody's from the tracker there is no getting to, which the
   proxy does not say; nor is one that could not be found asked any less often
   for it.

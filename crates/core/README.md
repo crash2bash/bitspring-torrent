@@ -301,7 +301,7 @@ a tracker told `paused` by one that has all it wants and not all there is, one t
 said what a torrent is kept as its peer, pieces hashed on threads of their own, and the
 end of a file that is read while it comes fetched with its beginning, how a tracker
 did not answer told one way from another, a node of the DHT going by a number made
-from the address it is seen at, a tracker told when more is wanted after all, and the
+from the address it is seen at, a tracker told when more is wanted after all, one tracker asked by hand by its name, and the
 pieces of a torrent that is made hashed on threads of their own, and a torrent of the
 second version only fetched and given from its file, with what its pieces are to
 hash to given to peers that ask, the hashes of blocks with it, which say which block of a wrong piece is the wrong one, and asked of them for one known by a link
