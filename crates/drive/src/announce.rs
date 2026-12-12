@@ -554,6 +554,10 @@ struct Due {
     /// When it would be asked if it were not asked together with whatever else can
     /// wait: when it is asked after all, once the torrent waits for nothing.
     alone: Instant,
+    /// When it is asked for something that is not waited with, if there is such a
+    /// thing: asked for by hand, or with something to tell it. Whatever else can
+    /// wait, this does not.
+    pressing: Option<Instant>,
     soonest: Instant,
     /// How soon the tracker itself said it may be asked, if it said.
     said: Option<Instant>,
@@ -564,33 +568,40 @@ impl Due {
     /// sooner than `least` after it was asked, or a minute if the tracker did not say.
     fn new(asked: Instant, now: Instant, wait: Duration, least: Option<Duration>) -> Due {
         let said = least.map(|least| asked + least);
-        Due { at: now + wait, alone: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER), said }
+        let (at, soonest) = (now + wait, asked + least.unwrap_or(BY_HAND_AFTER));
+        Due { at, alone: at, pressing: None, soonest, said }
     }
 
     /// There is something to tell it that it is not waited with: at once, or as soon
     /// as it said it may be asked, if it said. Never later for that.
     fn for_news(&mut self, now: Instant) -> Instant {
-        self.at = self.at.min(self.said.map_or(now, |said| said.max(now)));
-        self.at
+        self.press(self.said.map_or(now, |said| said.max(now)))
     }
 
     /// It is asked for by hand: when it is asked, then. Never later for that.
     fn by_hand(&mut self, now: Instant) -> Instant {
-        self.at = self.at.min(self.soonest.max(now));
+        self.press(self.soonest.max(now))
+    }
+
+    fn press(&mut self, at: Instant) -> Instant {
+        self.pressing = Some(self.pressing.map_or(at, |pressing| pressing.min(at)));
+        self.at = self.at.min(at);
         self.at
     }
 
-    /// It can wait, and is asked with whatever else can: on the beat, if there is
-    /// one. Never sooner for that, so no sooner than a tracker said it may be.
+    /// What it is asked again and again can wait, and is asked with whatever else
+    /// can: on the beat, if there is one. Never sooner for that, so no sooner than
+    /// a tracker said it may be. What it is asked for that is not waited with is
+    /// asked when it was to be.
     fn together(&mut self, beat: &Beat) {
-        self.alone = self.at;
-        self.at = Instant::from_std(beat.later(self.at.into_std()));
+        let on = Instant::from_std(beat.later(self.alone.into_std()));
+        self.at = self.pressing.map_or(on, |pressing| pressing.min(on));
     }
 
     /// It waits for nothing after all: when it was to be asked before it was to be
-    /// asked together. Never later for that.
+    /// asked together.
     fn apart(&mut self) {
-        self.at = self.at.min(self.alone);
+        self.at = self.pressing.map_or(self.alone, |pressing| pressing.min(self.alone));
     }
 }
 
@@ -1465,6 +1476,16 @@ mod tests {
         let mut due = was;
         due.together(&beat);
         assert_eq!((due.at, due.soonest, due.said), (asked + minutes(30), was.soonest, was.said));
+        // What it is asked by hand, or with something to tell, does not wait for the
+        // rest when the torrent comes to wait: it is asked when it was to be.
+        let mut by_hand = was;
+        by_hand.by_hand(asked + minutes(2));
+        by_hand.together(&beat);
+        assert_eq!(by_hand.at, asked + minutes(2));
+        let mut news = was;
+        news.for_news(asked + Duration::from_secs(10));
+        news.together(&beat);
+        assert_eq!(news.at, asked + minutes(1));
         // Fetching again, it waits for nothing: when it was to be asked, and never
         // later for having been asked by hand meanwhile.
         let mut fetching = due;

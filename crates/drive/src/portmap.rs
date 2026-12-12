@@ -559,6 +559,8 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
     let task = tokio::spawn(async move {
         let mut held = Vec::new();
         let now = std::time::Instant::now;
+        // Until when what the router last gave is ours, if it gave anything.
+        let mut ours_until: Option<std::time::Instant> = None;
         // Held for as long as the router is being told we are done.
         let mut telling = None;
         // Not while one before us is still giving this port back.
@@ -578,14 +580,22 @@ pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, ud
                         // Where what can wait is done together, it is asked again
                         // with the rest: on the beat before, since what a router
                         // gave is not to run out.
+                        ours_until = now().checked_add(lasts);
                         let due = now() + (lasts / 2).clamp(SOONEST, LATEST);
                         beat.sooner(due, now())
                     }
                     Err(_) => {
                         state.send_replace(None);
                         // And one that gave nothing has nothing to run out: on the
-                        // beat after.
-                        beat.later(now() + AGAIN)
+                        // beat after. But what it gave before may be ours still,
+                        // for all that it did not answer this time: where the beat
+                        // after is too near the end of that, or past it, it is
+                        // asked when it would be with no beat at all.
+                        let (due, on) = (now() + AGAIN, beat.later(now() + AGAIN));
+                        match ours_until.filter(|until| *until > now()) {
+                            Some(until) if on + TALKED_WITHIN >= until => due,
+                            _ => on,
+                        }
                     }
                 },
             };

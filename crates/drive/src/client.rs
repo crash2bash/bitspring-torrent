@@ -2105,6 +2105,7 @@ impl Client {
             said: false,
             searched: None,
             search_soon: SEARCHED_OF_NOBODY,
+            waits: false,
         };
         // The description it was given by is all that a link would have had fetched:
         // the rest is asked for from here.
@@ -3189,6 +3190,9 @@ struct Running {
     searched: Option<(usize, usize)>,
     /// How soon it is searched again when nobody could be told that we have the torrent.
     search_soon: Duration,
+    /// Whether what it does again and again can wait ([`Running::can_wait`]), as it
+    /// last was.
+    waits: bool,
 }
 
 /// How long after a search of the DHT the next one is: with peers, with none, and (at
@@ -3339,8 +3343,15 @@ impl Running {
     /// hash is known it may yet be its tracker's affair alone, and it is only looked for.
     /// Whether what the torrent does again and again can wait: it has all of it that
     /// is wanted, as things stand now, whatever its trackers were last told of it.
-    fn can_wait(&self) -> bool {
-        matches!(&self.what, What::Here(whole) if whole.torrent.is_finished())
+    /// While its files are being read through, it is as it was before: nobody is
+    /// gone to meanwhile, and what is found lacking is known when they are read.
+    fn can_wait(&mut self) -> bool {
+        self.waits = match &self.what {
+            What::Here(whole) => whole.torrent.is_finished(),
+            What::Opening(..) => self.waits,
+            What::Asking(_) | What::Still => false,
+        };
+        self.waits
     }
 
     fn search(&mut self) {
@@ -3354,7 +3365,7 @@ impl Running {
         // that is done together: one still fetching waits for nothing. Not for ever:
         // those told that we have it keep that for so long, and are told again
         // before then, on the beat before if the next is too far off.
-        let (waits, beat) = (self.can_wait(), &self.shared.beat);
+        let (waits, beat) = (self.waits, &self.shared.beat);
         let (now, fresh) = (Instant::now(), |at: Instant| at + SEARCHED_NO_LATER);
         let due = |at: Instant| match waits {
             true => beat.by(at + every, SEARCHED_A_MOMENT_AFTER, fresh(at), at),

@@ -79,16 +79,19 @@ impl Beat {
         self.after(since / every * every).filter(|beat| *beat > now).map_or(due, |beat| beat.min(due))
     }
 
-    /// For what can wait, and not for ever: the first beat that is not before `due`
-    /// less `slack`, which is how late what is done on a beat may be done and be on
-    /// it still the next time; or, if that is after `no_later`, the last beat before
-    /// `due` that is after `since`, when it was last done. `due` itself where there
-    /// is no beat, or none between.
+    /// For what can wait, and not for ever: the first beat that is not before `due`.
+    /// Or the one just before it, if `due` is no more than `slack` after that one:
+    /// what is done on a beat is done a moment after it, and is due on a beat again
+    /// all the same. Or, if the first that is not before `due` is after `no_later`,
+    /// the last beat before `due`. No beat that is not after `since`, when it was
+    /// last done; and `due` itself where there is no beat, or none between.
     pub fn by(&self, due: Instant, slack: Duration, no_later: Instant, since: Instant) -> Instant {
-        if self.counted(due).is_none() {
-            return due;
+        let Some((every, at)) = self.counted(due) else { return due };
+        let before = self.after(at / every * every).filter(|before| *before > since);
+        if let Some(before) = before.filter(|before| due.saturating_duration_since(*before) <= slack) {
+            return before.min(due);
         }
-        let on = self.later(due.checked_sub(slack).unwrap_or(due));
+        let on = self.later(due);
         if on <= no_later { on } else { self.sooner(due.min(no_later), since) }
     }
 
@@ -136,6 +139,12 @@ mod tests {
         let done = began + minutes(4);
         assert_eq!(beat.by(done + minutes(15), minutes(1), done + minutes(20), done), began + minutes(15));
         assert_eq!(beat.by(done + minutes(2), minutes(1), done + minutes(20), done), began + minutes(15));
+        // What is due on a beat is done on it, and not on one before for being
+        // allowed to be a moment late: every half a minute, and due in two minutes.
+        beat.set(Some(Duration::from_secs(30)));
+        let done = began + minutes(15) + second;
+        assert_eq!(beat.by(done + minutes(2), minutes(1), done + minutes(20), done), began + minutes(17));
+        beat.set(Some(minutes(15)));
         // With no beat between, when it is due; and with none at all.
         let done = began + minutes(16);
         assert_eq!(beat.by(done + minutes(2), minutes(1), done + minutes(5), done), done + minutes(2));
