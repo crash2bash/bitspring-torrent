@@ -362,12 +362,14 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    name. A file that did not all come is as long as what came of it, and is looked
    for by that. What is found is gone by to be read, and no more (`<hash>.found`):
    it is the torrent's from when it has been read and every piece that was written
-   down of it is in it, and is then gone by from then on (`<hash>.names`, and the
+   down of it is in it, those it has with the files beside it too where they are
+   there to say, and is then gone by from then on (`<hash>.names`, and the
    folder in the list). Until then nothing is written to it, and nothing of it is
    taken away with the torrent. A file that is like the torrent's at both ends and
    is not it is left as it is, and a folder with one such is not the torrent's:
    the torrent is kept where it was, and what was found is not found again
-   (`<hash>.not`). The torrent goes on, with nothing fetched again.
+   (`<hash>.not`); for as long as it is kept in such a folder, across runs too,
+   nothing is opened there or taken away. The torrent goes on, with nothing fetched again.
    A torrent that stands still for its files is looked for so now and then, and one
    whose files are asked to be read is looked for first. No file that is another
    torrent's own is taken, whatever name its folder is come to by; no name that

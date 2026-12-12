@@ -839,16 +839,31 @@ pub fn found_again(
     disk::found_again(dir, &journal, info, &swarm, folder, &apart, not, &AtomicBool::new(false))
 }
 
+/// Whether a file of a torrent that is not running is gone from where it is kept, as
+/// [`found_again`] has it: there is something to look for, then, which may be much
+/// to do. One look at each file.
+pub fn files_gone(
+    state: &Path,
+    hash: InfoHash,
+    info: &Info,
+    dir: &Path,
+    folder: Folder,
+    files: &Wanted,
+) -> io::Result<bool> {
+    let swarm = hash.id();
+    disk::any_gone(dir, &journal_path(state, &swarm), info, &swarm, folder, &apart(info, files))
+}
+
 /// Has files of a torrent that is not running be gone by the names they were found
 /// by ([`found_again`]): each the way to it from the folder the torrent's files are
-/// in, and all of them, those not said being by their own; and `folder`, that it is
-/// in another folder they were found, which is the one the torrent is added with
-/// from now. They are gone by to be read first, which is done by whoever next adds
+/// in, and all of them, those not said being by their own; and `folder`, the folder
+/// they were found in where that is another than they were kept in, which is the
+/// one the torrent is added with from now. They are gone by to be read first, which is done by whoever next adds
 /// the torrent to have to do with anybody; and from when they have been read, if
 /// what was written down of them is in them. A file that is not the torrent's by
 /// that is left as it is, and is not found again; and of a folder that has one such,
 /// the torrent says so and stands still ([`not_them`]), with nothing written there.
-pub fn name_files(state: &Path, hash: InfoHash, names: &[(usize, PathBuf)], folder: bool) -> io::Result<()> {
+pub fn name_files(state: &Path, hash: InfoHash, names: &[(usize, PathBuf)], folder: Option<&Path>) -> io::Result<()> {
     let not_a_name = || io::Error::new(io::ErrorKind::InvalidInput, "a file's name is not one to write to");
     let mut by = disk::Names::new();
     for (file, way) in names {

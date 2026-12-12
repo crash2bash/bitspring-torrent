@@ -934,7 +934,7 @@ pub fn sanitise(part: &str) -> String {
 
 /// Whether Windows would open a device and not a file by this name. It goes by what is
 /// before the first dot, whatever the case and whatever spaces follow it.
-fn is_device(name: &str) -> bool {
+pub fn is_device(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let is = |device: &str| stem.eq_ignore_ascii_case(device);
     let numbered = || match (stem.get(..3), stem.get(3..)) {

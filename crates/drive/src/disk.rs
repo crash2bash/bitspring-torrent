@@ -564,7 +564,13 @@ fn name_to_go_by(part: &String) -> bool {
     let mut parts = Path::new(part).components();
     let one_name =
         matches!((parts.next(), parts.next()), (Some(Component::Normal(name)), None) if name == part.as_str());
-    safe_part(part) && one_name && (!cfg!(windows) || metainfo::sanitise(part) == *part)
+    // What Windows has no file by: asked of the name as it is, and not of how long
+    // a name a torrent may give a file, which is another matter.
+    let to_windows = || {
+        let in_a_name = |c: char| !c.is_control() && !"<>:\"/\\|?*".contains(c);
+        part.chars().all(in_a_name) && !part.ends_with(['.', ' ']) && !metainfo::is_device(part)
+    };
+    safe_part(part) && one_name && (!cfg!(windows) || to_windows())
 }
 
 /// Where they are written down, beside the journal.
@@ -584,19 +590,22 @@ pub(crate) fn not_path(journal: &Path) -> PathBuf {
     journal.with_extension("not")
 }
 
-/// Names as they are written down in a file, and whether it is said with them that
-/// they are of files in another folder than the torrent's files were in. Nothing,
-/// of a file that is not there. What cannot be made out is not a name.
-fn names_in(at: &Path) -> io::Result<Option<(Names, bool)>> {
+/// Names as they are written down in a file, and the folder that is said with them:
+/// the one files were found in, which is another than the torrent's files were in.
+/// Nothing, of a file that is not there. What cannot be made out is not a name.
+fn names_in(at: &Path) -> io::Result<Option<(Names, Option<PathBuf>)>> {
     let bytes = match fs::read(at) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    let (mut names, mut folder) = (Names::new(), false);
+    let (mut names, mut folder) = (Names::new(), None);
     for entry in bytes.split(|byte| *byte == 0) {
+        if let Some(path) = entry.strip_prefix(IN_FOLDER) {
+            folder = path_of(path);
+            continue;
+        }
         let Ok(entry) = std::str::from_utf8(entry) else { continue };
-        folder |= entry == IN_ANOTHER_FOLDER;
         let mut parts = entry.split('/');
         let Some(Ok(file)) = parts.next().map(str::parse::<usize>) else { continue };
         let way: Vec<String> = parts.map(str::to_owned).collect();
@@ -607,15 +616,31 @@ fn names_in(at: &Path) -> io::Result<Option<(Names, bool)>> {
     Ok(Some((names, folder)))
 }
 
-/// What is written with names found for files that are in another folder.
-const IN_ANOTHER_FOLDER: &str = "folder";
+/// What is written before the folder files were found in, with their names.
+const IN_FOLDER: &[u8] = b"folder:";
+
+/// A path as it is written down, and one that was.
+fn path_bytes(path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
+    #[cfg(not(unix))]
+    return path.to_string_lossy().into_owned().into_bytes();
+}
+
+fn path_of(bytes: &[u8]) -> Option<PathBuf> {
+    #[cfg(unix)]
+    return Some(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes)));
+    #[cfg(not(unix))]
+    return std::str::from_utf8(bytes).ok().map(PathBuf::from);
+}
 
 /// Writes names down in a file, whole or not at all: as the journal is, made and
 /// never opened, and put in place of what was there.
-fn names_to(at: &Path, names: &Names, folder: bool) -> io::Result<()> {
+fn names_to(at: &Path, names: &Names, folder: Option<&Path>) -> io::Result<()> {
     let mut bytes = Vec::new();
-    if folder {
-        bytes.extend(IN_ANOTHER_FOLDER.as_bytes());
+    if let Some(folder) = folder {
+        bytes.extend(IN_FOLDER);
+        bytes.extend(path_bytes(folder));
         bytes.push(0);
     }
     for (file, way) in names {
@@ -649,12 +674,7 @@ fn gone_from(at: &Path) -> io::Result<()> {
 /// is nothing written down.
 fn not_them(journal: &Path) -> Vec<PathBuf> {
     let bytes = fs::read(not_path(journal)).unwrap_or_default();
-    let said = bytes.split(|byte| *byte == 0).filter(|said| !said.is_empty());
-    #[cfg(unix)]
-    let paths = said.map(|said| PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(said)));
-    #[cfg(not(unix))]
-    let paths = said.filter_map(|said| std::str::from_utf8(said).ok()).map(PathBuf::from);
-    paths.collect()
+    bytes.split(|byte| *byte == 0).filter(|said| !said.is_empty()).filter_map(path_of).collect()
 }
 
 /// Writes down that these were found and were not the torrent's.
@@ -665,10 +685,7 @@ fn never_again(journal: &Path, these: &[PathBuf]) -> io::Result<()> {
     all.dedup();
     let mut bytes = Vec::new();
     for path in all {
-        #[cfg(unix)]
-        bytes.extend(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()));
-        #[cfg(not(unix))]
-        bytes.extend(path.to_string_lossy().as_bytes());
+        bytes.extend(path_bytes(&path));
         bytes.push(0);
     }
     whole_to(&not_path(journal), &bytes)
@@ -688,24 +705,82 @@ pub(crate) fn names(journal: &Path) -> io::Result<Names> {
     Ok(names_in(&names_path(journal))?.map(|(names, _)| names).unwrap_or_default())
 }
 
-/// The names files were found by and have not been read by yet ([`name`]).
-fn found(journal: &Path) -> io::Result<Option<(Names, bool)>> {
+/// The names files were found by and have not been read by yet ([`name`]), and the
+/// folder they were found in, if it is another than they were kept in.
+fn found(journal: &Path) -> io::Result<Option<(Names, Option<PathBuf>)>> {
     names_in(&found_path(journal))
 }
 
-/// Writes down the names files were found by, all of them, and whether it is in
-/// another folder that they were found, which whoever asks keeps: to be gone by
-/// once the files have been read, and are known to be the torrent's. Until then
-/// they are gone by only to read: a file found by what two pieces of it are is not
-/// known to be all it was, and is not written to, nor taken away as the torrent's.
-/// That the torrent's files are to be read is written down with them
-/// ([`mark_unread`]).
-pub(crate) fn name(journal: &Path, names: &Names, folder: bool) -> io::Result<()> {
+/// Writes down the names files were found by, all of them, and the folder they
+/// were found in where that is another than they were kept in, which is the one
+/// whoever asks keeps them in from now: to be gone by once the files have been
+/// read, and are known to be the torrent's. Until then they are gone by only to
+/// read: a file found by what two pieces of it are is not known to be all it was,
+/// and is not written to, nor taken away as the torrent's. That the torrent's
+/// files are to be read is written down with them ([`mark_unread`]).
+///
+/// Names found for files in a folder that was found, and is not read yet, are of
+/// files in that folder still: it is not for them that it is the torrent's.
+pub(crate) fn name(journal: &Path, names: &Names, folder: Option<&Path>) -> io::Result<()> {
     if !names.values().all(|way| !way.is_empty() && way.iter().all(name_to_go_by)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "a file's name is not one to write to"));
     }
+    let folder = match folder {
+        Some(folder) => Some(real(folder)),
+        None => found(journal)?.and_then(|(_, folder)| folder),
+    };
     mark_unread(journal)?;
-    names_to(&found_path(journal), names, folder)
+    names_to(&found_path(journal), names, folder.as_deref())
+}
+
+/// What was found of a torrent and is not read yet, for where its files are kept.
+enum Pending {
+    Nothing,
+    /// What is written down is of names no file is by now, or of another folder
+    /// than this: there is nothing in it to go by, here.
+    Over,
+    /// The names to read by; whether this is the folder that was found; and whether
+    /// it was read, and was not the torrent's.
+    Here {
+        by: Names,
+        folder: bool,
+        refused: bool,
+    },
+}
+
+/// What was found of a torrent and is not read yet ([`name`]), as it is where its
+/// files are kept now, which is for whoever has the torrent to say, and may be
+/// somewhere else since: a file that is not by the name it was found by is by
+/// the one it was kept by, as far as this knows; and a folder that is not the one
+/// that was found is whatever folder it is.
+fn pending(dir: &Path, info: &Info, folder: Folder, journal: &Path, kept_by: &Names) -> io::Result<Pending> {
+    let Some((found, found_in)) = found(journal)? else { return Ok(Pending::Nothing) };
+    let real_dir = real(dir);
+    let in_folder = found_in.is_some_and(|found_in| found_in == real_dir);
+    let root = root(dir, info, folder);
+    let mut by = found.clone();
+    let named: BTreeSet<usize> = found.keys().chain(kept_by.keys()).copied().collect();
+    for file in named {
+        if found.get(&file) == kept_by.get(&file) {
+            continue;
+        }
+        let way = found.get(&file).or_else(|| info.files.get(file).map(|is| &is.path));
+        let there = way.is_some_and(|way| {
+            let at = way.iter().fold(root.clone(), |path, part| path.join(part));
+            fs::symlink_metadata(at).is_ok_and(|is| is.is_file())
+        });
+        if !there {
+            match kept_by.get(&file) {
+                Some(way) => drop(by.insert(file, way.clone())),
+                None => drop(by.remove(&file)),
+            }
+        }
+    }
+    if !in_folder && by == *kept_by {
+        return Ok(Pending::Over);
+    }
+    let refused = in_folder && not_them(journal).contains(&real_dir);
+    Ok(Pending::Here { by, folder: in_folder, refused })
 }
 
 /// What tells a file from another that has taken its name since: how long it is,
@@ -814,11 +889,13 @@ pub(crate) fn take_away(
             "what is kept apart of the torrent is not in a folder of its own: none of its files is taken away",
         ));
     }
-    // Files found in another folder, and not read since, are not known to be the
-    // torrent's: what is written down is of the files it had, and none is taken
-    // away for it. Those that are there are said to be there still.
-    if found(journal)?.is_some_and(|(_, in_another_folder)| in_another_folder) {
-        let places = Files::places(dir, info, folder, &names(journal)?)?;
+    // Files in a folder that was found, and not read since, or read and found not
+    // to be the torrent's, are not known to be its files: what is written down is
+    // of the files it had, and none is taken away for it. Those that are there are
+    // said to be there still.
+    let kept_by = names(journal)?;
+    if matches!(pending(dir, info, folder, journal, &kept_by)?, Pending::Here { folder: true, .. }) {
+        let places = Files::places(dir, info, folder, &kept_by)?;
         return Ok(places.into_iter().flatten().filter(|path| fs::symlink_metadata(path).is_ok()).collect());
     }
     let have = Journal::read(journal, id, info.piece_count());
@@ -1071,13 +1148,20 @@ impl Files {
 
     /// Says of files that were found, now that they have been read, whether they are
     /// the torrent's: by the names they were found by, or in the folder they were
-    /// found in. A file is, if every piece that was written down as here and is all
-    /// in it, is in it. One that is not, is not gone by: it is somebody's, as long as
-    /// the torrent's and like it at both ends, and stays as it is; the torrent's
-    /// file is gone, and what it had of it. Where it is the folder that was found,
-    /// and a file in it is not the torrent's, the folder is not: nothing is written
-    /// down or made there, and it is said ([`NOT_THEM`]). What was not the torrent's
-    /// is written down, and is not found again.
+    /// found in. A file is, if every piece that was written down as here and has
+    /// bytes in it is here: but for a piece that has bytes in a file that is not
+    /// there, which says nothing of this one. So a file that is the torrent's all
+    /// but its end, which is of a piece it has with the next file, is not taken for
+    /// it, and is not written over there. One that is not the torrent's is not gone
+    /// by: it is somebody's, like it as far as was looked, and stays as it is; the
+    /// torrent's file is gone, and what it had of it. Where it is the folder that
+    /// was found, and a file in it is not the torrent's, the folder is not: nothing
+    /// is written down or made there, and it is said ([`NOT_THEM`]) for as long as
+    /// the torrent is kept there. What was not the torrent's is written down, and is
+    /// not found again.
+    ///
+    /// A piece that could not be read says nothing either way: that is said, and
+    /// what was found is to be read another time.
     #[allow(clippy::too_many_arguments)]
     fn found_to_be(
         &mut self,
@@ -1087,24 +1171,53 @@ impl Files {
         have: &mut Bitfield,
         by: Names,
         kept_by: Names,
-        in_another_folder: bool,
+        in_folder: bool,
     ) -> io::Result<()> {
         let layout = self.layout.clone();
-        let all_in = |piece: u32, file: usize| {
-            let length = layout.piece_len(piece);
-            let mut slices = layout.slices(piece, 0, length).filter(|slice| slice.length > 0);
-            matches!((slices.next(), slices.next()), (Some(only), None) if only.file == file && only.length == length)
+        // Whether what a piece has of a file is on the disk to be read: of one that
+        // is nothing on a disk, it is all there is of it.
+        let there = |files: &Files, piece: u32, file: usize| match files.paths[file].as_deref() {
+            Some(path) => files.parted.contains(&(piece, file)) || path.is_file(),
+            None => true,
         };
-        let wrong: Vec<usize> = (0..self.paths.len())
-            .filter(|file| in_another_folder || by.get(file) != kept_by.get(file))
+        let found: Vec<usize> = (0..self.paths.len())
+            .filter(|file| in_folder || by.get(file) != kept_by.get(file))
             .filter(|file| self.paths[*file].as_deref().is_some_and(|path| path.is_file()))
-            .filter(|file| {
-                layout.pieces_of(*file).any(|piece| before.get(piece) && !have.get(piece) && all_in(piece, *file))
-            })
             .collect();
-        if in_another_folder && !wrong.is_empty() {
+        let (mut wrong, mut bytes) = (Vec::new(), Vec::new());
+        for file in found {
+            for piece in layout.pieces_of(file) {
+                if !before.get(piece) || have.get(piece) {
+                    continue;
+                }
+                let length = layout.piece_len(piece);
+                let mut files_of = layout.slices(piece, 0, length).filter(|slice| slice.length > 0);
+                if !files_of.all(|slice| there(self, piece, slice.file)) {
+                    continue;
+                }
+                // Read again, to tell what is not the torrent's from what was not read.
+                bytes.resize(length as usize, 0);
+                match self.read(piece, 0, &mut bytes) {
+                    Ok(()) if right_as_read(info, piece, &bytes) => {
+                        have.set(piece, true);
+                    }
+                    Ok(()) => {
+                        wrong.push(file);
+                        break;
+                    }
+                    // Not as long as what was written down of it goes.
+                    Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                        wrong.push(file);
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        if in_folder && !wrong.is_empty() {
+            // What was found stays written down: it is by that, and this, that
+            // nothing is done in the folder while the torrent is kept there.
             never_again(journal, std::slice::from_ref(&self.dir))?;
-            gone_from(&found_path(journal))?;
             return Err(io::Error::other(NOT_THEM));
         }
         let (mut now, mut not) = (by, Vec::new());
@@ -1125,7 +1238,7 @@ impl Files {
         }
         match now.is_empty() {
             true => gone_from(&names_path(journal))?,
-            false => names_to(&names_path(journal), &now, false)?,
+            false => names_to(&names_path(journal), &now, None)?,
         }
         gone_from(&found_path(journal))
     }
@@ -1525,9 +1638,10 @@ fn none_of(paths: &[Option<PathBuf>]) -> io::Result<bool> {
 /// By the names they were found by, of files that were and have not been read yet
 /// ([`name`]): it is by those that they are read.
 pub(crate) fn none_there(dir: &Path, info: &Info, folder: Folder, journal: &Path) -> io::Result<bool> {
-    let by = match found(journal)? {
-        Some((by, _)) => by,
-        None => names(journal)?,
+    let kept_by = names(journal)?;
+    let by = match pending(dir, info, folder, journal, &kept_by)? {
+        Pending::Here { by, .. } => by,
+        Pending::Nothing | Pending::Over => kept_by,
     };
     none_of(&Files::places(dir, info, folder, &by)?)
 }
@@ -1689,18 +1803,6 @@ const MOST_HELD_AGAINST: usize = 16;
 /// this says which are worth that. No file that is here is taken for two of the
 /// torrent's. Given up when `off` says so, with nothing found.
 pub(crate) fn alike(info: &Info, apart: &[bool], here: &[(u64, PathBuf)], off: &AtomicBool) -> Vec<Like> {
-    alike_by(info, apart, here, off, None)
-}
-
-/// As [`alike`]; and with the pieces that are here said, by the first and the last
-/// of those that are all in the file, of a file that need not be whole.
-fn alike_by(
-    info: &Info,
-    apart: &[bool],
-    here: &[(u64, PathBuf)],
-    off: &AtomicBool,
-    have: Option<&Bitfield>,
-) -> Vec<Like> {
     let (mut like, mut bytes) = (Vec::new(), Vec::new());
     let mut taken = vec![false; here.len()];
     // Those that are here, by their length, in the order they were said: and how far
@@ -1721,27 +1823,7 @@ fn alike_by(
         if apart.get(file) == Some(&true) {
             continue;
         }
-        let looked_at = match have {
-            Some(have) => pieces_had_in(info, file, have),
-            None => pieces_all_in(info, file),
-        };
-        let Some(looked_at) = looked_at else { continue };
-        // As long as it is; or, of one that need not be whole, as what is here of it.
-        let as_long = match have {
-            Some(have) => at_least_as_long(info, file, have)..=extent.length,
-            None => extent.length..=extent.length,
-        };
-        let mut same = |at: &Path| -> io::Result<bool> {
-            let from = opened_itself_as(at, as_long.clone())?;
-            for (piece, begins) in looked_at {
-                bytes.resize(info.layout.piece_len(piece) as usize, 0);
-                read_at(&from, &mut bytes, begins)?;
-                if !right_as_read(info, piece, &bytes) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
+        let Some(looked_at) = pieces_all_in(info, file) else { continue };
         let Some((of_its_length, last)) = of_length.get_mut(&extent.length) else { continue };
         let named_so: &[usize] = match is.path.last() {
             Some(name) => named.get(&(extent.length, std::ffi::OsStr::new(name))).map_or(&[], Vec::as_slice),
@@ -1758,18 +1840,13 @@ fn alike_by(
                 break;
             }
             held_against += 1;
-            if same(&here[nth].1).unwrap_or(false) {
+            if is_like(info, &here[nth].1, extent.length..=extent.length, looked_at, &mut bytes).unwrap_or(false) {
                 found = Some(nth);
                 break;
             }
         }
         if let Some(found) = found {
             taken[found] = true;
-            // (One that need not be whole may be here as of more lengths than one.)
-            if have.is_some() {
-                let it = &here[found].1;
-                here.iter().zip(&mut taken).filter(|((_, at), _)| at == it).for_each(|(_, taken)| *taken = true);
-            }
             // (They are in order, each length's: where this one is among them.)
             *last = of_its_length.binary_search(&found).map_or(*last, |place| place + 1);
             like.push(Like { file, at: here[found].1.clone() });
@@ -1778,7 +1855,147 @@ fn alike_by(
     like
 }
 
+/// Whether a file is the same bytes as a torrent's, as far as two pieces of it say,
+/// each given with where in the file it begins: the file itself, and as long as one
+/// of these lengths ([`opened_itself_as`]).
+fn is_like(
+    info: &Info,
+    at: &Path,
+    as_long: std::ops::RangeInclusive<u64>,
+    looked_at: [(u32, u64); 2],
+    bytes: &mut Vec<u8>,
+) -> io::Result<bool> {
+    let from = opened_itself_as(at, as_long)?;
+    for (piece, begins) in looked_at {
+        bytes.resize(info.layout.piece_len(piece) as usize, 0);
+        read_at(&from, bytes, begins)?;
+        if !right_as_read(info, piece, bytes) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Which of a torrent's files that are `gone` are among the files that are `here`,
+/// each given with its length and in the order of their lengths: as [`alike`], by
+/// the first and the last of the pieces that are here and all in the file
+/// ([`pieces_had_in`]), of a file that need not be whole, and is then as long as
+/// what was written of it ([`at_least_as_long`]). Each that is here is here once,
+/// whichever of the torrent's files it may be one of, and is taken for one.
+fn those_gone(info: &Info, gone: &[bool], here: &[(u64, PathBuf)], off: &AtomicBool, have: &Bitfield) -> Vec<Like> {
+    let (mut like, mut bytes) = (Vec::new(), Vec::new());
+    let mut taken = vec![false; here.len()];
+    let mut named: HashMap<&std::ffi::OsStr, Vec<usize>> = HashMap::new();
+    for (nth, (_, at)) in here.iter().enumerate() {
+        if let Some(name) = at.file_name() {
+            named.entry(name).or_default().push(nth);
+        }
+    }
+    // Where among them the one found last was: the next is looked for after it.
+    let mut last = 0;
+    for (file, extent) in info.layout.files().iter().enumerate() {
+        if off.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let Some(is) = info.files.get(file).filter(|is| !is.padding && is.symlink.is_none()) else { continue };
+        if gone.get(file) != Some(&true) {
+            continue;
+        }
+        let Some(looked_at) = pieces_had_in(info, file, have) else { continue };
+        let as_long = at_least_as_long(info, file, have)..=extent.length;
+        // Those that are as long as it may be: they are next to each other.
+        let from = here.partition_point(|(length, _)| length < as_long.start());
+        let to = here.partition_point(|(length, _)| length <= as_long.end());
+        if from >= to {
+            continue;
+        }
+        let named_so: &[usize] = match is.path.last() {
+            Some(name) => named.get(std::ffi::OsStr::new(name)).map_or(&[], Vec::as_slice),
+            None => &[],
+        };
+        // Those by its name, then those after the one found last, around to it.
+        let begun = if (from..to).contains(&last) { last } else { from };
+        let after = (0..to - from).map(|step| from + (begun - from + step) % (to - from));
+        let by_its_name = named_so.iter().copied().filter(|nth| (from..to).contains(nth));
+        let (mut held_against, mut found) = (0, None);
+        for nth in by_its_name.chain(after.filter(|nth| !named_so.contains(nth))) {
+            if taken[nth] {
+                continue;
+            }
+            if held_against == MOST_HELD_AGAINST {
+                break;
+            }
+            held_against += 1;
+            if is_like(info, &here[nth].1, as_long.clone(), looked_at, &mut bytes).unwrap_or(false) {
+                found = Some(nth);
+                break;
+            }
+        }
+        if let Some(found) = found {
+            (taken[found], last) = (true, found + 1);
+            like.push(Like { file, at: here[found].1.clone() });
+        }
+    }
+    like
+}
+
 // ---- Files that are not where they were ----
+
+/// Which of a torrent's files are gone from where they are kept: wanted, with
+/// something in them, not there by the names they are kept by, and with pieces
+/// written down. With the names, where each would be, what is written down, and
+/// which are there.
+struct NotThere {
+    was: Names,
+    places: Vec<Option<PathBuf>>,
+    have: Bitfield,
+    there: Vec<bool>,
+    gone: Vec<bool>,
+}
+
+/// Nothing, where none is gone.
+fn gone(
+    dir: &Path,
+    journal: &Path,
+    info: &Info,
+    id: &[u8; 20],
+    folder: Folder,
+    apart: &[bool],
+) -> io::Result<Option<NotThere>> {
+    let was = names(journal)?;
+    let places = Files::places(dir, info, folder, &was)?;
+    let have = Journal::read(journal, id, info.piece_count());
+    if have.none() {
+        return Ok(None);
+    }
+    let layout = &info.layout;
+    let (mut there, mut gone) = (vec![false; places.len()], vec![false; places.len()]);
+    for (file, place) in places.iter().enumerate() {
+        let Some(place) = place else { continue };
+        match fs::metadata(place) {
+            Ok(is) => there[file] = is.is_file(),
+            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err(error),
+        }
+        let wanted = apart.get(file) != Some(&true) && layout.files()[file].length > 0;
+        gone[file] = !there[file] && wanted && layout.pieces_of(file).any(|piece| have.get(piece));
+    }
+    Ok(gone.contains(&true).then_some(NotThere { was, places, have, there, gone }))
+}
+
+/// Whether a file of a torrent is gone from where it is kept, as [`found_again`]
+/// has it: one look at each, for whoever would know whether there is anything to
+/// look for.
+pub(crate) fn any_gone(
+    dir: &Path,
+    journal: &Path,
+    info: &Info,
+    id: &[u8; 20],
+    folder: Folder,
+    apart: &[bool],
+) -> io::Result<bool> {
+    Ok(gone(dir, journal, info, id, folder, apart)?.is_some())
+}
 
 /// What was found of a torrent's files that were not where they are kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1852,27 +2069,10 @@ pub(crate) fn found_again(
     not: impl FnOnce() -> Vec<PathBuf>,
     off: &AtomicBool,
 ) -> io::Result<Option<Found>> {
-    let was = names(journal)?;
-    let places = Files::places(dir, info, folder, &was)?;
-    let have = Journal::read(journal, id, info.piece_count());
-    if have.none() {
+    let Some(NotThere { was, places, have, there, gone }) = gone(dir, journal, info, id, folder, apart)? else {
         return Ok(None);
-    }
+    };
     let layout = &info.layout;
-    let (mut there, mut gone) = (vec![false; places.len()], vec![false; places.len()]);
-    for (file, place) in places.iter().enumerate() {
-        let Some(place) = place else { continue };
-        match fs::metadata(place) {
-            Ok(is) => there[file] = is.is_file(),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
-            Err(error) => return Err(error),
-        }
-        let wanted = apart.get(file) != Some(&true) && layout.files()[file].length > 0;
-        gone[file] = !there[file] && wanted && layout.pieces_of(file).any(|piece| have.get(piece));
-    }
-    if !gone.contains(&true) {
-        return Ok(None);
-    }
     let as_ways = |names: &Names| names.iter().map(|(file, way)| (*file, way.iter().collect())).collect();
     // Asked only now that something is gone: it may be much to find out. With what
     // was found before and was not the torrent's. Each by the one name the system
@@ -1883,33 +2083,43 @@ pub(crate) fn found_again(
     let real_root = real(&root);
     let really = |path: &Path| path.strip_prefix(&root).map_or_else(|_| path.to_owned(), |way| real_root.join(way));
     // Under the folder they are kept in: by other names, or in other folders there.
-    // Each that is gone: how long it is at the least, as what was written of it, and
-    // how long whole. A file that is one of them is as long as something between.
-    let as_long: Vec<(u64, u64)> = (0..gone.len())
-        .filter(|file| gone[*file])
-        .map(|file| (at_least_as_long(info, file, &have), layout.files()[file].length))
-        .collect();
-    let lengths_of = |length: u64| -> BTreeSet<u64> {
-        as_long.iter().filter(|(least, whole)| (*least..=*whole).contains(&length)).map(|(_, whole)| *whole).collect()
+    // Each that is gone is as long as what was written of it at the least, and as
+    // it is whole at the most: how long a file that is one of them may be, then,
+    // in order and with no two that have a length between them.
+    let mut as_long: Vec<(u64, u64)> = Vec::new();
+    {
+        let mut each: Vec<(u64, u64)> = (0..gone.len())
+            .filter(|file| gone[*file])
+            .map(|file| (at_least_as_long(info, file, &have), layout.files()[file].length))
+            .collect();
+        each.sort_unstable();
+        for (least, whole) in each {
+            match as_long.last_mut() {
+                Some((_, most)) if least <= *most => *most = whole.max(*most),
+                _ => as_long.push((least, whole)),
+            }
+        }
+    }
+    let may_be = |length: u64| {
+        let after = as_long.partition_point(|(least, _)| *least <= length);
+        after > 0 && length <= as_long[after - 1].1
     };
+    // Each of them once, whichever of the torrent's files it may be.
     let mut here = Vec::new();
     {
         let its_own: BTreeSet<&Path> =
             places.iter().zip(&there).filter(|(_, there)| **there).filter_map(|(place, _)| place.as_deref()).collect();
         let (deep, mut most) = (if info.single_file { AS_DEEP_AS.0 } else { AS_DEEP_AS.1 }, MOST_LOOKED_AT);
         files_under(&root, deep, &mut most, &|path| others(&really(path)), &mut |path, length| {
-            if its_own.contains(path.as_path()) || others(&really(&path)) {
-                return;
+            if may_be(length) && !its_own.contains(path.as_path()) && !others(&really(&path)) {
+                here.push((length, path));
             }
-            // As the one it may be, of each length it may be one of.
-            here.extend(lengths_of(length).into_iter().map(|whole| (whole, path.clone())));
         });
     }
     here.sort();
-    let not_gone: Vec<bool> = gone.iter().map(|gone| !gone).collect();
     let mut names = was.clone();
     let mut files = 0;
-    for Like { file, at } in alike_by(info, &not_gone, &here, off, Some(&have)) {
+    for Like { file, at } in those_gone(info, &gone, &here, off, &have) {
         let Ok(way) = at.strip_prefix(&root) else { continue };
         let way: Option<Vec<String>> = way.iter().map(|part| part.to_str().map(str::to_owned)).collect();
         let Some(way) = way.filter(|way| !way.is_empty() && way.iter().all(name_to_go_by)) else { continue };
@@ -1961,18 +2171,18 @@ pub(crate) fn found_again(
         (as_long && under_its_own_folders(at, &path)).then_some(path)
     };
     // And no name on the way to any of its files that leads to a folder somewhere
-    // else: what is read by it, and written, would be there.
+    // else, nor where a file of it would be anything that is no file, as a name
+    // that leads to one somewhere else: what is read by it, and written, would be
+    // there. Of every file of the torrent, and not only those it is held against.
     let links_away = |at: &Path| {
         (0..places.len()).filter_map(way_of).any(|way| {
             let mut on_the_way = at.to_owned();
             let mut parts = way.components().peekable();
             while let Some(part) = parts.next() {
-                if parts.peek().is_none() {
-                    break;
-                }
                 on_the_way.push(part);
+                let last = parts.peek().is_none();
                 match fs::symlink_metadata(&on_the_way) {
-                    Ok(is) if is.is_dir() => {}
+                    Ok(is) if (last && is.is_file()) || (!last && is.is_dir()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => break,
                     _ => return true,
                 }
@@ -1980,18 +2190,25 @@ pub(crate) fn found_again(
             false
         })
     };
+    let mut bytes = Vec::new();
     for at in folders {
         if off.load(Ordering::Relaxed) {
             break;
         }
-        // Each of those it is held against, where it would be gone by.
-        let is_it = |file: &usize| {
-            let Some(path) = there(&at, *file) else { return false };
-            let mut all_but_it = vec![true; gone.len()];
-            all_but_it[*file] = false;
-            alike_by(info, &all_but_it, &[(layout.files()[*file].length, path)], off, Some(&have)).len() == 1
+        // Each of those it is held against, where it would be gone by: there, to
+        // begin with, which is one look at each and all that is asked of most
+        // folders. Then every way in it, and then what is in the files.
+        if !held.iter().all(|file| there(&at, *file).is_some()) || links_away(&at) {
+            continue;
+        }
+        let mut is_it = |file: &usize| {
+            let (Some(path), Some(looked_at)) = (there(&at, *file), pieces_had_in(info, *file, &have)) else {
+                return false;
+            };
+            let as_long = at_least_as_long(info, *file, &have)..=layout.files()[*file].length;
+            is_like(info, &path, as_long, looked_at, &mut bytes).unwrap_or(false)
         };
-        if links_away(&at) || !held.iter().all(is_it) {
+        if !held.iter().all(&mut is_it) {
             continue;
         }
         let files = (0..gone.len()).filter(|file| gone[*file] && there(&at, *file).is_some()).count();
@@ -2702,19 +2919,30 @@ impl Disk {
         // Names its files were found by, and not read since: they are read by those,
         // and are the torrent's from when what was written down of them is seen to be
         // in them. Not gone by before that: nor is anything, with them not read.
-        let found = found(journal)?;
         let kept_by = files.names.clone();
-        if let Some((by, _)) = &found {
-            files.go_by(&info, by.clone())?;
-            // With not one of them there, there is nothing to read, and nothing to
-            // say of what was found: they are away, as any that are.
-            if files.none_there()? {
-                return Err(io::Error::new(io::ErrorKind::NotFound, FILES_GONE));
+        let found = match pending(dir, &info, folder, journal, &kept_by)? {
+            Pending::Nothing => None,
+            // Whoever has the torrent keeps its files somewhere else since.
+            Pending::Over => {
+                gone_from(&found_path(journal))?;
+                None
             }
-            if start == Start::Journal {
-                return Err(io::Error::other(FOUND_UNREAD));
+            // Read before, and not the torrent's: nothing is done here, until it is
+            // kept where it was again.
+            Pending::Here { refused: true, .. } => return Err(io::Error::other(NOT_THEM)),
+            Pending::Here { by, folder, .. } => {
+                files.go_by(&info, by.clone())?;
+                // With not one of them there, there is nothing to read, and nothing
+                // to say of what was found: they are away, as any that are.
+                if files.none_there()? {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, FILES_GONE));
+                }
+                if start == Start::Journal {
+                    return Err(io::Error::other(FOUND_UNREAD));
+                }
+                Some((by, folder))
             }
-        }
+        };
         // Pieces written down as here, and not one of the torrent's files there:
         // they are somewhere else, as on a disk that is not there now, or were taken
         // away. Which of the two is not for this to say, and what was written down is
@@ -2752,8 +2980,8 @@ impl Disk {
                     let why = "the reading of the torrent's files was called off";
                     return Err(io::Error::new(io::ErrorKind::Interrupted, why));
                 }
-                if let Some((by, in_another_folder)) = found {
-                    files.found_to_be(&info, journal, &before, &mut have, by, kept_by, in_another_folder)?;
+                if let Some((by, in_folder)) = found {
+                    files.found_to_be(&info, journal, &before, &mut have, by, kept_by, in_folder)?;
                 }
                 check = Some(Check::of(&info, &before, &have, hashed, began.elapsed()));
                 have
@@ -3161,6 +3389,7 @@ mod tests {
         let found = look(&kept, &[]).unwrap();
         assert_eq!(found, Found { folder: None, names: named(&[(0, "A, as I call it.bin")]), files: 1 });
         assert!(names(&journal).unwrap().is_empty() && !unread_mark(&journal).exists());
+        assert!(any_gone(&kept, &journal, &info, &id, Folder::Own, &wanted).unwrap());
         // Not one that is another torrent's own, nor one in a folder that is.
         assert_eq!(look(&kept, &[kept.join("A, as I call it.bin")]), None);
         assert_eq!(look(&kept, std::slice::from_ref(&kept)), None);
@@ -3178,12 +3407,14 @@ mod tests {
             disk.close().unwrap();
             have.ones().collect::<Vec<_>>()
         };
-        name(&journal, &by(&found), false).unwrap();
+        name(&journal, &by(&found), None).unwrap();
         assert!(unread_mark(&journal).exists() && names(&journal).unwrap().is_empty());
         assert!(open(&kept, Start::Journal).is_err_and(|why| why.to_string() == FOUND_UNREAD));
         assert_eq!(read(&kept), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(look(&kept, &[]), None);
-        assert!(!found_path(&journal).exists());
+        assert!(
+            !found_path(&journal).exists() && !any_gone(&kept, &journal, &info, &id, Folder::Own, &wanted).unwrap()
+        );
         let places = places(&kept, &info, Folder::Own, &journal).unwrap();
         assert_eq!(places[0].as_deref(), Some(kept.join("A, as I call it.bin").as_path()));
         assert!(!none_there(&kept, &info, Folder::Own, &journal).unwrap());
@@ -3195,7 +3426,7 @@ mod tests {
         let found = look(&kept, &[]).unwrap();
         assert_eq!(found.names, named(&[(0, "A, as I call it.bin"), (2, "sorted/deep/B.bin")]));
         assert_eq!((found.files, &found.folder), (1, &None));
-        name(&journal, &by(&found), false).unwrap();
+        name(&journal, &by(&found), None).unwrap();
         // Read by the names they have: all that is in them is here, by the hashes.
         assert_eq!(read(&kept), [0, 1, 2, 3, 4, 6, 7, 8, 9]);
         // Given its own name again, it is by that: no other is kept of it.
@@ -3203,7 +3434,7 @@ mod tests {
         fs::rename(kept.join("notes.txt"), kept.join("c.txt")).unwrap();
         let found = look(&kept, &[]).unwrap();
         assert_eq!((found.names.clone(), found.files), (named(&[(2, "sorted/deep/B.bin")]), 1));
-        name(&journal, &by(&found), false).unwrap();
+        name(&journal, &by(&found), None).unwrap();
         assert_eq!(read(&kept), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert_eq!(names(&journal).unwrap(), by(&found));
 
@@ -3217,7 +3448,7 @@ mod tests {
         fs::write(&like_it, &nearly).unwrap();
         let found = look(&kept, &[]).unwrap();
         assert_eq!(found.names, named(&[(0, "A, or so it looks.bin"), (2, "sorted/deep/B.bin")]));
-        name(&journal, &by(&found), false).unwrap();
+        name(&journal, &by(&found), None).unwrap();
         assert_eq!(read(&kept), [5, 6, 7, 8, 9]);
         assert_eq!(names(&journal).unwrap(), by(&Found { names: named(&[(2, "sorted/deep/B.bin")]), ..found }));
         assert!(fs::read(&like_it).unwrap() == nearly && !kept.join("a.bin").exists());
@@ -3240,6 +3471,35 @@ mod tests {
         fs::rename(&hidden, kept.join("a.bin")).unwrap();
         drop(Journal::begin(&journal, &id, &having(10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap());
 
+        // One that is the torrent's file but for its beginning, which is of a piece it
+        // has with the file before it: found, as far as was looked, and read, it is
+        // not the torrent's, with the file before it there to say so. It stays as it is.
+        let (hidden_b, like_b) = (dir.join("hidden b.bin"), kept.join("B, but for its beginning.bin"));
+        fs::rename(kept.join("sorted/deep/B.bin"), &hidden_b).unwrap();
+        let mut nearly_b = all[90..].to_vec();
+        nearly_b[..6].fill(0);
+        fs::write(&like_b, &nearly_b).unwrap();
+        let found = look(&kept, &[]).unwrap();
+        assert_eq!(found.names, named(&[(2, "B, but for its beginning.bin")]));
+        name(&journal, &by(&found), None).unwrap();
+        assert_eq!(read(&kept), [0, 1, 2, 3, 4]);
+        assert_eq!(names(&journal).unwrap(), by(&Found { names: named(&[(2, "sorted/deep/B.bin")]), ..found }));
+        assert!(fs::read(&like_b).unwrap() == nearly_b && !found_path(&journal).exists());
+        fs::remove_file(&like_b).unwrap();
+        fs::rename(&hidden_b, kept.join("sorted/deep/B.bin")).unwrap();
+        drop(Journal::begin(&journal, &id, &having(10, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap());
+
+        // A file found by another name, and given its own again before it was read:
+        // what was found is of a name no file is by, and is nothing to go by.
+        fs::rename(kept.join("a.bin"), kept.join("a, for a while.bin")).unwrap();
+        let found = look(&kept, &[]).unwrap();
+        name(&journal, &by(&found), None).unwrap();
+        assert!(open(&kept, Start::Journal).is_err_and(|why| why.to_string() == FOUND_UNREAD));
+        fs::rename(kept.join("a, for a while.bin"), kept.join("a.bin")).unwrap();
+        let (disk, have, _) = open(&kept, Start::Journal).unwrap();
+        disk.close().unwrap();
+        assert!(have.all() && !found_path(&journal).exists());
+
         // The folder by another name, beside others: one that has files as long by
         // the same names and is other bytes; one that is like it as far as is looked,
         // and is not it; and one with a name in it that leads into the folder itself.
@@ -3257,31 +3517,48 @@ mod tests {
         fs::write(like_it.join("a.bin"), &nearly).unwrap();
         fs::write(like_it.join("sorted/deep/B.bin"), &all[90..]).unwrap();
         fs::rename(&kept, &now).unwrap();
+        // And one that is it but for a file that is a name leading somewhere else.
         #[cfg(unix)]
         {
             fs::create_dir_all(&linked).unwrap();
             fs::write(linked.join("a.bin"), &all[..80]).unwrap();
             std::os::unix::fs::symlink(now.join("sorted"), linked.join("sorted")).unwrap();
+            let leaf = files_in.join("leaf linked");
+            fs::create_dir_all(leaf.join("sorted/deep")).unwrap();
+            fs::write(leaf.join("a.bin"), &all[..80]).unwrap();
+            fs::write(leaf.join("sorted/deep/B.bin"), &all[90..]).unwrap();
+            std::os::unix::fs::symlink(now.join("c.txt"), leaf.join("c.txt")).unwrap();
         }
         // Found, as far as was looked, is the one that is like it: read, it is not
         // the torrent's folder, which is said, with nothing written or made there,
         // and what is written down of the torrent as it was.
         let found = look(&kept, &[]).unwrap();
         assert_eq!(found, Found { folder: Some(like_it.clone()), names: named(&[(2, "sorted/deep/B.bin")]), files: 2 });
-        name(&journal, &by(&found), true).unwrap();
+        name(&journal, &by(&found), Some(&like_it)).unwrap();
+        // Names found there since are of files in the folder that was found, still.
+        name(&journal, &by(&found), None).unwrap();
+        assert_eq!(super::found(&journal).unwrap().unwrap().1, Some(real(&like_it)));
         // Nor is anything there taken away as the torrent's, before it is read.
-        let left = take_away(&like_it, &info, &journal, &id, Folder::Own).unwrap();
-        assert!(left.len() == 2 && like_it.join("a.bin").exists() && like_it.join("sorted/deep/B.bin").exists());
+        let nothing_taken = || {
+            let left = take_away(&like_it, &info, &journal, &id, Folder::Own).unwrap();
+            left.len() == 2 && like_it.join("a.bin").exists() && like_it.join("sorted/deep/B.bin").exists()
+        };
+        assert!(nothing_taken());
         assert!(open(&like_it, Start::Check).is_err_and(|why| why.to_string() == NOT_THEM));
         assert!(fs::read(like_it.join("a.bin")).unwrap() == nearly && !like_it.join("c.txt").exists());
-        assert!(!found_path(&journal).exists() && Journal::read(&journal, &id, 10).all());
+        assert!(Journal::read(&journal, &id, 10).all());
+        // Nor after, for as long as the torrent is kept there: it is not opened
+        // there, read or not, and nothing there is taken away.
+        assert!(open(&like_it, Start::Journal).is_err_and(|why| why.to_string() == NOT_THEM));
+        assert!(open(&like_it, Start::Check).is_err_and(|why| why.to_string() == NOT_THEM));
+        assert!(nothing_taken());
         // It is not found again: the folder is, by its other name, and is read.
         let found = look(&kept, &[]).unwrap();
         assert_eq!(found, Found { folder: Some(now.clone()), names: named(&[(2, "sorted/deep/B.bin")]), files: 3 });
         // Not a folder that is another torrent's, or has a file of one in it.
         assert_eq!(look(&kept, std::slice::from_ref(&now)), None);
         assert_eq!(look(&kept, &[now.join("whatever.bin")]), None);
-        name(&journal, &by(&found), true).unwrap();
+        name(&journal, &by(&found), Some(&now)).unwrap();
         assert_eq!(read(&now), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
         assert!(!found_path(&journal).exists() && names(&journal).unwrap() == by(&found));
         assert_eq!(look(&now, &[]), None);

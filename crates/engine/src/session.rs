@@ -224,6 +224,9 @@ pub(crate) struct Torrent {
     /// Its file, in the folder it is kept in, if it is a torrent of one file and not of
     /// a folder of them; and nothing here until it is known which it is.
     one_file: Mutex<Option<Option<PathBuf>>>,
+    /// The name its one file was kept by when it was found by another, which is not
+    /// gone by until it has been read: the torrent's own is one of the two.
+    one_file_kept_as: Mutex<Option<PathBuf>>,
     /// When its files were last looked for, of one that stands still for their not
     /// being where they are kept ([`Session::come_back`]).
     sought: Mutex<Option<Instant>>,
@@ -278,6 +281,7 @@ impl Torrent {
             gone: AtomicBool::new(false),
             away: AtomicBool::new(false),
             one_file: Mutex::default(),
+            one_file_kept_as: Mutex::default(),
             sought: Mutex::default(),
             read_before: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
@@ -1274,7 +1278,9 @@ impl Session {
         let other = |other: &Arc<Torrent>| {
             let kept = other.kept();
             let one_file = other.one_file.lock().unwrap().clone();
+            let kept_as = other.one_file_kept_as.lock().unwrap().clone();
             Other {
+                kept_as,
                 hash: other.hash,
                 folder: kept.folder,
                 given: self.given(&other.hash),
@@ -1474,16 +1480,15 @@ impl Session {
                     None => torrent_drive::described(&described, hash),
                 };
                 let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
-                // Whether a file of one that had them is not where it is kept, and
-                // something like it is somewhere: which is seldom, and is all that is
-                // asked of most.
-                let looked = match (had_once && by_its_own, info) {
+                // Whether a file of one that had them is not where it is kept: which
+                // is seldom, and is all that is asked of most.
+                let gone = match (had_once && by_its_own, info) {
                     (true, Some(info)) => {
-                        torrent_drive::found_again(&described, hash, info, &folder, Folder::Own, &wanted, Vec::new)
+                        torrent_drive::files_gone(&described, hash, info, &folder, Folder::Own, &wanted)
                     }
-                    _ => Ok(None),
+                    _ => Ok(false),
                 };
-                Ok::<_, String>((given, said, looked.ok().flatten().is_some()))
+                Ok::<_, String>((given, said, gone.unwrap_or(false)))
             })
         };
         let (mut given, mut said, may_be) = reading.await.map_err(|e| e.to_string())??;
@@ -1509,7 +1514,7 @@ impl Session {
                 // torrent is not put there: as it is, what it had of the files would
                 // be taken for lost. Another time, then.
                 if let Some(found) = &found {
-                    torrent_drive::name_files(&described, hash, &found.names, found.folder.is_some())
+                    torrent_drive::name_files(&described, hash, &found.names, found.folder.as_deref())
                         .map_err(|e| format!("where its files were found could not be written down: {e}"))?;
                 }
                 Ok::<_, String>((given, said, found))
@@ -1523,16 +1528,21 @@ impl Session {
             let (folder, names) = (folder.clone(), found.as_ref().map(|found| found.names.clone()));
             tokio::task::spawn_blocking(move || {
                 let info = given.as_ref().map(|(info, _)| info).or(said.as_ref());
-                // By the names they were found by, which are not gone by yet.
-                let named = names.unwrap_or_else(|| torrent_drive::named(&described, hash));
+                // By the names they were found by, which are not gone by yet: and
+                // the one it was kept by, which it is by still if what was found is
+                // read and is not it.
+                let kept_by = torrent_drive::named(&described, hash);
+                let kept_as = names.as_ref().and_then(|_| info.and_then(|info| one_file(info, &kept_by)));
+                let named = names.unwrap_or(kept_by);
                 let one_file = info.map(|info| one_file(info, &named));
                 let file = one_file.clone().flatten().filter(|_| by_its_own).map(|file| folder.join(file));
                 let away = had && !something_there(&folder, file.as_deref());
-                (given, one_file, away)
+                (given, one_file, kept_as, away)
             })
         };
-        let (given, one_file, away) = looking.await.map_err(|e| e.to_string())?;
+        let (given, one_file, kept_as, away) = looking.await.map_err(|e| e.to_string())?;
         *torrent.one_file.lock().unwrap() = one_file;
+        *torrent.one_file_kept_as.lock().unwrap() = kept_as;
         if let Some(found) = found {
             // They are read before they are believed, as any that came from somewhere
             // else: found by what two pieces of each are, which is not all of it. And
@@ -1771,6 +1781,7 @@ struct Other {
     given: PathBuf,
     was_given: bool,
     one_file: Option<Option<PathBuf>>,
+    kept_as: Option<PathBuf>,
 }
 
 /// What is the own of each of these torrents, where its files are kept: its file, of
@@ -1787,9 +1798,10 @@ fn own(others: Vec<Other>, described: &Path) -> Vec<PathBuf> {
             };
             info.map(|info| one_file(&info, &named))
         })?;
-        Some(one_file.map_or(other.folder.clone(), |file| other.folder.join(file)))
+        let also = other.kept_as.as_ref().map(|file| other.folder.join(file));
+        Some(std::iter::once(one_file.map_or(other.folder.clone(), |file| other.folder.join(file))).chain(also))
     };
-    others.into_iter().filter_map(its).collect()
+    others.into_iter().filter_map(its).flatten().collect()
 }
 
 /// Whether something is where a torrent's files are kept: its file, of a torrent of
