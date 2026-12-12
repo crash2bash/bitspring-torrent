@@ -484,14 +484,25 @@ impl Info {
     /// pieces, and come to its root. Wherever they are from, they are held against the
     /// roots here, which are the description's. Whether it is known.
     pub fn take_layers(&mut self, layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> bool {
-        let Some(wanted) = self.layers_wanted() else { return false };
+        self.holds_layers(layers) && self.take_proven_layers(layers)
+    }
+
+    /// Whether these are the hashes of the pieces of each file that is more than a
+    /// piece: all of them, as many as each file has pieces, and coming to its root.
+    /// As many hashes are made as there are pieces: not something to do where others
+    /// wait, for a torrent of very many.
+    pub fn holds_layers(&self, layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> bool {
         let right = |(root, pieces): &(Sha256Digest, u32)| {
             let layer = layers.get(root).filter(|layer| layer.len() == *pieces as usize);
             layer.is_some_and(|layer| merkle::verify_piece_layer(layer, self.piece_length, root))
         };
-        if !wanted.iter().all(right) {
-            return false;
-        }
+        self.layers_wanted().is_some_and(|wanted| wanted.iter().all(right))
+    }
+
+    /// As [`Info::take_layers`], of hashes that were held against the roots already,
+    /// run by run as they came ([`crate::layers`]): nothing is hashed for it, and no
+    /// more is seen to than that there are as many as each file has pieces.
+    pub fn take_proven_layers(&mut self, layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> bool {
         self.v2_pieces = v2_pieces(self, layers);
         self.v2_pieces.is_some()
     }

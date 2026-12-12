@@ -143,9 +143,11 @@ impl Fetch {
     /// The description has come and does not say what the pieces of its files are to
     /// hash to: that is asked of whoever is here, and of whoever comes, and given with
     /// [`Output::Layers`]. Those that are here stay as they are, with what they have
-    /// said.
-    pub fn ask_layers(&mut self, mut layers: layers::Fetch, now: Time) {
+    /// said: those of them that are `still` connected, where whoever drives this let
+    /// some go for what the description says without a word of it here.
+    pub fn ask_layers(&mut self, mut layers: layers::Fetch, still: impl Fn(PeerKey) -> bool, now: Time) {
         if self.done {
+            self.peers.retain(|key, _| still(*key));
             self.peers.keys().for_each(|key| layers.peer_connected(*key, now));
             self.layers = Some(Box::new(layers));
         }
@@ -195,8 +197,17 @@ impl Fetch {
 
     pub fn peer_connected(&mut self, key: PeerKey, hello: Hello, now: Time) {
         if !hello.extended {
-            // One that knows no extensions has no way to give a description.
-            self.out.push_back(Output::NoUse { peer: key });
+            // One that knows no extensions has no way to give a description. What
+            // is asked for after it is asked without them.
+            match &mut self.layers {
+                Some(layers) => {
+                    if hello.fast {
+                        self.out.push_back(Output::Send { peer: key, message: Outgoing::HaveNone });
+                    }
+                    layers.peer_connected(key, now);
+                }
+                None => self.out.push_back(Output::NoUse { peer: key }),
+            }
             return;
         }
         self.peers.insert(key, Peer { since: now, ..Peer::default() });
@@ -581,23 +592,30 @@ mod tests {
         let layer: Vec<Sha256Digest> = (0..5u8).map(|piece| hash::sha256(&[piece])).collect();
         let tree = FileTree::over_pieces(layer.clone(), 2).unwrap();
         let wanted = || layers::Fetch::new(2 * BLOCK, &[(tree.root(), 5)]).unwrap();
-        fetch.ask_layers(wanted(), at(0));
+        fetch.ask_layers(wanted(), |_| true, at(0));
         gives(&mut fetch, 1, &info, 0, at(1));
         assert_eq!(drain(&mut fetch), [Output::Done(info.clone())]);
-        // Then it is asked of who is here, with nothing said anew; and one that comes
-        // is greeted as any is.
-        fetch.ask_layers(wanted(), at(1));
+        // Then it is asked of who is here, with nothing said anew: but not of one that
+        // was let go since, for what the description says.
+        comes(&mut fetch, 0, 4, 100, at(1));
+        drain(&mut fetch);
+        fetch.ask_layers(wanted(), |key| key != PeerKey(0), at(1));
         let request = HashRequest { pieces_root: tree.root().0, base_layer: 1, index: 0, length: 8, proof_layers: 2 };
         let asks = Output::Send { peer: PeerKey(1), message: Outgoing::HashRequest(request) };
         assert_eq!((drain(&mut fetch), fetch.progress()), (vec![asks], Some((0, 1))));
-        comes(&mut fetch, 2, 9, 100, at(1));
+        // One that comes is greeted as any is; and one that knows no extensions,
+        // which is no use for a description, may have hashes to give.
+        comes(&mut fetch, 3, 9, 100, at(1));
         let greeting = drain(&mut fetch);
         assert!(matches!(greeting[..], [Output::Send { .. }, Output::Send { message: Outgoing::HaveNone, .. }]));
+        fetch.peer_closed(PeerKey(3));
+        fetch.peer_connected(PeerKey(2), Hello { extended: false, ..FAST }, at(1));
+        assert_eq!(drain(&mut fetch), [Output::Send { peer: PeerKey(2), message: Outgoing::HaveNone }]);
         // One that asks for the description is not answered here, where no more is
         // asked: the torrent that comes of it answers. What comes of the description
         // now is passed by, and time passing lets nobody go for having none to give.
         let asked = MetadataMessage::Request { piece: 0 }.encode();
-        fetch.message(PeerKey(2), &Message::Extended { id: OUR_ID, payload: &asked }, at(2));
+        fetch.message(PeerKey(1), &Message::Extended { id: OUR_ID, payload: &asked }, at(2));
         gives(&mut fetch, 1, &info, 0, at(2));
         fetch.tick(at(25));
         assert_eq!(drain(&mut fetch), []);

@@ -519,12 +519,16 @@ pieces of its files are to hash to, of each file that is more than a piece: up t
 five hundred and twelve hashes at a time, four runs of one peer at once, each with
 the hashes above it that bring it to the file's root. What does not come to the root
 is a lie, and whoever told it is not met again; an answer of another shape, none in
-half a minute from one that gives nothing meanwhile, or four noes in a row, and
-the peer is let go as no use, having been left alone a second longer after each no.
+half a minute from one that gives nothing meanwhile, or a no four times in a row,
+and the peer is let go as no use, having been left alone a second longer after each
+no: a no to all that was asked of it at once is one, which is what one that gives
+says when it is asked faster than it likes. One that knows no extensions, which
+is no use for a description, is asked for hashes like any other.
 Room is made for hashes as they come and are right, not for as many as a
 description says there are. With all of them here the torrent is taken up with
-whoever is connected, and is kept beside its description as its `.torrent` file
-would have been, so that another time it is known with nobody to ask. One whose
+whoever is connected, and, held against the roots once more where nothing waits
+for it, is kept beside its description as its `.torrent` file would have been, so
+that another time it is known with nobody to ask. One whose
 files are each no more than a piece has it all in its description. Known by its
 description alone, without a link, one of the second version is not taken, and one
 that a link by the longer hash alone turns out to be of both versions stands: see

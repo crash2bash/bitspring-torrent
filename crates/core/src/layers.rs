@@ -32,7 +32,8 @@ pub const AT_ONCE: u32 = 4;
 /// meanwhile, before it is taken for one that does not give them.
 const WITHIN: Duration = Duration::from_secs(30);
 /// How many times in a row a peer may say no before it is let go. One that gives says
-/// no too, when it is asked faster than it likes.
+/// no too, when it is asked faster than it likes: and then to all that was asked of it
+/// at once, which is one time and not as many as were asked.
 const REFUSALS: u32 = 4;
 /// How long a peer that said no is left alone, for each time in a row that it has.
 const REST: Duration = Duration::from_secs(1);
@@ -189,9 +190,13 @@ impl Fetch {
                 self.missing.push_front(slot);
                 if let Some(peer) = self.peers.get_mut(&key) {
                     peer.owed = peer.owed.saturating_sub(1);
-                    peer.refused += 1;
-                    peer.rests_until = Some(now + REST * peer.refused);
-                    peer.unwilling |= peer.refused >= REFUSALS;
+                    // A no while it is being left alone is to what was asked before
+                    // the last one: the same time over.
+                    if !peer.rests_until.is_some_and(|until| now < until) {
+                        peer.refused += 1;
+                        peer.rests_until = Some(now + REST * peer.refused);
+                        peer.unwilling |= peer.refused >= REFUSALS;
+                    }
                 }
             }
             _ => return,
@@ -385,6 +390,16 @@ mod tests {
         }
     }
 
+    /// Answers these requests, which were asked and taken out already, and then
+    /// everything else that is asked.
+    fn serve_asked(fetch: &mut Fetch, tree: &FileTree, asked: &[HashRequest], now: Time) -> Vec<Output> {
+        for request in asked {
+            let hashes = answer(tree, request);
+            fetch.message(PeerKey(1), &Message::Hashes { request: *request, hashes: &hashes }, now);
+        }
+        serve(fetch, &[tree], now)
+    }
+
     #[test]
     fn the_hashes_of_every_files_pieces_come_from_whoever_has_them() {
         // One of five pieces, whose layer is asked for whole; one of two; one of
@@ -499,6 +514,24 @@ mod tests {
             fetch.tick(at(now));
             assert_eq!(asked(&drain(&mut fetch), 1), [first[0]]);
         }
+        // A no to everything that was asked of it at once is one no: it is asked for
+        // all of it again when it has been left alone, and gives.
+        let mut fetch = Fetch::new(2 * BLOCK, &[(tree.root(), 5000)]).unwrap();
+        fetch.peer_connected(PeerKey(1), at(0));
+        let first = asked(&drain(&mut fetch), 1);
+        for round in 0..REFUSALS as u64 - 1 {
+            for request in &first {
+                fetch.message(PeerKey(1), &Message::HashReject(*request), at(round * 5000));
+            }
+            assert_eq!(drain(&mut fetch), []);
+            fetch.tick(at(round * 5000 + 4000));
+            let mut again = asked(&drain(&mut fetch), 1);
+            again.sort_by_key(|request| request.index);
+            assert_eq!(again, first);
+        }
+        let rest = serve_asked(&mut fetch, &tree, &first, at(20_000));
+        assert_eq!(rest, [Output::Done(BTreeMap::from([(tree.root(), layer.clone())]))]);
+
         // So many times in a row, and it is no use; and one that does not answer at
         // all is no use either, when it has had its time.
         let mut fetch = Fetch::new(2 * BLOCK, &[(tree.root(), 5000)]).unwrap();

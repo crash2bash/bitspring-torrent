@@ -648,7 +648,11 @@ fn torrent_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
 /// torrent's file, and the description against the hash.
 fn kept_torrent(state: &Path, swarm: &[u8; 20], hash: InfoHash) -> Option<Info> {
     let path = torrent_path(state, swarm);
-    let limits = Limits::default();
+    // As long as the longest description that is asked for, with thirty-two bytes
+    // for every piece there may be and what it takes to say whose they are: all that
+    // could have been kept is read.
+    let mut limits = Limits::default();
+    limits.max_bytes = limits.max_bytes.max(metadata::LONGEST as usize + 80 * limits.max_pieces as usize);
     let length = std::fs::metadata(&path).ok()?.len();
     if length == 0 || length > limits.max_bytes as u64 {
         return None;
@@ -2733,7 +2737,9 @@ impl Running {
             let asked = wanted.as_ref().and_then(|wanted| layers::Fetch::new(info.piece_length, wanted));
             match (asked, &mut self.what) {
                 (Some(asked), What::Asking(fetch)) => {
-                    fetch.ask_layers(asked, now);
+                    // Not of those that were let go just now, of whom nothing was
+                    // said to what asks.
+                    fetch.ask_layers(asked, |key| self.lines.contains_key(&key), now);
                     self.undescribed = Some((info, bytes));
                     return self.tell();
                 }
@@ -2748,8 +2754,10 @@ impl Running {
     /// each run of it held against the root of its file: with its description, that is
     /// the torrent.
     fn layered(&mut self, layers: Layers) {
+        // Every run of it was held against the root of its file as it came. All of it
+        // is held against them once more before it is kept, where nothing waits.
         let Some((mut info, bytes)) = self.undescribed.take() else { return };
-        if !info.take_layers(&layers) {
+        if !info.take_proven_layers(&layers) {
             return self.stand_still(Error::OnlyV2.to_string());
         }
         self.take_up_described(Arc::new(info), bytes, Some(layers));
@@ -2779,6 +2787,11 @@ impl Running {
         let opening = tokio::task::spawn_blocking(move || {
             keep_description(&state, &swarm, &bytes)?;
             if let Some(layers) = layers {
+                if !opened.holds_layers(&layers) {
+                    return Err(io::Error::other(
+                        "what the torrent's pieces are to hash to does not come to its files",
+                    ));
+                }
                 keep_torrent(&state, &swarm, &bytes, &layers)?;
             }
             open(opened, with)
