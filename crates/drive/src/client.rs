@@ -631,10 +631,17 @@ fn keep_description(state: &Path, swarm: &[u8; 20], bytes: &[u8]) -> io::Result<
     std::fs::rename(&fresh, &path)
 }
 
-/// Whether it is known what the pieces of a torrent are to hash to: of one that is of
-/// the second version only, from more than its description.
-fn checked(info: &Info) -> bool {
-    info.v1_pieces.is_some() || info.v2_pieces.is_some()
+/// Whether it is known what the pieces of a torrent are to hash to, by the hash it is
+/// known by. One known by its longer hash alone is among those that speak of it as
+/// the second version has it, and is held against the trees of its files, which is
+/// known from more than its description: so too where the description turns out to
+/// be of both versions, whose hashes of the first kind are another's word for what
+/// the files are, and not what those it is fetched from and given to go by.
+fn checked(info: &Info, only_v2: bool) -> bool {
+    match only_v2 {
+        true => info.v1_pieces.is_none() && info.v2_pieces.is_some(),
+        false => info.v1_pieces.is_some(),
+    }
 }
 
 /// What the disk of a torrent is opened with.
@@ -1026,12 +1033,12 @@ impl Client {
         }
         // Among peers, at trackers and in the DHT one of the second version only goes
         // by the first twenty bytes of its longer hash (BEP 52).
-        let swarm = info_hash.id();
-        if info.as_ref().is_some_and(|info| !checked(info)) {
+        let (swarm, only_v2) = (info_hash.id(), info_hash.v1().is_none());
+        if info.as_ref().is_some_and(|info| !checked(info, only_v2)) {
             return Err(Error::OnlyV2);
         }
         // A web server is asked for the files as the first version lays them out.
-        if info_hash.v1().is_none() {
+        if only_v2 {
             seeds.clear();
         }
         let (events, coming) = mpsc::channel(EVENTS);
@@ -1051,7 +1058,7 @@ impl Client {
             let (off, behind) = (off.clone(), limits.disk.clone());
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
-                let Some(info) = info.filter(|info| checked(info)) else { return Ok(None) };
+                let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
                 let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have, check)| Some((info, disk, have, check)))
@@ -1125,6 +1132,7 @@ impl Client {
             state,
             start,
             swarm,
+            only_v2,
             events: events.clone(),
             lines: HashMap::new(),
             next_key: 0,
@@ -1923,6 +1931,8 @@ struct Running {
     state: PathBuf,
     start: Start,
     swarm: [u8; 20],
+    /// It is known by the longer hash of the second version and no other.
+    only_v2: bool,
     events: mpsc::Sender<Event>,
     lines: HashMap<PeerKey, Conn>,
     next_key: u32,
@@ -2602,8 +2612,7 @@ impl Running {
     /// The description has come, from peers and with the hash it should have.
     fn described(&mut self, bytes: Vec<u8>) {
         let info = match Info::from_bytes(&bytes, &Limits::default()) {
-            Ok((info, _)) if info.v1_pieces.is_some() => Arc::new(info),
-            Ok(_) => return self.stand_still(Error::OnlyV2.to_string()),
+            Ok((info, _)) => Arc::new(info),
             Err(error) => return self.stand_still(format!("the torrent's description cannot be read: {error}")),
         };
         // Whoever is connected was greeted as by one who knows nothing, and has said what
@@ -2648,6 +2657,13 @@ impl Running {
             self.searched = None;
             self.out_of_the_dht();
         }
+        self.name = Some(info.name.clone());
+        // What its pieces are to hash to is not in its description, where it is of the
+        // second version and known by that: it stands here. After what is its
+        // trackers' affair alone has been made so, and not before.
+        if !checked(&info, self.only_v2) {
+            return self.stand_still(Error::OnlyV2.to_string());
+        }
         // Where its files are to be read first, which may be long, nobody is kept
         // waiting for it: they are let go, and gone back to first of all. So are
         // those of a torrent that is its tracker's affair alone: they were told that
@@ -2656,7 +2672,6 @@ impl Running {
         if self.start == Start::Check || info.private {
             self.go_back_to(self.lines.keys().copied().collect());
         }
-        self.name = Some(info.name.clone());
         let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
         let opening = tokio::task::spawn_blocking(move || {
             keep_description(&state, &swarm, &bytes).and_then(|()| open(opened, with))
@@ -2788,8 +2803,9 @@ impl Running {
         if let Some(none) = urls.iter().find(|url| !WebSeed::is_one(url, &self.shared.config)) {
             return Err(format!("{none} is not an address a web seed is asked at"));
         }
-        // A web server is asked for the files as the first version lays them out.
-        if matches!(&self.what, What::Here(whole) if whole.info.v1_pieces.is_none()) {
+        // A web server is asked for the files as the first version lays them out:
+        // whatever the torrent is doing when it is given one.
+        if self.only_v2 {
             return Err("a torrent of the second version only is not asked of web servers yet".to_owned());
         }
         let mut new = 0;
@@ -3214,7 +3230,7 @@ impl Running {
     /// to the torrent a peer that has everything, and is asked as the torrent asks one.
     fn ask_seeds(&mut self) {
         let What::Here(whole) = &self.what else { return };
-        if self.error.is_some() || whole.torrent.is_finished() {
+        if self.error.is_some() || whole.torrent.is_finished() || self.only_v2 {
             return;
         }
         let mut asking = self.seeds.iter().filter(|seed| seed.asked).count();
@@ -3633,6 +3649,42 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use super::*;
+
+    #[test]
+    fn a_torrent_is_held_against_what_those_it_is_known_among_go_by() {
+        use torrent_core::{bencode::Item, merkle};
+        // One file of a block and some, as the first version has it, as the second,
+        // and as both; and the second from its file and from its description alone.
+        let content: Vec<u8> = (0..20_000usize).map(|at| (at * 7 % 251) as u8).collect();
+        let root = merkle::file_root(&merkle::leaves_of(&content)).0.to_vec();
+        let leaf = Item::dict([("length", Item::from(20_000i64)), ("pieces root", Item::from(root))]);
+        let tree = Item::dict([("one.bin", Item::dict([("", leaf)]))]);
+        let both = [
+            ("file tree", tree),
+            ("length", Item::from(20_000i64)),
+            ("meta version", Item::from(2i64)),
+            ("name", Item::from("one.bin")),
+            ("piece length", Item::from(32_768i64)),
+            ("pieces", Item::from(&hash::sha1(&content).0[..])),
+        ];
+        let of = |keys: &[&str]| Item::dict(both.iter().filter(|(key, _)| keys.contains(key)).cloned());
+        let read = |info: &Item| {
+            Metainfo::from_bytes(&Item::dict([("info", info.clone())]).encode(), &Limits::default()).unwrap().info
+        };
+        let first = read(&of(&["length", "name", "piece length", "pieces"]));
+        let second = read(&of(&["file tree", "meta version", "name", "piece length"]));
+        let hybrid = read(&of(&["file tree", "length", "meta version", "name", "piece length", "pieces"]));
+        let described = Info::from_bytes(&second.raw, &Limits::default()).unwrap().0;
+        assert_eq!((first.version, second.version, hybrid.version), (Version::V1, Version::V2, Version::Hybrid));
+        // Known by a hash of the first version, or by both: by the hashes of its pieces.
+        assert!(checked(&first, false) && checked(&hybrid, false));
+        assert!(!checked(&second, false) && !checked(&described, false));
+        // Known by the longer hash alone: by the trees of its files, which its file
+        // says enough of and its description does not; and not by what one of both
+        // versions says its pieces are, which those it is known among do not go by.
+        assert!(checked(&second, true));
+        assert!(!checked(&described, true) && !checked(&hybrid, true) && !checked(&first, true));
+    }
 
     #[test]
     fn the_filler_after_a_file_is_wanted_as_the_file_is_and_what_names_no_file_chooses_nothing() {

@@ -443,10 +443,17 @@ impl Info {
 
     /// Whether a piece whose blocks hash to these, in their order, is the piece a v2
     /// torrent says it is. `None` where it is not known what its pieces are to hash to.
+    ///
+    /// Of every block the piece has and no more: one hash that is the root of a file
+    /// of two blocks is not that file, and the leaves of nothing that fill up the last
+    /// piece of a file are no blocks of it.
     pub fn piece_is_right_v2(&self, piece: u32, blocks: &[Sha256Digest]) -> Option<bool> {
         let V2Piece { sum, alone } = self.v2_pieces.as_ref()?.get(piece as usize)?;
+        if blocks.is_empty() || blocks.len() != self.layout.blocks_in(piece) as usize {
+            return Some(false);
+        }
         Some(match alone {
-            true => !blocks.is_empty() && merkle::file_root(blocks) == *sum,
+            true => merkle::file_root(blocks) == *sum,
             false => merkle::verify_piece(blocks, self.piece_length / BLOCK, sum),
         })
     }
@@ -1397,6 +1404,14 @@ mod tests {
             assert_eq!(info.piece_is_right_v2(piece as u32, &[]), Some(false));
         }
         assert_eq!(info.piece_is_right_v2(0, &hashes(pieces[0])[..1]), Some(false));
+        // Of every block it has and no more. The root of a file of two blocks is not
+        // the one block of it; and the leaf of nothing that fills up a file's last
+        // piece, which its tree has there, is no block of the piece.
+        let root = merkle::file_root(&merkle::leaves_of(&middling));
+        assert_eq!((info.layout.blocks_in(4), info.piece_is_right_v2(4, &[root])), (2, Some(false)));
+        let filled = [hashes(pieces[3])[0], Sha256Digest([0; 32])];
+        assert!(merkle::verify_piece(&filled, 2, &info.v2_pieces.as_ref().unwrap()[3].sum));
+        assert_eq!((info.layout.blocks_in(3), info.piece_is_right_v2(3, &filled)), (1, Some(false)));
         // No such piece; and nothing is known of one whose layers are not here.
         assert_eq!(info.piece_is_right_v2(6, &hashes(pieces[0])), None);
         let alone = Info::from_bytes(&written.encode(), &Limits::default()).unwrap().0;

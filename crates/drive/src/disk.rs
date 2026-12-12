@@ -1145,7 +1145,9 @@ fn read_all(
 ) -> io::Result<(Bitfield, u64)> {
     let pieces = info.piece_count();
     let (mut have, mut hashed) = (Bitfield::new(pieces), 0);
-    let ahead = (READ_AHEAD / (info.layout.piece_len(0) as usize).max(1)).clamp(1, 2 * hasher_threads());
+    // By how long its pieces are at the most: the first may be all of a short file,
+    // where every file begins a piece, and say nothing of those after it.
+    let ahead = (READ_AHEAD / (info.piece_length as usize).max(1)).clamp(1, 2 * hasher_threads());
     let (found_out, found) = mpsc::channel::<(u32, bool, Vec<u8>)>();
     let called_off = || {
         let why = "the reading of the torrent's files was called off";
@@ -1372,7 +1374,7 @@ impl Disk {
         let journal = Journal::begin(journal, &id, &have)?;
         // Behind with more waiting than so much, and never with less than two pieces:
         // a piece is hashed whole, and is not written by halves.
-        let most = DISK_BEHIND.max(2 * u64::from(info.layout.piece_len(0)));
+        let most = DISK_BEHIND.max(2 * u64::from(info.piece_length));
         let behind = (behind.clone(), behind.begin(most));
         let mut worker = Worker {
             info: info.clone(),

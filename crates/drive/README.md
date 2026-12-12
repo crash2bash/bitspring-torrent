@@ -510,8 +510,12 @@ has come, or is read from the files, is right by the hashes of its blocks and wh
 those come to. Among peers, at trackers, in the DHT and on the local network it goes
 by the first twenty bytes of its longer hash, and so do its journal and whatever is
 kept of it. One that is both (a hybrid) is the torrent of the first version it also
-is, as before. Known by a link, or by its description alone, it is not taken: see
-below.
+is, as before; known by a link that has its longer hash alone, it is among those
+that go by the trees, and is not held against the hashes of the first kind it turns
+out to have, which are another word for what its files are and not theirs. Known by
+a link, or by its description alone, one of the second version is not taken: see
+below. Nor is anything asked of a web server for one, whatever it is doing when it
+is given one.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
