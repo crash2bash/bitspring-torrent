@@ -443,9 +443,12 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             println!("stopped: {error}");
             break;
         }
-        // When each is asked next is said with how it went, and is no news by itself.
+        // When each is asked next is said with how it went, and is no news by itself:
+        // but that it is known when, where it was not when how it went was said.
         let how_each_went = |trackers: &[torrent_drive::Tracker]| {
-            trackers.iter().map(|tracker| (tracker.url.clone(), tracker.state.clone())).collect::<Vec<_>>()
+            let said =
+                |tracker: &torrent_drive::Tracker| (tracker.url.clone(), tracker.state.clone(), tracker.next.is_some());
+            trackers.iter().map(said).collect::<Vec<_>>()
         };
         if how_each_went(&stats.trackers) != how_each_went(&trackers) {
             for tracker in &stats.trackers {

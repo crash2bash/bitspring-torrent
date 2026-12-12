@@ -2033,34 +2033,43 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
 async fn when_a_tracker_is_asked_next_is_said_of_one_that_answered_and_of_one_that_did_not() {
     let dir = scratch("asked-next");
     let (answers, _) = http_tracker().await;
-    // Nobody listens where the first tier's tracker is said to be.
-    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
-    let gone = format!("http://{nobody}/announce");
+    // Nobody listens where either of the first tier's trackers is said to be.
+    let mut gone = Vec::new();
+    for _ in 0..2 {
+        let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+        gone.push(format!("http://{nobody}/announce"));
+    }
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(50_000, 5))];
-    let tiers = [&gone, &answers].map(std::slice::from_ref);
-    let torrent = make(&dir.join("files"), "asked", &files, 32 * 1024, &tiers);
+    let torrent = make(&dir.join("files"), "asked", &files, 32 * 1024, &[&gone, std::slice::from_ref(&answers)]);
     let seeding = client().await;
     let mut seed = seeding.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
     let in_seconds = |tracker: &Tracker| {
         tracker.next.map(|next| next.saturating_duration_since(std::time::Instant::now()).as_secs())
     };
-    // The one that is not there is tried again in half a minute; the one that answers
-    // said half an hour, and that is when. Until each has been asked, nothing is said.
+    // Of the two that are not there, the one that is tried first the next time is
+    // tried in half a minute; when the other is, if it is, is as that one answers,
+    // and nothing is said of it. The one that answers said half an hour, and that is
+    // when. Until each has been asked, nothing is said of any.
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
     let stats = until(&mut seed, |stats| match &stats.trackers[..] {
-        [Tracker { state: TrackerState::Failed(_), next: Some(_), .. }, second] => {
-            matches!(second.state, TrackerState::Answered { .. }) && second.next.is_some()
+        [first, second, third] => {
+            let tried_again = first.next.is_some() || second.next.is_some();
+            let answered = matches!(third.state, TrackerState::Answered { .. }) && third.next.is_some();
+            failed(first) && failed(second) && tried_again && answered
         }
         _ => false,
     })
     .await;
-    let [first, second] = &stats.trackers[..] else { panic!("{:?}", stats.trackers) };
-    assert!(matches!(in_seconds(first), Some(20..=30)), "{first:?}");
-    assert!(matches!(in_seconds(second), Some(1700..=1800)), "{second:?}");
+    let [first, second, third] = &stats.trackers[..] else { panic!("{:?}", stats.trackers) };
+    let (tried_first, stands_in) = if first.next.is_some() { (first, second) } else { (second, first) };
+    assert!(matches!(in_seconds(tried_first), Some(20..=30)), "{tried_first:?}");
+    assert_eq!(stands_in.next, None);
+    assert!(matches!(in_seconds(third), Some(1700..=1800)), "{third:?}");
     // Asked for by hand, the one that answers is asked no sooner than a minute after
     // it was last asked, its having said no less: and that is when it is, now.
-    assert_eq!(seed.announce().await, Ok(2));
-    let stats = until(&mut seed, |stats| in_seconds(&stats.trackers[1]).is_some_and(|seconds| seconds <= 60)).await;
-    assert!(matches!(stats.trackers[1].state, TrackerState::Answered { .. }), "{:?}", stats.trackers);
+    assert_eq!(seed.announce().await, Ok(3));
+    let stats = until(&mut seed, |stats| in_seconds(&stats.trackers[2]).is_some_and(|seconds| seconds <= 60)).await;
+    assert!(matches!(stats.trackers[2].state, TrackerState::Answered { .. }), "{:?}", stats.trackers);
     seed.stop().await;
     fs::remove_dir_all(dir).unwrap();
 }

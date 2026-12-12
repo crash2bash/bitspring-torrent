@@ -340,8 +340,10 @@ tier at once if it may be, and otherwise when it may, which is as soon as its
 tracker said, or a minute after it was last asked if it said nothing. Asking twice
 is asking once. `Stats::trackers` says how it stands with each and which tier it is
 in; and when it is asked next (`Tracker::next`): of one that answered, when it said
-to ask again, of one that did not, when it is tried again, and sooner than either
-if it is asked for by hand, which is said then. A tracker that first hears of the torrent when it is whole is not told that it
+to ask again; where none of a tier did, of the one that is tried first, when that
+is; and sooner than either if it is asked for by hand, which is said then. Of the
+others of its tier nothing is said, whether they are asked at all being as that one
+answers. A tracker that first hears of the torrent when it is whole is not told that it
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
 
@@ -613,9 +615,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   link leads to nobody, and neither the proxy nor anybody else is asked anything.
 - A peer that knows nothing of hiding is gone to twice by the first torrent told of
   it, hidden and then in the open, and once by the next, in the open from the first.
-- Of a torrent's two tiers, with nobody where the first tracker is said to be: that
-  one is said to be tried again in half a minute, and the second, which answered and
-  said half an hour, then; asked for by hand, it is said to be asked within the minute.
+- Of a torrent's two tiers, with nobody where either tracker of the first is said to
+  be: one of the two is said to be tried again in half a minute and nothing is said of
+  the other; the second tier's, which answered and said half an hour, then; asked for
+  by hand, it is said to be asked within the minute.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
