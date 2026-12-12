@@ -1,8 +1,8 @@
 # torrent-core
 
-BitSpring Torrent's own BitTorrent, written to take the place of librqbit (the copies in
-`vendor/`). The engine the apps run on (`crates/engine`) is on it now, and takes over
-the torrents librqbit left the first time it starts where that ran.
+BitSpring Torrent's own BitTorrent, written to take the place of librqbit, which it has:
+the engine the apps run on (`crates/engine`) is on it, and takes over the torrents
+librqbit left the first time it starts where that ran.
 
 ## What is different about it
 
@@ -293,7 +293,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
    memory and written in one go, and a journal of what was written so that a torrent taken
    up again is checked not at all. `bst own FILE.torrent` downloads and seeds with it. Its
    README says what it does not do yet.
-3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
+3. **Everything librqbit did for us.** Here: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
    (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them and giving that up, taking a torrent away with its files, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), trackers on this machine or a network of somebody's own asked only where that is said, of their tiers what is said to be asked, where we are seen from outside, with a peer that is ourselves not gone to (`own`), a port for peers over IPv6, peers held back while the disk is behind, one that has everything going to those it hears of, no more peers at one address than may be, peers a link names by a name looked up, one that would not hide not asked to again for a day, when each tracker is asked next,
@@ -305,14 +305,15 @@ from the address it is seen at, a tracker told when more is wanted after all, on
 pieces of a torrent that is made hashed on threads of their own, and a torrent of the
 second version only fetched and given from its file, with what its pieces are to
 hash to given to peers that ask, the hashes of blocks with it, which say which block of a wrong piece is the wrong one, and asked of them for one known by a link
-(`layers`). `vendor/README.md` is the list.
-4. **The engine changes over.** Here so far: `torrent-engine` runs on this crate, its
+(`layers`).
+4. **The engine changes over.** Done: `torrent-engine` runs on this crate, its
    list of torrents kept by itself (`session.rs`), and the files of torrents read by
    players through it (`stream.rs`). At its first start where librqbit ran it takes
    that one's torrents into its list (`takeover.rs`, from `session.json`, `.torrent`,
    `.bitv`): each as it was left, its files read once before they are believed, one
    torrent's at a time, and given the names this engine keeps them by where that one
-   kept them by others. Still to come: `vendor/` goes.
+   kept them by others. librqbit is in the tree no more, nor the copies of it that
+   were in `vendor/`.
 5. **What no other engine does** (below).
 
 ## What it is for

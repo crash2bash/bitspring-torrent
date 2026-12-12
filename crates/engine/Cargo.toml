@@ -6,11 +6,8 @@ license.workspace = true
 description = "BitSpring Torrent's engine: sessions, torrents, and streams of files that are still downloading"
 
 [dependencies]
-# The BitTorrent implementation. `rust-tls` keeps the whole tree in Rust (rustls, ring's SHA-1),
-# so the same crate cross-compiles to Windows and Android with no OpenSSL to carry along.
-librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
-# Our own: the engine is on these. The one above is left only for reading what it kept
-# of the torrents of a run before ours, and goes when that has been taken over.
+# The BitTorrent implementation, which is our own: the whole tree is in Rust (rustls), so
+# it cross-compiles to Windows and Android with no OpenSSL to carry along.
 torrent-core = { path = "../core" }
 torrent-drive = { path = "../drive" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
@@ -20,7 +17,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-# Tracker addresses, as librqbit takes them.
+# The addresses of trackers and of web servers, read as the web reads them.
 url = "2"
 # The time of day and the day of the week here, for the schedule of the speed limits.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

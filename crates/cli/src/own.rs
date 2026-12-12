@@ -1,5 +1,6 @@
 //! `bst own`: a torrent on the engine of our own (`torrent-core` driven by
-//! `torrent-drive`), while the rest of `bst` and the apps still run on librqbit.
+//! `torrent-drive`) and nothing over it; the rest of `bst` and the apps go through
+//! `torrent-engine`, which is on the same.
 //!
 //!     bst own [--downloads DIR] [--state DIR] [--port N] [--check] [--peer ADDR]... FILE.torrent
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'

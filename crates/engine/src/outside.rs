@@ -64,6 +64,19 @@ pub fn may_be_asked(tracker: &str) -> bool {
     as_it_is.eq_ignore_ascii_case(&as_web) || as_it_is.trim_matches(['[', ']']).eq_ignore_ascii_case(&as_web)
 }
 
+/// Whether a host, as an address has it written, is this machine or the local network by
+/// its look alone: an address written out that not anybody could go to, or a name of the
+/// kinds that are only ever local, or one that may be read as an address written short.
+/// (What another name points to is found out when a tracker is asked.)
+pub fn is_local_host(host: &str) -> bool {
+    use torrent_core::reach::{Reach, ends_in_a_number, local_by_its_look, reach};
+    let host = host.trim_matches(['[', ']']);
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => reach(ip) != Reach::World,
+        Err(_) => host.is_empty() || local_by_its_look(host) || ends_in_a_number(host),
+    }
+}
+
 /// The host of a web address, if it is not on this machine or on a private network (by the
 /// engine's reading of those, which is the one it asks trackers by).
 fn host_elsewhere(address: &str) -> Option<String> {
@@ -97,11 +110,13 @@ mod tests {
         // left out here as that.
         let hash = "08ada5a7a6183aae1e09d831df6748d566095a10";
         let link = without_local_trackers(&format!(
-            "MAGNET:?xt=urn:btih:{hash}&X.PE.1=192.168.1.20:6881&x.pe=10.0.0.1:51413&ws.2=http://127.0.0.1/f&TR.3=http%3A%2F%2F192.168.1.1%2Fannounce&xs=http://localhost/a.torrent&x.pe=203.0.113.5:6881"
+            "MAGNET:?xt=urn:btih:{hash}&X.PE.1=192.168.1.20:6881&x.pe=10.0.0.1:51413&ws.2=http://127.0.0.1/f&TR.3=http%3A%2F%2F192.168.1.1%2Fannounce&xs=http://localhost/a.torrent&x.pe=203.0.113.5:6881&x.pe=93.184.216.34:6881"
         ));
         let read = torrent_core::magnet::Magnet::parse(&link).unwrap();
         assert!(read.trackers.is_empty() && read.web_seeds.is_empty() && read.exact_sources.is_empty(), "{link}");
-        assert_eq!(read.peers, ["203.0.113.5:6881"]);
+        // Of the peers, the one anybody could go to: not those of a network of somebody's
+        // own, nor one at an address kept for writing examples with, where nobody is.
+        assert_eq!(read.peers, ["93.184.216.34:6881"]);
         assert_eq!(ids_of(&read), hash);
         // What is no link to the engine is passed on as it is: it goes nowhere there either.
         assert_eq!(without_local_trackers("magnet:?dn=nothing"), "magnet:?dn=nothing");

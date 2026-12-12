@@ -59,8 +59,8 @@
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
 //!
-//! `bst own ...` runs one torrent on the engine of our own, which is being written to take
-//! the place of librqbit: see `own.rs`.
+//! `bst own ...` runs one torrent on the driver of our own engine alone, with none of the
+//! app's layer over it: see `own.rs`.
 
 mod own;
 

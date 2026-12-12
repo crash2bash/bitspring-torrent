@@ -179,16 +179,10 @@ default for magnet links.
 ## Layout
 
 - `crates/engine`: the engine (`torrent-engine`). Everything the apps know about BitTorrent
-  goes through its `Engine`; [librqbit](https://github.com/ikatson/rqbit) does the protocol
-  work underneath and does not appear in the crate's interface
-- `vendor/`: librqbit and three of its crates with what the published ones do not have:
-  protocol encryption, speed limits and a file order that can be changed while a torrent
-  runs, the rarest pieces first, a check of the files that can be asked for and says what
-  it found, holepunching, a UDP port forwarded on the router, trackers kept off the local
-  network, each tracker's state, with a list that can be changed while a torrent runs,
-  tiers of trackers, a torrent's files moved to another folder, web seeds, an endgame,
-  and no connections to itself (what was changed
-  is in `vendor/README.md`)
+  goes through its `Engine`
+- `crates/core`, `crates/drive`: the BitTorrent under it, which is our own (`torrent-core`,
+  the protocol with no sockets, files or clock in it; `torrent-drive`, which has those).
+  `crates/core/README.md` says what it does and what is to come
 - `crates/cli`: `bst`, the engine from a terminal, for testing it without the app
 - `apps/desktop`: the app (Tauri 2 + Svelte 5) for Linux and Android, and the interface the
   native apps' words come from
@@ -247,4 +241,4 @@ machine can guess it.
 
 ## License
 
-MIT. Third-party libraries keep their own licenses (librqbit is Apache-2.0).
+MIT. Third-party libraries keep their own licenses.

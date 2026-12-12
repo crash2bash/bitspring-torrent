@@ -2,8 +2,7 @@
 
 What drives `torrent-core`: the sockets, the files and the clock that it has none of. The
 core is told what happened and says what to do; this crate makes things happen and does
-what it is told. Until the engine changes over (`crates/core/README.md`, "What comes
-next"), the apps run on librqbit and only `bst own` and this crate's tests use it.
+what it is told. The engine the apps run on (`crates/engine`) is on it, as `bst own` is.
 
 ## What is here
 
