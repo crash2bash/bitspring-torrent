@@ -253,7 +253,12 @@ something to read and to go about in (`FileStream`), for whatever plays it: the
 engine's own address for players, or anything else. What it asks for and is here is
 read from the disk, by the thread that writes it, a quarter of a megabyte at a time
 at the most; what is not here is waited for, and the torrent is told where every
-reader is, so that those pieces come before any others (the core's `stream`). It is
+reader is, so that those pieces come before any others (the core's `stream`). The
+last two megabytes of the file it reads come with them, after the two pieces a reader
+is at and before the rest of the eight megabytes on from it: it is there, as often as
+at the beginning, that a film says where everything in it is, and what plays it goes
+there before it plays anything. No more than eight pieces of it, however short a
+piece is. It is
 told again when a reader has read on or gone elsewhere, and every second: a reader
 that is dropped says nothing, and is seen to be gone. The torrent stopped, or its
 disk failed, reading fails and does not wait.
@@ -668,6 +673,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   side (an M4 Max; the network being no limit, this is the clients and the disk). With
   the disk's own thread hashing, as it did, it was 1297 and 1087, 631 and 578 the same
   day. Read against its hashes, it is read at 9300 MiB/s; by one thread, at 2650.
+- A file of eleven pieces read from its beginning, a thousand bytes to the piece: the
+  two it is at, the two its last 1500 bytes are in, and then the rest of what is looked
+  ahead for, in that order; none of the end twice by one that reads near it, and none
+  by one that has read to it.
 - Of 250 pieces, two with a bit wrong and seven cut off at the end of the file: every
   one is come to in turn, those are found not to be here and the rest to be, and what
   could not be read is not counted as hashed.
@@ -691,8 +700,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of the old where it has no second one (exFAT), which is asked of the system
   itself there and not through what Rust has: until then such a move is a copy.
 - Of reading the files again: reading only some of them; going on, the next time,
-  from where a reading that was given up had come to; hashing on more threads
-  than one; and what the last reading came to kept from one run to the next, which
+  from where a reading that was given up had come to; reading more files than
+  one at once, where they are on disks that are not one; and what the last reading
+  came to kept from one run to the next, which
   is said only of a reading since the torrent was added.
 
 - Of limits: counting what is not blocks; moving up those that wait behind a turn
@@ -766,8 +776,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
 - Torrents of the second version only: their hash trees are not asked of peers yet.
-- Of streams: fetching first the parts of a film that say where everything in it is,
-  which is for something that knows what a film is; looking further ahead for one
+- Of streams: fetching first just the parts of a film that say where everything in
+  it is, wherever in it they are, which is for something that knows what a film is:
+  the end of the file comes early whatever the file is; looking further ahead for one
   that plays faster than it comes, and less far for one that could not use it. A file
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
