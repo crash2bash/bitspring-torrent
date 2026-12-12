@@ -3327,10 +3327,12 @@ impl Running {
             // And whether any of what is left is wanted: one that has all it wants
             // and not all there is says so to a tracker (BEP 21), until more is
             // wanted. With nothing left it is whole, which is said where it becomes so.
+            // One that was whole is so too, if its files are read again and some of
+            // one that is not wanted is found gone.
             let wants_no_more = matches!(&self.what, What::Here(whole) if whole.torrent.is_finished());
             self.phase.send_if_modified(|phase| {
                 let now = match *phase {
-                    Phase::Fetching if wants_no_more && missing > 0 => Phase::Paused,
+                    Phase::Fetching | Phase::Whole | Phase::Completed if wants_no_more && missing > 0 => Phase::Paused,
                     Phase::Paused if !wants_no_more && missing > 0 => Phase::Fetching,
                     _ => return false,
                 };

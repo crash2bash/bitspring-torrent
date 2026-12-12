@@ -462,13 +462,23 @@ struct Word {
 struct Due {
     at: Instant,
     soonest: Instant,
+    /// How soon the tracker itself said it may be asked, if it said.
+    said: Option<Instant>,
 }
 
 impl Due {
     /// Of a tier asked at `asked`, to be asked again `wait` from `now`; and by hand no
     /// sooner than `least` after it was asked, or a minute if the tracker did not say.
     fn new(asked: Instant, now: Instant, wait: Duration, least: Option<Duration>) -> Due {
-        Due { at: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER) }
+        let said = least.map(|least| asked + least);
+        Due { at: now + wait, soonest: asked + least.unwrap_or(BY_HAND_AFTER), said }
+    }
+
+    /// There is something to tell it that it is not waited with: at once, or as soon
+    /// as it said it may be asked, if it said. Never later for that.
+    fn for_news(&mut self, now: Instant) -> Instant {
+        self.at = self.at.min(self.said.map_or(now, |said| said.max(now)));
+        self.at
     }
 
     /// It is asked for by hand: when it is asked, then. Never later for that.
@@ -476,6 +486,11 @@ impl Due {
         self.at = self.at.min(self.soonest.max(now));
         self.at
     }
+}
+
+/// Whether a tracker understood and said no, by what is said of why it did not answer.
+fn refused(why: &str) -> bool {
+    why.starts_with("the tracker refused: ")
 }
 
 type Found = Arc<dyn Fn(Vec<SocketAddr>) + Send + Sync>;
@@ -550,6 +565,7 @@ impl Trackers {
             alone: self.way.tiers.every_tracker,
             asked: Instant::now(),
             soonest: None,
+            plain: Vec::new(),
             held: Vec::new(),
             swarm: self.swarm,
             peer_id: self.peer_id,
@@ -713,6 +729,9 @@ struct Tier {
     /// said: kept while the tier stands back for one before it, whose turn may pass
     /// soon. It is that tracker's and no other's: with another first, nothing waits.
     soonest: Option<(String, Instant)>,
+    /// Those of its trackers that said no to `paused` and took the regular word:
+    /// they are told that one, by one that has all it wants and not all there is.
+    plain: Vec<String>,
     /// Those of its trackers that the tiers they left had yet to let go, when last
     /// looked at.
     held: Vec<String>,
@@ -792,7 +811,28 @@ impl Tier {
         }
     }
 
-    async fn tell(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+    /// Tells a tracker, in the words it will have: one that says no to `paused`, which
+    /// was never a word of all of them, and over UDP has no number written down, is
+    /// told the regular word in its place, and from then on. What is left is said to
+    /// be left either way.
+    async fn tell(&mut self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
+        if event != Event::Paused || self.plain.iter().any(|plain| plain == url) {
+            let event = if event == Event::Paused { Event::None } else { event };
+            return self.say(url, event, tracker_id).await;
+        }
+        match self.say(url, Event::Paused, tracker_id).await {
+            Err(why) if refused(&why) => {
+                let told = self.say(url, Event::None, tracker_id).await;
+                if told.is_ok() {
+                    self.plain.push(url.to_owned());
+                }
+                told
+            }
+            told => told,
+        }
+    }
+
+    async fn say(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
         let Counters { uploaded, downloaded, left } = *self.counters.borrow();
         // One with nothing left to fetch asks who is there as well, and for fewer: it
         // goes to those that cannot come to it (`Running::dial`).
@@ -1056,13 +1096,15 @@ impl Tier {
                         // change as often as somebody likes, and a tracker is not asked
                         // as often as that.
                         let stopped = matches!(phase, Phase::Stopped { .. });
-                        let news = match phase {
-                            Phase::Completed => !said_completed,
-                            Phase::Paused => !said_paused,
-                            _ => false,
-                        };
-                        if stopped || (news && reached) {
+                        if stopped || (phase == Phase::Completed && !said_completed && reached) {
                             break;
+                        }
+                        // Nor sooner than the tracker said it may be asked: that a
+                        // torrent is complete is what a tracker waits to hear, and
+                        // this it may as well not know of.
+                        if phase == Phase::Paused && !said_paused && reached {
+                            waited.as_mut().reset(due.for_news(Instant::now()));
+                            self.asked_next(Some(due.at));
                         }
                     }
                     changed = self.word.changed() => {
@@ -1230,6 +1272,25 @@ mod tests {
         // hand does not make later.
         let mut due = Due::new(asked, asked + second, minute / 2, None);
         assert_eq!(due.by_hand(asked + 2 * second), asked + second + minute / 2);
+        // With something to tell it, it is asked at once, having said nothing of how
+        // soon it may be; and when it may be, having said: never later for it.
+        let mut due = Due::new(asked, asked + second, 30 * minute, None);
+        assert_eq!(due.for_news(asked + 2 * second), asked + 2 * second);
+        let mut due = Due::new(asked, asked + second, 30 * minute, Some(10 * minute));
+        assert_eq!(due.for_news(asked + 2 * second), asked + 10 * minute);
+        assert_eq!(due.for_news(asked + 11 * minute), asked + 10 * minute);
+        let mut due = Due::new(asked, asked + second, minute / 2, Some(10 * minute));
+        assert_eq!(due.for_news(asked + 2 * second), asked + second + minute / 2);
+    }
+
+    #[test]
+    fn a_tracker_that_said_no_is_told_from_one_that_did_not_answer() {
+        assert!(refused(&tracker::Error::Refused("no such word".to_owned()).to_string()));
+        assert!(refused(&tracker::Error::Refused(String::new()).to_string()));
+        for other in [tracker::Error::NotAnAnswer("too short"), tracker::Error::Status(500)] {
+            assert!(!refused(&other.to_string()), "{other}");
+        }
+        assert!(!refused("no answer"));
     }
 
     #[test]

@@ -122,6 +122,9 @@ struct Told {
 struct Swarms {
     peers: HashMap<Vec<u8>, Vec<SocketAddrV4>>,
     told: Vec<Told>,
+    /// The tracker says no to one that says `paused`, as one that never heard the
+    /// word may.
+    no_paused: bool,
 }
 
 impl Swarms {
@@ -189,6 +192,12 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                     left: asked["left"].parse().unwrap(),
                 };
                 assert_eq!(asked["compact"], "1");
+                if told.event == "paused" && swarms.lock().unwrap().no_paused {
+                    let body = Item::dict([("failure reason", Item::from(&b"no such event"[..]))]).encode();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream.write_all(&[head.as_bytes(), &body].concat()).await.unwrap();
+                    return;
+                }
                 let others = swarms.lock().unwrap().announce(
                     &unpercent(asked["info_hash"]),
                     SocketAddrV4::new(*from.ip(), port),
@@ -233,6 +242,13 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 let port = u16::from_be_bytes([packet[96], packet[97]]);
                 let event = ["", "completed", "started", "stopped", "paused"][packet[83] as usize].to_owned();
                 let left = u64::from_be_bytes(packet[64..72].try_into().unwrap());
+                if event == "paused" && kept.lock().unwrap().no_paused {
+                    reply.extend([0, 0, 0, 3]);
+                    reply.extend(&packet[12..16]);
+                    reply.extend(b"no such event");
+                    socket.send_to(&reply, from).await.unwrap();
+                    continue;
+                }
                 let others = kept.lock().unwrap().announce(
                     &packet[16..36],
                     SocketAddrV4::new(*from4.ip(), port),
@@ -2031,9 +2047,13 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_that_has_all_it_wants_and_not_all_there_is_says_so_to_a_tracker_at_once_and_from_the_first() {
-    for over_udp in [false, true] {
-        let (seed_dir, leech_dir) = (scratch("paused-seed"), scratch("paused-leech"));
+    // Over HTTP and over UDP; and of a tracker that knows the word, and of one that
+    // says no to it, which is told the regular one in its place.
+    for (over_udp, known) in [(false, true), (true, true), (false, false), (true, false)] {
+        let (seed_dir, leech_dir, kept_dir) = (scratch("paused-seed"), scratch("paused-leech"), scratch("paused-kept"));
         let (tracker, swarms) = if over_udp { udp_tracker().await } else { http_tracker().await };
+        swarms.lock().unwrap().no_paused = !known;
+        let paused = if known { "paused" } else { "" };
         let files: Vec<(&[&str], Vec<u8>)> =
             vec![(&["a.bin"], bytes(100_000, 71)), (&["b.bin"], bytes(150_000, 72)), (&["c.bin"], bytes(120_000, 73))];
         let torrent = make(&seed_dir.join("files"), "some", &files, 32 * 1024, &[&[tracker]]);
@@ -2065,9 +2085,9 @@ async fn one_that_has_all_it_wants_and_not_all_there_is_says_so_to_a_tracker_at_
         let add = Add { files: only_b.clone(), ..adding(&torrent, &leech_dir, Start::Journal) };
         let mut leech = leeching.add(add).await.unwrap();
         until(&mut leech, |stats| stats.finished).await;
-        said_by(leeching.port(), &[("started", true), ("paused", true)]).await;
+        said_by(leeching.port(), &[("started", true), (paused, true)]).await;
         leech.stop().await;
-        said_by(leeching.port(), &[("started", true), ("paused", true), ("stopped", true)]).await;
+        said_by(leeching.port(), &[("started", true), (paused, true), ("stopped", true)]).await;
         drop(leeching);
 
         // Started again with as much, that is its first word: it has not started
@@ -2075,12 +2095,33 @@ async fn one_that_has_all_it_wants_and_not_all_there_is_says_so_to_a_tracker_at_
         let again = client().await;
         let add = Add { files: only_b, ..adding(&torrent, &leech_dir, Start::Journal) };
         let leech = again.add(add).await.unwrap();
-        said_by(again.port(), &[("paused", true)]).await;
+        said_by(again.port(), &[(paused, true)]).await;
         leech.stop().await;
-        said_by(again.port(), &[("paused", true), ("stopped", true)]).await;
+        said_by(again.port(), &[(paused, true), ("stopped", true)]).await;
+
+        // One that was whole when it started, of whose files the last is not wanted
+        // and then is gone: its files read again, it has all it wants and not all
+        // there is, and says so.
+        fs::create_dir_all(kept_dir.join("files/some")).unwrap();
+        for (path, _) in &files {
+            fs::copy(seed_dir.join("files/some").join(path[0]), kept_dir.join("files/some").join(path[0])).unwrap();
+        }
+        let keeping = client().await;
+        let all_but_c = Wanted::Each(vec![NORMAL, NORMAL, SKIP]);
+        let mut kept =
+            keeping.add(Add { files: all_but_c, ..adding(&torrent, &kept_dir, Start::Check) }).await.unwrap();
+        until(&mut kept, |stats| stats.pieces > 0 && stats.have == stats.pieces && stats.checking.is_none()).await;
+        said_by(keeping.port(), &[("started", false)]).await;
+        fs::remove_file(kept_dir.join("files/some/c.bin")).unwrap();
+        kept.recheck().await.unwrap();
+        until(&mut kept, |stats| stats.have < stats.pieces && stats.checking.is_none()).await;
+        said_by(keeping.port(), &[("started", false), (paused, true)]).await;
+        kept.stop().await;
+        said_by(keeping.port(), &[("started", false), (paused, true), ("stopped", true)]).await;
         seed.stop().await;
         fs::remove_dir_all(seed_dir).unwrap();
         fs::remove_dir_all(leech_dir).unwrap();
+        fs::remove_dir_all(kept_dir).unwrap();
     }
 }
 
