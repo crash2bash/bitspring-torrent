@@ -1496,6 +1496,17 @@ impl Holes {
     }
 }
 
+impl Tried {
+    /// How long it is left alone, by one that wants something of the torrent or by one
+    /// that does not: twice as long each time it is tried. And one that wanted nothing
+    /// is left alone as long as anyone is, by one that wants nothing either: they
+    /// would meet to part again.
+    fn rest(&self, wanting: bool) -> Duration {
+        let rest = FIRST_REDIAL * 2u32.saturating_pow(self.times.saturating_sub(1)).min(64);
+        if self.idle && !wanting { LONGEST_REDIAL } else { rest.min(LONGEST_REDIAL) }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Tried {
     at: Instant,
@@ -1504,6 +1515,8 @@ struct Tried {
     unreached: bool,
     /// It was gone to on a stranger's word alone.
     stranger: bool,
+    /// It wanted nothing, when it was parted from: it has all it would have.
+    idle: bool,
 }
 
 /// Bytes a second, from what the counters were a second ago, smoothed.
@@ -1774,10 +1787,8 @@ impl Running {
     /// Whether there is no use in going to a peer just heard of: it is being gone to,
     /// or is here, or was tried a moment ago, or is nobody to go to.
     fn no_use_going(&self, addr: SocketAddr) -> bool {
-        let resting = self.tried.get(&addr).is_some_and(|tried| {
-            let rest = FIRST_REDIAL * 2u32.saturating_pow(tried.times.saturating_sub(1)).min(64);
-            tried.at.elapsed() < rest.min(LONGEST_REDIAL)
-        });
+        let wanting = !matches!(&self.what, What::Here(whole) if whole.torrent.is_finished());
+        let resting = self.tried.get(&addr).is_some_and(|tried| tried.at.elapsed() < tried.rest(wanting));
         let connected = self.lines.values().any(|conn| conn.addr == addr);
         let not_one = self.banned.contains(&addr.ip()) || self.shared.is_us(addr);
         resting || connected || self.going_to(addr) || not_one
@@ -2028,7 +2039,7 @@ impl Running {
                     self.meet(stream, theirs, addr, true, dial.stranger);
                 }
                 (Some(dial), Err(unmet)) => {
-                    self.leave_alone(addr, !unmet.reached, dial.stranger);
+                    self.leave_alone(addr, !unmet.reached, dial.stranger, false);
                     // It may be behind a router that lets nothing in: one that told
                     // of it may bring us together. Not twice over for the one peer;
                     // and not one that was there and would not have us, which is so
@@ -2664,14 +2675,14 @@ impl Running {
     }
 
     /// A peer is not to be tried again for a while, longer each time.
-    fn leave_alone(&mut self, addr: SocketAddr, unreached: bool, stranger: bool) {
+    fn leave_alone(&mut self, addr: SocketAddr, unreached: bool, stranger: bool, idle: bool) {
         let times = self.tried.get(&addr).map_or(0, |tried| tried.times) + 1;
         // Those left alone longest ago have had their rest, whatever it was.
         if self.tried.len() >= MOST_TRIED {
             self.tried.retain(|_, tried| tried.at.elapsed() < LONGEST_REDIAL);
         }
         if self.tried.len() < MOST_TRIED {
-            self.tried.insert(addr, Tried { at: Instant::now(), times, unreached, stranger });
+            self.tried.insert(addr, Tried { at: Instant::now(), times, unreached, stranger, idle });
         }
     }
 
@@ -2679,10 +2690,16 @@ impl Running {
     fn part(&mut self, key: PeerKey) {
         if let Some(conn) = self.lines.remove(&key) {
             self.went(key, &conn);
+            // Of two that want nothing, whichever lets the other go first: it is the
+            // same parting, and is remembered as the same.
+            let idle = match &self.what {
+                What::Here(whole) => whole.torrent.peer(key).is_some_and(|peer| peer.seed || peer.upload_only),
+                _ => false,
+            };
             match (conn.seed, conn.listens) {
                 (Some(seed), _) => self.seed_over(seed, false),
                 // Where it can be gone to, which is not where one that came came from.
-                (None, Some(listens)) => self.leave_alone(listens, false, conn.stranger),
+                (None, Some(listens)) => self.leave_alone(listens, false, conn.stranger, idle),
                 (None, None) => {}
             }
             let now = self.now();
@@ -2704,7 +2721,7 @@ impl Running {
     }
 
     /// One that lied is let go, and nothing from where it is is taken again.
-    fn shut_out(&mut self, peer: PeerKey, lied: bool) {
+    fn shut_out(&mut self, peer: PeerKey, lied: bool, idle: bool) {
         let Some(conn) = self.lines.remove(&peer) else {
             // It went of itself a moment before it was to be let go.
             if lied {
@@ -2720,7 +2737,7 @@ impl Running {
             self.banned.insert(conn.addr.ip());
         }
         if let Some(listens) = conn.listens {
-            self.leave_alone(listens, false, conn.stranger);
+            self.leave_alone(listens, false, conn.stranger, idle);
         }
     }
 
@@ -2832,8 +2849,8 @@ impl Running {
         while let What::Asking(fetch) = &mut self.what {
             match fetch.poll() {
                 Some(metadata::Output::Send { peer, message }) => self.say(peer, message),
-                Some(metadata::Output::Lied { peer }) => self.shut_out(peer, true),
-                Some(metadata::Output::NoUse { peer }) => self.shut_out(peer, false),
+                Some(metadata::Output::Lied { peer }) => self.shut_out(peer, true, false),
+                Some(metadata::Output::NoUse { peer }) => self.shut_out(peer, false, false),
                 Some(metadata::Output::Done(bytes)) => self.described(bytes),
                 None => break,
             }
@@ -2896,7 +2913,7 @@ impl Running {
                         }
                     }
                 }
-                Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied),
+                Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
                 Output::Punch { addr } => self.punch(addr),
@@ -2949,9 +2966,14 @@ impl Running {
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
             let forward = self.came_forward.pop_front();
-            let vouched = if forward.is_none() && fetching { self.known.pop_front() } else { None };
-            let heard =
-                if forward.is_none() && vouched.is_none() && fetching { self.hearsay.pop_front() } else { None };
+            // One that wants nothing goes to those it hears of all the same: one of them
+            // may want what is here and be unable to come for it, being behind a router
+            // that lets nobody in. But only while half its places are empty: the rest are
+            // for those that come, who are known to want something of us.
+            let places = if fetching { config.most_peers } else { config.most_peers.div_ceil(2) };
+            let further = forward.is_none() && self.lines.len() + self.dialing.len() < places;
+            let vouched = if further { self.known.pop_front() } else { None };
+            let heard = if further && vouched.is_none() { self.hearsay.pop_front() } else { None };
             let Some(addr) = forward.or(vouched).or(heard) else { break };
             self.queued.remove(&addr);
             // Shut out, here, or found to be ourselves, by any torrent, while it waited.
@@ -3247,6 +3269,22 @@ mod tests {
         assert!(
             !a_node_is_for("[2001:4860::7]:6881".parse().unwrap()) && !a_node_is_for("[::1]:6881".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn one_that_wanted_nothing_is_left_alone_longest_by_one_that_wants_nothing_either() {
+        let tried = |times, idle| Tried { at: Instant::now(), times, unreached: false, stranger: false, idle };
+        // Twice as long each time, whoever it was and whoever asks; and no longer than so long.
+        for wanting in [true, false] {
+            assert_eq!(tried(1, false).rest(wanting), FIRST_REDIAL);
+            assert_eq!(tried(3, false).rest(wanting), 4 * FIRST_REDIAL);
+            assert_eq!(tried(u32::MAX, false).rest(wanting), LONGEST_REDIAL);
+        }
+        // One that had all it would have, to one that has something to fetch, is one
+        // that may have it: it rests as any other does. To one that has not, it is
+        // nobody to go to, for as long as anyone is left alone.
+        assert_eq!(tried(1, true).rest(true), FIRST_REDIAL);
+        assert_eq!(tried(1, true).rest(false), LONGEST_REDIAL);
     }
 
     #[test]

@@ -182,6 +182,20 @@ not a peer that would have us, is not asked for at all. The same is done for oth
 told to go to one another when one asks. Where the two then each have a connection to
 the other, one is kept, as below.
 
+**One that has everything goes to those it hears of.** A torrent with nothing left
+to fetch asks its trackers who is there as well, for half as many as one that fetches
+does, and goes to those they, the DHT, a peer or the user tell of: one of them may
+want what is here and be unable to come for it, behind a router that lets nobody in;
+and one that cannot be reached is asked for of a peer that knows both, as above. It
+goes while half its places for peers are empty (`Config::most_peers`), the rest being
+for those that come, who are known to want something; those on its own network that
+said they have the torrent are gone to whatever. Whoever turns out to want nothing
+either is parted from, whichever of the two says so first, and is not gone back to
+for an hour, whoever tells of it again, unless more of the torrent is wanted by
+then. One a peer says has everything is not gone to at all by one that wants nothing:
+that is a stranger's word, and all it costs to be lied to is that we wait for that
+one to come to us.
+
 **A file is read while it comes.** `Handle::stream` gives a file of the torrent as
 something to read and to go about in (`FileStream`), for whatever plays it: the
 engine's own address for players, or anything else. What it asks for and is here is
@@ -554,6 +568,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   seconds, by whichever end is held and whether it is the client or the torrent; held
   to ten thousand and then to nothing, they come at once from then; and nothing comes
   twice for having been kept waiting.
+- One that has a torrent whole, started after one that wants it and knows of nobody,
+  is told of that one by the tracker of both and goes to it: all of it is there, and
+  the two part; told of it again, the first does not go back.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -631,8 +648,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of the DHT: nodes over IPv6 (BEP 32), a number for the node that goes by its address
   (BEP 42), and the real network. Everything above was measured on this machine; no
   router outside has been asked anything yet.
-- A seed going to the peers it hears of, other than those on its own network that said
-  they have the torrent: one that has everything waits to be come to.
+- Of one that has everything going to those it hears of: that one of them wants
+  nothing either is known only by going to it, once an hour, and is forgotten when
+  the torrent is stopped; and what a peer said of who has everything, while there was
+  nothing to fetch, is not there when more is wanted after all.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
 - Peers a magnet link names by name and not by number (`x.pe=host:port`).
@@ -643,10 +662,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not wanted is not opened: it is to be chosen first.
 - Of making torrents: those of the second version, and of both; filler between the
   files, so that each begins a piece; and hashing on more threads than one.
-- Of a proxy: a torrent that is whole going to those that want it, where nobody
-  can come to it (a tracker asked through the proxy is told the proxy's address,
-  and the port we listen at here, which is not there: so a torrent that is whole,
-  with trackers alone to find it by, is found by nobody); a web seed asked by its
+- Of a proxy: a port at the proxy for those that would come to us (a tracker asked
+  through the proxy is told the proxy's address, and the port we listen at here,
+  which is not there: so nobody comes, and a torrent that is whole is given to those
+  it goes to itself, of whom its trackers tell it, and to no others); a web seed asked by its
   name through a proxy that looks names up, for whoever says the proxy is to be
   believed about where names lead; anything over UDP through it (what SOCKS5 calls UDP ASSOCIATE, which
   few proxies have), and so trackers over UDP, uTP and the DHT through it; a proxy

@@ -1043,8 +1043,13 @@ impl Torrent {
                         self.punch.heard_of(*addr, key);
                     }
                 }
-                if !told.is_empty() {
-                    let addrs = told.into_iter().map(|(addr, _)| addr).collect();
+                // One that wants nothing more has no use for one said to want nothing
+                // either: they would meet to part. It is the word of a stranger, and
+                // all it costs to be lied to is that we wait for that one to come to us.
+                let idle = self.picker.is_finished();
+                let addrs: Vec<SocketAddr> =
+                    told.into_iter().filter(|(_, flags)| !(idle && flags.seed())).map(|(addr, _)| addr).collect();
+                if !addrs.is_empty() {
                     self.out.push_back(Output::Peers { from: key, addrs });
                 }
             }
@@ -2201,6 +2206,26 @@ mod tests {
         assert_eq!(drain(&mut torrent), [Output::Peers { from: PeerKey(2), addrs: vec![addr(8, 6881)] }]);
         torrent.message(PeerKey(2), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(125_000));
         assert_eq!(drain(&mut torrent), []);
+    }
+
+    #[test]
+    fn one_that_wants_nothing_is_not_sent_to_those_a_peer_says_want_nothing_either() {
+        use crate::wire::PexMessage;
+        let addr = |last: u8| SocketAddr::from(([10, 0, 0, last], 6881));
+        let added = vec![(addr(8), PexFlags(PexFlags::SEED)), (addr(9), PexFlags(0))];
+        let list = PexMessage { added, dropped: vec![] }.encode();
+        let hears = |have: Bitfield| {
+            let mut torrent = Torrent::new(layout(), &have, Config { exchange: true, ..Config::default() });
+            torrent.peer_connected(PeerKey(1), Hello { addr: Some(addr(1)), dialed: true, ..FAST }, at(0));
+            drain(&mut torrent);
+            torrent.message(PeerKey(1), &Message::Extended { id: exchange::OUR_ID, payload: &list }, at(1));
+            drain(&mut torrent)
+        };
+        // With something to fetch, either may have it: both are somewhere to go.
+        let both = Output::Peers { from: PeerKey(1), addrs: vec![addr(8), addr(9)] };
+        assert_eq!(hears(Bitfield::new(PIECES)), [both]);
+        // With nothing to fetch, only the one that may want what is here.
+        assert_eq!(hears(Bitfield::full(PIECES)), [Output::Peers { from: PeerKey(1), addrs: vec![addr(9)] }]);
     }
 
     #[test]

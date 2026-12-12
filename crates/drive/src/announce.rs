@@ -47,6 +47,9 @@ const FIRST_RETRY: Duration = Duration::from_secs(30);
 const LONGEST_RETRY: Duration = Duration::from_secs(30 * 60);
 /// How many peers a tracker is asked for.
 const WANT: u32 = 100;
+/// And how many by one that has nothing left to fetch: half its places are for those
+/// it goes to, and of those a tracker tells of many want nothing either.
+const WANT_WITH_NOTHING_LEFT: u32 = 50;
 /// How soon after it was last asked a tracker is asked by hand, if it did not say how
 /// soon it may be.
 const BY_HAND_AFTER: Duration = Duration::from_secs(60);
@@ -766,7 +769,13 @@ impl Tier {
 
     async fn tell(&self, url: &str, event: Event, tracker_id: Option<&[u8]>) -> Result<Answer, String> {
         let Counters { uploaded, downloaded, left } = *self.counters.borrow();
-        let want = if left == 0 || event == Event::Stopped { 0 } else { WANT };
+        // One with nothing left to fetch asks who is there as well, and for fewer: it
+        // goes to those that cannot come to it (`Running::dial`).
+        let want = match (event, left) {
+            (Event::Stopped, _) => 0,
+            (_, 0) => WANT_WITH_NOTHING_LEFT,
+            _ => WANT,
+        };
         let Tier { swarm, peer_id, port, key, .. } = *self;
         let announce = Announce { swarm, peer_id, port, uploaded, downloaded, left, event, want, key };
         ask(url, &announce, tracker_id, &self.way).await

@@ -125,12 +125,14 @@ struct Swarms {
 }
 
 impl Swarms {
-    /// Takes a peer in and gives the others of its swarm, as trackers write them.
-    fn announce(&mut self, swarm: &[u8], from: SocketAddrV4, told: Told) -> Vec<u8> {
+    /// Takes a peer in and gives the others of its swarm, as trackers write them: as
+    /// many as it asks for and no more.
+    fn announce(&mut self, swarm: &[u8], from: SocketAddrV4, told: Told, want: usize) -> Vec<u8> {
         let peers = self.peers.entry(swarm.to_vec()).or_default();
         let others: Vec<u8> = peers
             .iter()
             .filter(|peer| **peer != from)
+            .take(want)
             .flat_map(|peer| [&peer.ip().octets()[..], &peer.port().to_be_bytes()].concat())
             .collect();
         if told.event == "stopped" {
@@ -191,6 +193,7 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                     &unpercent(asked["info_hash"]),
                     SocketAddrV4::new(*from.ip(), port),
                     told,
+                    asked["numwant"].parse().unwrap(),
                 );
                 // And where it saw whoever asks, as some trackers say (BEP 24).
                 let seen_at = Item::from(&from.ip().octets()[..]);
@@ -234,6 +237,7 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
                     &packet[16..36],
                     SocketAddrV4::new(*from4.ip(), port),
                     Told { port, event, left },
+                    u32::from_be_bytes(packet[92..96].try_into().unwrap()) as usize,
                 );
                 reply.extend([0, 0, 0, 1]);
                 reply.extend(&packet[12..16]);
@@ -2062,6 +2066,58 @@ async fn how_it_stands_with_each_peer_is_said_while_a_torrent_comes() {
     assert_eq!(leech.peers().await, Ok(Vec::new()));
     leech.stop().await;
     same(&seed_dir.join("files/shown"), &leech_dir.join("files/shown"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_that_has_everything_goes_to_those_it_hears_of_who_have_not_heard_of_it() {
+    let (seed_dir, leech_dir) = (scratch("goes-seed"), scratch("goes-leech"));
+    let (tracker, swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 31))];
+    let torrent = make(&seed_dir.join("files"), "gone-to", &files, 32 * 1024, &[&[tracker]]);
+
+    // The one that wants it is there first, and its tracker knows of nobody to tell it
+    // of: nor will it ask again for half an hour. It takes it slowly enough, when it
+    // comes, to be looked at.
+    let leeching = client().await;
+    let slowly = Add { limits: SpeedLimits::of(128 * 1024, 0), ..adding(&torrent, &leech_dir, Start::Journal) };
+    let mut leech = leeching.add(slowly).await.unwrap();
+    until(&mut leech, |stats| {
+        matches!(stats.trackers[..], [Tracker { state: TrackerState::Answered { peers: 0, .. }, .. }])
+    })
+    .await;
+    assert_eq!(leech.stats().peers, 0);
+
+    // The one that has it all asks who is there as well, is told of the first, and goes
+    // to it: which is how it comes, where the first could not have been come to.
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    let stats = until(&mut leech, |stats| stats.downloaded > 0 && stats.peers == 1).await;
+    assert!(stats.left > 0);
+    let peers = leech.peers().await.unwrap();
+    let [peer] = &peers[..] else { panic!("{peers:?}") };
+    assert_eq!((peer.we_went, peer.id), (false, seeding.peer_id()));
+    let peers = seed.peers().await.unwrap();
+    let [peer] = &peers[..] else { panic!("{peers:?}") };
+    assert_eq!((peer.addr.port(), peer.we_went, peer.id), (leeching.port(), true, leeching.peer_id()));
+
+    // All of it is here; and the two, wanting nothing of each other, part. Told of the
+    // other again, by whoever likes, the one that had it all does not go back to it.
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.peers == 0).await;
+    until(&mut seed, |stats| stats.peers == 0).await;
+    seed.add_peers(vec![([127, 0, 0, 1], leeching.port()).into()]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!((seed.stats().peers, seed.stats().known, leech.stats().peers), (0, 0, 0));
+    // Of the two it was the one with nothing left that asked its tracker for fewer.
+    let asked: Vec<(u16, u64)> = swarms.lock().unwrap().told.iter().map(|told| (told.port, told.left)).collect();
+    assert!(asked.contains(&(seeding.port(), 0)) && asked.contains(&(leeching.port(), 2 * 1024 * 1024)), "{asked:?}");
+    leech.stop().await;
+    same(&seed_dir.join("files/gone-to"), &leech_dir.join("files/gone-to"), &files);
     seed.stop().await;
     for dir in [seed_dir, leech_dir] {
         fs::remove_dir_all(dir).unwrap();
