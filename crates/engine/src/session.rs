@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use torrent_core::{
     Sha1Digest, Sha256Digest,
     ids::{self, InfoHash},
+    magnet::Magnet,
     metainfo::{Info, Limits, Metainfo},
 };
 use torrent_drive::{Add, Check, Client, Config, Folder, Handle, SpeedLimits, Start, Stats, Wanted};
@@ -38,6 +39,9 @@ const LIST: &str = "list.json";
 /// one the engine under this keeps what it writes down in.
 const GIVEN: &str = "given";
 const KEPT: &str = "kept";
+/// The folder a torrent that is only looked at is given for its files: it wants none
+/// of them, and nothing is made in it.
+const LOOKED: &str = "looked";
 
 /// Which of a torrent's files are wanted, as it is kept.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -329,6 +333,34 @@ impl Drop for Busy<'_> {
 }
 
 const NOT_IN_THE_LIST: &str = "the torrent is not in the list any more";
+const IN_THE_LIST: &str = "the torrent is in the list already";
+const BUSY: &str = "the torrent is being added or taken away at this moment";
+
+/// A torrent being looked at: in the client until it is known what it is, and kept
+/// from being added meanwhile. Whoever asked and waits no longer lets go of this, and
+/// with it of the torrent, of which nothing is kept then.
+struct Looking {
+    session: Arc<Session>,
+    id: [u8; 20],
+    handle: Option<Handle>,
+}
+
+impl Drop for Looking {
+    fn drop(&mut self) {
+        let (session, id) = (self.session.clone(), self.id);
+        let free = move || {
+            session.busy.lock().unwrap().remove(&id);
+        };
+        match (self.handle.take(), tokio::runtime::Handle::try_current()) {
+            // Nobody adds it before nothing is left of it as it was looked at.
+            (Some(handle), Ok(runtime)) => drop(runtime.spawn(async move {
+                let _ = handle.remove(false).await;
+                free();
+            })),
+            _ => free(),
+        }
+    }
+}
 
 impl Session {
     /// Starts a client and puts in it the torrents of the list in `state`, those that
@@ -425,7 +457,7 @@ impl Session {
             // One being taken away is in the list until it has been, and is not
             // given as one that is here.
             if busy.contains(&id) {
-                return Err("the torrent is being added or taken away at this moment".to_owned());
+                return Err(BUSY.to_owned());
             }
             if let Some(here) = torrents.values().find(|here| here.hash.id() == id) {
                 return Ok((here.clone(), true));
@@ -469,6 +501,71 @@ impl Session {
         self.torrents.write().unwrap().insert(order, added.clone());
         self.save();
         Ok((added, false))
+    }
+
+    /// Finds out what the torrent of a link is, without adding it: it is asked of
+    /// its peers, which is as long as it takes one of them to answer, and goes on
+    /// for as long as whoever asked waits. Nothing of the torrent is fetched, and no
+    /// file of it made.
+    ///
+    /// What it is, is kept: one added after by its hash, with no file, is known at
+    /// once and asks nobody again. One that is not added is let go of
+    /// ([`Session::let_go`]). Not of one that is in the list, or is being added,
+    /// taken away or looked at at this moment.
+    pub async fn look_at(self: &Arc<Self>, link: &Magnet) -> Result<Arc<Info>, String> {
+        let id = link.info_hash.id();
+        {
+            let torrents = self.torrents.read().unwrap();
+            let mut busy = self.busy.lock().unwrap();
+            if busy.contains(&id) {
+                return Err(BUSY.to_owned());
+            }
+            if torrents.values().any(|here| here.hash.id() == id) {
+                return Err(IN_THE_LIST.to_owned());
+            }
+            busy.insert(id);
+        }
+        let mut looking = Looking { session: self.clone(), id, handle: None };
+        let add = Add {
+            start: Start::Journal,
+            folder: Folder::Own,
+            files: Wanted::Only(Vec::new()),
+            ..Add::magnet(link, self.state.join(LOOKED), self.state.join(KEPT))
+        };
+        let handle = looking.handle.insert(self.client.add(add).await.map_err(|e| e.to_string())?);
+        handle.described().await?;
+        let info = handle.info().await?;
+        // It is taken out of the client with what it is kept, to the end whoever
+        // waits: and may be added when that is done, not before.
+        let stopped = through(async move {
+            if let Some(handle) = looking.handle.take() {
+                handle.stop().await;
+            }
+        });
+        stopped.await?;
+        Ok(info)
+    }
+
+    /// Lets go of what was kept of a torrent that was looked at ([`Session::look_at`])
+    /// and is not to be added. Nothing is done of one that is in the list, or is
+    /// being added, taken away or looked at at this moment.
+    pub async fn let_go(self: &Arc<Self>, hash: InfoHash) {
+        let id = hash.id();
+        {
+            let torrents = self.torrents.read().unwrap();
+            let mut busy = self.busy.lock().unwrap();
+            if busy.contains(&id) || torrents.values().any(|here| here.hash.id() == id) {
+                return;
+            }
+            busy.insert(id);
+        }
+        let session = self.clone();
+        let _ = through(async move {
+            let _busy = Busy(&session.busy, id);
+            let kept = session.state.join(KEPT);
+            let _ = tokio::task::spawn_blocking(move || torrent_drive::forget(&kept, hash, None, None)).await;
+        })
+        .await;
     }
 
     /// Stops a torrent: it has to do with nobody from then, with what was written of
@@ -1306,6 +1403,66 @@ mod tests {
             let kept = |folder: &str| fs::read_dir(dir.join(state).join(folder)).map(|kept| kept.count()).unwrap_or(0);
             assert_eq!((kept(GIVEN), kept(KEPT)), (0, 0), "{state}");
             assert!(Session::start(alone(), dir.join(state)).await.unwrap().all().is_empty());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_links_torrent_is_looked_at_and_is_known_when_it_is_added_after() {
+        let dir = scratch("look");
+        let source = dir.join("seed/files");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.bin"), vec![7u8; 100_000]).unwrap();
+        fs::write(source.join("b.bin"), vec![9u8; 40_000]).unwrap();
+        let (file, read) =
+            torrent_drive::make(&source, Making { piece_length: 32 * 1024, ..Making::default() }, |_, _| true).unwrap();
+        let id = read.info_hash.id();
+        let seeding = Session::start(alone(), dir.join("seed/state")).await.unwrap();
+        let (seed, _) = seeding.add(New { unread: true, ..new(&file, &read, &source) }).await.unwrap();
+        until("the files read", &seeding, || seed.stats().finished).await;
+
+        let state = dir.join("leech/state");
+        let leeching = Session::start(alone(), state.clone()).await.unwrap();
+        let kept = || fs::read_dir(state.join(KEPT)).map(|kept| kept.count()).unwrap_or(0);
+        let link = |peer: u16| {
+            Magnet::parse(&format!("magnet:?xt=urn:btih:{}&dn=looked&x.pe=127.0.0.1:{peer}", ids::to_hex(&id))).unwrap()
+        };
+        // It is known by what the link says of it, which is the one hash.
+        let hash = link(1).info_hash;
+        // With nobody to ask, whoever waits no longer leaves nothing of it behind:
+        // and it is looked at again, or added, as one never seen.
+        let nobody = tokio::time::timeout(Duration::from_millis(300), leeching.look_at(&link(1))).await;
+        assert!(nobody.is_err());
+        until("nothing of it left", &leeching, || kept() == 0 && leeching.busy.lock().unwrap().is_empty()).await;
+        // Asked of one that has it, it is known: by its files, and with nothing of
+        // it fetched and nothing made where files would go. It is not in the list.
+        let looked = leeching.look_at(&link(seeding.client().port())).await.unwrap();
+        let files: Vec<u64> = looked.files.iter().map(|file| file.length).collect();
+        assert_eq!((looked.name.as_str(), files), ("files", vec![100_000, 40_000]));
+        let made = fs::read_dir(state.join(LOOKED)).map(|made| made.count()).unwrap_or(0);
+        assert!(leeching.all().is_empty() && made == 0 && kept() > 0);
+        // Added after, stopped, by its hash alone: it has to do with nobody, and is
+        // known all the same, by what was kept of it.
+        let by_hash = New { torrent: None, hash, paused: true, ..new(&file, &read, &dir.join("leech/files")) };
+        let (leech, _) = leeching.add(by_hash).await.unwrap();
+        let stats = leech.stats();
+        assert_eq!((stats.described, stats.name.as_deref(), stats.size, stats.have), (true, Some("files"), 140_000, 0));
+        // One that is in the list is not looked at, nor let go of.
+        assert_eq!(leeching.look_at(&link(1)).await.map(drop), Err(IN_THE_LIST.to_owned()));
+        leeching.let_go(hash).await;
+        assert!(kept() > 0 && leeching.get(&id).is_some());
+        // And it comes when it is started.
+        leeching.resume(&leech).await.unwrap();
+        leech.tell_of(vec![([127, 0, 0, 1], seeding.client().port()).into()]).await;
+        until("all of it", &leeching, || leech.stats().finished).await;
+        assert_eq!(leeching.remove(&leech, true).await, Ok(Vec::new()));
+        // One that was looked at and is not added is let go of, and nothing is kept.
+        leeching.look_at(&link(seeding.client().port())).await.unwrap();
+        assert!(kept() > 0);
+        leeching.let_go(hash).await;
+        assert_eq!(kept(), 0);
+        for session in [leeching, seeding] {
+            session.close().await;
         }
         fs::remove_dir_all(dir).unwrap();
     }
