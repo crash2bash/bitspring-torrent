@@ -354,6 +354,22 @@ never the folder the torrent was kept in. The journal stays where it is, which i
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
 
+**A torrent is taken away, with its files if that is asked.** `Handle::remove`
+stops a torrent as `Handle::stop` does and keeps nothing of it for another time:
+the journal, what peers gave of what it is, and what was kept apart of files that
+were not wanted. Added again it is one never seen, and its files are read to find
+what is here. With its files, those the torrent names are taken away where they are
+kept now, and the folders left with nothing in them, up to the folder the torrent
+was added to and not that. Only what the torrent names goes, by the names it is
+written under: what somebody else put beside its files stays, and the folder it is
+in with it; a folder where a file would be is not the torrent's, and is said to be
+there still; a name that leads somewhere else is taken away, and what it leads to
+is not. A file that would not go is named to whoever asked. If its files are being
+taken to another folder just then, that is waited for, and they are taken away from
+where they went: what the disk has still to say when a torrent stops is heard,
+which is also how whoever asked for the move hears what came of it, and not that
+the torrent was stopped.
+
 **A tracker on this machine or a network of somebody's own is asked only where that
 is said.** A torrent names its trackers, and one "at" 127.0.0.1 or 192.168.1.1 is a
 stranger's way to what only this machine can reach: so such a one is not asked
@@ -881,6 +897,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   when the files are written; and on Windows, giving a file the new name in place
   of the old where it has no second one (exFAT), which is asked of the system
   itself there and not through what Rust has: until then such a move is a copy.
+- Of taking a torrent away: the files of one whose files are in two places, a move
+  having failed half way, which are taken away from the one it was last known to
+  be in; what a crash left beside a journal or a description that was being
+  written, which has another name; and telling a file that the torrent wrote from
+  one that was there before under its name, which is the torrent's file either way.
 - Of reading the files again: reading only some of them; going on, the next time,
   from where a reading that was given up had come to; reading more files than
   one at once, where they are on disks that are not one; and what the last reading

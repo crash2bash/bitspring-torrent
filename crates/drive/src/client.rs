@@ -371,6 +371,12 @@ pub(crate) enum Event {
         answer: oneshot::Sender<Result<Vec<PathBuf>, String>>,
     },
     Stop,
+    /// Whoever has the torrent wants it stopped and nothing kept of it: nor its
+    /// files, if that is said.
+    Remove {
+        files: bool,
+        answer: oneshot::Sender<Result<Vec<PathBuf>, String>>,
+    },
 }
 
 /// What may be said and asked of a torrent's files.
@@ -610,6 +616,30 @@ const BEFORE_IT_IS_KNOWN: u32 = Decoder::DEFAULT_MAX_MESSAGE;
 /// is how a tracker knows a seed.
 const LEFT_UNKNOWN: u64 = 16 * 1024;
 
+/// Where it is written down which pieces of a torrent are here.
+fn journal_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
+    state.join(format!("{}.journal", torrent_core::ids::to_hex(swarm)))
+}
+
+/// Takes away all that is kept of a torrent from one run to the next, and its files
+/// with it if what they are is given: the files that are still there are said.
+fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info)>) -> io::Result<Vec<PathBuf>> {
+    let journal = journal_path(state, swarm);
+    // The journal first: without it nothing is believed of the files, whatever
+    // becomes of the rest.
+    for kept in [journal.clone(), description_path(state, swarm), torrent_path(state, swarm)] {
+        match std::fs::remove_file(&kept) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    crate::disk::take_parts_away(&journal);
+    match files {
+        Some((dir, info)) => crate::disk::take_away(dir, info),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Where a torrent's description is kept once peers have given it.
 fn description_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
     state.join(format!("{}.info", torrent_core::ids::to_hex(swarm)))
@@ -735,7 +765,7 @@ struct Open {
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
     let Open { swarm, dir, state, start, chosen, events, disk, off, heard, behind } = with;
-    let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
+    let journal = journal_path(&state, &swarm);
     let report = move |done| match done {
         // How far it has come is said to whoever is listening, and not waited with.
         Done::Checking { .. } if heard => drop(events.try_send(Event::Disk(disk, done))),
@@ -1242,6 +1272,8 @@ impl Client {
             again: false,
             check,
             moving: None,
+            removing: None,
+            unopened: None,
             before: Before::default(),
             stats: stats_out,
             phase: phase_out,
@@ -1296,6 +1328,10 @@ impl Drop for Client {
         }
     }
 }
+
+/// Who is told which of a torrent's files are still where they were, of those that
+/// were to be there no more.
+type Left = oneshot::Sender<Result<Vec<PathBuf>, String>>;
 
 /// What is wanted of a torrent's trackers.
 pub(crate) enum OfTrackers {
@@ -1524,6 +1560,26 @@ impl Handle {
     pub async fn stop(self) {
         let _ = self.events.send(Event::Stop).await;
         let _ = self.task.await;
+    }
+
+    /// Stops it as [`Handle::stop`] does, and keeps nothing of it for another time:
+    /// what was written down of which pieces are here, what peers gave of what it
+    /// is, and what was kept apart of files that were not wanted. Added again, it is
+    /// one never seen, whose files are read to find what is here.
+    ///
+    /// With `files`, its files are taken away as well: those the torrent names, where
+    /// they are kept now, and the folders that are left empty by it, but not the
+    /// folder it was added to. Nothing else that is in those folders is touched, and
+    /// a folder with something in it stays. This gives the files that are there still
+    /// for all that: none, as a rule. Of a torrent that is not known yet there are no
+    /// files to take.
+    pub async fn remove(self, files: bool) -> Result<Vec<PathBuf>, String> {
+        let stopped = || "the torrent was stopped".to_owned();
+        let (answer, answered) = oneshot::channel();
+        let asked = self.events.send(Event::Remove { files, answer }).await;
+        let _ = self.task.await;
+        asked.map_err(|_| stopped())?;
+        answered.await.map_err(|_| stopped())?
     }
 }
 
@@ -2112,6 +2168,12 @@ struct Running {
     /// Its files are being taken to another folder.
     /// Its files are being taken to another folder: how far that has come.
     moving: Option<Arc<Carried>>,
+    /// It is stopped to have nothing kept of it: whether its files are not to be
+    /// kept either, and who is told what came of it.
+    removing: Option<(bool, Left)>,
+    /// What it is, of one whose files could not be opened: they are its files all
+    /// the same, to whoever wants them taken away.
+    unopened: Option<Arc<Info>>,
     /// What it had done before its files were last read again.
     before: Before,
     stats: watch::Sender<Stats>,
@@ -2366,7 +2428,10 @@ impl Running {
                         (Ok((disk, have, check)), What::Opening(info, _)) => {
                             self.begin(info.clone(), disk, &have, check)
                         }
-                        (Err(error), _) => {
+                        (Err(error), what) => {
+                            if let What::Opening(info, _) = what {
+                                self.unopened = Some(info.clone());
+                            }
                             // Not to be waited on again: it has said all it will.
                             self.what = What::Still;
                             (self.checking, self.again) = (None, false);
@@ -2379,7 +2444,7 @@ impl Running {
             self.act();
             self.dial();
         }
-        self.wind_up().await;
+        self.wind_up(coming).await;
     }
 
     /// Something happened. `false` is "stop".
@@ -2561,6 +2626,10 @@ impl Running {
             Event::Seeds(true, urls, answer) => drop(answer.send(self.add_seeds(urls))),
             Event::Seeds(false, urls, answer) => drop(answer.send(Ok(self.remove_seeds(&urls)))),
             Event::Stop => return false,
+            Event::Remove { files, answer } => {
+                self.removing = Some((files, answer));
+                return false;
+            }
         }
         true
     }
@@ -3844,7 +3913,7 @@ impl Running {
     }
 
     /// Stops: the trackers are told, the peers let go, and what was written made safe.
-    async fn wind_up(mut self) {
+    async fn wind_up(mut self, mut coming: mpsc::Receiver<Event>) {
         // Files that are being read to find what is here are read no further, from
         // now: it may be as long as reading all of them, and nothing is lost by it.
         self.off.store(true, Ordering::Relaxed);
@@ -3861,9 +3930,14 @@ impl Running {
         self.trackers.part().await;
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
+        let mut info = self.unopened.take();
         let disk = match std::mem::replace(&mut self.what, What::Still) {
-            What::Opening(_, opening) => opening.await.ok().and_then(Result::ok).map(|(disk, ..)| disk),
+            What::Opening(opened, opening) => {
+                info = Some(opened);
+                opening.await.ok().and_then(Result::ok).map(|(disk, ..)| disk)
+            }
             What::Here(mut whole) => {
+                info = Some(whole.info.clone());
                 let disk = whole.disk.take();
                 self.what = What::Here(whole);
                 disk
@@ -3871,10 +3945,43 @@ impl Running {
             What::Asking(_) | What::Still => None,
         };
         if let Some(disk) = disk {
-            let _ = tokio::task::spawn_blocking(move || disk.close()).await;
+            // What the disk still has to say is heard while it is closed: it waits
+            // to say it, and would wait for ever with nobody listening. Of a move
+            // that was under way, where the files are now, which whoever asked for
+            // it is told as well.
+            let mut closing = tokio::task::spawn_blocking(move || disk.close());
+            loop {
+                tokio::select! {
+                    _ = &mut closing => break,
+                    event = coming.recv() => self.moved(event),
+                }
+            }
+        }
+        while let Ok(event) = coming.try_recv() {
+            self.moved(Some(event));
         }
         self.shared.forget(&self.swarm);
+        if let Some((files, answer)) = self.removing.take() {
+            let (state, swarm, dir) = (self.state.clone(), self.swarm, self.dir.clone());
+            let taken = tokio::task::spawn_blocking(move || {
+                let files = info.as_deref().filter(|_| files).map(|info| (dir.as_path(), info));
+                take_away(&state, &swarm, files).map_err(|error| error.to_string())
+            });
+            let taken = taken.await.unwrap_or_else(|_| Err("the files could not be gone to".to_owned()));
+            let _ = answer.send(taken);
+        }
         self.tell();
+    }
+
+    /// Of what comes when the torrent takes nothing more: where its files were taken.
+    fn moved(&mut self, event: Option<Event>) {
+        if let Some(Event::Disk(_, Done::Moved { to, result, answer })) = event {
+            self.moving = None;
+            if result.is_ok() {
+                self.dir = to;
+            }
+            let _ = answer.send(result);
+        }
     }
 }
 

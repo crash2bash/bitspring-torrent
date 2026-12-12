@@ -3453,6 +3453,82 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_is_taken_away_with_what_was_kept_of_it_and_with_its_files_if_that_is_asked() {
+    let (seed_dir, dir) = (scratch("remove-seed"), scratch("remove"));
+    // The piece the first file ends in holds the beginning of the second, which is
+    // not wanted: that much of it is kept apart, beside the journal.
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["one", "a.bin"], bytes(100_000, 71)),
+        (&["one", "deep", "b.bin"], bytes(70_000, 72)),
+        (&["c.bin"], bytes(50_000, 73)),
+    ];
+    let torrent = make(&seed_dir.join("files"), "taken", &files, 32 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let from = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let kept = |dir: &Path| fs::read_dir(dir.join("state")).map(|kept| kept.count()).unwrap_or(0);
+    let at = |name: &str| dir.join("files/taken").join(name);
+
+    let leeching = client().await;
+    let wanted = Add { files: Wanted::Only(vec![0, 2]), peers: from.clone(), ..adding(&torrent, &dir, Start::Check) };
+    let mut leech = leeching.add(wanted.clone()).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.disk_waiting == 0).await;
+    assert!(at("one/a.bin").exists() && at("c.bin").exists() && !at("one/deep/b.bin").exists());
+    assert!(kept(&dir) >= 2, "a journal, and what is kept apart");
+    // Something of somebody's is beside its files, and beside its folder.
+    fs::write(at("one/theirs"), b"somebody's").unwrap();
+    fs::write(dir.join("files/beside"), b"somebody's").unwrap();
+
+    // Without its files: they stay as they are, and nothing else is kept. It is one
+    // never seen when it is added again, and is here all the same once its files
+    // are read: what was kept apart is fetched again.
+    assert_eq!(leech.remove(false).await, Ok(Vec::new()));
+    assert_eq!(kept(&dir), 0);
+    assert!(fs::read(at("one/a.bin")).unwrap() == files[0].1 && fs::read(at("c.bin")).unwrap() == files[2].1);
+    let mut leech = leeching.add(wanted.clone()).await.unwrap();
+    whole(&mut leech).await;
+    // The two pieces that have something of the file that is not wanted in them.
+    assert_eq!(leech.stats().downloaded, 2 * 32 * 1024);
+
+    // With its files: they are gone, and the folders they left empty; what is
+    // somebody's is where it was, and so is the folder torrents are added to.
+    assert_eq!(leech.remove(true).await, Ok(Vec::new()));
+    assert_eq!(kept(&dir), 0);
+    assert!(!at("one/a.bin").exists() && !at("c.bin").exists() && !at("one/deep").exists());
+    assert_eq!(fs::read(at("one/theirs")).unwrap(), b"somebody's");
+    assert_eq!(fs::read(dir.join("files/beside")).unwrap(), b"somebody's");
+
+    // Added once more it has nothing, and fetches all that is wanted of it.
+    let mut leech = leeching.add(wanted).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.disk_waiting == 0).await;
+    assert!(leech.stats().downloaded >= 150_000, "{}", leech.stats().downloaded);
+    assert!(fs::read(at("one/a.bin")).unwrap() == files[0].1);
+    fs::remove_file(at("one/theirs")).unwrap();
+    // Its files are being taken to another folder when it is taken away, by somebody
+    // who did not wait to hear of it: they are taken away from where they went.
+    let moved = dir.join("moved");
+    assert!(timeout(Duration::ZERO, leech.move_to(&moved)).await.is_err());
+    assert_eq!(leech.remove(true).await, Ok(Vec::new()));
+    assert!(!dir.join("files/taken").exists() && dir.join("files/beside").exists());
+    assert!(!moved.join("taken").exists());
+
+    // One that is not known yet has no files, and is taken away as readily.
+    let hash = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info_hash;
+    let link = Magnet::parse(&format!("magnet:?xt=urn:btih:{}", torrent_core::ids::to_hex(&hash.id()))).unwrap();
+    let unknown = leeching.add(Add::magnet(&link, dir.join("files"), dir.join("state"))).await.unwrap();
+    assert_eq!(unknown.remove(true).await, Ok(Vec::new()));
+    assert!(dir.join("files/beside").exists());
+
+    seed.stop().await;
+    for dir in [seed_dir, dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_connections_that_cross_the_one_kept_is_the_one_the_other_side_keeps_too() {
     let (made_dir, dir) = (scratch("cross-made"), scratch("cross"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(100_000, 21))];
