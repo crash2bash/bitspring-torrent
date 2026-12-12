@@ -64,6 +64,10 @@ pub struct Making {
     /// wrong block is known for what it is. Those that know the first version alone
     /// cannot read it.
     pub second_version: bool,
+    /// A torrent of both versions at once, which those that know either can read:
+    /// the same files said both ways, and filler in the list of the first version so
+    /// that a piece is the same bytes by both. Whatever `second_version` says.
+    pub both_versions: bool,
 }
 
 /// Makes a torrent of the file or folder at `path`: the bytes of its file, and the
@@ -76,7 +80,7 @@ pub struct Making {
 /// This reads all of the files: not for a thread that has anything else to do. It
 /// reads, and the pieces are hashed by the threads that hash pieces for every torrent
 /// there is, several at once; where pieces are longer than 32 MiB, by this one, and
-/// by this one the blocks of a torrent of the second version.
+/// by this one the blocks of a torrent of the second version, or of both.
 pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool) -> io::Result<(Vec<u8>, Metainfo)> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name = name.ok_or_else(|| bad(format!("{} has no name a torrent can have", path.display())))?.to_owned();
@@ -92,6 +96,7 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
         files: found.iter().map(|found| (found.parts.clone(), found.length)).collect(),
         single_file,
         second_version: making.second_version,
+        both_versions: making.both_versions,
         piece_length: making.piece_length,
         private: making.private,
         source: making.source,
@@ -111,8 +116,8 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
     // as many as they are to take from, and no more is held than a disk reads ahead.
     let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
     // One of the second version is hashed a block at a time into the trees of its
-    // files, which is done where the files are fed.
-    match ahead < 2 || making.second_version {
+    // files, which is done where the files are fed; and so one of both.
+    match ahead < 2 || making.second_version || making.both_versions {
         true => here(&mut maker, &mut reading, &mut told)?,
         false => elsewhere(&mut maker, &mut reading, &mut told, ahead)?,
     }
@@ -483,14 +488,20 @@ mod tests {
             file.write_all(&megabyte).unwrap();
         }
         drop(file);
-        for (piece_length, second_version) in [(1 << 18, false), (1 << 22, false), (1 << 22, true)] {
-            let making = Making { piece_length, second_version, ..Making::default() };
+        for (piece_length, second_version, both_versions) in
+            [(1 << 18, false, false), (1 << 22, false, false), (1 << 22, true, false), (1 << 22, false, true)]
+        {
+            let making = Making { piece_length, second_version, both_versions, ..Making::default() };
             let began = std::time::Instant::now();
             let (_, torrent) = make(&dir.join("much.bin"), making, |_, _| true).unwrap();
             let took = began.elapsed();
             let pieces = torrent.info.piece_count();
             let fast = (much >> 20) as f64 / took.as_secs_f64();
-            let of = if second_version { " of the second version" } else { "" };
+            let of = match (second_version, both_versions) {
+                (_, true) => " of both versions",
+                (true, _) => " of the second version",
+                _ => "",
+            };
             println!("{pieces} pieces of {} KiB{of} in {took:.2?}: {fast:.0} MiB a second", piece_length >> 10);
         }
         fs::remove_dir_all(dir).unwrap();
@@ -655,6 +666,24 @@ mod tests {
         assert_eq!(read, [named("b.bin", &b), named("empty", &[]), named("sub/a.bin", &a), named("sub/deeper/c", &c)]);
         assert_eq!((of_trees.info.version, of_trees.info.v1_pieces.is_none()), (Version::V2, true));
         assert_eq!((of_trees.info.piece_count(), of_trees.info.v2_pieces.as_ref().map(Vec::len)), (5, Some(5)));
+
+        // Of both versions: the list of the first with filler after each file that
+        // does not end a piece but the last, the trees of the second, and the pieces
+        // of the first as the files and the filler end to end make them.
+        let both = Making { both_versions: true, ..making.clone() };
+        let (written, of_both) = make(&folder, both, |_, _| true).unwrap();
+        assert_eq!(Metainfo::from_bytes(&written, &Limits::default()).unwrap(), of_both);
+        let listed: Vec<_> = of_both.info.files.iter().map(|file| (file.path.join("/"), file.padding)).collect();
+        let listed: Vec<(&str, bool)> = listed.iter().map(|(name, filler)| (name.as_str(), *filler)).collect();
+        let expected =
+            [("b.bin", false), (".pad/12768", true), ("empty", false), ("sub/a.bin", false), (".pad/2768", true)];
+        assert_eq!((&listed[..5], listed[5]), (&expected[..], ("sub/deeper/c", false)));
+        let end_to_end = [&b[..], &[0; 12_768][..], &a[..], &[0; 2_768][..], &c[..]].concat();
+        let hashes: Vec<u8> = end_to_end.chunks(16_384).flat_map(|piece| hash::sha1(piece).0).collect();
+        assert_eq!((of_both.info.version, of_both.info.v1_pieces.as_deref()), (Version::Hybrid, Some(&hashes[..])));
+        let roots: Vec<_> =
+            of_both.info.files.iter().filter(|file| !file.padding).map(|file| file.pieces_root).collect();
+        assert_eq!(roots, read.iter().map(|(_, root)| *root).collect::<Vec<_>>());
 
         // What is hidden as well, if that is asked for; and the same torrent every time.
         let with_hidden = Making { hidden: true, ..making.clone() };

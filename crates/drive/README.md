@@ -572,8 +572,15 @@ BEP 52), it makes that: every file with the root of a tree of the hashes of its 
 blocks, and the hashes of the pieces of each that is more than a piece beside the
 description, as whoever fetches it is to have them. Its blocks are hashed by the
 thread that reads, which is some 2.4 GiB a second where the pieces of one of the
-first version are hashed at ten. `bst own make` does it from the command line
-(`--v2` for the second version), and writes over nothing that is there.
+first version are hashed at ten. Asked for one of both versions
+(`Making::both_versions`), it makes that, which those that know either version can
+read: the files said twice in one description, as a list with the hashes of pieces
+and as trees, and in the list filler after each file that does not end a piece, but
+the last (BEP 47), so that every file begins a piece both ways and a piece is the
+same bytes to both. The filler is nowhere on a disk. Both kinds of hashes are worked
+out by the thread that reads, at some 1.3 GiB a second. `bst own make` does it from
+the command line (`--v2` for the second version, `--hybrid` for both), and writes
+over nothing that is there.
 
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
@@ -759,8 +766,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   with pieces of 256 KiB and of 4 MiB alike (an M4 Max, four threads hashing). One
   thread reading and hashing made it at 2,700 MiB/s. A disk that reads slower than
   that is what it waits for, and is not hurried by this. One of the second version,
-  with pieces of 4 MiB, at 2,400 MiB/s: its blocks are hashed by the thread that
-  reads.
+  with pieces of 4 MiB, at 2,400 MiB/s, and one of both at 1,300: their blocks are
+  hashed by the thread that reads.
 - A torrent of the second version only, of six files with pieces of two blocks: a
   file of three pieces and a block, one that is a piece of a block and some, one of
   nothing, one of a hundred bytes, one of a piece to the byte and one of two. Read by
@@ -938,9 +945,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the end of the file comes early whatever the file is; looking further ahead for one
   that plays faster than it comes, and less far for one that could not use it. A file
   that is not wanted is not opened: it is to be chosen first.
-- Of making torrents: those of both versions at once; the blocks of one of the
-  second version hashed by more threads than the one that reads; filler between the
-  files, so that each begins a piece; reading on more threads than one, which a disk
+- Of making torrents: the blocks of one of the second version, or of both, hashed
+  by more threads than the one that reads; filler between the files of one of the
+  first version only, so that each begins a piece; reading on more threads than one, which a disk
   that answers many at once would give more to; and a turn for a torrent that is
   fetched before one that is made, the pieces of both being hashed by the same
   threads in the order they came to them.

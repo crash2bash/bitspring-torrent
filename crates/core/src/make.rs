@@ -14,7 +14,8 @@
 //! It is a torrent of the first version, or of the second only where that is asked
 //! for ([`Plan::second_version`]): which has no hash of a piece, but for each file a
 //! tree of the hashes of its blocks, the root in the description and the hashes of
-//! the file's pieces beside it. Trackers are in tiers, as they are tried.
+//! the file's pieces beside it. Or of both at once ([`Plan::both_versions`]), which
+//! those that know either can read. Trackers are in tiers, as they are tried.
 
 use std::collections::BTreeMap;
 
@@ -51,6 +52,13 @@ pub struct Plan {
     /// by part and byte by byte, which is the order such a torrent has them in. Those
     /// that know only the first version cannot read it.
     pub second_version: bool,
+    /// It is to be of both versions at once: its files said twice in one description,
+    /// as a list for those that know the first and as trees for those that know the
+    /// second, with the hashes of both. In the list filler stands after a file that
+    /// does not end a piece (BEP 47), so that the next begins one as it does in the
+    /// trees, and a piece is the same bytes to both. Fed as one of the second
+    /// version is; whatever `second_version` says.
+    pub both_versions: bool,
     /// Bytes in a piece: a power of two and no less than a block. Nought is for it to
     /// be chosen by how much there is ([`piece_length_for`]).
     pub piece_length: u32,
@@ -90,7 +98,7 @@ pub enum Error {
     NotAll { fed: u64, of: u64 },
     #[error("the hash of a piece of which {0} bytes were fed already")]
     PartFed(u32),
-    #[error("a torrent of the second version has no hash of a piece: its files are fed")]
+    #[error("a torrent with trees of hashes for its files takes no hash of a piece: its files are fed")]
     NoPieceHashes,
     #[error(
         "{0:?} comes after a file whose name comes after it: one of the second version has its files by their names"
@@ -120,9 +128,16 @@ pub struct Maker {
     piece: PieceHasher,
     /// The hashes of the pieces that are whole, twenty bytes each.
     pieces: Vec<u8>,
+    /// Of one of both versions, which file the list of the first is at, and how far
+    /// into it: filler goes into its pieces before a file that would not begin one.
+    listed_at: (usize, u64),
     /// The trees of the files, of one of the second version.
     trees: Option<Trees>,
 }
+
+/// The roots of the files of a torrent, in their order, and the hashes of the pieces
+/// of each that is more than a piece.
+type Grown<'a> = (&'a [Option<Sha256Digest>], &'a BTreeMap<Sha256Digest, Vec<Sha256Digest>>);
 
 /// The trees of the files of a torrent of the second version, as far as they are fed.
 #[derive(Debug, Clone, Default)]
@@ -143,6 +158,21 @@ struct Trees {
     layers: BTreeMap<Sha256Digest, Vec<Sha256Digest>>,
 }
 
+/// What filler is: noughts.
+static NOUGHTS: [u8; BLOCK as usize] = [0; BLOCK as usize];
+
+impl Plan {
+    /// Whether it has trees of hashes for its files, and whether a list of them with
+    /// the hashes of pieces.
+    fn has_trees(&self) -> bool {
+        self.second_version || self.both_versions
+    }
+
+    fn has_list(&self) -> bool {
+        self.both_versions || !self.second_version
+    }
+}
+
 impl Maker {
     /// Begins. The plan is looked at as the torrent it would be will be: what would
     /// not be read as it is written is refused now, before anything is hashed.
@@ -161,10 +191,10 @@ impl Maker {
                 plan.files.iter().fold(0u64, |sum, (_, of)| sum.saturating_add(of.div_ceil(u64::from(length))))
             };
             let mut longer = plan.piece_length;
-            while plan.second_version && longer < LONGEST_CHOSEN && pieces(longer) > PIECES_AIMED_AT {
+            while plan.has_trees() && longer < LONGEST_CHOSEN && pieces(longer) > PIECES_AIMED_AT {
                 longer *= 2;
             }
-            if plan.second_version && pieces(longer) <= PIECES_AIMED_AT {
+            if plan.has_trees() && pieces(longer) <= PIECES_AIMED_AT {
                 plan.piece_length = longer;
             }
         }
@@ -189,11 +219,11 @@ impl Maker {
         // And each in no more folders than a torrent is read through: it is a tree
         // of them that is written, as deep as the deepest.
         let too_deep = |(path, _): &&(Vec<String>, u64)| path.len() > limits.bencode.depth;
-        let in_a_tree = plan.second_version && !plan.single_file;
+        let in_a_tree = plan.has_trees() && !plan.single_file;
         if let Some((path, _)) = plan.files.iter().filter(|_| in_a_tree).find(too_deep) {
             return Err(Error::Name(path.join("/")));
         }
-        for pair in plan.files.windows(2).filter(|_| plan.second_version && !plan.single_file) {
+        for pair in plan.files.windows(2).filter(|_| in_a_tree) {
             let [(one, _), (other, _)] = pair else { continue };
             match one.cmp(other) {
                 std::cmp::Ordering::Less => {}
@@ -205,7 +235,7 @@ impl Maker {
         // is said before room is made for them, and not by trying. Of the second
         // version each file begins a piece.
         let pieces_of = |length: u64| length.div_ceil(u64::from(plan.piece_length));
-        let pieces = match plan.second_version {
+        let pieces = match plan.has_trees() {
             true => plan.files.iter().try_fold(0u64, |pieces, (_, length)| pieces.checked_add(pieces_of(*length))),
             false => Some(pieces_of(size)),
         };
@@ -213,22 +243,24 @@ impl Maker {
         if pieces > u64::from(limits.max_pieces) {
             return Err(metainfo::Error::TooManyPieces { limit: limits.max_pieces }.into());
         }
-        let each = if plan.second_version { 32 } else { 20 };
-        let hashes = usize::try_from(pieces).ok().and_then(|pieces| pieces.checked_mul(each)).ok_or(Error::TooLarge)?;
+        let each = match (plan.has_list(), plan.has_trees()) {
+            (true, true) => 52,
+            (false, _) => 32,
+            (true, false) => 20,
+        };
+        let pieces = usize::try_from(pieces).map_err(|_| Error::TooLarge)?;
+        let hashes = pieces.checked_mul(each).ok_or(Error::TooLarge)?;
         if hashes > limits.max_bytes {
             return Err(metainfo::Error::TooLong { size: hashes, limit: limits.max_bytes }.into());
         }
-        let trees = plan.second_version.then(Trees::default);
-        let (piece, pieces) = (PieceHasher::new(), Vec::new());
-        let maker = Maker { plan, limits: *limits, size, fed: 0, piece, pieces, trees };
+        let trees = plan.has_trees().then(Trees::default);
+        let (piece, pieces_made) = (PieceHasher::new(), Vec::new());
+        let maker = Maker { plan, limits: *limits, size, fed: 0, piece, pieces: pieces_made, listed_at: (0, 0), trees };
         // As it will be, but for the hashes: of the right number, and all noughts.
-        match maker.plan.second_version {
-            true => {
-                let (roots, layers) = maker.stand_ins();
-                maker.read_back(&maker.written_trees(&roots, &layers))?
-            }
-            false => maker.read_back(&maker.written(&vec![0; hashes]))?,
-        };
+        let noughts = maker.plan.has_list().then(|| vec![0; 20 * pieces]);
+        let stand_ins = maker.plan.has_trees().then(|| maker.stand_ins());
+        let trees = stand_ins.as_ref().map(|(roots, layers)| (&roots[..], layers));
+        maker.read_back(&maker.written(noughts.as_deref(), trees))?;
         Ok(maker)
     }
 
@@ -276,26 +308,56 @@ impl Maker {
 
     /// The bytes that come next: of the files in their order, each from its beginning
     /// to its end, in whatever lengths they are read.
-    pub fn feed(&mut self, mut bytes: &[u8]) -> Result<(), Error> {
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.len() as u64 > self.size - self.fed {
             return Err(Error::TooMuch { of: self.size });
         }
+        self.fed += bytes.len() as u64;
         if let Some(trees) = &mut self.trees {
-            self.fed += bytes.len() as u64;
             trees.feed(&self.plan, bytes);
-            return Ok(());
         }
+        match (self.plan.has_list(), self.plan.has_trees()) {
+            (false, _) => {}
+            (true, false) => self.hash(bytes),
+            (true, true) => self.feed_listed(bytes),
+        }
+        Ok(())
+    }
+
+    /// Into the pieces of the first version, end to end.
+    fn hash(&mut self, mut bytes: &[u8]) {
         while !bytes.is_empty() {
             let room = (self.plan.piece_length - self.piece.fed()) as usize;
             let (now, later) = bytes.split_at(room.min(bytes.len()));
             self.piece.feed(self.piece.fed(), now);
-            self.fed += now.len() as u64;
             bytes = later;
             if self.piece.fed() == self.plan.piece_length {
                 self.pieces.extend(std::mem::take(&mut self.piece).finish().0);
             }
         }
-        Ok(())
+    }
+
+    /// Into the pieces of the first version, of a torrent of both: with filler before
+    /// the first byte of a file that would not begin a piece, and none after the
+    /// last that has anything in it.
+    fn feed_listed(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            let (file, within) = self.listed_at;
+            let Some(length) = self.plan.files.get(file).map(|(_, length)| *length) else { return };
+            if within == length {
+                self.listed_at = (file + 1, 0);
+                continue;
+            }
+            while within == 0 && self.piece.fed() > 0 {
+                let room = (self.plan.piece_length - self.piece.fed()) as usize;
+                self.hash(&NOUGHTS[..room.min(NOUGHTS.len())]);
+            }
+            let left = usize::try_from(length - within).unwrap_or(usize::MAX);
+            let (now, later) = bytes.split_at(left.min(bytes.len()));
+            self.hash(now);
+            self.listed_at.1 += now.len() as u64;
+            bytes = later;
+        }
     }
 
     /// The hash of the piece that comes next, all of whose bytes were hashed somewhere
@@ -325,50 +387,52 @@ impl Maker {
         if self.fed != self.size {
             return Err(Error::NotAll { fed: self.fed, of: self.size });
         }
-        if let Some(mut trees) = self.trees.take() {
-            // Files of nothing after the last that has something have no root either.
-            trees.roots.resize(self.plan.files.len(), None);
-            let bytes = self.written_trees(&trees.roots, &trees.layers);
-            let torrent = self.read_back(&bytes)?;
-            return Ok((bytes, torrent));
-        }
         // The last piece is as long as what is left over, if anything is.
-        if self.piece.fed() > 0 {
+        if self.plan.has_list() && self.piece.fed() > 0 {
             self.pieces.extend(std::mem::take(&mut self.piece).finish().0);
         }
-        let bytes = self.written(&self.pieces);
+        // Files of nothing after the last that has something have no root either.
+        let mut trees = self.trees.take();
+        if let Some(trees) = &mut trees {
+            trees.roots.resize(self.plan.files.len(), None);
+        }
+        let pieces = self.plan.has_list().then_some(&self.pieces[..]);
+        let bytes = self.written(pieces, trees.as_ref().map(|trees| (&trees.roots[..], &trees.layers)));
         let torrent = self.read_back(&bytes)?;
         Ok((bytes, torrent))
     }
 
-    /// The file of the torrent, with these for the hashes of its pieces.
-    fn written(&self, pieces: &[u8]) -> Vec<u8> {
+    /// The file of the torrent: with these for the hashes of its pieces, if it has a
+    /// list of its files; and if it has trees for them, with these for their roots,
+    /// in the order of the files, and these for the hashes of their pieces.
+    fn written(&self, pieces: Option<&[u8]>, trees: Option<Grown>) -> Vec<u8> {
         let plan = &self.plan;
-        let mut info = Item::dict([
-            ("name", Item::from(plan.name.as_str())),
-            ("piece length", Item::from(plan.piece_length)),
-            ("pieces", Item::from(pieces)),
-        ]);
-        if plan.single_file {
-            info.insert("length", count(plan.files.first().map_or(0, |(_, length)| *length)));
-        } else {
-            let file = |(path, length): &(Vec<String>, u64)| {
-                let path = Item::list(path.iter().map(|part| Item::from(part.as_str())));
-                Item::dict([("length", count(*length)), ("path", path)])
-            };
-            info.insert("files", Item::list(plan.files.iter().map(file)));
+        let mut info =
+            Item::dict([("name", Item::from(plan.name.as_str())), ("piece length", Item::from(plan.piece_length))]);
+        if let Some(pieces) = pieces {
+            info.insert("pieces", Item::from(pieces));
         }
-        self.around(info, None)
-    }
-
-    /// The file of a torrent of the second version, with these for the roots of its
-    /// files, in their order, and these for the hashes of their pieces.
-    fn written_trees(
-        &self,
-        roots: &[Option<Sha256Digest>],
-        layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>,
-    ) -> Vec<u8> {
-        let plan = &self.plan;
+        if pieces.is_some() && plan.single_file {
+            info.insert("length", count(plan.files.first().map_or(0, |(_, length)| *length)));
+        } else if pieces.is_some() {
+            // Where there are trees as well, filler after each file that does not
+            // end a piece, but for the last that has anything in it: as long as
+            // brings the next to the beginning of one, and called as others call it.
+            let last = plan.files.iter().rposition(|(_, length)| *length > 0).filter(|_| trees.is_some());
+            let mut files = Vec::new();
+            for (at, (path, length)) in plan.files.iter().enumerate() {
+                let path = Item::list(path.iter().map(|part| Item::from(part.as_str())));
+                files.push(Item::dict([("length", count(*length)), ("path", path)]));
+                let over = length % u64::from(plan.piece_length);
+                if over > 0 && last.is_some_and(|last| at < last) {
+                    let filler = u64::from(plan.piece_length) - over;
+                    let path = Item::list([Item::from(".pad"), Item::from(filler.to_string().as_str())]);
+                    files.push(Item::dict([("attr", Item::from("p")), ("length", count(filler)), ("path", path)]));
+                }
+            }
+            info.insert("files", Item::list(files));
+        }
+        let Some((roots, layers)) = trees else { return self.around(info, None) };
         // Folders in folders down to each file, which is what is under no name in
         // the folder that is called as the file is.
         let mut tree = Item::Dict(BTreeMap::new());
@@ -385,12 +449,8 @@ impl Maker {
             }
             at.insert("", said);
         }
-        let info = Item::dict([
-            ("file tree", tree),
-            ("meta version", Item::from(2u32)),
-            ("name", Item::from(plan.name.as_str())),
-            ("piece length", Item::from(plan.piece_length)),
-        ]);
+        info.insert("file tree", tree);
+        info.insert("meta version", 2u32);
         let hashes = |layer: &Vec<Sha256Digest>| Item::from(layer.iter().flat_map(|hash| hash.0).collect::<Vec<u8>>());
         let layers = Item::dict(layers.iter().map(|(root, layer)| (root.0.to_vec(), hashes(layer))));
         self.around(info, Some(layers))
@@ -446,7 +506,9 @@ impl Maker {
         }
         // A file by a name that filler has been given is read as filler, which is
         // nowhere on anybody's disk: what is in it would be hashed and never given.
-        if let Some(filler) = info.files.iter().find(|file| file.padding) {
+        // But for one of both versions, where the filler is what was put there: a
+        // file of the plan read as filler is then one file fewer than its trees say.
+        if let Some(filler) = info.files.iter().find(|file| file.padding).filter(|_| !plan.both_versions) {
             return Err(Error::Name(filler.path.join("/")));
         }
         // Every tracker and every web server that was named is one when it is read:
@@ -462,14 +524,15 @@ impl Maker {
             // Each where it was said to go, by the name it was said to have: one that
             // was made safe, or moved out of another's way, is not what was meant.
             let said = plan.files.iter().map(|(path, _)| path);
-            let unlike = info.files.iter().zip(said).find(|(read, said)| read.path != **said || read.written.is_some());
+            let read = || info.files.iter().filter(|file| !file.padding);
+            let unlike = read().zip(said).find(|(read, said)| read.path != **said || read.written.is_some());
             if let Some((_, said)) = unlike {
                 return Err(Error::Name(said.join("/")));
             }
             // And as many as were said: two of one name, or one under another that is
             // no folder, are fewer files in a tree than they were in the saying.
-            if info.files.len() != plan.files.len() {
-                let said = plan.files.get(info.files.len()).map_or(plan.name.clone(), |(path, _)| path.join("/"));
+            if read().count() != plan.files.len() {
+                let said = plan.files.get(read().count()).map_or(plan.name.clone(), |(path, _)| path.join("/"));
                 return Err(Error::Name(said));
             }
         }
@@ -715,6 +778,107 @@ mod tests {
         let limits = Limits { max_pieces: 2, ..Limits::default() };
         let many = Plan { second_version: true, ..plan(&[(&["a"], 1), (&["b"], 1), (&["c"], 1)]) };
         assert!(matches!(Maker::new(many, &limits), Err(Error::Unreadable(metainfo::Error::TooManyPieces { .. }))));
+    }
+
+    #[test]
+    fn a_torrent_of_both_versions_says_its_files_twice_and_a_piece_is_the_same_bytes_to_both() {
+        use crate::{ids::InfoHash, metainfo::Version};
+        // Pieces of two blocks. A file of less than a piece; one of nothing; one of
+        // three pieces and some; one of a piece to the byte; one of two; one of five
+        // bytes, the last that has anything; and one of nothing after it.
+        let said: [(&[&str], u64); 7] = [
+            (&["a.bin"], 10_000),
+            (&["b", "empty"], 0),
+            (&["b", "long.bin"], 100_000),
+            (&["c.bin"], 32_768),
+            (&["d.bin"], 65_536),
+            (&["e.bin"], 5),
+            (&["f nothing"], 0),
+        ];
+        let all = bytes(208_309);
+        let what = Plan { both_versions: true, piece_length: 2 * BLOCK, ..plan(&said) };
+        let mut maker = Maker::new(what.clone(), &Limits::default()).unwrap();
+        assert_eq!(maker.hashed(Sha1Digest([0; 20])), Err(Error::NoPieceHashes));
+        for part in all.chunks(7919) {
+            maker.feed(part).unwrap();
+        }
+        let (file, torrent) = maker.finish().unwrap();
+        assert_eq!(Metainfo::from_bytes(&file, &Limits::default()).unwrap(), torrent);
+        let info = &torrent.info;
+        assert_eq!((info.version, info.single_file, info.piece_count()), (Version::Hybrid, false, 9));
+        assert_eq!(torrent.info_hash, InfoHash::Hybrid { v1: hash::sha1(&info.raw), v2: hash::sha256(&info.raw) });
+        // The list of the first version: the files, and filler after each that does
+        // not end a piece, but for the last. Its pieces are of all that end to end.
+        let listed: Vec<(String, u64, bool)> =
+            info.files.iter().map(|file| (file.path.join("/"), file.length, file.padding)).collect();
+        let named = |name: &str, length: u64, filler: bool| (name.to_owned(), length, filler);
+        let expected = [
+            named("a.bin", 10_000, false),
+            named(".pad/22768", 22_768, true),
+            named("b/empty", 0, false),
+            named("b/long.bin", 100_000, false),
+            named(".pad/31072", 31_072, true),
+            named("c.bin", 32_768, false),
+            named("d.bin", 65_536, false),
+            named("e.bin", 5, false),
+            named("f nothing", 0, false),
+        ];
+        assert_eq!(listed, expected);
+        let (mut end_to_end, mut from) = (Vec::new(), 0);
+        for (_, length, filler) in &expected {
+            match filler {
+                true => end_to_end.extend(vec![0; *length as usize]),
+                false => {
+                    end_to_end.extend(&all[from..from + *length as usize]);
+                    from += *length as usize;
+                }
+            }
+        }
+        let hashes: Vec<u8> = end_to_end.chunks(2 * BLOCK as usize).flat_map(|piece| hash::sha1(piece).0).collect();
+        assert_eq!((info.v1_pieces.as_deref(), hashes.len()), (Some(&hashes[..]), 9 * 20));
+        // The trees of the second: every file with the root of its own blocks, and
+        // every piece what the hashes of its blocks say. They are the same pieces.
+        let mut from = 0;
+        for (at, read) in info.files.iter().enumerate().filter(|(_, file)| !file.padding) {
+            let content = &all[from..from + read.length as usize];
+            from += content.len();
+            let root = (!content.is_empty()).then(|| merkle::file_root(&merkle::leaves_of(content)));
+            assert_eq!(read.pieces_root, root, "{}", read.path.join("/"));
+            let pieces: Vec<&[u8]> = content.chunks(2 * BLOCK as usize).collect();
+            assert_eq!(info.layout.pieces_of(at).len(), pieces.len());
+            // Of a file of more than a piece, the hashes of its pieces are beside
+            // the description, and each is what the blocks of its piece come to.
+            let layer = root.and_then(|root| torrent.piece_layers.get(&root));
+            assert_eq!(layer.map(Vec::len), (pieces.len() > 1).then_some(pieces.len()));
+            for (sum, bytes) in layer.into_iter().flatten().zip(pieces) {
+                assert!(merkle::verify_piece(&merkle::leaves_of(bytes), 2, sum));
+            }
+        }
+        // The same torrent, read all at once.
+        let mut at_once = Maker::new(what, &Limits::default()).unwrap();
+        at_once.feed(&all).unwrap();
+        assert_eq!(at_once.finish().unwrap().0, file);
+
+        // One file in no folder is said as one both ways, with no filler anywhere.
+        let alone = Plan { single_file: true, both_versions: true, ..plan(&[(&[], 50_000)]) };
+        let mut maker = Maker::new(alone, &Limits::default()).unwrap();
+        maker.feed(&all[..50_000]).unwrap();
+        let (_, torrent) = maker.finish().unwrap();
+        let info = &torrent.info;
+        assert_eq!((info.version, info.single_file, info.files.len()), (Version::Hybrid, true, 1));
+        let hashes: Vec<u8> = all[..50_000].chunks(BLOCK as usize).flat_map(|piece| hash::sha1(piece).0).collect();
+        let root = merkle::file_root(&merkle::leaves_of(&all[..50_000]));
+        assert_eq!((info.v1_pieces.as_deref(), info.files[0].pieces_root), (Some(&hashes[..]), Some(root)));
+
+        // Its files are by their names as those of the second version are; and one
+        // by a name that is read as filler is not taken for the filler that is put.
+        let made = |files: &[(&[&str], u64)]| {
+            Maker::new(Plan { both_versions: true, ..plan(files) }, &Limits::default()).map(|_| ())
+        };
+        assert_eq!(made(&[(&["b"], 1), (&["a"], 1)]), Err(Error::Order("a".to_owned())));
+        let filler = "_____padding_file_0_if you see this file, please update to BitComet 0.85 or above____";
+        assert!(made(&[(&[filler], 6), (&["a"], 5)]).is_err());
+        assert_eq!(made(&[(&[".pad", "16379"], 6), (&["a"], 5), (&["b"], 5)]), Ok(()));
     }
 
     #[test]

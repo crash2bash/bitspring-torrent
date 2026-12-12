@@ -1938,6 +1938,49 @@ async fn a_file_that_is_not_wanted_is_not_fetched_nor_made_and_one_wanted_after_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_of_both_versions_made_of_a_folder_is_fetched_and_its_filler_is_nowhere_on_the_disk() {
+    let seed_dir = scratch("both-seed");
+    let folder = seed_dir.join("files/both ways");
+    // Pieces of two blocks: a file that ends within one, one of nothing, one of two
+    // pieces and some, and five bytes.
+    let contents =
+        [("a.bin", bytes(50_000, 81)), ("b none", Vec::new()), ("sub/c.bin", bytes(70_000, 82)), ("z", bytes(5, 83))];
+    for (name, content) in &contents {
+        fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        fs::write(folder.join(name), content).unwrap();
+    }
+    let making = Making { piece_length: 32_768, both_versions: true, ..Making::default() };
+    let made = {
+        let folder = folder.clone();
+        tokio::task::spawn_blocking(move || torrent_drive::make(&folder, making, |_, _| true)).await.unwrap()
+    };
+    let (file, torrent) = made.unwrap();
+    assert!(matches!(torrent.info_hash, InfoHash::Hybrid { .. }));
+    // Six entries in its list, two of them filler; two pieces, three, and one.
+    let filler = torrent.info.files.iter().filter(|file| file.padding).count();
+    assert_eq!((torrent.info.files.len(), filler, torrent.info.piece_count()), (6, 2, 6));
+
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&file, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!((seed.stats().have, seed.stats().downloaded), (6, 0));
+    let leech_dir = scratch("both-leech");
+    let leeching = client().await;
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let mut leech = leeching.add(Add { peers, ..adding(&file, &leech_dir, Start::Journal) }).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().wasted), (6, 0));
+    leech.stop().await;
+    seed.stop().await;
+    for (name, content) in &contents {
+        assert_eq!(&fs::read(leech_dir.join("files/both ways").join(name)).unwrap(), content, "{name}");
+    }
+    assert!(!leech_dir.join("files/both ways/.pad").exists() && !folder.join(".pad").exists());
+    let _ = fs::remove_dir_all(seed_dir);
+    let _ = fs::remove_dir_all(leech_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_made_of_a_folder_is_given_to_another_who_has_only_its_file() {
     let seed_dir = scratch("made-seed");
     let folder = seed_dir.join("files/made of this");
