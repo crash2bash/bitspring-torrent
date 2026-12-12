@@ -3079,8 +3079,16 @@ impl Running {
             // As many are where it is as may be, with those being gone to there, of
             // whom none may turn out to be anybody. It waits its turn again behind the
             // others, who are not kept waiting by it: and not without end at one go,
-            // where everybody that waits is of such a place.
+            // where everybody that waits is of such a place. No more wait so for one
+            // place than may be there at all: whoever names a thousand at one address
+            // is not to have every place there is among those waiting either.
             if self.peers_there(addr.ip(), true) >= config.peers_from_one_address {
+                let there = place(addr.ip());
+                let waiting = put_off.iter().filter(|(other, _)| place(other.ip()) == there).count();
+                if waiting >= config.peers_from_one_address {
+                    self.queued.remove(&addr);
+                    continue;
+                }
                 put_off.push((addr, usize::from(forward.is_none()) + usize::from(forward.or(vouched).is_none())));
                 if put_off.len() >= PUT_OFF_AT_ONCE {
                     break;

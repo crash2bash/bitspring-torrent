@@ -2081,7 +2081,9 @@ async fn no_more_peers_of_a_torrent_are_at_one_address_than_may_be_that_came_or_
     let two_from_one = async || {
         let listen = "127.0.0.1:0".parse().unwrap();
         let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
-        started(Config { listen, torrent, peers_from_one_address: 2, ..Config::default() }).await
+        // In the open: one gone to hidden that says nothing is gone to again in the open.
+        let encryption = Encryption::Off;
+        started(Config { listen, torrent, encryption, peers_from_one_address: 2, ..Config::default() }).await
     };
     let seeding = two_from_one().await;
     let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
@@ -2115,24 +2117,29 @@ async fn no_more_peers_of_a_torrent_are_at_one_address_than_may_be_that_came_or_
     drop((second, fourth));
     seed.stop().await;
 
-    // And of three at one address that it is told of, one that fetches goes to two:
+    // And of five at one address that it is told of, one that fetches goes to two:
     // the third is not gone to while those two are, though they say nothing yet. It
-    // is when they turn out to be nobody: it waited, and was not forgotten.
+    // is when they turn out to be nobody, and the fourth with it: they waited, and
+    // were not forgotten. The fifth was: no more wait for a place than may be there.
     let mut there = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..5 {
         there.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
     }
     let peers = there.iter().map(|listener| listener.local_addr().unwrap()).collect();
     let leeching = two_from_one().await;
-    let leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+    let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
     let mut came = Vec::new();
     for listener in &there[..2] {
         came.push(timeout(LONG, listener.accept()).await.expect("one that goes to it").unwrap());
     }
     assert!(timeout(Duration::from_millis(300), there[2].accept()).await.is_err());
-    assert_eq!((leech.stats().peers, leech.stats().known), (0, 1));
-    drop(came);
-    timeout(LONG, there[2].accept()).await.expect("one that goes to the third").unwrap();
+    assert_eq!((leech.stats().peers, leech.stats().known), (0, 2));
+    came.clear();
+    for listener in &there[2..4] {
+        came.push(timeout(LONG, listener.accept()).await.expect("one that goes to it").unwrap());
+    }
+    assert!(timeout(Duration::from_millis(300), there[4].accept()).await.is_err());
+    until(&mut leech, |stats| stats.known == 0).await;
     leech.stop().await;
     for dir in [seed_dir, leech_dir] {
         fs::remove_dir_all(dir).unwrap();
