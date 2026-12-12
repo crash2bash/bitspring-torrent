@@ -1160,6 +1160,19 @@ impl Torrent {
         self.fill_all(now);
     }
 
+    /// Whoever drives this is reading no blocks from anybody, by no doing of the
+    /// peers: its disk is behind with what came, and what comes waits unread, with
+    /// whatever each peer said after. To be said before each [`Torrent::tick`] for as
+    /// long as that is so, and once more when it is over. Nobody is gone for a
+    /// silence that was ours, nor late with a block that waited to be read: each is
+    /// waited for as from now.
+    pub fn not_read(&mut self, now: Time) {
+        for peer in self.peers.values_mut() {
+            peer.heard = peer.heard.max(now);
+            peer.pace.not_read(now);
+        }
+    }
+
     /// Time has passed. To be called about once a second.
     pub fn tick(&mut self, now: Time) {
         // Of those that were waited for when what is wanted changed: by now they have
@@ -3215,6 +3228,28 @@ mod tests {
         torrent.tick(at(240_000));
         assert_eq!(drain(&mut torrent), [Output::Close { peer: PeerKey(1), why: Why::Silent }]);
         assert_eq!(torrent.peer_count(), 1);
+    }
+
+    #[test]
+    fn nobody_is_gone_for_a_silence_while_nothing_was_read_from_anybody() {
+        let mut torrent = whole();
+        torrent.peer_connected(PeerKey(1), OLD, at(0));
+        drain(&mut torrent);
+        // Ten minutes of a disk that is behind: whatever the peer said waits unread.
+        for second in 1..=600 {
+            torrent.not_read(at(second * 1000));
+            torrent.tick(at(second * 1000));
+        }
+        assert!(drain(&mut torrent).iter().all(|output| !matches!(output, Output::Close { .. })));
+        assert_eq!(torrent.peer_count(), 1);
+        // That over, it has as long to be heard from as anybody: from then.
+        for second in 601..=839 {
+            torrent.tick(at(second * 1000));
+        }
+        assert_eq!(torrent.peer_count(), 1);
+        drain(&mut torrent);
+        torrent.tick(at(840_000));
+        assert_eq!(drain(&mut torrent), [Output::Close { peer: PeerKey(1), why: Why::Silent }]);
     }
 
     #[test]

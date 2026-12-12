@@ -429,8 +429,12 @@ been given and has neither written nor let go of is counted (`Stats::disk_waitin
 and with more than 32 MiB of it, or two pieces where they are longer, the disk is
 behind (`Stats::disk_behind`): no block is read from any peer or web server until
 it has caught up with half, the same way a limit on speed is kept, by leaving what
-comes unread. What is not a block is read as ever, up to the next block. A disk
-that ends, for whatever reason, holds nobody back.
+comes unread. What is not a block is read as ever, up to the next block. The zeros
+a web server is not asked for, between files, wait for the disk as what it sends
+does. And for as long as nobody is read from, nobody is gone for having said
+nothing, nor late with a block: the silence is ours (`Torrent::not_read`), and
+each is waited for from when it is over. A disk that ends, for whatever reason,
+holds nobody back.
 
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
@@ -673,7 +677,5 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   (`fe80::`) to have peers come at, which wants the wire said with it.
 - Of a disk that is behind: hashing shares the one thread with writing; pieces that
   are not whole yet are not counted, and are as many as the torrent is fetching at
-  once; a peer held back for long is, to the torrent, one that sends nothing, and
-  what it was asked for is asked of another in time, which is held back as well;
-  and what a peer asked us for waits its turn behind what is written.
+  once; and what a peer asked us for waits its turn behind what is written.
 - Checking the pieces that were in the air when a crash came: they are fetched again.

@@ -137,10 +137,7 @@ impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
     async fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
         // Counted against what may come before more is read: what is left unread
         // is what tells the server to send no faster, as it tells a peer.
-        self.limits.room().await;
-        if let Some(mut turn) = self.limits.coming(bytes.len()) {
-            turn.over().await;
-        }
+        self.limits.turn_to_come(bytes.len()).await;
         self.put(bytes).await
     }
 
@@ -315,6 +312,9 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
         let mut left = part.length;
         while left > 0 {
             let here = left.min(zeros.len() as u64) as usize;
+            // It comes from nowhere and is counted against no speed; but it is for
+            // the disk as what comes from a server is, and waits for it as that does.
+            sink.limits.room().await;
             sink.put(&zeros[..here]).await?;
             left -= here as u64;
         }

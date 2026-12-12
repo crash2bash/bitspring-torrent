@@ -500,11 +500,8 @@ async fn read<E>(
                 Err(error) => return error.to_string(),
             };
             if head[4] == PIECE {
-                // Not before the disk has room for it; and then as fast as may be.
-                limits.room().await;
-                if let Some(mut turn) = limits.coming(needed.saturating_sub(PIECE_HEADER_LEN)) {
-                    turn.over().await;
-                }
+                // Not before the disk has room for it, nor faster than may be.
+                limits.turn_to_come(needed.saturating_sub(PIECE_HEADER_LEN)).await;
             }
             let mut frame = vec![0; needed];
             frame[..5].copy_from_slice(&head);

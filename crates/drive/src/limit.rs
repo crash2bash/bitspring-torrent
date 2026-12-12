@@ -205,7 +205,9 @@ impl Behind {
     pub(crate) fn ended(&self, disk: u64) {
         let mut standing = self.standing();
         if standing.disk == disk {
-            (standing.waiting, standing.held) = (0, false);
+            // And what is said of it after this is of no disk there is: given it
+            // now, a piece would wait for ever to be written.
+            *standing = Standing { disk: disk + 1, waiting: 0, held: false, most: standing.most };
             self.caught_up.notify_waiters();
         }
     }
@@ -252,9 +254,22 @@ impl Through {
         Through { client, torrent, disk: Behind::new() }
     }
 
-    /// A block is about to be read: not before the disk has room for it.
+    /// Something for the disk is about to be made that came from nowhere: not before
+    /// the disk has room for it.
     pub(crate) async fn room(&self) {
         self.disk.room().await;
+    }
+
+    /// So many bytes of a block are about to be read: not before the disk has room
+    /// for it, nor faster than may be. The disk is looked at before the wait for a
+    /// turn, so that no turn is taken to wait with; and after it, since it may have
+    /// fallen behind meanwhile, with what the others read.
+    pub(crate) async fn turn_to_come(&self, bytes: usize) {
+        self.disk.room().await;
+        if let Some(mut turn) = self.coming(bytes) {
+            turn.over().await;
+            self.disk.room().await;
+        }
     }
 
     /// So many bytes of a block are about to be read. The wait, if there is one.
@@ -371,8 +386,13 @@ mod behind {
         assert!(waits(&behind).await);
         behind.ended(next);
         assert!(!waits(&behind).await && behind.stands() == (0, false));
+        // Nor is anything given to one that has ended waited for: nobody will write it.
+        behind.given(next, 5000);
+        assert_eq!(behind.stands(), (0, false));
         // More is let go of than was given: nothing waits, and not less than nothing.
-        behind.done(next, 7);
+        let last = behind.begin(1000);
+        behind.given(last, 5);
+        behind.done(last, 7);
         assert_eq!(behind.stands(), (0, false));
     }
 }

@@ -989,6 +989,7 @@ impl Client {
             again: false,
             check,
             moving: None,
+            disk_was_behind: false,
             before: Before::default(),
             stats: stats_out,
             phase: phase_out,
@@ -1690,6 +1691,8 @@ struct Running {
     /// Its files are being taken to another folder.
     /// Its files are being taken to another folder: how far that has come.
     moving: Option<Arc<Carried>>,
+    /// The disk was behind when time was last told: nobody was being read from.
+    disk_was_behind: bool,
     /// What it had done before its files were last read again.
     before: Before,
     stats: watch::Sender<Stats>,
@@ -1894,7 +1897,15 @@ impl Running {
                     match &mut self.what {
                         What::Asking(fetch) => fetch.tick(now),
                         What::Opening(..) | What::Still => {}
-                        What::Here(whole) => whole.torrent.tick(now),
+                        What::Here(whole) => {
+                            // While the disk is behind nobody is read from, and for a
+                            // moment after nobody has been: no peer is gone for that.
+                            let behind = self.limits.disk.stands().1;
+                            if std::mem::replace(&mut self.disk_was_behind, behind) || behind {
+                                whole.torrent.not_read(now);
+                            }
+                            whole.torrent.tick(now);
+                        }
                     }
                     if self.forget_owed {
                         self.out_of_the_dht();

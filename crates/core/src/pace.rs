@@ -117,6 +117,14 @@ impl Pace {
         self.kept = kept;
     }
 
+    /// What it sent has not been read until now, by no doing of its own: what it
+    /// owes is waited for as from now.
+    pub fn not_read(&mut self, now: Time) {
+        if self.waiting_since.is_some() {
+            self.waiting_since = Some(now);
+        }
+    }
+
     /// The peer said, late, how many requests it keeps.
     pub fn set_their_limit(&mut self, limit: u32) {
         self.their_limit = limit.max(1);
