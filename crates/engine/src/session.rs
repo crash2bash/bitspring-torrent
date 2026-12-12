@@ -1206,36 +1206,32 @@ impl Session {
             return Ok(());
         }
         let was_given = kept.given;
+        let read = tokio::task::spawn_blocking(move || read_given_whole(&given, hash, was_given));
+        let (info, file) = read.await.map_err(|e| e.to_string())??.unzip();
         let mut unread = kept.unread;
         // Files that may be by the names the engine before this one kept them by are
         // given those they are kept by here, before they are looked for by these: or
-        // they would be taken for missing, and fetched again beside themselves. Where
-        // one cannot be given its name for what is there by it already, the torrent is
-        // not started: what is there is not its file, to be written over.
-        if kept.named_before && was_given {
-            let (given, folder) = (given.clone(), kept.folder.clone());
-            let named = tokio::task::spawn_blocking(move || {
-                fs::read(&given).map(|torrent| takeover::named_as_kept(&torrent, &folder))
-            });
+        // they would be taken for missing, and fetched again beside themselves. By the
+        // torrent's file, which was seen to be this torrent's. Where they cannot be,
+        // for what is there by a name already or for the folder not being there, the
+        // torrent is not started: it would write over what is not its own, or fetch
+        // what it has to wherever the folder can be made.
+        if let (true, Some(info), Some(file)) = (kept.named_before, &info, file) {
+            let (info, folder) = (info.clone(), kept.folder.clone());
+            let named = tokio::task::spawn_blocking(move || takeover::named_as_kept(&file, &info, &folder));
             let named = named.await.map_err(|e| e.to_string())?;
-            let named = named.map_err(|e| format!("the torrent's file could not be read: {e}"))?;
-            let (settled, renamed) = (matches!(named, Named::All(_)), named.renamed());
             {
                 // Files that came to their names are read before they are believed,
                 // whatever was written down of the torrent meanwhile.
                 let mut kept = torrent.kept.lock().unwrap();
-                (kept.named_before, kept.unread) = (!settled, kept.unread || renamed > 0);
+                kept.named_before = !matches!(named, Named::All(_));
+                kept.unread |= named.renamed() > 0;
                 unread = kept.unread;
             }
-            if let Named::InTheWay(_, there) = named {
-                return Err(format!(
-                    "a file of it cannot be given the name it is kept by, for what is there by it already: {}",
-                    there.display()
-                ));
+            if let Some(why) = named.why_not(&kept.folder) {
+                return Err(why);
             }
         }
-        let info = tokio::task::spawn_blocking(move || read_given(&given, hash, was_given));
-        let info = info.await.map_err(|e| e.to_string())??;
         // Files that were to be read are read before anything is fetched over them,
         // behind the torrent, which is added meanwhile and says how far that has come.
         let start = if unread { Start::CheckInBackground } else { Start::Journal };
@@ -1404,6 +1400,11 @@ fn agree(said: InfoHash, is: InfoHash) -> bool {
 /// that peers are not asked for, where it may be looked for among it, is not to be
 /// guessed at.
 fn read_given(given: &Path, hash: InfoHash, was_given: bool) -> Result<Option<Info>, String> {
+    Ok(read_given_whole(given, hash, was_given)?.map(|(info, _)| info))
+}
+
+/// As [`read_given`], with the file as it is kept.
+fn read_given_whole(given: &Path, hash: InfoHash, was_given: bool) -> Result<Option<(Info, Vec<u8>)>, String> {
     use std::io::Read;
     let limits = Limits::default();
     // No more of it than a torrent's file may be: the rest is not read to be refused.
@@ -1421,11 +1422,11 @@ fn read_given(given: &Path, hash: InfoHash, was_given: bool) -> Result<Option<In
     if read.info_hash != hash {
         return Err("the torrent's file that was kept is another torrent's".to_owned());
     }
-    Ok(Some(read.info))
+    Ok(Some((read.info, bytes)))
 }
 
 /// Writes a file whole or not at all: beside where it goes, made safe, and moved there.
-fn keep_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn keep_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

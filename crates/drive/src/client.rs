@@ -1409,16 +1409,10 @@ impl Client {
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let off = Arc::new(Off::default());
-        // Files that are read through before it is added are read in their turn among
-        // the torrents of the client, as those read behind one are: whoever adds it
-        // waits for that as for the reading.
-        let _turn = match start {
-            Start::Check => self.shared.reading.clone().acquire_owned().await.ok(),
-            _ => None,
-        };
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
+            let (reading, runtime) = (self.shared.reading.clone(), tokio::runtime::Handle::current());
             tokio::task::spawn_blocking(move || {
                 // Of one given by its description, what was kept with what its
                 // pieces are to hash to is this torrent or nothing: the description
@@ -1436,6 +1430,11 @@ impl Client {
                 if heard {
                     return Ok(Some((info, Opened::Later(with))));
                 }
+                // Files that are read through before it is added are read in their turn
+                // among the torrents of the client, as those read behind one are:
+                // whoever adds it waits for that as for the reading. Not one of which
+                // it is not known what it is, which has nothing to read and is to ask.
+                let _turn = (start == Start::Check).then(|| runtime.block_on(reading.acquire_owned()));
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have, check)| Some((info, Opened::Now(disk, have, check))))
             })
@@ -1444,7 +1443,6 @@ impl Client {
             Ok(opened) => opened,
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
-        drop(_turn);
         let (mut check, mut checking) = (None, None);
         let what = match opened {
             Ok(Some((info, Opened::Now(disk, have, found)))) => {
