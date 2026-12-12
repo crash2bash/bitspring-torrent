@@ -333,9 +333,10 @@ torrent's disk is done by a thread of its own for as long as there is any: asked
 nothing for five seconds it rests, with what it wrote safe and written down, its
 files closed and its journal with them, and has a thread again when it is asked
 something. One that is added and asked nothing has none from the first. The journal
-is opened again where it was left only if it is what was left, a file and no link
-and as long: whatever else is in its place is not added to, and the torrent says so
-and stands still. A list of a thousand torrents, most of them stopped or whole and
+is opened again where it was left only if what is opened is the file that was left,
+that very one and as long, and no link is gone through to it: whatever else is in
+its place is not added to, and the torrent says so and stands still. So it does
+where no thread is to be had for its disk. A list of a thousand torrents, most of them stopped or whole and
 asked for by nobody, is the threads and the open files of those that are busy.
 
 **The files are read again when that is asked.** `Handle::recheck` reads all of a

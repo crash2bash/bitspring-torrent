@@ -1246,10 +1246,33 @@ struct Journal {
     /// there is something to add.
     file: Option<File>,
     path: PathBuf,
-    /// How long it is, as it was left.
+    /// How long it is, as it was left; and which file it is, by what the disk it is
+    /// on knows it by.
     length: u64,
+    which: (u64, u64),
     salt: u32,
     pending: Vec<u32>,
+}
+
+/// Which file one is, by what stays the same of it whatever it is called and
+/// whatever is put where it was: its number on the disk it is on, where there is
+/// such a thing to be asked; when it was made, elsewhere.
+fn which(is: &fs::Metadata) -> (u64, u64) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        (is.dev(), is.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (is.creation_time(), 0)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = is;
+        (0, 0)
+    }
 }
 
 fn entry(piece: u32, salt: u32) -> [u8; 8] {
@@ -1317,7 +1340,8 @@ impl Journal {
         drop(file);
         fs::rename(&fresh, path)?;
         let file = OpenOptions::new().append(true).open(path)?;
-        Ok(Journal { file: Some(file), path: path.to_owned(), length: bytes.len() as u64, salt, pending: Vec::new() })
+        let (which, length) = (which(&file.metadata()?), bytes.len() as u64);
+        Ok(Journal { file: Some(file), path: path.to_owned(), length, which, salt, pending: Vec::new() })
     }
 
     /// Writes down the pieces waiting to be. Their bytes must be safe already.
@@ -1328,16 +1352,23 @@ impl Journal {
         let bytes: Vec<u8> = self.pending.drain(..).flat_map(|piece| entry(piece, self.salt)).collect();
         let file = match &mut self.file {
             Some(file) => file,
-            // Opened again where it was left, if it is what was left, by what can be
-            // told of it: a file and no link, and as long. Whatever else is in its
-            // place is not added to.
+            // Opened again where it was left, if what is opened is the file that was
+            // left: that very one, and as long. It is asked of what was opened, not
+            // of what is there by its name, which may be something else by the time
+            // it is opened; and a link by its name is not gone through at all.
+            // Whatever else is in its place is not added to.
             closed => {
-                let is = fs::symlink_metadata(&self.path)?;
-                if !is.is_file() || is.len() != self.length {
-                    let why = "the torrent's journal is not as it was left";
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+                let other =
+                    || io::Error::new(io::ErrorKind::InvalidData, "the torrent's journal is not as it was left");
+                if !fs::symlink_metadata(&self.path)?.is_file() {
+                    return Err(other());
                 }
-                closed.insert(OpenOptions::new().append(true).open(&self.path)?)
+                let file = OpenOptions::new().append(true).open(&self.path)?;
+                let is = file.metadata()?;
+                if !is.is_file() || is.len() != self.length || which(&is) != self.which {
+                    return Err(other());
+                }
+                closed.insert(file)
             }
         };
         file.write_all(&bytes)?;
@@ -1415,27 +1446,39 @@ impl Shared {
         self.doing.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Has the work done by a thread, if the disk rests and none is coming.
+    /// Has the work done by a thread, if the disk rests and none is coming. With
+    /// no thread to be had the disk ends, and says so: what it was asked is not
+    /// left to wait for something else to be asked of it.
     fn wake(shared: &Arc<Shared>) {
         let mut doing = shared.doing();
-        if let Doing::Nobody(_, coming @ false) = &mut *doing {
-            let shared = shared.clone();
-            let work = move || {
-                let at = {
-                    let mut doing = shared.doing();
-                    match std::mem::replace(&mut *doing, Doing::Somebody) {
-                        Doing::Nobody(at, _) => at,
-                        // Whoever closes it has the work, or it has ended.
-                        other => {
-                            *doing = other;
-                            return;
-                        }
+        let Doing::Nobody(_, coming @ false) = &mut *doing else { return };
+        let theirs = shared.clone();
+        let work = move || {
+            let at = {
+                let mut doing = theirs.doing();
+                match std::mem::replace(&mut *doing, Doing::Somebody) {
+                    Doing::Nobody(at, _) => at,
+                    // Whoever closes it has the work, or it has ended.
+                    other => {
+                        *doing = other;
+                        return;
                     }
-                };
-                shared.work(at, false);
+                }
             };
-            // With no thread to be had, what is asked waits for the next that is.
-            *coming = thread::Builder::new().name("torrent-disk".to_owned()).spawn(work).is_ok();
+            theirs.work(at, false);
+        };
+        let Err(error) = thread::Builder::new().name("torrent-disk".to_owned()).spawn(work) else {
+            *coming = true;
+            return;
+        };
+        let why = format!("no thread could be had for the torrent's disk: {error}");
+        let at = std::mem::replace(&mut *doing, Doing::Ended(Err(why.clone())));
+        drop(doing);
+        shared.changed.notify_all();
+        // Whoever waits for an answer of it hears there will be none, as the
+        // work is let go of.
+        if let Doing::Nobody(at, _) = at {
+            (at.report)(Done::Failed(why));
         }
     }
 
@@ -1476,6 +1519,9 @@ impl Shared {
                 Err(error) => break Err(error),
             }
             if !to_the_end && last_asked.elapsed() >= REST_AFTER && at.worker.journal.pending.is_empty() {
+                // Its files are closed before anybody is kept waiting for it: they
+                // are opened again, if it turns out there is something to do.
+                at.worker.rest();
                 // Whoever asks it something says so first and looks who does the
                 // work after: what was asked before this is seen here, and for what
                 // is asked after it a thread is sent for.
@@ -1484,7 +1530,6 @@ impl Shared {
                     Ok(job) => next = Some(job),
                     Err(mpsc::TryRecvError::Disconnected) => {}
                     Err(mpsc::TryRecvError::Empty) => {
-                        at.worker.rest();
                         *doing = Doing::Nobody(at, false);
                         fell.1 = false;
                         drop(doing);
@@ -2245,6 +2290,23 @@ mod tests {
         }
         assert!(disk.close().unwrap_err().contains("not as it was left"));
         assert_eq!(fs::read(&journal).unwrap(), b"something else in its place");
+        // Nor is another file that is as long, and says the same: it is not the one
+        // that was left.
+        let (disk, have, _) = open(said.clone()).unwrap();
+        assert!(have.none());
+        let other = journal.with_extension("other");
+        fs::write(&other, fs::read(&journal).unwrap()).unwrap();
+        fs::rename(&other, &journal).unwrap();
+        let as_it_was = fs::read(&journal).unwrap();
+        disk.ask(Job::Check { piece: 2, blocks: vec![Held { frame: all[32..].to_vec(), at: 0 }] });
+        assert!(matches!(hears.recv_timeout(Duration::from_secs(30)), Ok(Done::Checked { piece: 2, .. })));
+        disk.ask(Job::Save { piece: 2 });
+        match hears.recv_timeout(Duration::from_secs(30)) {
+            Ok(Done::Failed(why)) => assert!(why.contains("not as it was left"), "{why}"),
+            _ => panic!("another file where the journal was, was added to"),
+        }
+        assert!(disk.close().is_err());
+        assert_eq!(fs::read(&journal).unwrap(), as_it_was);
         fs::remove_dir_all(dir).unwrap();
     }
 
