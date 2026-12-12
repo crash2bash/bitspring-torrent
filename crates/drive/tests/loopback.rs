@@ -3420,13 +3420,17 @@ async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_fr
     let of = |name: &str| -> Vec<(u64, u64)> {
         asked.iter().filter(|(path, ..)| path == name).map(|(_, first, last)| (*first, *last)).collect()
     };
-    for (name, length) in [("/second%20web/a.bin", 100_000), ("/second%20web/b.bin", 65_536)] {
-        assert!(
-            !of(name).is_empty() && of(name).iter().all(|(first, last)| first <= last && *last < length),
-            "{asked:?}"
-        );
+    // All of each, once, in however many askings: the blocks of a run are asked for
+    // as they come to be wanted, and a run may be begun on before all of it is.
+    for (name, length) in
+        [("/second%20web/a.bin", 100_000), ("/second%20web/b.bin", 65_536), ("/second%20web/d.bin", 20_000)]
+    {
+        let mut ranges = of(name);
+        ranges.sort();
+        let end =
+            ranges.iter().try_fold(0, |next, (first, last)| (*first == next && first <= last).then_some(last + 1));
+        assert_eq!(end, Some(length), "{name}: {ranges:?}");
     }
-    assert_eq!(of("/second%20web/d.bin"), [(0, 19_999)], "{asked:?}");
     assert_eq!(asked.iter().filter(|(path, ..)| path.ends_with("nothing")).count(), 0);
     leech.stop().await;
     same(&made_dir.join("files/second web"), &dir.join("files/second web"), &files);
