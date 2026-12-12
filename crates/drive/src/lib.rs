@@ -32,3 +32,10 @@ pub use portmap::{By, ForwardConfig, Forwarded};
 pub use stream::FileStream;
 pub use torrent_core::picker::{HIGHEST, NORMAL, Order, SKIP};
 pub use torrent_core::{own::OwnAddress, socks::Proxy, torrent::PeerView};
+
+/// Whether this is something a tracker can be asked at: an address over HTTP or UDP,
+/// as a torrent takes them ([`Handle::add_trackers`]). For whoever keeps a torrent's
+/// trackers while it has none of its own ([`Add::quiet`]).
+pub fn is_tracker(url: &str) -> bool {
+    announce::Trackers::is_one(url)
+}
