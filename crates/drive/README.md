@@ -349,7 +349,12 @@ keeps what is passed over as nothing. Nor is it read, where the old disk keeps i
 as nothing and the system says where that is (Linux, Android, macOS), but for what
 a reading of 1 MiB that began at something runs on into: so such a file is little
 longer in the writing than what is in it. And how far a move has come is said while it goes (`Stats::moved`): the bytes
-of the files that are there, of how many. The folders left with nothing in them are taken away, but
+of the files that are there, of how many. A move that is under way is given up when
+that is asked (`Handle::give_up_move`), between one file and the next and between
+one reading of a file that is written anew and the next: what was made in the new
+folder is unmade, as when a file will not go, and whoever asked for the move is
+told that it was given up. Once all of them are there and they are being taken away
+from where they were, it is not. The folders left with nothing in them are taken away, but
 never the folder the torrent was kept in. The journal stays where it is, which is
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
@@ -902,7 +907,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   room for all of a file on a disk that keeps nothing as nothing (FAT), and for each
   stretch of something apart on one that gives itself out in more at a time than the
   old; reading no further than where something ends in a file, which the system
-  also says; giving up a move that is under way; a folder among them that is a link, which is gone through, as it is
+  also says; a folder among them that is a link, which is gone through, as it is
   when the files are written; and on Windows, giving a file the new name in place
   of the old where it has no second one (exFAT), which is asked of the system
   itself there and not through what Rust has: until then such a move is a copy.

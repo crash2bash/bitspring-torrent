@@ -218,7 +218,12 @@ pub(crate) struct Carried {
     pub done: AtomicU64,
     /// Of how many: all of the files there are to take, however each is taken.
     pub of: AtomicU64,
+    /// Whoever asked for it would have it given up: the files stay where they were.
+    pub off: AtomicBool,
 }
+
+/// What is said of a move that was given up.
+const GIVEN_UP: &str = "the move was given up";
 
 /// How a file is given a second name, and how one name in place of another where no
 /// file can have two: neither ever in the place of something that is there. And how
@@ -279,9 +284,10 @@ fn taken(
     how: &How<'_>,
     room: &mut dyn FnMut() -> io::Result<()>,
     written: &AtomicU64,
+    off: &AtomicBool,
 ) -> io::Result<Gone> {
     use io::ErrorKind::{AlreadyExists, CrossesDevices, Unsupported};
-    let mut anew = || room().and_then(|()| anew(old, new, written)).map(|_| Gone::Anew);
+    let mut anew = || room().and_then(|()| anew(old, new, written, off)).map(|_| Gone::Anew);
     match (how.link)(old, new) {
         Ok(()) => Ok(Gone::Named),
         // Something came to be there since it was looked at: it is not ours.
@@ -382,7 +388,8 @@ fn left_empty(into: &mut File, empty: u64, next: u64) -> io::Result<u64> {
 /// where that is, but for what of it a reading that began at something runs on
 /// into: so such a file is little longer in the writing than what is in it. `written` is told of
 /// every byte that is there, written or not; how many were written is what is given.
-fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u64> {
+/// It is given up when `off` says so, between one reading and the next.
+fn copied(mut from: &File, into: &mut File, written: &AtomicU64, off: &AtomicBool) -> io::Result<u64> {
     let mut read = vec![0; ANEW_AT_ONCE];
     let mut put = 0u64;
     // How far into the file this has come, and how much just before that is nothing
@@ -390,6 +397,9 @@ fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u
     let (mut at, mut empty) = (0u64, 0u64);
     let mut asked = has_what_is_empty(from);
     loop {
+        if off.load(Ordering::Relaxed) {
+            return Err(io::Error::other(GIVEN_UP));
+        }
         if asked {
             // With nothing more to its end there is nothing more to read, and it
             // is not read: the file was left where it was, not at its end.
@@ -455,8 +465,9 @@ fn copied(mut from: &File, into: &mut File, written: &AtomicU64) -> io::Result<u
 }
 
 /// Writes a file anew under another name, which nothing has, for whom the old one
-/// was for and nobody else, and makes it safe. `written` is told how far it has come.
-fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<u64> {
+/// was for and nobody else, and makes it safe. `written` is told how far it has come;
+/// given up when `off` says so, nothing of it is left there.
+fn anew(old: &Path, new: &Path, written: &AtomicU64, off: &AtomicBool) -> io::Result<u64> {
     let from = File::open(old)?;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -467,7 +478,7 @@ fn anew(old: &Path, new: &Path, written: &AtomicU64) -> io::Result<u64> {
         true => into.set_permissions(from.metadata()?.permissions()),
         false => Ok(()),
     };
-    let done = like(&into).and_then(|()| copied(&from, &mut into, written));
+    let done = like(&into).and_then(|()| copied(&from, &mut into, written, off));
     // As long as it was, whatever of it was passed over: or it is not what it was,
     // and the old one is not to be taken away for it.
     let done = done.and_then(|put| match (from.metadata(), into.metadata()) {
@@ -1009,6 +1020,12 @@ impl Files {
         let mut failed = None;
         let mut asked_of_room = false;
         for (at, (old, new)) in moves.iter().copied().enumerate() {
+            // Given up: no more of them are taken, and what was made of those
+            // before is unmade, as it is when one will not go.
+            if carried.off.load(Ordering::Relaxed) {
+                failed = Some(io::Error::other(GIVEN_UP));
+                break;
+            }
             let (before, all_of_it) = (carried.done.load(Ordering::Relaxed), length(old));
             // Asked once, of the first that is written anew, for it and all after
             // it: they go where it goes. Each takes whole ones of what that disk
@@ -1029,7 +1046,7 @@ impl Files {
             // What it is now: it is not taken away later if it is another by then.
             let taken = made
                 .and_then(|()| mark(old))
-                .and_then(|was| Ok((taken(old, new, how, &mut room, &carried.done)?, was)));
+                .and_then(|was| Ok((taken(old, new, how, &mut room, &carried.done, &carried.off)?, was)));
             // However it went there, all of it is there now.
             if taken.is_ok() {
                 carried.done.store(before + all_of_it, Ordering::Release);
@@ -1992,7 +2009,7 @@ mod tests {
         file.sync_all().unwrap();
         let written = AtomicU64::new(0);
         // What is written of it is what is something in it, and little more.
-        let put = anew(&old, &new, &written).unwrap();
+        let put = anew(&old, &new, &written, &AtomicBool::new(false)).unwrap();
         assert!(fs::read(&new).unwrap() == content);
         assert_eq!(written.load(Ordering::Relaxed), content.len() as u64);
         assert!((8..=4 * LOOKED_AT as u64).contains(&put), "{put}");
@@ -2011,7 +2028,7 @@ mod tests {
         file.set_len(content.len() as u64).unwrap();
         file.sync_all().unwrap();
         written.store(0, Ordering::Relaxed);
-        let put = anew(&old, &new, &written).unwrap();
+        let put = anew(&old, &new, &written, &AtomicBool::new(false)).unwrap();
         assert_eq!(fs::metadata(&new).unwrap().len(), content.len() as u64);
         assert!(fs::read(&new).unwrap() == content);
         assert_eq!((written.load(Ordering::Relaxed), put), (content.len() as u64, LOOKED_AT as u64));
@@ -2023,7 +2040,7 @@ mod tests {
         content[ANEW_AT_ONCE - 40_000..ANEW_AT_ONCE + 40_000].fill(0);
         fs::write(&old, &content).unwrap();
         written.store(0, Ordering::Relaxed);
-        let put = anew(&old, &new, &written).unwrap();
+        let put = anew(&old, &new, &written, &AtomicBool::new(false)).unwrap();
         assert!(fs::read(&new).unwrap() == content);
         assert_eq!(written.load(Ordering::Relaxed), content.len() as u64);
         assert_eq!(put, (content.len() - 18 * LOOKED_AT) as u64);
@@ -2031,7 +2048,7 @@ mod tests {
         content[ANEW_AT_ONCE - 40_000..ANEW_AT_ONCE - 8_000].fill(9);
         let (old, new) = (dir.join("short"), dir.join("short-anew"));
         fs::write(&old, &content).unwrap();
-        assert_eq!(anew(&old, &new, &written).unwrap(), content.len() as u64);
+        assert_eq!(anew(&old, &new, &written, &AtomicBool::new(false)).unwrap(), content.len() as u64);
         assert!(fs::read(&new).unwrap() == content);
         // And something and nothing by turns, short and long, as they fall: it is
         // what it was, to the byte.
@@ -2048,7 +2065,7 @@ mod tests {
             content.resize(content.len() + nothing, 0);
         }
         fs::write(&old, &content).unwrap();
-        anew(&old, &new, &written).unwrap();
+        anew(&old, &new, &written, &AtomicBool::new(false)).unwrap();
         assert!(fs::read(&new).unwrap() == content);
         // One that is something to its end, one that is nothing at all, and one with
         // nothing in it; and never in the place of what is there.
@@ -2056,11 +2073,18 @@ mod tests {
         {
             let (old, new) = (dir.join(name), dir.join(format!("{name}-anew")));
             fs::write(&old, &content).unwrap();
-            anew(&old, &new, &written).unwrap();
+            anew(&old, &new, &written, &AtomicBool::new(false)).unwrap();
             assert!(fs::read(&new).unwrap() == content, "{name}");
-            assert_eq!(anew(&old, &new, &written).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                anew(&old, &new, &written, &AtomicBool::new(false)).unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
             assert!(fs::read(&new).unwrap() == content, "{name}");
         }
+        // Given up, nothing of it is left where it was being written.
+        let (old, new) = (dir.join("full"), dir.join("given-up"));
+        assert_eq!(anew(&old, &new, &written, &AtomicBool::new(true)).unwrap_err().to_string(), GIVEN_UP);
+        assert!(old.exists() && !new.exists());
         let _ = fs::remove_dir_all(dir);
     }
 
@@ -2272,6 +2296,26 @@ mod tests {
             let how = How { link: &not_the_second, rename: &will_not, ..How::SYSTEM };
             assert!(matches!(files.move_to(&info, &new, &how, &Carried::default()), Err(NotMoved::Refused(_))));
             assert!(at(&old, "a").exists() && at(&old, "b").exists() && !at(&new, "a").exists());
+            assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
+        }
+
+        // It is given up while the second is written anew, the first being there
+        // already, or before any is taken: what was made is unmade, and they are
+        // where they were and read as before.
+        let carried = Carried::default();
+        let gives_up = |old: &Path, new: &Path| match old.ends_with("b") {
+            true => {
+                carried.off.store(true, Ordering::Relaxed);
+                Err(io::Error::from(io::ErrorKind::CrossesDevices))
+            }
+            false => fs::hard_link(old, new),
+        };
+        let how = How { link: &gives_up, rename: &will_not, ..How::SYSTEM };
+        for _ in 0..2 {
+            let given_up = files.move_to(&info, &new, &how, &carried);
+            assert!(matches!(given_up, Err(NotMoved::Refused(error)) if error.to_string().ends_with(GIVEN_UP)));
+            assert!(at(&old, "a").exists() && at(&old, "b").exists());
+            assert!(!at(&new, "a").exists() && !at(&new, "b").exists());
             assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
         }
 

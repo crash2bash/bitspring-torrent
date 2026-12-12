@@ -370,6 +370,8 @@ pub(crate) enum Event {
         to: PathBuf,
         answer: oneshot::Sender<Result<Vec<PathBuf>, String>>,
     },
+    /// Whoever asked for that would have it given up.
+    GiveUpMove,
     Stop,
     /// Whoever has the torrent wants it stopped and nothing kept of it: nor its
     /// files, if that is said.
@@ -1531,6 +1533,16 @@ impl Handle {
         answered.await.map_err(|_| stopped())?
     }
 
+    /// Gives up taking the torrent's files to another folder ([`Handle::move_to`]),
+    /// if they are being taken: they stay where they are, all of them, what was made
+    /// of them in the new folder is unmade, and whoever asked for the move is told
+    /// that it was given up. Not once all of them are there and they are being taken
+    /// away from where they were, which is short and is not undone; nor is anything
+    /// given up when no move is under way, and one asked for after is not.
+    pub async fn give_up_move(&self) {
+        let _ = self.events.send(Event::GiveUpMove).await;
+    }
+
     /// Waits until the torrent's files are not being read to find what of it is here.
     pub async fn checked(&mut self) -> Result<(), String> {
         self.until(|stats| stats.checking.is_none()).await
@@ -2636,6 +2648,13 @@ impl Running {
             Event::Files(choice) => self.choosing(choice),
             Event::Recheck(answer) => self.recheck(answer),
             Event::Move { to, answer } => self.move_to(to, answer),
+            // Of one that is under way: the disk looks between one reading of a file
+            // and the next. With none there is nothing to give up.
+            Event::GiveUpMove => {
+                if let Some(carried) = &self.moving {
+                    carried.off.store(true, Ordering::Relaxed);
+                }
+            }
             Event::Trackers(ask, answer) => drop(answer.send(self.ask_trackers(ask))),
             Event::Peers(answer) => drop(answer.send(self.peers())),
             Event::Seeds(true, urls, answer) => drop(answer.send(self.add_seeds(urls))),

@@ -3091,7 +3091,9 @@ async fn the_files_of_a_torrent_are_taken_to_another_folder_and_given_and_read_a
     assert_eq!(fs::read(other.join("moved/sub/two.bin")).unwrap(), b"somebody's");
     fs::remove_dir_all(&other).unwrap();
 
-    // To where nothing is: they are there, and not where they were.
+    // To where nothing is: they are there, and not where they were. With no move
+    // under way there was none to give up, and the one asked for after is not.
+    seed.give_up_move().await;
     assert_eq!(seed.move_to(&other).await, Ok(Vec::new()));
     assert!(!was.exists() && seed_dir.join("files").exists());
     // And once they are, no move is said to be under way.
