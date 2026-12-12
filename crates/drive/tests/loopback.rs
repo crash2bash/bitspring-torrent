@@ -894,6 +894,32 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
     assert_eq!((linked.stats().pieces, linked.stats().wasted, linked.stats().error.clone()), (9, 0, None));
     linked.stop().await;
     drop(linking);
+    // A byte of a file of the one that has them is made another, under it: asked
+    // for the hashes of the blocks of that piece, it gives none, which would prove
+    // nothing by the root the file has. Of a piece that is as it was, as before.
+    let spoilt = seed_dir.join("files/second/a.bin");
+    let mut content = fs::read(&spoilt).unwrap();
+    content[40_000] ^= 1;
+    fs::write(&spoilt, &content).unwrap();
+    let mut stranger = Stranger::shake(seeding.port(), long.truncated()).await;
+    for (request, given) in [(blocks, false), (HashRequest { index: 0, ..blocks }, true)] {
+        stranger.say(Message::HashRequest(request)).await;
+        loop {
+            let frame = stranger.hear().await.expect("an answer");
+            match Decoder::default().decode(&frame).unwrap().unwrap().0 {
+                Message::HashReject(answered) => break assert!(!given && answered == request),
+                Message::Hashes { request: answered, .. } => break assert!(given && answered == request),
+                _ => {}
+            }
+        }
+        // No oftener than one such in a second, for one peer.
+        if !given {
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+    }
+    drop(stranger);
+    content[40_000] ^= 1;
+    fs::write(&spoilt, &content).unwrap();
     seed.stop().await;
     same(&seed_dir.join("files/second"), &link_dir.join("files/second"), &files);
     // What its pieces are to hash to was kept with its description, as the torrent's

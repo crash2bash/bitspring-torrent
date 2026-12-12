@@ -2427,7 +2427,7 @@ impl Running {
             // asked for.
             Event::Disk(_, Done::Leaves { peer, request, leaves }) => {
                 if let Some(whole) = self.whole() {
-                    whole.torrent.give_leaves(peer, request, Some(leaves), now);
+                    whole.torrent.give_leaves(peer, request, leaves, now);
                 }
             }
             Event::Disk(_, Done::Read { peer, request, data }) => {

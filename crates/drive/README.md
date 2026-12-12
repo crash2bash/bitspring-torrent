@@ -554,7 +554,13 @@ within the piece of the blocks beside them and above it of the tree over the fil
 pieces. That is as much as eight megabytes read for forty bytes of asking, or a
 piece where that is more: it is done for two requests at once, of all peers
 together, and for one peer one at a time, which gets no hashes of any kind for the
-rest of the second it asked in; whoever asks beyond that is told no. It is what
+rest of the second it asked in; whoever asks beyond that is told no, and so is one
+that would have more than sixteen megabytes read, which is any that asks of a
+torrent whose pieces are longer than that. A megabyte is read at a time, and only
+the hashes kept. What was read is held against what the torrent says the piece
+hashes to before anything is given: of a file changed under us since it was found
+whole there is no answer that would prove anything, and none is given. Of files
+that are the same file, whichever has the pieces answers. It is what
 one who has a piece that is wrong asks, to know which block of it is the wrong one.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
@@ -927,7 +933,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not answered for, which the system is asked and goes on asking after
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
-- Of torrents of the second version only: saying which block of
+- Of torrents of the second version only: giving the hashes of the blocks of pieces
+  longer than sixteen megabytes, which are as much to read for one answer as the
+  piece is; saying which block of
   a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
   peer, so that all of the piece is fetched again and nobody is blamed for it alone;
   and web servers, which are not asked for one. A hybrid

@@ -159,11 +159,12 @@ pub(crate) enum Done {
         data: Vec<u8>,
     },
     /// The hashes of the blocks of the pieces that were to be read for a peer, in
-    /// their order.
+    /// their order; or none, where a piece is not on the disk what the torrent says
+    /// it is, and its blocks' hashes would prove nothing to anybody.
     Leaves {
         peer: PeerKey,
         request: HashRequest,
-        leaves: Vec<Sha256Digest>,
+        leaves: Option<Vec<Sha256Digest>>,
     },
     /// The files are being read to find what of the torrent is here: so many pieces
     /// have been, of so many.
@@ -1545,13 +1546,23 @@ impl Worker {
                 Ok(Some(Done::Read { peer, request, data }))
             }
             Job::Leaves { peer, request, pieces } => {
-                let mut leaves = Vec::new();
+                // A megabyte at a time, which is so many blocks: only their hashes
+                // are kept of what is read.
+                let (mut leaves, mut read, mut right) = (Vec::new(), vec![0; 64 * BLOCK as usize], true);
                 for piece in pieces {
-                    let mut data = vec![0; self.info.layout.piece_len(piece) as usize];
-                    self.files.read(piece, 0, &mut data)?;
-                    leaves.extend(data.chunks(BLOCK as usize).map(hash::sha256));
+                    let (length, from) = (self.info.layout.piece_len(piece), leaves.len());
+                    let mut begin = 0;
+                    while begin < length {
+                        let now = (length - begin).min(read.len() as u32) as usize;
+                        self.files.read(piece, begin, &mut read[..now])?;
+                        leaves.extend(read[..now].chunks(BLOCK as usize).map(hash::sha256));
+                        begin += now as u32;
+                    }
+                    // A file that was changed under us since it was found whole: what
+                    // is in it now is not what the root is the root of.
+                    right &= self.info.piece_is_right_v2(piece, &leaves[from..]) == Some(true);
                 }
-                Ok(Some(Done::Leaves { peer, request, leaves }))
+                Ok(Some(Done::Leaves { peer, request, leaves: right.then_some(leaves) }))
             }
             Job::Move { to, answer, carried } => {
                 // The journals are not kept anywhere under where a torrent writes:
