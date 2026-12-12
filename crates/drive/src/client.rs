@@ -474,7 +474,7 @@ pub(crate) enum Choice {
     /// where: asked by another torrent of the client ([`Config::here_already`]).
     Whole {
         lengths: Arc<Vec<u64>>,
-        answer: oneshot::Sender<Vec<(u64, PathBuf)>>,
+        answer: mpsc::UnboundedSender<Vec<(u64, PathBuf)>>,
     },
 }
 
@@ -747,8 +747,12 @@ fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info, Folder
         PathBuf::from(fresh)
     };
     let (description, torrent) = (description_path(state, swarm), torrent_path(state, swarm));
-    let unfinished =
-        [journal.with_extension("new"), being_written(description.clone()), being_written(torrent.clone())];
+    let unfinished = [
+        journal.with_extension("new"),
+        being_written(description.clone()),
+        being_written(torrent.clone()),
+        disk::unread_mark(&journal),
+    ];
     for kept in [journal.clone(), description, torrent].into_iter().chain(unfinished) {
         match std::fs::remove_file(&kept) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
@@ -999,23 +1003,27 @@ async fn here_already(
     let others: Vec<mpsc::Sender<Event>> =
         shared.torrents().iter().filter(|(other, _)| **other != swarm).map(|(_, to)| to.clone()).collect();
     // One that has no room to be asked now has much else to do, and is not waited for.
-    let mut asked = Vec::new();
+    // What each says is heard as it is said, whoever was asked first: one that is
+    // long in answering keeps nobody else's answer from being heard in time.
+    let (answer, mut answered) = mpsc::unbounded_channel();
     for other in others {
-        let (answer, answered) = oneshot::channel();
-        if other.try_send(Event::Files(Choice::Whole { lengths: lengths.clone(), answer })).is_ok() {
-            asked.push(answered);
-        }
+        let _ = other.try_send(Event::Files(Choice::Whole { lengths: lengths.clone(), answer: answer.clone() }));
     }
+    drop(answer);
     let mut here = Vec::new();
     let all = async {
-        for answered in asked {
-            here.extend(answered.await.unwrap_or_default());
+        while let Some(whole) = answered.recv().await {
+            here.extend(whole);
         }
     };
     let _ = tokio::time::timeout(WHOLE_SAID_WITHIN, all).await;
     if here.is_empty() {
         return Vec::new();
     }
+    // Held against the hashes a torrent at a time, whatever client it is of: a piece
+    // of each file is in memory for it, and a piece may be long.
+    static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
+    let Ok(_turn) = ONE_AT_A_TIME.acquire().await else { return Vec::new() };
     let (info, off) = (info.clone(), off.clone());
     tokio::task::spawn_blocking(move || disk::alike(&info, &apart, &here, &off)).await.unwrap_or_default()
 }
@@ -1109,11 +1117,20 @@ fn in_turn_with_what_is_here(
         tokio::task::spawn_blocking(first).await.map_err(|_| no_thread())??;
         let (dir, journal, folder) = (with.dir.clone(), journal_path(&with.state, &with.swarm), with.folder);
         let (asked, swarm) = (info.clone(), with.swarm);
-        let fresh = tokio::task::spawn_blocking(move || disk::nothing_yet(&dir, &journal, &asked, &swarm, folder));
-        if fresh.await.map_err(|_| no_thread())?.unwrap_or(false) {
+        let looked = tokio::task::spawn_blocking(move || {
+            let fresh = disk::nothing_yet(&dir, &journal, &asked, &swarm, folder).unwrap_or(false);
+            (fresh, disk::unread_mark(&journal).exists())
+        });
+        let (fresh, unread) = looked.await.map_err(|_| no_thread())?;
+        // Files that were put where its own go, by a run that ended before they were
+        // read: they are read now, and not fetched over.
+        if unread && with.start == Start::Journal {
+            with.start = Start::Check;
+        }
+        if fresh && with.like.is_empty() {
             with.like = here_already(&shared, swarm, &info, &with.chosen, &with.off).await;
         }
-        let _turn = match reads || !with.like.is_empty() {
+        let _turn = match reads || with.start != Start::Journal || !with.like.is_empty() {
             true => Some(turn(shared.reading.clone(), &with.off).await?),
             false => None,
         };
@@ -1150,13 +1167,27 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
     // What is here already of its files is put where they go, and they are read then
     // as files found there are: what is right of them is here, whatever they were
     // taken for.
+    let unread = disk::unread_mark(&journal);
     if !like.is_empty() {
+        // Nothing is put anywhere that the torrent's files may not be.
+        disk::kept_elsewhere(&dir, &journal)?;
+        // Written down first that they are to be read, and until they have been: a
+        // run that ends in between reads them, and does not fetch over them.
+        std::fs::write(&unread, b"")?;
         report(Done::Checking { done: 0, of: info.piece_count() });
-        if disk::bring(&dir, &info, folder, &apart, &like, &off)? > 0 && start == Start::Journal {
-            start = Start::Check;
+        match disk::bring(&dir, &info, folder, &apart, &like, &off)? {
+            // Nothing came of it: it is as it would have been.
+            0 => drop(std::fs::remove_file(&unread)),
+            _ if start == Start::Journal => start = Start::Check,
+            _ => {}
         }
     }
-    Disk::open(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind)
+    let opened = Disk::open(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind)?;
+    // Read, and written down as what it was found to be.
+    if start != Start::Journal {
+        let _ = std::fs::remove_file(&unread);
+    }
+    Ok(opened)
 }
 
 /// How much each file of a torrent is wanted, from what was said of them. The filler
@@ -1638,11 +1669,11 @@ impl Client {
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let off = Arc::new(Off::default());
+        let looks = self.shared.config.here_already && !quiet && !had;
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
             let (reading, runtime) = (self.shared.reading.clone(), tokio::runtime::Handle::current());
-            let looks = self.shared.config.here_already && !quiet && !had;
             tokio::task::spawn_blocking(move || {
                 // Of one given by its description, what was kept with what its
                 // pieces are to hash to is this torrent or nothing: the description
@@ -1655,12 +1686,20 @@ impl Client {
                 let Some(info) = info.filter(|info| checked(info, only_v2)) else { return Ok(None) };
                 // Files that are read behind the torrent are heard of as they are:
                 // it is there to hear. Otherwise nobody is, until it is added.
+                // Files that were put where its own go, by a run that ended before
+                // they were read against its hashes: they are read now, behind it,
+                // and not fetched over. Not of one that has to do with nobody.
+                let journal = journal_path(&state, &swarm);
+                let unread = !quiet && start == Start::Journal && disk::unread_mark(&journal).exists();
+                let start = if unread { Start::CheckInBackground } else { start };
                 let heard = start == Start::CheckInBackground;
                 // One that has nothing yet is looked for what is here already of its
-                // files, which is not this thread's to wait for.
+                // files, which is not this thread's to wait for: nor whoever adds it,
+                // where its files are read behind it. That it could not be looked at
+                // is for the opening of it to say.
                 let fresh = looks
-                    && start != Start::Check
-                    && disk::nothing_yet(&dir, &journal_path(&state, &swarm), &info, &swarm, folder)?;
+                    && start == Start::Journal
+                    && disk::nothing_yet(&dir, &journal, &info, &swarm, folder).unwrap_or(false);
                 let like = Vec::new();
                 let with =
                     Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind, had, like };
@@ -1683,7 +1722,7 @@ impl Client {
         let opened = match opening.await {
             Ok(Ok(Some((info, Opened::Fresh(mut with))))) => {
                 with.like = here_already(&self.shared, swarm, &info, &with.chosen, &with.off).await;
-                if with.like.is_empty() && start == Start::Journal {
+                if with.like.is_empty() {
                     // Nothing of it is here: it is opened as it would have been.
                     let opened = info.clone();
                     let now = tokio::task::spawn_blocking(move || open(opened, with)).await;
@@ -1711,7 +1750,13 @@ impl Client {
             Ok(Some((info, Opened::Later(with) | Opened::Fresh(with)))) => {
                 checking = Some((0, info.piece_count()));
                 let (opened, off) = (info.clone(), with.off.clone());
-                What::Opening(info, in_turn(&self.shared.reading, &off, true, || Ok(()), move || open(opened, with)))
+                let opening = match looks {
+                    // Looked for what is here already of its files, if it has nothing
+                    // yet and was not looked for: behind it, as they are read.
+                    true => in_turn_with_what_is_here(self.shared.clone(), true, || Ok(()), opened, with),
+                    false => in_turn(&self.shared.reading, &off, true, || Ok(()), move || open(opened, with)),
+                };
+                What::Opening(info, opening)
             }
             Ok(None) => {
                 let fetch = Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port));

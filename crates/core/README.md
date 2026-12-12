@@ -348,6 +348,8 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    room, and written anew where it cannot. The files are then read against the hashes
    as files found there are, so nothing is taken on the word of two pieces; what is
    right is here, the rest is fetched, and the file is the torrent's own from then.
+   That they are to be read is written down beside the journal before the first is
+   put there, and until they have been: a run that ends in between reads them.
    Not yet: files that are no torrent's, lying somewhere on the disk.
 
 ## What it is for

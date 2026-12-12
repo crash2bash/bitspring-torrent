@@ -1133,14 +1133,6 @@ impl Session {
                 (Some(check), Some(before)) => !Arc::ptr_eq(check, before),
                 (check, _) => check.is_some(),
             };
-            // One whose files are being read, whoever began it: they are to be read
-            // still, by a run after this one, if this one ends before they have been.
-            // So of one that was found to have files that are here already, as another
-            // torrent's (`Config::here_already`): they were put where its own go, and
-            // nothing is written down of them until they have been read.
-            if stats.checking.is_some() && !kept.unread {
-                (kept.unread, changed) = (true, true);
-            }
             if kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
                 // What the reading found is what it has, and if that is nothing, it
                 // has nothing anywhere: so it stands from now, whatever is written
@@ -1726,9 +1718,12 @@ mod tests {
         let stats = leech.stats();
         assert!(stats.have > 0 && stats.downloaded == 0 && !stats.finished, "{} of {}", stats.have, stats.pieces);
         assert!(fs::read(second.join("the film.bin")).unwrap() == film && !second.join("more.bin").exists());
-        // It has something from now, and stands so for the next run.
-        assert!(leech.kept().had && leech.kept().stood.have == stats.have);
+        // It has something from now: by the next look, and for the next run, when it
+        // has been stopped as it stood.
+        session.look();
+        assert!(leech.kept().had);
         session.close().await;
+        assert_eq!(leech.kept().stood.have, stats.have);
         drop((seed, leech, session));
         fs::remove_dir_all(dir).unwrap();
     }

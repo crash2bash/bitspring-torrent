@@ -4058,8 +4058,9 @@ async fn where_everything_goes_by_one_network_it_does_and_while_that_is_not_ther
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is_other_bytes_is_not_taken_for_it() {
-    let dirs = ["here-first", "here-decoy", "here-second", "here-seed", "here-link", "here-off"].map(scratch);
-    let [first_dir, decoy_dir, second_dir, seed_dir, link_dir, off_dir] = &dirs;
+    let dirs = ["here-first", "here-decoy", "here-second", "here-seed", "here-link", "here-off", "here-cut", "here-in"]
+        .map(scratch);
+    let [first_dir, decoy_dir, second_dir, seed_dir, link_dir, off_dir, cut_dir, in_dir] = &dirs;
     let film = bytes(3 * 1024 * 1024 + 77, 501);
     // One release of it, whole; and another torrent with a file as long that is not it.
     let first_files: Vec<(&[&str], Vec<u8>)> = vec![(&["film.bin"], film.clone()), (&["notes.txt"], b"notes".to_vec())];
@@ -4101,6 +4102,29 @@ async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is
         assert_ne!(fs::metadata(&was).unwrap().ino(), fs::metadata(&is).unwrap().ino());
     }
     assert!(!second_dir.join("files/second/other.bin").exists());
+
+    // Nothing is put where a torrent's files may not be: one whose journal would be
+    // kept among them is not added, and has nothing there for having been tried.
+    let among = Add { state: in_dir.join("files/state"), ..adding(&second, in_dir, Start::Journal) };
+    assert!(ours.add(among).await.is_err());
+    assert!(!in_dir.join("files/second").exists());
+
+    // A run that ended when the file had been put there and not read yet left that
+    // written down: the next reads it, behind the torrent, and does not fetch over it.
+    let state = cut_dir.join("state");
+    fs::create_dir_all(cut_dir.join("files/second")).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(cut_dir.join("files/second/the film.bin"), &film).unwrap();
+    let hash = Metainfo::from_bytes(&second, &Limits::default()).unwrap().info_hash;
+    let mark = state.join(format!("{}.unread", torrent_core::ids::to_hex(&hash.v1().unwrap().0)));
+    fs::write(&mark, b"").unwrap();
+    let cut_short = client().await;
+    let mut read_again = cut_short.add(adding(&second, cut_dir, Start::Journal)).await.unwrap();
+    let stats = until(&mut read_again, |stats| stats.check.is_some() && stats.checking.is_none()).await;
+    assert_eq!((stats.have, stats.downloaded), (in_the_film, 0));
+    assert!(!mark.exists());
+    read_again.stop().await;
+    drop(cut_short);
 
     // The rest of it comes from one who has it, and what was here is not asked for.
     make(&seed_dir.join("files"), "second", &second_files, piece, &[]);
