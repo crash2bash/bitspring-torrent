@@ -6,6 +6,9 @@
 //! work underneath, does not appear in this crate's public interface, so the implementation
 //! can change without the apps noticing.
 
+// Read by nothing yet: the engine is put on it when the one under it is changed.
+#[cfg_attr(not(test), allow(dead_code))]
+mod before;
 mod care;
 mod engine;
 pub mod incoming;
