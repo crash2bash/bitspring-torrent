@@ -16,7 +16,8 @@
 //! what cannot be held to the network is not sent by another.
 //!
 //! A name is asked after by the system, of whoever it asks: that is not ours to hold
-//! to a network. With the tunnel up that is whoever the tunnel had the system ask.
+//! to a network. With the tunnel up that is whoever the tunnel had the system ask; and
+//! no name is asked after unless the network was just looked at and is there and up.
 
 use std::{
     io,
@@ -50,7 +51,19 @@ pub struct Network {
 
 /// The network of this name as it is now, if it is there: `utun4`, `wg0`, `Wi-Fi`.
 pub fn network(name: &str) -> Option<Network> {
-    sys::look(&stand_in(name)?)
+    sys::look(&named(name)?)
+}
+
+/// The longest name a network has, where the system says: on the others, as long as
+/// anybody would write.
+const LONGEST_NAME: usize = if cfg!(unix) { 15 } else { 255 };
+
+/// The network a name is the name of, if it can be one's at all. A name with a zero
+/// in it, or longer than a network's is, is nobody's: a system that reads names up to
+/// a zero would take such a one for another, or for none, which is no rule at all.
+fn named(name: &str) -> Option<String> {
+    let name = stand_in(name)?;
+    (!name.is_empty() && name.len() <= LONGEST_NAME && !name.contains('\0')).then_some(name)
 }
 
 /// The rule every socket is made by: by any network, as the system would have it, or
@@ -79,14 +92,27 @@ impl Net {
     /// is not there, and where there is no such rule.
     pub(crate) fn now(&self) -> Option<Network> {
         let only = self.0.as_deref()?;
-        let mut seen = only.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        match *seen {
+        let seen = *only.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match seen {
             Some((at, network)) if at.elapsed() < SEEN_FOR => network,
-            _ => {
-                let network = network(&only.name);
-                *seen = Some((Instant::now(), network));
-                network
-            }
+            _ => self.looked_at(),
+        }
+    }
+
+    /// The network everything goes by as it is this moment, whatever was seen of it
+    /// a moment ago: for what is not to be done on the word of a moment ago.
+    fn looked_at(&self) -> Option<Network> {
+        let only = self.0.as_deref()?;
+        let network = network(&only.name);
+        *only.seen.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((Instant::now(), network));
+        network
+    }
+
+    /// Waits for the one network everything goes by to be there; not at all, where it
+    /// is, and where there is no such rule.
+    pub(crate) async fn when_there(&self) {
+        while self.there() == Some(false) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -101,7 +127,7 @@ impl Net {
     /// address that a socket is held (and `at` is no address of its own).
     pub(crate) fn hold(&self, socket: &Socket, at: SocketAddr) -> io::Result<SocketAddr> {
         let Some(only) = self.0.as_deref() else { return Ok(at) };
-        let name = stand_in(&only.name).ok_or_else(not_there)?;
+        let name = named(&only.name).ok_or_else(not_there)?;
         sys::hold(socket, &name, at)
     }
 
@@ -153,9 +179,10 @@ impl Net {
 
     /// The addresses a name is the name of, as whoever the system asks has it. Nobody
     /// is asked while the network everything goes by is away: the system would ask by
-    /// whichever network is left.
+    /// whichever network is left. So that network is looked at now, each time, and
+    /// not taken to be there on the word of a moment ago.
     pub(crate) async fn names<T: ToSocketAddrs>(&self, of: T) -> io::Result<Vec<SocketAddr>> {
-        if self.there() == Some(false) {
+        if self.only() && self.looked_at().is_none() {
             return Err(not_there());
         }
         Ok(lookup_host(of).await?.collect())
@@ -302,6 +329,9 @@ mod sys {
     use super::*;
 
     pub(super) fn hold(socket: &Socket, name: &str, at: SocketAddr) -> io::Result<SocketAddr> {
+        // To the device of exactly this name, which there is: a name the system
+        // knows no device by is not handed to it to make what it will of.
+        index_of(name).ok_or_else(not_there)?;
         socket.bind_device(Some(name.as_bytes()))?;
         Ok(at)
     }
@@ -312,7 +342,7 @@ mod sys {
         // where the system will not have it, the network is as good as not there.
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
         socket.bind_device(Some(name.as_bytes())).ok()?;
-        Some(Network { index, v4: sends_from(&socket), v6: None })
+        up(&socket, name).then(|| Network { index, v4: sends_from(&socket), v6: None })
     }
 }
 
@@ -339,8 +369,40 @@ mod sys {
         let index = index_of(name)?;
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).ok()?;
         bind(&socket, index, false).ok()?;
-        Some(Network { index, v4: sends_from(&socket), v6: None })
+        up(&socket, name).then(|| Network { index, v4: sends_from(&socket), v6: None })
     }
+}
+
+/// Whether a network is up and has what it sends by: a tunnel that is set up and not
+/// connected is there by its name and its number, and is no way to anywhere.
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+fn up(socket: &Socket, name: &str) -> bool {
+    use std::os::fd::AsRawFd;
+    /// What the system is asked for a network's flags by. (On Apple's systems the
+    /// library has no name for it: `_IOWR('i', 17, struct ifreq)`.)
+    #[cfg(target_vendor = "apple")]
+    const FLAGS_OF: libc::c_ulong = 0xc020_6911;
+    #[cfg(not(target_vendor = "apple"))]
+    const FLAGS_OF: libc::c_ulong = libc::SIOCGIFFLAGS as libc::c_ulong;
+    // SAFETY: the structure is one of numbers and bytes, of which all zeros is one.
+    let mut asked: libc::ifreq = unsafe { std::mem::zeroed() };
+    // The name, and a zero after it that was there already: it is shorter than the room.
+    if name.len() >= asked.ifr_name.len() {
+        return false;
+    }
+    for (to, from) in asked.ifr_name.iter_mut().zip(name.bytes()) {
+        *to = from as libc::c_char;
+    }
+    // SAFETY: the socket is open for as long as the call is; `asked` is the structure
+    // this question is asked with, ours to be written to, with a name that ends in a
+    // zero; and the system writes no more than the structure.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), FLAGS_OF as _, &mut asked) } != 0 {
+        return false;
+    }
+    // SAFETY: the flags are what the system wrote there, in answer to that question.
+    let flags = libc::c_int::from(unsafe { asked.ifr_ifru.ifru_flags });
+    let both = libc::IFF_UP | libc::IFF_RUNNING;
+    flags & both == both
 }
 
 /// The number the system knows a network by, if there is one of that name.
@@ -356,7 +418,8 @@ fn index_of(name: &str) -> Option<u32> {
 }
 
 /// Windows: a socket is at an address of the network, and what is sent from an address
-/// leaves by the network that address is of and by no other.
+/// leaves by the network that address is of and by no other, as Windows is unless it
+/// was set to be otherwise; so the socket is told as well which network it sends by.
 #[cfg(windows)]
 mod sys {
     use windows_sys::Win32::{
@@ -368,13 +431,30 @@ mod sys {
             },
             Ndis::IfOperStatusUp,
         },
-        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
+        Networking::WinSock::{
+            AF_INET, AF_INET6, AF_UNSPEC, IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, SOCKADDR_IN,
+            SOCKADDR_IN6, SOCKET, setsockopt,
+        },
     };
 
     use super::*;
 
-    pub(super) fn hold(_socket: &Socket, name: &str, at: SocketAddr) -> io::Result<SocketAddr> {
+    pub(super) fn hold(socket: &Socket, name: &str, at: SocketAddr) -> io::Result<SocketAddr> {
+        use std::os::windows::io::AsRawSocket;
         let network = look(name).ok_or_else(not_there)?;
+        // The network it sends by, by the number the system knows that by: which is
+        // written as the wire writes numbers for the older kind of address, and as
+        // this machine does for the newer.
+        let (level, option, number) = if at.is_ipv6() {
+            (IPPROTO_IPV6, IPV6_UNICAST_IF, network.index.to_ne_bytes())
+        } else {
+            (IPPROTO_IP, IP_UNICAST_IF, network.index.to_be_bytes())
+        };
+        // SAFETY: the socket is open for as long as the call is, and `number` is the
+        // four bytes the call is told it is, which it reads and does not keep.
+        if unsafe { setsockopt(socket.as_raw_socket() as SOCKET, level, option, number.as_ptr(), 4) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         let ours: Option<IpAddr> = if at.is_ipv6() { network.v6.map(Into::into) } else { network.v4.map(Into::into) };
         let no_address = || io::Error::new(io::ErrorKind::AddrNotAvailable, "that network has no address of this kind");
         let ours = ours.ok_or_else(no_address)?;
@@ -467,6 +547,8 @@ mod sys {
             }
             // SAFETY: the two readings of this field are both a number of that size.
             let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            // One that has no addresses of the older kind is known by its other number.
+            let index = if index == 0 { adapter.Ipv6IfIndex } else { index };
             return (v4.is_some() || v6.is_some()).then_some(Network { index, v4, v6 });
         }
         None
@@ -502,6 +584,13 @@ pub(crate) mod tests {
         said.get_or_insert_default().insert(name.to_owned(), other.map(str::to_owned));
     }
 
+    /// Whether the rule can be tried here: a system that will not have a socket held
+    /// to a network (an old Linux, for one who is nobody there) has nothing to try
+    /// it on, which is what the rule is to come to there.
+    pub(crate) fn can_be_tried() -> bool {
+        !cfg!(any(target_os = "linux", target_os = "android")) || network(ITSELF).is_some()
+    }
+
     /// The network this machine speaks to itself by, as the system calls it.
     pub(crate) const ITSELF: &str = if cfg!(windows) {
         "Loopback Pseudo-Interface 1"
@@ -516,8 +605,15 @@ pub(crate) mod tests {
     /// not made at all once it is gone. Nor is a name asked after then.
     #[tokio::test]
     async fn every_socket_is_of_the_one_network_and_none_is_made_when_it_is_gone() {
-        assert!(network(ITSELF).is_some(), "the network this machine speaks to itself by is there");
         assert_eq!(network("bs-none0"), None);
+        // A name the system would read another name out of, or none, is nobody's.
+        assert_eq!(network(&format!("{ITSELF}\0x")), None);
+        assert_eq!(network(&format!("\0{ITSELF}")), None);
+        assert_eq!(network(&"x".repeat(LONGEST_NAME + 1)), None);
+        if !can_be_tried() {
+            return;
+        }
+        assert!(network(ITSELF).is_some(), "the network this machine speaks to itself by is there and up");
         let any = Net::of(None);
         assert_eq!((any.only(), any.there()), (false, None));
         assert!(!Net::of(Some("  ")).only());

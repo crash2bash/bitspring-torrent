@@ -310,7 +310,7 @@
   "settings.utpHint": "Yields to your other traffic when the line is busy.",
   "settings.proxy": "SOCKS5 proxy for connections to peers",
   "settings.network": "Only through this network (VPN)",
-  "settings.networkHint": "The system's name for the network, such as utun4, wg0 or Wi-Fi. Everything goes through it and nothing through any other: while it is not connected, nothing is sent.",
+  "settings.networkHint": "The system's name for the network, such as utun4, wg0 or Wi-Fi. Every connection goes through it and none through any other: while it is not connected, nothing is sent. Names (DNS) are still looked up by the system, so the VPN should handle DNS as well.",
   "settings.language": "Language",
   "settings.systemLanguage": "Same as the system",
   "settings.save": "Save settings",

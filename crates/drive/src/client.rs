@@ -1092,8 +1092,9 @@ impl Client {
             Err(_) if net.there() == Some(false) => Sockets::default(),
             Err(error) => return Err(error),
         };
-        let made_of = first.listener.as_ref().and_then(|_| net.now());
-        let port = match (&first.listener, config.listen.port()) {
+        let one_made = first.listener.as_ref().or(first.listener6.as_ref());
+        let made_of = one_made.and_then(|_| net.now());
+        let port = match (one_made, config.listen.port()) {
             (Some(listener), _) => listener.local_addr()?.port(),
             // Whichever is free, where none was asked for and none could be had yet.
             (None, 0) => std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port(),
@@ -1693,6 +1694,13 @@ impl Client {
         for name in named_peers.into_iter().filter(|_| asked_here).take(MOST_NAMED) {
             let (events, net) = (events.clone(), self.shared.going.net.clone());
             tokio::spawn(async move {
+                // Where everything goes by one network, when that network is there
+                // and not before: a name is not asked after while it is away, and is
+                // not forgotten for that either.
+                tokio::select! {
+                    () = net.when_there() => {}
+                    () = events.closed() => return,
+                }
                 let Ok(Ok(found)) = tokio::time::timeout(NAMED_WITHIN, net.names(name)).await else { return };
                 let _ = events.send(Event::Found(found.into_iter().take(ADDRESSES_OF_A_NAME).collect())).await;
             });
@@ -2226,8 +2234,24 @@ const LET_GO_WITHIN: Duration = Duration::from_millis(50);
 /// or uTP is all there is to go by, and otherwise what can be had; and over IPv6
 /// there are all that were asked for, or none.
 async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
-    let listener = net.listener(SocketAddr::new(config.listen.ip(), port)).await?;
-    let port = listener.local_addr()?.port();
+    // Where peers come to, as it was asked for and all of it, at this port.
+    let at = |port: u16| {
+        let mut at = config.listen;
+        at.set_port(port);
+        at
+    };
+    // Under the rule of one network, that the network has no address of the older
+    // kind (which Windows says, where a socket is held to a network by one) is no
+    // reason for there to be nothing over the newer.
+    let listener = match net.listener(at(port)).await {
+        Ok(listener) => Some(listener),
+        Err(error) if net.only() && error.kind() == io::ErrorKind::AddrNotAvailable => None,
+        Err(error) => return Err(error),
+    };
+    let mut port = match &listener {
+        Some(listener) => listener.local_addr()?.port(),
+        None => port,
+    };
     let wants_utp = config.transport != Transport::Tcp;
     let roomy = |socket: &UdpSocket| {
         let held = socket2::SockRef::from(socket);
@@ -2235,31 +2259,41 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
         let _ = held.set_send_buffer_size(UDP_HELD);
     };
     let mut udp = None;
-    if config.dht.is_some() || wants_utp {
-        match net.udp(SocketAddr::new(config.listen.ip(), port)).await {
+    if listener.is_some() && (config.dht.is_some() || wants_utp) {
+        match net.udp(at(port)).await {
             Ok(socket) => {
                 roomy(&socket);
                 udp = Some(socket);
             }
-            Err(error) if config.dht.is_some() || config.transport == Transport::Utp => return Err(error),
+            // Under the rule of one network what was asked for is there or nothing
+            // is, and it is tried again: nobody is told of uTP that there is none of.
+            Err(error) if config.dht.is_some() || config.transport == Transport::Utp || net.only() => {
+                return Err(error);
+            }
             Err(_) => {}
         }
     }
-    let utp = wants_utp && udp.is_some();
-    let at6 = over_ipv6(config.listen.ip(), config.listen6).map(|at| SocketAddr::new(at.into(), port));
-    let newer = at6.and_then(|at| {
-        let socket = of_ipv6_alone(net, at, socket2::Type::STREAM).ok()?;
+    let utp = wants_utp && (udp.is_some() || listener.is_none());
+    let newer = over_ipv6(config.listen.ip(), config.listen6).and_then(|ip| {
+        let socket = of_ipv6_alone(net, SocketAddr::new(ip.into(), port), socket2::Type::STREAM).ok()?;
         socket.listen(1024).ok()?;
+        // Whichever port was free, where none was asked for and there is none yet.
+        port = socket.local_addr().ok()?.as_socket()?.port();
         let listener = TcpListener::from_std(socket.into()).ok()?;
         if !utp {
             return Some((listener, None));
         }
+        let at = SocketAddr::new(ip.into(), port);
         let socket = UdpSocket::from_std(of_ipv6_alone(net, at, socket2::Type::DGRAM).ok()?.into()).ok()?;
         roomy(&socket);
         Some((listener, Some(socket)))
     });
     let (listener6, udp6) = newer.map_or((None, None), |(listener, udp)| (Some(listener), udp));
-    Ok(Sockets { listener: Some(listener), udp, listener6, udp6 })
+    if listener.is_none() && listener6.is_none() {
+        let why = "the network everything is to go by has no address peers could come to";
+        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, why));
+    }
+    Ok(Sockets { listener, udp, listener6, udp6 })
 }
 
 /// Whoever comes next to a port that may not be there: nobody, ever, where it is not.
@@ -4919,7 +4953,10 @@ mod tests {
     /// DHT over UDP; and when it goes the port goes with it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_port_peers_come_to_is_there_when_the_one_network_is_and_is_not_while_that_is_away() {
-        use crate::net::tests::{ITSELF, stands_for};
+        use crate::net::tests::{ITSELF, can_be_tried, stands_for};
+        if !can_be_tried() {
+            return;
+        }
         let name = format!("bs-client-{}", std::process::id());
         stands_for(&name, None);
         let config = Config {

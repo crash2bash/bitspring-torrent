@@ -2187,7 +2187,7 @@ impl Engine {
     /// asked while that is away. (A name is still asked after by the system.)
     fn web(&self) -> anyhow::Result<reqwest::Client> {
         let Some(network) = self.started_with.network() else { return Ok(self.web.clone()) };
-        anyhow::ensure!(self.session.client().only_by_there() != Some(false), NETWORK_AWAY);
+        anyhow::ensure!(torrent_drive::network(network).is_some(), NETWORK_AWAY);
         web_client(&self.started_with, Some(network))
     }
 
@@ -2416,11 +2416,31 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
 /// Why nothing is asked of the web while the one network everything goes by is away.
 const NETWORK_AWAY: &str = "the network everything is to go by is not there";
 
+/// Asks the system after a name for the web client, while the network of this name is
+/// there and not otherwise: the system asks by whichever network is left.
+struct WhileThere(String);
+
+impl reqwest::dns::Resolve for WhileThere {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let network = self.0.clone();
+        Box::pin(async move {
+            if torrent_drive::network(&network).is_none() {
+                return Err(NETWORK_AWAY.into());
+            }
+            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 /// What feeds and the addresses of .torrent files are asked through: the proxy of the
 /// settings, if there is one, and by `network` and no other, if one is given.
 fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut client = reqwest::Client::builder().user_agent(CLIENT_NAME);
     if let Some(name) = network {
+        // A name is asked after only while that network is there, looked at each time
+        // one is: the first, and whichever an answer sends us on to.
+        client = client.dns_resolver(Arc::new(WhileThere(name.to_owned())));
         // By its name where a socket is held to a network by that, each time one is
         // made; and elsewhere by an address the network has now.
         #[cfg(any(
