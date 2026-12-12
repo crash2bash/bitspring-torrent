@@ -3589,6 +3589,9 @@ async fn a_torrents_files_are_read_behind_it_if_it_is_added_so() {
     whole(&mut seed).await;
     let stats = seed.stats();
     assert!(stats.check.is_some() && stats.checking.is_none() && stats.downloaded == 0, "{stats:?}");
+    // Which of its pieces are here is said of every one of them.
+    let have = seed.have().await.unwrap();
+    assert!(have.all() && have.len() == stats.pieces);
     // And another has it from this one, which is a torrent like any other after.
     let leech_dir = scratch("check-behind-leech");
     let leeching = client().await;

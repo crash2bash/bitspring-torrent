@@ -82,6 +82,28 @@ pub struct Making {
 /// there is, several at once; where pieces are longer than 32 MiB, by this one, and
 /// by this one the blocks of a torrent of the second version, or of both.
 pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool) -> io::Result<(Vec<u8>, Metainfo)> {
+    let trees = making.second_version || making.both_versions;
+    let (mut maker, found, single_file) = begun(path, making)?;
+    let way = if single_file { None } else { Some(Way::from(path)?) };
+    let mut reading = Reading { path, found: &found, way, next: 0, open: None };
+    // The files with nothing in them that come first, or are all there is.
+    reading.settle()?;
+    let mut told = Told { progress, size: maker.size(), last: 0, asked: Instant::now() };
+    // As many pieces as may be read and not hashed yet: those that hash have twice
+    // as many as they are to take from, and no more is held than a disk reads ahead.
+    let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
+    // One of the second version is hashed a block at a time into the trees of its
+    // files, which is done where the files are fed; and so one of both.
+    match ahead < 2 || trees {
+        true => here(&mut maker, &mut reading, &mut told)?,
+        false => elsewhere(&mut maker, &mut reading, &mut told, ahead)?,
+    }
+    maker.finish().map_err(bad)
+}
+
+/// What a torrent of the file or folder at `path` is begun with: its files found,
+/// none of them read, and whether it is the one file.
+fn begun(path: &Path, making: Making) -> io::Result<(Maker, Vec<Found>, bool)> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name = name.ok_or_else(|| bad(format!("{} has no name a torrent can have", path.display())))?.to_owned();
     // What was named is what is meant, link or not; what is under it is another matter.
@@ -106,22 +128,30 @@ pub fn make(path: &Path, making: Making, progress: impl FnMut(u64, u64) -> bool)
         created_by: making.created_by,
         creation_date: making.creation_date,
     };
-    let mut maker = Maker::new(plan, &limits).map_err(bad)?;
-    let way = if single_file { None } else { Some(Way::from(path)?) };
-    let mut reading = Reading { path, found: &found, way, next: 0, open: None };
-    // The files with nothing in them that come first, or are all there is.
-    reading.settle()?;
-    let mut told = Told { progress, size: maker.size(), last: 0, asked: Instant::now() };
-    // As many pieces as may be read and not hashed yet: those that hash have twice
-    // as many as they are to take from, and no more is held than a disk reads ahead.
-    let ahead = (IN_THE_AIR / maker.piece_length() as usize).min(2 * hasher_threads());
-    // One of the second version is hashed a block at a time into the trees of its
-    // files, which is done where the files are fed; and so one of both.
-    match ahead < 2 || making.second_version || making.both_versions {
-        true => here(&mut maker, &mut reading, &mut told)?,
-        false => elsewhere(&mut maker, &mut reading, &mut told, ahead)?,
-    }
-    maker.finish().map_err(bad)
+    Ok((Maker::new(plan, &limits).map_err(bad)?, found, single_file))
+}
+
+/// What there is to make a torrent of at a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Measured {
+    /// What the torrent would go by: the name of the file, or of the folder.
+    pub name: String,
+    /// Bytes in all of its files.
+    pub size: u64,
+    /// How many files.
+    pub files: usize,
+    /// Bytes in a piece: as was said, or as it would be chosen by how much there is.
+    pub piece_length: u32,
+}
+
+/// What there is to make a torrent of at `path`, a file or a folder, were it made so
+/// ([`make`]): found, and none of it read. What cannot be made a torrent of is said
+/// here as it would be there.
+pub fn measure(path: &Path, making: &Making) -> io::Result<Measured> {
+    let (maker, found, _) = begun(path, making.clone())?;
+    let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
+    let size = found.iter().map(|found| found.length).sum();
+    Ok(Measured { name, size, files: found.len(), piece_length: maker.piece_length() })
 }
 
 fn bad(what: impl ToString) -> io::Error {
@@ -472,6 +502,40 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn what_a_torrent_would_be_made_of_is_measured_with_none_of_it_read() {
+        let dir = scratch("measure");
+        let source = dir.join("things");
+        fs::create_dir_all(source.join("in")).unwrap();
+        fs::write(source.join("a.bin"), vec![1u8; 70_000]).unwrap();
+        fs::write(source.join("in/b.bin"), vec![2u8; 30_000]).unwrap();
+        fs::write(source.join(".left-about"), vec![3u8; 500]).unwrap();
+        // As it would be made, however it is to be: with what is left about or
+        // without, and of both versions, with their filler, which is no file.
+        for making in [
+            Making::default(),
+            Making { hidden: true, ..Making::default() },
+            Making { piece_length: 1 << 15, both_versions: true, ..Making::default() },
+        ] {
+            let measured = measure(&source, &making).unwrap();
+            let (_, made) = make(&source, making.clone(), |_, _| true).unwrap();
+            let files: Vec<u64> = made.info.files.iter().filter(|file| !file.padding).map(|file| file.length).collect();
+            let like = Measured {
+                name: "things".to_owned(),
+                size: files.iter().sum(),
+                files: files.len(),
+                piece_length: made.info.piece_length,
+            };
+            assert_eq!(measured, like);
+            assert_eq!(measured.size, if making.hidden { 100_500 } else { 100_000 });
+        }
+        // A file is measured as the one file it is; and what is not there, not at all.
+        let one = measure(&source.join("a.bin"), &Making::default()).unwrap();
+        assert_eq!((one.name.as_str(), one.size, one.files), ("a.bin", 70_000, 1));
+        assert!(measure(&dir.join("nothing"), &Making::default()).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// How fast a torrent is made: `cargo test --release -p torrent-drive --lib

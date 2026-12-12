@@ -406,6 +406,7 @@ pub(crate) enum Event {
 pub(crate) enum Choice {
     Set { files: Vec<u8>, answer: oneshot::Sender<Result<(), String>> },
     Get { answer: oneshot::Sender<Result<Vec<FileState>, String>> },
+    Have { answer: oneshot::Sender<Result<Bitfield, String>> },
     Info { answer: oneshot::Sender<Result<Arc<Info>, String>> },
     Order { order: Order, answer: oneshot::Sender<Result<(), String>> },
 }
@@ -1572,6 +1573,13 @@ impl Handle {
     /// how much of it is here.
     pub async fn files(&self) -> Result<Vec<FileState>, String> {
         self.asked(|answer| Choice::Get { answer }).await
+    }
+
+    /// Which pieces of the torrent are here, of every one of them: as they are at
+    /// this moment, for whoever draws them. Not before it is known what the torrent
+    /// is, nor while its files are read for the first time.
+    pub async fn have(&self) -> Result<Bitfield, String> {
+        self.asked(|answer| Choice::Have { answer }).await
     }
 
     /// How much each file is wanted, in their order in the torrent and of every one of
@@ -2872,6 +2880,13 @@ impl Running {
                     What::Asking(_) | What::Still => Err(not_yet()),
                 };
                 let _ = answer.send(info);
+            }
+            Choice::Have { answer } => {
+                let have = match &self.what {
+                    What::Here(whole) => Ok(whole.torrent.have().clone()),
+                    _ => Err(not_yet()),
+                };
+                let _ = answer.send(have);
             }
             Choice::Get { answer } => {
                 let chosen = &self.chosen;

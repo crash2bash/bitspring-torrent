@@ -282,7 +282,8 @@ disk failed, reading fails and does not wait.
 **One file means one file.** `Add::files` says which files are wanted (`Wanted`: all
 of them, some by number as the `so` of a magnet link has it, or each as much as is
 said), and `Handle::set_files` says it again at any time; `Handle::files` says how
-much of each is here, and `Handle::info` what the torrent is. A number the torrent
+much of each is here, `Handle::have` which pieces are, of every one of them, and
+`Handle::info` what the torrent is. A number the torrent
 has no file for chooses nothing, and if none of them does nothing is wanted: what
 was said is not taken for something else. The filler after a file goes with the
 file. A file that is not
@@ -689,7 +690,9 @@ the last (BEP 47), so that every file begins a piece both ways and a piece is th
 same bytes to both. The filler is nowhere on a disk. Both kinds of hashes are worked
 out by the thread that reads, at some 1.3 GiB a second. `bst own make` does it from
 the command line (`--v2` for the second version, `--hybrid` for both), and writes
-over nothing that is there.
+over nothing that is there. What there is to make a torrent of at a path is said
+with none of it read (`measure`): its name, how many files and how many bytes, and
+how long its pieces would be.
 
 **What comes and goes is held to a speed, if one is said.** `Config::limits` is for all
 the torrents together and `Add::limits` for one, in bytes a second each way;
