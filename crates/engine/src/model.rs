@@ -175,6 +175,10 @@ pub struct TorrentSummary {
     pub tags: Vec<String>,
     pub state: TorrentState,
     pub error: Option<String>,
+    /// It stands still (`state` is `Error`) for the folder its files are in not being
+    /// there: a disk that is away. It is not stopped, has what it had, and goes on by
+    /// itself when the folder is there again.
+    pub away: bool,
     /// Bytes downloaded and verified, of the files chosen for download.
     pub progress_bytes: u64,
     /// Size of what is chosen for download. Counted in whole pieces, so with only some files

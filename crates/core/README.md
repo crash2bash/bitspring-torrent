@@ -314,7 +314,12 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    torrent's at a time, and given the names this engine keeps them by where that one
    kept them by others. librqbit is in the tree no more, nor the copies of it that
    were in `vendor/`.
-5. **What no other engine does** (below).
+5. **What no other engine does** (below). Here so far, of what the engine did not have
+   already: a disk that went away is a state (`session.rs` in `crates/engine`). A
+   torrent that stands still with the folder its files are in gone is away, not
+   stopped and not broken: it keeps what it had, nothing of it is read as nothing or
+   fetched anew to wherever a folder of that name can be made, and when the folder is
+   there again it goes on by itself.
 
 ## What it is for
 

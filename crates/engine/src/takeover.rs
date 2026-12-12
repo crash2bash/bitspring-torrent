@@ -65,7 +65,8 @@ pub(crate) struct TakenOver {
     /// Files given the name this engine keeps them by.
     pub renamed: usize,
     /// Those added stopped whether or not they were left so, each by its hash, and why:
-    /// its files could not be given their names, and it is not started until they are.
+    /// a file of it could not be given its name for what is there by it, and it is not
+    /// started until that is gone.
     #[serde(default)]
     pub stopped: Vec<(String, String)>,
     /// Those that could not be added.
@@ -163,7 +164,7 @@ pub(crate) async fn take_over(
                 match session.add(new).await {
                     Ok((_, false)) => {
                         done.added += 1;
-                        if let Some(why) = named.why_not(&folder) {
+                        if let (Named::InTheWay(..), Some(why)) = (&named, named.why_not(&folder)) {
                             tracing::warn!("{id}: added stopped: {why}");
                             done.stopped.push((id.clone(), why));
                         }
@@ -286,10 +287,10 @@ fn prepare(left: Left, old: &Path, levels: &BTreeMap<usize, u8>) -> Result<Prepa
         trackers: left.trackers,
         web_seeds: left.web_seeds.unwrap_or(read.web_seeds),
         folder: left.folder,
-        // One whose files cannot be given their names now is not started, for what
-        // would be written over or fetched beside them: it is stopped, and says why
-        // when it is started.
-        paused: left.paused || !matches!(named, Named::All(_)),
+        // One with a file that cannot be given its name for what is there by it is not
+        // started, for what would be written over: it is stopped, and says why when it
+        // is started. (One whose folder is not there waits for it, stopped or not.)
+        paused: left.paused || matches!(named, Named::InTheWay(..)),
         wanted,
         peers: Vec::new(),
         // Which pieces are here is that engine's word: the files are read.
@@ -1093,16 +1094,18 @@ mod tests {
         let done = take_over(&session, &state, as_any_other).await.unwrap();
         assert_eq!((done.added, done.renamed, done.not_added.len()), (2, 0, 0));
         let stopped: Vec<&str> = done.stopped.iter().map(|(hash, _)| hash.as_str()).collect();
-        assert_eq!(stopped, [ids::to_hex(&away), ids::to_hex(&taken)]);
-        assert!(done.stopped[0].1.contains("is not there") && done.stopped[1].1.contains(&is), "{done:?}");
+        assert_eq!(stopped, [ids::to_hex(&taken)]);
+        assert!(done.stopped[0].1.contains(&is), "{done:?}");
         let (away, taken) = (session.get(&away).unwrap(), session.get(&taken).unwrap());
-        assert!(away.kept().named_before && away.paused() && taken.kept().named_before && taken.paused());
+        assert!(away.kept().named_before && taken.kept().named_before && taken.paused());
 
-        // Started while the disk is away, it is not: nothing of it is fetched to
-        // wherever a folder of that name can be made.
+        // The one whose disk is away is not stopped: it waits for it, and nothing of it
+        // is fetched meanwhile to wherever a folder of that name can be made.
+        assert!(!away.paused() && away.away() && away.error().is_some_and(|why| why.contains("is not there")));
+        session.come_back().await;
         let why = session.resume(&away).await.unwrap_err();
         assert!(why.contains("is not there"), "{why}");
-        assert!(away.paused() && away.kept().named_before && !dir.join("away").exists());
+        assert!(!away.paused() && away.away() && away.kept().named_before && !dir.join("away").exists());
 
         // Started, it says what is in the way, and nothing is written over that.
         let why = session.resume(&taken).await.unwrap_err();
@@ -1114,13 +1117,16 @@ mod tests {
         until("its files to be read", &session, || !taken.kept().unread).await;
         assert!(taken.stats().finished && !taken.kept().named_before && !in_the_way.join(&was).exists());
 
-        // The disk is there again: its files are given their names, and read as here.
+        // The disk is there again: it goes on by itself, its files given their names
+        // and read as here.
         fs::create_dir_all(&not_there).unwrap();
         fs::write(not_there.join(&was), vec![1; 10_000]).unwrap();
-        session.resume(&away).await.unwrap();
+        session.come_back().await;
         until("its files to be read", &session, || !away.kept().unread).await;
         assert!(away.stats().finished && !away.kept().named_before, "{:?}", away.stats());
         assert_eq!(fs::read(not_there.join(&is)).unwrap(), vec![1; 10_000]);
+        session.come_back().await;
+        assert!(!away.away() && away.error().is_none());
         session.close().await;
         fs::remove_dir_all(dir).unwrap();
     }

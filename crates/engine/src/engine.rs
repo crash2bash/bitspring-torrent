@@ -1797,6 +1797,7 @@ impl Engine {
         }
         self.follow_the_clock();
         self.session.look();
+        self.session.come_back().await;
         self.look_over().await;
         self.line_up().await;
         self.count(false);
@@ -2441,6 +2442,7 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         tags: Vec::new(),
         state,
         error: t.error().or_else(|| stats.error.clone()),
+        away: state == TorrentState::Error && t.away(),
         progress_bytes: total_bytes - left,
         total_bytes,
         uploaded_bytes: stats.uploaded,
@@ -3113,7 +3115,9 @@ mod tests {
         until("the torrent to come whole", || first(&b) == Some(TorrentState::Seeding)).await;
         let place = b.place_of(&made.id, "film.mkv").unwrap();
         assert_eq!(place, elsewhere.join("Gift").join("film.mkv"));
-        assert_eq!(std::fs::read(&place).unwrap(), film);
+        // A piece is had when it is seen to be right, which is before it is in its file:
+        // the last of them are written a moment after the torrent says it is whole.
+        until("what was fetched to be in its file", || std::fs::read(&place).is_ok_and(|there| there == film)).await;
         let details = b.details(&made.id).await.unwrap();
         assert!(details.files.iter().all(|f| f.included && f.progress_bytes == f.length), "{:?}", details.files);
         assert!(details.pieces.iter().all(|&p| p == 255) && details.summary.pieces == vec![255; ROW_MAP]);

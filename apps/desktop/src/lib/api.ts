@@ -200,6 +200,9 @@ export interface TorrentSummary {
   tags: string[];
   state: TorrentState;
   error: string | null;
+  /** It stands still because the folder its files are in is not there (a disk that is
+   * away); it goes on by itself when the folder is back. */
+  away?: boolean;
   progress_bytes: number;
   total_bytes: number;
   /** Bytes given to others since the torrent was added, over every run. */

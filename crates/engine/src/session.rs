@@ -37,6 +37,9 @@ use crate::takeover::{self, Named};
 
 /// The list, in the folder the session is given.
 const LIST: &str = "list.json";
+/// What is said of a torrent that has something, whose files are to be read, and whose
+/// folder is not there: they are not read as nothing.
+const AWAY: &str = "the folder its files are in is not there, with what it has of them: it goes on when the folder is";
 /// The folder there that the torrents' files, as they were given, are kept in; and the
 /// one the engine under this keeps what it writes down in.
 const GIVEN: &str = "given";
@@ -195,6 +198,9 @@ pub(crate) struct Torrent {
     error: Mutex<Option<String>>,
     /// It was taken out of the list: whoever holds it still does nothing with it.
     gone: AtomicBool,
+    /// It stands still, and the folder its files are in was not there when that was
+    /// last looked at ([`Session::come_back`]): a disk that is away.
+    away: AtomicBool,
     /// What the last reading of its files had come to when this one was asked for:
     /// it is this one that is waited for, and not that one taken for it.
     read_before: Mutex<Option<Arc<Check>>>,
@@ -242,6 +248,7 @@ impl Torrent {
             last: Mutex::new(last),
             error: Mutex::default(),
             gone: AtomicBool::new(false),
+            away: AtomicBool::new(false),
             read_before: Mutex::default(),
             changing: tokio::sync::Mutex::default(),
             in_order: AtomicBool::new(false),
@@ -268,6 +275,13 @@ impl Torrent {
     /// Why it is not in the client, or not as it was to be, if that is so.
     pub fn error(&self) -> Option<String> {
         self.error.lock().unwrap().clone()
+    }
+
+    /// Whether it stands still for the folder its files are in not being there: the disk
+    /// they are on is away, most likely. It is not stopped, and goes on by itself when
+    /// the folder is there again ([`Session::come_back`]), with what it had.
+    pub fn away(&self) -> bool {
+        self.away.load(Ordering::Relaxed)
     }
 
     /// How it stands: now, of one that is in the client; and of one that is not, or
@@ -581,7 +595,8 @@ impl Session {
             }
             self.put(&added, peers, paused).await
         };
-        if let Err(why) = started.await {
+        // One whose disk is away is in the list all the same, and waits for it.
+        if let Err(why) = started.await.or_else(|why| if why == AWAY { Ok(()) } else { Err(why) }) {
             // Nothing of it stays: it was never in the list, and what was begun to
             // be written down of it goes. Not what was written down before: one
             // that is not added for its files not being there has them still, and
@@ -1092,6 +1107,38 @@ impl Session {
         }
     }
 
+    /// Looks at the torrents that stand still though they are not stopped, for whether
+    /// the folder their files are in is there: one whose folder is not, is away
+    /// ([`Torrent::away`]), and when the folder is there again it is started anew, with
+    /// what it had: as when a disk that was taken away is put back. One that stands
+    /// still with its folder there is not started by this: what it wants is not here to
+    /// tell. To be called now and then.
+    pub async fn come_back(self: &Arc<Self>) {
+        let mut standing = Vec::new();
+        for torrent in self.all() {
+            let stands = !torrent.paused() && (torrent.error().is_some() || torrent.stats().error.is_some());
+            match stands {
+                true => standing.push((torrent.kept().folder, torrent)),
+                false => torrent.away.store(false, Ordering::Relaxed),
+            }
+        }
+        if standing.is_empty() {
+            return;
+        }
+        let folders: Vec<PathBuf> = standing.iter().map(|(folder, _)| folder.clone()).collect();
+        let looked = tokio::task::spawn_blocking(move || folders.iter().map(|folder| folder.is_dir()).collect());
+        let Ok::<Vec<bool>, _>(there) = looked.await else { return };
+        for ((folder, torrent), there) in standing.into_iter().zip(there) {
+            let was_away = torrent.away.swap(!there, Ordering::Relaxed);
+            if was_away && there {
+                tracing::info!("{}: {} is there again", torrent.id(), folder.display());
+                if let Err(why) = self.resume(&torrent).await {
+                    tracing::warn!("{}: not started: {why}", torrent.id());
+                }
+            }
+        }
+    }
+
     /// Takes every torrent out of the client, each with what was written of it made
     /// safe, and none of them stopped for the next run by it. One that is being
     /// looked at is looked at no longer. Then the client is closed: nothing is to be
@@ -1168,9 +1215,13 @@ impl Session {
         read: bool,
     ) -> Result<(), String> {
         let put = self.put_there(here, torrent, peers, quiet, read).await;
-        if put.is_ok() || quiet {
+        // One that cannot be started for its disk being away is not stopped for that:
+        // it waits for the disk, and is started when that is back.
+        let waits = !quiet && put.as_ref().is_err_and(|why| why == AWAY);
+        if put.is_ok() || quiet || waits {
             torrent.kept.lock().unwrap().paused = quiet;
         }
+        torrent.away.store(waits, Ordering::Relaxed);
         *torrent.error.lock().unwrap() = put.clone().err();
         put
     }
@@ -1206,8 +1257,21 @@ impl Session {
             return Ok(());
         }
         let was_given = kept.given;
-        let read = tokio::task::spawn_blocking(move || read_given_whole(&given, hash, was_given));
-        let (info, file) = read.await.map_err(|e| e.to_string())??.unzip();
+        // Files that are to be read, of a torrent that had something of them, in a folder
+        // that is not there: the disk they are on is away, and they are not read as
+        // nothing, to be fetched anew wherever a folder of that name can be made. Not
+        // where the reading was asked for, by one who says where they are now.
+        let had = kept.unread && !read && kept.stood.have > 0;
+        let folder = kept.folder.clone();
+        let reading = tokio::task::spawn_blocking(move || {
+            let away = had && !folder.is_dir();
+            read_given_whole(&given, hash, was_given).map(|given| (given, away))
+        });
+        let (given, away) = reading.await.map_err(|e| e.to_string())??;
+        if away {
+            return Err(AWAY.to_owned());
+        }
+        let (info, file) = given.unzip();
         let mut unread = kept.unread;
         // Files that may be by the names the engine before this one kept them by are
         // given those they are kept by here, before they are looked for by these: or
@@ -1218,8 +1282,9 @@ impl Session {
         // what it has to wherever the folder can be made.
         if let (true, Some(info), Some(file)) = (kept.named_before, &info, file) {
             let (info, folder) = (info.clone(), kept.folder.clone());
-            let named = tokio::task::spawn_blocking(move || takeover::named_as_kept(&file, &info, &folder));
-            let named = named.await.map_err(|e| e.to_string())?;
+            let named =
+                tokio::task::spawn_blocking(move || (takeover::named_as_kept(&file, &info, &folder), folder.is_dir()));
+            let (named, folder_there) = named.await.map_err(|e| e.to_string())?;
             {
                 // Files that came to their names are read before they are believed,
                 // whatever was written down of the torrent meanwhile.
@@ -1227,6 +1292,9 @@ impl Session {
                 kept.named_before = !matches!(named, Named::All(_));
                 kept.unread |= named.renamed() > 0;
                 unread = kept.unread;
+            }
+            if matches!(named, Named::NotThere(_)) && !folder_there {
+                return Err(AWAY.to_owned());
             }
             if let Some(why) = named.why_not(&kept.folder) {
                 return Err(why);
@@ -1495,6 +1563,80 @@ mod tests {
     /// Why a torrent was not added.
     async fn leechless(session: &Arc<Session>, new: New) -> String {
         session.add(new).await.map(|_| ()).unwrap_err()
+    }
+
+    /// A disk that is taken away, with the torrents on it, and put back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_whose_disk_is_away_waits_for_it_and_goes_on_when_it_is_back() {
+        let dir = scratch("away");
+        let (disk, elsewhere, state) = (dir.join("disk"), dir.join("elsewhere"), dir.join("state"));
+        let source = disk.join("named");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join("a.bin"), (0..200_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
+        let (file, read) =
+            torrent_drive::make(&source, Making { piece_length: 32 * 1024, ..Making::default() }, |_, _| true).unwrap();
+        let (id, pieces) = (read.info_hash.id(), read.info.piece_count());
+
+        let session = Session::start(alone(), state.clone()).await.unwrap();
+        let (seed, _) = session.add(New { unread: true, ..new(&file, &read, &source) }).await.unwrap();
+        until("the files read", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished);
+        session.close().await;
+        drop((seed, session));
+
+        // The disk is away when the next run starts: the torrent stands still, not
+        // stopped, as it stood; and nothing is made where its files were.
+        fs::rename(&disk, &elsewhere).unwrap();
+        let session = Session::start(alone(), state.clone()).await.unwrap();
+        let seed = session.get(&id).unwrap();
+        let stands = |seed: &Torrent| seed.error().is_some() || seed.stats().error.is_some();
+        until("it to stand still", &session, || stands(&seed)).await;
+        session.come_back().await;
+        assert!(seed.away() && !seed.paused() && !disk.exists());
+        session.come_back().await;
+        assert!(seed.away() && stands(&seed) && !disk.exists());
+        // It is back: the torrent goes on by itself, with what it had, and reads nothing
+        // again, having it written down.
+        fs::rename(&elsewhere, &disk).unwrap();
+        session.come_back().await;
+        until("it to go on", &session, || !stands(&seed) && seed.stats().finished).await;
+        assert!(!seed.kept().unread && seed.stats().check.is_none() && seed.stats().have == pieces);
+        session.come_back().await;
+        assert!(!seed.away());
+
+        // Its files gone from a folder that is there is not a disk that is away: it
+        // stands still and is not started again and again.
+        session.pause(&seed).await;
+        fs::remove_file(source.join("a.bin")).unwrap();
+        let _ = session.resume(&seed).await;
+        until("it to stand still", &session, || stands(&seed)).await;
+        session.come_back().await;
+        assert!(!seed.away() && stands(&seed));
+        session.remove(&seed, false).await.unwrap();
+        fs::write(source.join("a.bin"), (0..200_000u32).map(|i| (i % 251) as u8).collect::<Vec<u8>>()).unwrap();
+
+        // One whose files are to be read, and that had something: not read as nothing
+        // while its disk is away, whether it is added so or started so.
+        fs::rename(&disk, &elsewhere).unwrap();
+        let had =
+            Stood { described: true, pieces, have: pieces, size: 200_000, wanted: 200_000, left: 0, finished: true };
+        let unread = New { unread: true, stood: Some(had), ..new(&file, &read, &source) };
+        let (seed, _) = session.add(unread).await.unwrap();
+        assert!(seed.away() && !seed.paused() && seed.error().is_some_and(|why| why.contains("is not there")));
+        assert!(session.resume(&seed).await.unwrap_err().contains("is not there") && !disk.exists());
+        assert_eq!((seed.stats().have, seed.kept().unread), (pieces, true));
+        // And at the next run, the same; until the disk is back, and they are read.
+        session.close().await;
+        drop((seed, session));
+        let session = Session::start(alone(), state).await.unwrap();
+        let seed = session.get(&id).unwrap();
+        assert!(seed.away() && !seed.paused() && !disk.exists());
+        fs::rename(&elsewhere, &disk).unwrap();
+        session.come_back().await;
+        until("the files read", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished && !stands(&seed));
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
