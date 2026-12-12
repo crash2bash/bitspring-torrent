@@ -412,7 +412,19 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    (`keep_alive`) and of one another, and the neighbours being told what is here;
    and what others say is theirs to say when they will, which for a node of the
    DHT that answers is all day (`DhtConfig::read_only`).
-   Not yet: storage the person chose on Android, written to directly.
+   And the folder a person chose is written to from the first piece, where it is
+   one this process may not open by its path (`Storage`, `mount`): the app opens
+   the files there, as the system lets it, and the folder is known here by a name
+   of the app's own, under which there is nothing. A torrent kept in a folder under
+   that name has each of its files opened, measured and taken away by the app, and
+   is written, read through, given to peers and watched there as any is; what is
+   kept of it besides its files is kept where that always is. Nothing is fetched
+   somewhere else and copied out when it is whole, which is twice the room and
+   twice the writing. The files it is given are to be read and written at any place
+   in them, as those on the phone's own storage and its card are. What is done by
+   names alone is not done there, and says so: files are not taken to or from such
+   a folder, nor looked for under other names, nor put there from another
+   torrent's. Not yet: the app that opens them, of which there is none here.
 
 ## What it is for
 

@@ -1842,6 +1842,11 @@ fn own(others: Vec<Other>, described: &Path) -> Vec<PathBuf> {
 /// is there is asked by the client when its disk is opened ([`Add::had`]).
 pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
     let not_there = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
+    // A folder that is not reached by name ([`torrent_drive::mount`]) is not looked
+    // at by name: whoever opens the files there says whether they are there.
+    if torrent_drive::in_storage(folder) {
+        return true;
+    }
     match file {
         Some(file) => fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true),
         None => fs::read_dir(folder).map_or_else(|error| !not_there(&error), |mut in_it| in_it.next().is_some()),
@@ -2505,6 +2510,26 @@ mod tests {
         assert!(something_there(&full, None) && something_there(&full, Some(&full.join("a"))));
         assert!(!something_there(&empty, None) && !something_there(&dir.join("gone"), None));
         assert!(!something_there(&full, Some(&full.join("b"))) && !something_there(&full, Some(&full.join("a/b"))));
+        // What is kept in a folder that is not reached by name is not looked for by
+        // name: whoever opens the files there says what is there, when it is asked.
+        struct Nobody;
+        impl torrent_drive::Storage for Nobody {
+            fn open(&self, _: &Path, _: bool, _: bool) -> io::Result<fs::File> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn length(&self, _: &Path) -> io::Result<Option<u64>> {
+                Ok(None)
+            }
+            fn remove(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let known_as = dir.join("known as");
+        assert!(!something_there(&known_as.join("downloads"), None));
+        torrent_drive::mount(&known_as, std::sync::Arc::new(Nobody)).unwrap();
+        assert!(something_there(&known_as.join("downloads"), None));
+        assert!(something_there(&known_as, Some(&known_as.join("a"))));
+        assert!(torrent_drive::unmount(&known_as) && !something_there(&known_as.join("downloads"), None));
         // A folder that may be gone into and not listed is not one with nothing in it.
         #[cfg(unix)]
         {

@@ -37,7 +37,10 @@ use torrent_core::{
     wire::{BlockRequest, HashRequest},
 };
 
-use crate::limit::{Behind, DISK_BEHIND};
+use crate::{
+    limit::{Behind, DISK_BEHIND},
+    storage,
+};
 
 /// A block as it came from a peer: the message it came in, and where in it the block is.
 /// Kept as it came, so that a block is not copied until its piece is put together to be
@@ -275,6 +278,10 @@ fn room_at(folder: &Path) -> Option<(u64, u64)> {
 /// names, as some disks keep them, and takes what it is long. On a disk that gives
 /// itself out `unit` bytes at a time it takes whole ones of those: a byte takes one.
 fn on_disk(path: &Path, unit: u64) -> u64 {
+    if let Some((storage, within)) = storage::through(path) {
+        let is = storage.length(&within).ok().flatten().unwrap_or(0);
+        return is.div_ceil(unit.max(1)).saturating_mul(unit.max(1));
+    }
     let Ok(is) = fs::metadata(path) else { return 0 };
     #[cfg(unix)]
     let taken = {
@@ -767,7 +774,7 @@ fn pending(dir: &Path, info: &Info, folder: Folder, journal: &Path, kept_by: &Na
         let way = found.get(&file).or_else(|| info.files.get(file).map(|is| &is.path));
         let there = way.is_some_and(|way| {
             let at = way.iter().fold(root.clone(), |path, part| path.join(part));
-            fs::symlink_metadata(at).is_ok_and(|is| is.is_file())
+            storage::file_at(&at).unwrap_or_else(|| fs::symlink_metadata(&at).is_ok_and(|is| is.is_file()))
         });
         if !there {
             match kept_by.get(&file) {
@@ -792,6 +799,10 @@ type Mark = (u64, Option<std::time::SystemTime>, (u64, u64));
 /// Not so of a folder that is not there.
 fn kept_under(dir: &Path, journal: &Path) -> io::Result<bool> {
     let Some(kept_in) = journal.parent() else { return Ok(false) };
+    // What is kept of a torrent is kept by name, and nothing is, in a storage.
+    if storage::in_storage(dir) || storage::in_storage(journal) {
+        return Ok(storage::in_storage(journal));
+    }
     match (fs::canonicalize(kept_in), fs::canonicalize(dir)) {
         (Ok(kept_in), Ok(dir)) => Ok(kept_in.starts_with(dir)),
         (Err(error), _) | (_, Err(error)) if error.kind() != io::ErrorKind::NotFound => Err(error),
@@ -896,7 +907,8 @@ pub(crate) fn take_away(
     let kept_by = names(journal)?;
     if matches!(pending(dir, info, folder, journal, &kept_by)?, Pending::Here { folder: true, .. }) {
         let places = Files::places(dir, info, folder, &kept_by)?;
-        return Ok(places.into_iter().flatten().filter(|path| fs::symlink_metadata(path).is_ok()).collect());
+        let there = |path: &PathBuf| storage::file_at(path).unwrap_or_else(|| fs::symlink_metadata(path).is_ok());
+        return Ok(places.into_iter().flatten().filter(there).collect());
     }
     let have = Journal::read(journal, id, info.piece_count());
     let apart: BTreeSet<(u32, usize)> =
@@ -904,6 +916,20 @@ pub(crate) fn take_away(
     let mut left = Vec::new();
     for (file, path) in Files::places(dir, info, folder, &names(journal)?)?.into_iter().enumerate() {
         let Some(path) = path else { continue };
+        let length = info.layout.files().get(file).map_or(0, |extent| extent.length);
+        let has = |piece: u32| have.get(piece) && !apart.contains(&(piece, file));
+        let has_some = length == 0 || info.layout.pieces_of(file).any(has);
+        // In a storage: a file that is there, no longer than the torrent says it is
+        // and with something of the torrent's in it, is taken away by whoever opens
+        // the files there, and so are the folders that leaves with nothing in them.
+        if let Some((storage, within)) = storage::through(&path) {
+            match storage.length(&within) {
+                Ok(None) => {}
+                Ok(Some(is)) if is <= length && has_some && storage.remove(&within).is_ok() => {}
+                Ok(Some(_)) | Err(_) => left.push(path),
+            }
+            continue;
+        }
         let there = match fs::symlink_metadata(&path) {
             Ok(there) => there,
             // Not there, or under what is no folder: nothing of the torrent's.
@@ -915,9 +941,7 @@ pub(crate) fn take_away(
         };
         // A file, which is all the torrent makes: and no longer than the torrent
         // says it is, which nothing it wrote is.
-        let length = info.layout.files().get(file).map_or(0, |extent| extent.length);
-        let has = |piece: u32| have.get(piece) && !apart.contains(&(piece, file));
-        let ours = there.is_file() && there.len() <= length && (length == 0 || info.layout.pieces_of(file).any(has));
+        let ours = there.is_file() && there.len() <= length && has_some;
         if !ours || !under_its_own_folders(dir, &path) || fs::remove_file(&path).is_err() {
             left.push(path);
             continue;
@@ -1176,13 +1200,14 @@ impl Files {
         let layout = self.layout.clone();
         // Whether what a piece has of a file is on the disk to be read: of one that
         // is nothing on a disk, it is all there is of it.
+        let is_file = |path: &Path| storage::file_at(path).unwrap_or_else(|| path.is_file());
         let there = |files: &Files, piece: u32, file: usize| match files.paths[file].as_deref() {
-            Some(path) => files.parted.contains(&(piece, file)) || path.is_file(),
+            Some(path) => files.parted.contains(&(piece, file)) || is_file(path),
             None => true,
         };
         let found: Vec<usize> = (0..self.paths.len())
             .filter(|file| in_folder || by.get(file) != kept_by.get(file))
-            .filter(|file| self.paths[*file].as_deref().is_some_and(|path| path.is_file()))
+            .filter(|file| self.paths[*file].as_deref().is_some_and(is_file))
             .collect();
         let (mut wrong, mut bytes) = (Vec::new(), Vec::new());
         for file in found {
@@ -1333,13 +1358,23 @@ impl Files {
             // was written to it before would be taken for being in it still.
             let was_open = self.was_open.get(index) == Some(&true);
             let make = create && !was_open;
-            if make && let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let both = OpenOptions::new().read(true).write(true).create(make).truncate(false).open(path);
+            // By whoever opens the files there, where the folder is not reached by name.
+            let through = storage::through(path);
+            let both = match &through {
+                Some((storage, within)) => storage.open(within, true, make),
+                None => {
+                    if make && let Some(parent) = path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    OpenOptions::new().read(true).write(true).create(make).truncate(false).open(path)
+                }
+            };
             // A file that may only be read can still be given to peers.
             let file = match both {
-                Err(error) if !create && error.kind() == io::ErrorKind::PermissionDenied => File::open(path)?,
+                Err(error) if !create && error.kind() == io::ErrorKind::PermissionDenied => match &through {
+                    Some((storage, within)) => storage.open(within, false, false)?,
+                    None => File::open(path)?,
+                },
                 Err(error) if create && was_open && error.kind() == io::ErrorKind::NotFound => {
                     let why = format!("{FILE_GONE}: {}", path.display());
                     return Err(io::Error::new(io::ErrorKind::NotFound, why));
@@ -1597,7 +1632,10 @@ impl Files {
         for (index, path) in self.paths.iter().enumerate() {
             let Some(path) = path else { continue };
             let extent = self.layout.files()[index];
-            let length = fs::metadata(path).map_or(0, |meta| meta.len());
+            let length = match storage::through(path) {
+                Some((storage, within)) => storage.length(&within).ok().flatten().unwrap_or(0),
+                None => fs::metadata(path).map_or(0, |meta| meta.len()),
+            };
             if length >= extent.length {
                 continue;
             }
@@ -1621,6 +1659,12 @@ impl Files {
 /// Whether not one of these is there, as a file that can be read.
 fn none_of(paths: &[Option<PathBuf>]) -> io::Result<bool> {
     for path in paths.iter().flatten() {
+        if let Some((storage, within)) = storage::through(path) {
+            if storage.length(&within)?.is_some() {
+                return Ok(false);
+            }
+            continue;
+        }
         match fs::metadata(path) {
             Ok(is) if is.is_file() => return Ok(false),
             Ok(_) => {}
@@ -1651,7 +1695,10 @@ pub(crate) fn none_there(dir: &Path, info: &Info, folder: Folder, journal: &Path
 /// is put in either.
 pub(crate) fn kept_elsewhere(dir: &Path, journal: &Path) -> io::Result<()> {
     let Some(kept_in) = journal.parent() else { return Ok(()) };
-    fs::create_dir_all(dir)?;
+    // A storage makes the folders its files are in as it makes the files.
+    if !storage::in_storage(dir) {
+        fs::create_dir_all(dir)?;
+    }
     fs::create_dir_all(kept_in)?;
     if kept_under(dir, journal)? {
         return Err(io::Error::new(
@@ -1972,10 +2019,11 @@ fn gone(
     let (mut there, mut gone) = (vec![false; places.len()], vec![false; places.len()]);
     for (file, place) in places.iter().enumerate() {
         let Some(place) = place else { continue };
-        match fs::metadata(place) {
-            Ok(is) => there[file] = is.is_file(),
-            Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
-            Err(error) => return Err(error),
+        match (storage::through(place), fs::metadata(place)) {
+            (Some((storage, within)), _) => there[file] = storage.length(&within)?.is_some(),
+            (None, Ok(is)) => there[file] = is.is_file(),
+            (None, Err(error)) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+            (None, Err(error)) => return Err(error),
         }
         let wanted = apart.get(file) != Some(&true) && layout.files()[file].length > 0;
         gone[file] = !there[file] && wanted && layout.pieces_of(file).any(|piece| have.get(piece));
@@ -2072,6 +2120,11 @@ pub(crate) fn found_again(
     let Some(NotThere { was, places, have, there, gone }) = gone(dir, journal, info, id, folder, apart)? else {
         return Ok(None);
     };
+    // Files are looked for by going through folders, name by name, and a storage
+    // that is not reached by name has none to go through: nothing is found there.
+    if storage::in_storage(dir) {
+        return Ok(None);
+    }
     let layout = &info.layout;
     let as_ways = |names: &Names| names.iter().map(|(file, way)| (*file, way.iter().collect())).collect();
     // Asked only now that something is gone: it may be much to find out. With what
@@ -2284,7 +2337,8 @@ pub(crate) fn bring(
             return Err(called_off());
         }
         let (Some(Some(to)), Some(extent)) = (places.get(*file), info.layout.files().get(*file)) else { continue };
-        if apart.get(*file) == Some(&true) || fs::symlink_metadata(to).is_ok() {
+        // A file is put there by a name, and in a storage there is none to put it by.
+        if apart.get(*file) == Some(&true) || storage::in_storage(to) || fs::symlink_metadata(to).is_ok() {
             continue;
         }
         if to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_err()) {
@@ -3261,6 +3315,11 @@ impl Worker {
                 // there no more than where it was. And where the files are is
                 // nowhere to take them, by whatever name it is called.
                 let looked = |to: &Path| -> io::Result<(PathBuf, bool, bool)> {
+                    // Files are taken from one name to another, and in a storage
+                    // there are no names to take them by.
+                    if storage::in_storage(to) || storage::in_storage(&self.files.dir) {
+                        return Err(storage::by_name_only("the torrent's files are not taken there"));
+                    }
                     // The folders made for it are named in those they are in, safely.
                     let given = std::path::absolute(to)?;
                     let had = given.ancestors().find(|at| at.exists()).map(Path::to_owned);

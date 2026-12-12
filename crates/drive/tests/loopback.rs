@@ -526,6 +526,168 @@ async fn a_torrent_goes_from_one_client_to_another_and_is_not_checked_when_taken
     fs::remove_dir_all(leech_dir).unwrap();
 }
 
+/// Whoever opens the files of a folder that is not reached by name: here, a folder
+/// of this machine that the client is never told the name of, and how many times
+/// it was asked to open a file, and to take one away.
+struct Elsewhere {
+    root: PathBuf,
+    opened: std::sync::atomic::AtomicUsize,
+    removed: std::sync::atomic::AtomicUsize,
+}
+
+impl torrent_drive::Storage for Elsewhere {
+    fn open(&self, path: &Path, write: bool, make: bool) -> std::io::Result<fs::File> {
+        self.opened.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let at = self.root.join(path);
+        if make && let Some(parent) = at.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::OpenOptions::new().read(true).write(write).create(make).truncate(false).open(at)
+    }
+
+    fn length(&self, path: &Path) -> std::io::Result<Option<u64>> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        match fs::metadata(self.root.join(path)) {
+            Ok(is) => Ok(is.is_file().then_some(is.len())),
+            Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        self.removed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let at = self.root.join(path);
+        match fs::remove_file(&at) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        let mut folder = at.parent();
+        while let Some(empty) = folder.filter(|folder| *folder != self.root && folder.starts_with(&self.root)) {
+            if fs::remove_dir(empty).is_err() {
+                break;
+            }
+            folder = empty.parent();
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_given_and_taken_away_there() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (seed_dir, leech_dir, third_dir) =
+        (scratch("storage-seed"), scratch("storage-leech"), scratch("storage-third"));
+    let (tracker, _swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["a", "one.bin"], bytes(1_300_001, 11)),
+        (&["nothing.txt"], Vec::new()),
+        (&["two.bin"], bytes(700_003, 12)),
+        (&["a", "deep", "three.txt"], b"three".to_vec()),
+    ];
+    let size: u64 = files.iter().map(|(_, content)| content.len() as u64).sum();
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[&[tracker]]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    // The folder a person chose is somewhere the client has no name for: it is
+    // known to it by a name of the app's own, under which there is nothing.
+    let chosen = leech_dir.join("chosen by the person");
+    let known_as = leech_dir.join("known/as this");
+    let (opened, removed) = Default::default();
+    let storage = Arc::new(Elsewhere { root: chosen.clone(), opened, removed });
+    torrent_drive::mount(&known_as, storage.clone()).unwrap();
+    let kept = |start: Start| {
+        let torrent = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+        Add { start, ..Add::new(torrent, known_as.join("downloads"), leech_dir.join("state")) }
+    };
+    let nothing_by_name = || fs::metadata(&known_as).is_ok_and(|is| is.is_file() && is.len() == 0);
+
+    // It is fetched, and written where the person chose from the first piece.
+    let leeching = client().await;
+    let mut leech = leeching.add(kept(Start::Journal)).await.unwrap();
+    assert_eq!((leech.stats().have, leech.stats().left), (0, size));
+    whole(&mut leech).await;
+    let stats = until(&mut leech, |stats| (stats.disk_waiting, stats.disk_behind) == (0, false)).await;
+    assert_eq!((stats.downloaded, stats.wasted, stats.left, stats.have), (size, 0, 0, stats.pieces));
+    // Its files are not taken to another folder, nor from one: it says why.
+    let refused = leech.move_to(leech_dir.join("another")).await.unwrap_err();
+    assert!(refused.contains(torrent_drive::NOT_BY_NAME), "{refused}");
+    leech.stop().await;
+    drop(leeching);
+    same(&seed_dir.join("files/stuff"), &chosen.join("downloads/stuff"), &files);
+    assert!(nothing_by_name() && !leech_dir.join("another").exists());
+    let asked = storage.opened.load(Relaxed);
+    assert!(asked >= 4, "{asked} files were opened by the storage");
+
+    // Taken up again, it is all there by the journal's word, and by how long the
+    // storage says its files are: nobody is asked for anything.
+    let leeching = client().await;
+    let mut leech = leeching.add(kept(Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    leech.stop().await;
+    drop(leeching);
+
+    // A file cut short there does not hold what the journal says: what is past its
+    // new end is fetched again, and only that.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(chosen.join("downloads/stuff/a/one.bin"))
+        .unwrap()
+        .set_len(650_000)
+        .unwrap();
+    let leeching = client().await;
+    let mut leech = leeching.add(kept(Start::Journal)).await.unwrap();
+    let missing = u64::from(leech.stats().pieces - leech.stats().have);
+    assert!((9..=11).contains(&missing), "{missing} pieces of 650 kilobytes cut off");
+    whole(&mut leech).await;
+    assert!(leech.stats().downloaded <= missing * 64 * 1024);
+    until(&mut leech, |stats| (stats.disk_waiting, stats.disk_behind) == (0, false)).await;
+    leech.stop().await;
+    drop(leeching);
+    seed.stop().await;
+    drop(seeding);
+    same(&seed_dir.join("files/stuff"), &chosen.join("downloads/stuff"), &files);
+
+    // Read through there against its hashes, it is all found; and it is given to
+    // another from there, which has nobody else to have it from.
+    let leeching = client().await;
+    let mut leech = leeching.add(kept(Start::Check)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    let third = client().await;
+    let mut other = third.add(adding(&torrent, &third_dir, Start::Journal)).await.unwrap();
+    whole(&mut other).await;
+    until(&mut other, |stats| (stats.disk_waiting, stats.disk_behind) == (0, false)).await;
+    other.stop().await;
+    drop(third);
+    same(&chosen.join("downloads/stuff"), &third_dir.join("files/stuff"), &files);
+    until(&mut leech, |stats| stats.uploaded == size).await;
+
+    // Taken away with its files, they are taken away by whoever opens them there,
+    // with the folders that leaves empty: and what is not its own stays.
+    fs::write(chosen.join("downloads/somebody's.txt"), b"not the torrent's").unwrap();
+    let left = leech.remove(true).await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(storage.removed.load(Relaxed), 4);
+    assert!(!chosen.join("downloads/stuff").exists() && chosen.join("downloads/somebody's.txt").exists());
+    assert!(nothing_by_name());
+    drop(leeching);
+
+    // And with nobody to open the files there any more, nothing is written
+    // anywhere for a torrent added there: the name is no folder.
+    assert!(torrent_drive::unmount(&known_as));
+    let leeching = client().await;
+    assert!(leeching.add(kept(Start::Journal)).await.is_err(), "added where nothing can be written");
+    drop(leeching);
+    assert!(nothing_by_name() && !chosen.join("downloads/stuff").exists());
+
+    for dir in [seed_dir, leech_dir, third_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn journals_are_not_kept_where_a_torrent_writes() {
     let dir = scratch("inside");
