@@ -27,7 +27,9 @@ disk's thread writes meanwhile, and several pieces are hashed at once. A torrent
 read against its hashes (`Start::Check`) are read by one thread, in the order they are
 in, and hashed by those same few, however many torrents are read so at once: no more
 than 64 MiB of them, or a piece, is in memory at once. They are begun when there is
-first a piece to hash, and one that only gives has none.
+first a piece to hash, and one that only gives has none. A reading that is called off
+is over within a piece read and a twentieth of a second, whatever those that hash have
+before them.
 
 **What was written is written down.** The journal is a file beside the torrent that is only
 added to: a piece goes in it once its bytes are safely in the files (`fsync`, then the
@@ -257,8 +259,9 @@ reader is, so that those pieces come before any others (the core's `stream`). Th
 last two megabytes of the file it reads come with them, after the two pieces a reader
 is at and before the rest of the eight megabytes on from it: it is there, as often as
 at the beginning, that a film says where everything in it is, and what plays it goes
-there before it plays anything. No more than eight pieces of it, however short a
-piece is. It is
+there before it plays anything, and it comes so where the eight megabytes reach it
+too. No more than eight pieces of it, however short a piece is, and those among the
+sixty-four a reader may wait for, not on top of them. It is
 told again when a reader has read on or gone elsewhere, and every second: a reader
 that is dropped says nothing, and is seen to be gone. The torrent stopped, or its
 disk failed, reading fails and does not wait.
@@ -675,8 +678,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   day. Read against its hashes, it is read at 9300 MiB/s; by one thread, at 2650.
 - A file of eleven pieces read from its beginning, a thousand bytes to the piece: the
   two it is at, the two its last 1500 bytes are in, and then the rest of what is looked
-  ahead for, in that order; none of the end twice by one that reads near it, and none
-  by one that has read to it.
+  ahead for, in that order, and in that order where what is looked ahead for reaches
+  the end; none of the end twice by one that reads near it, and none by one that has
+  read to it; with four pieces a reader may wait for, the two, one of the end and one
+  more.
 - Of 250 pieces, two with a bit wrong and seven cut off at the end of the file: every
   one is come to in turn, those are found not to be here and the rest to be, and what
   could not be read is not counted as hashed.

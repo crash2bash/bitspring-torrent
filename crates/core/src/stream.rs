@@ -32,7 +32,8 @@ pub struct Ahead {
     /// pieces it is at and before the rest that is looked ahead for: it is there, as
     /// often as at the beginning, that a film says where everything in it is, and
     /// what plays it goes there before it plays anything. Never more pieces of it
-    /// than an eighth of `most`, and at least one, unless this is nought.
+    /// than an eighth of `most`, and at least one, unless this is nought; they are
+    /// among the `most` and not on top of them.
     pub end: u64,
 }
 
@@ -50,7 +51,11 @@ impl Default for Ahead {
 /// has read its file to the end.
 pub fn urgent(layout: &Layout, have: &Bitfield, readers: &[Reader], ahead: Ahead) -> Vec<u32> {
     let step = u64::from(layout.piece_length()).max(1);
-    let wanted: Vec<Vec<u32>> = readers
+    // Each reader's, as three stretches one after another that have no piece in
+    // common: what it is at, the end of its file, and the rest of what is looked ahead
+    // for. They are gone through as the turns come, and are not written out first:
+    // a stretch may be as long as the torrent is.
+    let mut wanted: Vec<_> = readers
         .iter()
         .filter_map(|reader| {
             let (first, _) = layout.place_of(reader.file, reader.at)?;
@@ -60,23 +65,32 @@ pub fn urgent(layout: &Layout, have: &Bitfield, readers: &[Reader], ahead: Ahead
             let by_bytes = from.saturating_add(ahead.bytes).div_ceil(step);
             let by_count = |pieces: u32| u64::from(first) + u64::from(pieces);
             let end = by_bytes.max(by_count(ahead.least)).min(by_count(ahead.most)).min(file_ends);
-            let mut wanted: Vec<u32> = (first..(end as u32).max(first)).collect();
-            if ahead.end > 0 {
-                // As much of the end as is not looked ahead for already.
-                let most = u64::from((ahead.most / 8).max(1));
-                let from = (file.offset + file.length).saturating_sub(ahead.end) / step;
-                let from = from.max(file_ends.saturating_sub(most)).max(end);
-                let after = (ahead.least as usize).min(wanted.len());
-                wanted.splice(after..after, from as u32..(file_ends as u32).max(from as u32));
-            }
-            Some(wanted)
+            let at = by_count(ahead.least).min(end);
+            // The end of the file, as much of it as the reader is not at already;
+            // what is looked ahead for stops where it begins.
+            let file_end = match ahead.end {
+                0 => file_ends,
+                bytes => {
+                    let most = u64::from((ahead.most / 8).max(1));
+                    let from = (file.offset + file.length).saturating_sub(bytes) / step;
+                    from.max(file_ends.saturating_sub(most)).max(at).min(file_ends)
+                }
+            };
+            let stretch = |from: u64, to: u64| from as u32..(to as u32).max(from as u32);
+            let rest = stretch(at, end.min(file_end));
+            // And no more in all than the most one reader may wait for.
+            Some(
+                stretch(u64::from(first), at).chain(stretch(file_end, file_ends)).chain(rest).take(ahead.most as usize),
+            )
         })
         .collect();
     let mut out = Vec::new();
-    let longest = wanted.iter().map(Vec::len).max().unwrap_or(0);
-    for turn in 0..longest {
+    loop {
         // One that has had all its turns has no more, however many another has.
-        for piece in wanted.iter().filter_map(|wanted| wanted.get(turn).copied()) {
+        let mut any = false;
+        for wanted in &mut wanted {
+            let Some(piece) = wanted.next() else { continue };
+            any = true;
             if out.len() >= ahead.in_all {
                 return out;
             }
@@ -84,8 +98,10 @@ pub fn urgent(layout: &Layout, have: &Bitfield, readers: &[Reader], ahead: Ahead
                 out.push(piece);
             }
         }
+        if !any {
+            return out;
+        }
     }
-    out
 }
 
 #[cfg(test)]
@@ -147,17 +163,30 @@ mod tests {
         let mut have = none.clone();
         have.set(14, true);
         assert_eq!(urgent(&layout, &have, &[at(2, 0)], with_end(1500)), [4, 5, 13, 6, 7, 8]);
-        // One that reads near the end looks ahead to it anyway, and waits for it once.
+        // One that reads at the end waits for it once; and where what is looked ahead
+        // for reaches the end, the end still comes before what is between.
         assert_eq!(urgent(&layout, &none, &[at(2, 8600)], with_end(1500)), [13, 14]);
-        assert_eq!(urgent(&layout, &none, &[at(2, 6000)], with_end(1500)), [10, 11, 12, 13, 14]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 7600)], with_end(1500)), [12, 13, 14]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 6000)], with_end(1500)), [10, 11, 13, 14, 12]);
         // The end of the first file is in the piece the last begins in, and no further.
-        assert_eq!(urgent(&layout, &none, &[at(0, 0)], with_end(600)), [0, 1, 4, 2, 3]);
+        assert_eq!(urgent(&layout, &none, &[at(0, 0)], with_end(600)), [0, 1, 3, 4, 2]);
+        // The end is among the most pieces a reader may wait for, and not on top of
+        // them: it is what is looked ahead for that there is less of.
+        let few = |most: u32| Ahead { most, ..with_end(1500) };
+        assert_eq!(urgent(&layout, &none, &[at(2, 0)], few(8)), [4, 5, 14, 6, 7, 8]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 0)], few(4)), [4, 5, 14, 6]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 0)], few(2)), [4, 5]);
+        assert_eq!(urgent(&layout, &none, &[at(2, 0)], few(0)), []);
         // Each reader's end has its turns with that reader's: the end of the first
-        // file is a piece the other reader is at already, and the last 600 bytes of
-        // the last file are in two. One that has read its file to the end waits for
-        // nothing of it.
+        // file is in a piece the other reader is at already. One that has read its
+        // file to the end waits for nothing of it.
         let two = [at(0, 0), at(2, 0)];
-        assert_eq!(urgent(&layout, &none, &two, with_end(600)), [0, 4, 1, 5, 13, 2, 14, 3]);
+        assert_eq!(urgent(&layout, &none, &two, with_end(600)), [0, 4, 1, 5, 3, 13, 14, 2]);
+        // And however long the file and however far is looked ahead, no more is gone
+        // through than is waited for.
+        let vast = Layout::end_to_end(1, [u64::from(u32::MAX)]).unwrap();
+        let far = Ahead { bytes: u64::MAX, least: 2, most: u32::MAX, in_all: 3, end: 1 };
+        assert_eq!(urgent(&vast, &Bitfield::new(0), &[at(0, 7)], far), [7, 8, u32::MAX - 1]);
         assert_eq!(urgent(&layout, &none, &[at(2, 10_000)], with_end(1500)), []);
     }
 

@@ -1103,6 +1103,11 @@ const MOST_HASHERS: usize = 4;
 /// they are read against its hashes: and never less than a piece.
 const READ_AHEAD: usize = 64 << 20;
 
+/// How long what was found of a piece is waited for before it is looked at whether
+/// the reading was called off: those that hash may have much to hash before it, of
+/// other torrents.
+const LOOKED_EVERY: Duration = Duration::from_millis(50);
+
 /// How many threads hash: half as many as the machine runs at once, and four at the most.
 fn hasher_threads() -> usize {
     thread::available_parallelism().map_or(1, |threads| threads.get() / 2).clamp(1, MOST_HASHERS)
@@ -1124,19 +1129,30 @@ fn read_all(
     let pieces = info.piece_count();
     let (mut have, mut hashed) = (Bitfield::new(pieces), 0);
     let ahead = (READ_AHEAD / (info.layout.piece_len(0) as usize).max(1)).clamp(1, 2 * hasher_threads());
-    let hashers = hashers();
     let (found_out, found) = mpsc::channel::<(u32, bool, Vec<u8>)>();
     let called_off = || {
         let why = "the reading of the torrent's files was called off";
         off.load(Ordering::Relaxed).then(|| io::Error::new(io::ErrorKind::Interrupted, why))
+    };
+    // What was found of a piece that was to be hashed: waited for, and for no longer
+    // than the reading goes on.
+    let hear = || loop {
+        if let Some(called_off) = called_off() {
+            return Err(called_off);
+        }
+        match found.recv_timeout(LOOKED_EVERY) {
+            Ok(found) => return Ok(found),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(io::Error::other("nobody hashes any more")),
+        }
     };
     // What a piece was read into is read into again, when it has been hashed.
     let mut spare: Vec<Vec<u8>> = Vec::new();
     let mut waiting = 0;
     for piece in 0..pieces {
         told(piece);
-        while waiting >= ahead && called_off().is_none() {
-            let Ok((piece, right, bytes)) = found.recv() else { break };
+        while waiting >= ahead {
+            let (piece, right, bytes) = hear()?;
             waiting -= 1;
             have.set(piece, right);
             spare.push(bytes);
@@ -1152,8 +1168,9 @@ fn read_all(
             continue;
         }
         hashed += bytes.len() as u64;
-        // By this thread, where there is none to do it.
-        let asked = match hashers {
+        // By this thread, where there is none to do it. Those that hash are begun
+        // here, with the first there is to hash, and not for a reading that has none.
+        let asked = match hashers() {
             None => Err(bytes),
             Some(hashers) => {
                 let reading = Hashing::Read { piece, bytes, info: info.clone(), found: found_out.clone() };
@@ -1172,7 +1189,7 @@ fn read_all(
         }
     }
     for _ in 0..waiting {
-        let Ok((piece, right, _)) = found.recv() else { break };
+        let (piece, right, _) = hear()?;
         have.set(piece, right);
     }
     Ok((have, hashed))
