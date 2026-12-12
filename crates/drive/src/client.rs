@@ -946,20 +946,26 @@ async fn turn(reading: Arc<Semaphore>, off: &Off) -> io::Result<tokio::sync::Own
 /// Does `work`, which opens the disk of a torrent, on a thread that may wait: and
 /// where that `reads` its files through, in its turn among the torrents of the client
 /// ([`READ_AT_ONCE`]), which it has until the work is done.
+///
+/// What is to be done `first` is done at once, and whether or not the turn ever
+/// comes: what has to be made safe before the torrent may be stopped, which one that
+/// waits its turn may be at any moment.
 fn in_turn<T: Send + 'static>(
     reading: &Arc<Semaphore>,
     off: &Arc<Off>,
     reads: bool,
+    first: impl FnOnce() -> io::Result<()> + Send + 'static,
     work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> JoinHandle<io::Result<T>> {
     let (reading, off) = (reading.clone(), off.clone());
+    let no_thread = || io::Error::other("the disk's thread could not be started");
     tokio::spawn(async move {
+        tokio::task::spawn_blocking(first).await.map_err(|_| no_thread())??;
         let _turn = match reads {
             true => Some(turn(reading, &off).await?),
             false => None,
         };
-        let done = tokio::task::spawn_blocking(work).await;
-        done.unwrap_or_else(|_| Err(io::Error::other("the disk's thread could not be started")))
+        tokio::task::spawn_blocking(work).await.map_err(|_| no_thread())?
     })
 }
 
@@ -1403,6 +1409,13 @@ impl Client {
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let off = Arc::new(Off::default());
+        // Files that are read through before it is added are read in their turn among
+        // the torrents of the client, as those read behind one are: whoever adds it
+        // waits for that as for the reading.
+        let _turn = match start {
+            Start::Check => self.shared.reading.clone().acquire_owned().await.ok(),
+            _ => None,
+        };
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
@@ -1431,6 +1444,7 @@ impl Client {
             Ok(opened) => opened,
             Err(_) => Err(io::Error::other("the disk's thread could not be started")),
         };
+        drop(_turn);
         let (mut check, mut checking) = (None, None);
         let what = match opened {
             Ok(Some((info, Opened::Now(disk, have, found)))) => {
@@ -1442,7 +1456,7 @@ impl Client {
             Ok(Some((info, Opened::Later(with)))) => {
                 checking = Some((0, info.piece_count()));
                 let (opened, off) = (info.clone(), with.off.clone());
-                What::Opening(info, in_turn(&self.shared.reading, &off, true, move || open(opened, with)))
+                What::Opening(info, in_turn(&self.shared.reading, &off, true, || Ok(()), move || open(opened, with)))
             }
             Ok(None) => {
                 let fetch = Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port));
@@ -3286,18 +3300,23 @@ impl Running {
             self.go_back_to(self.lines.keys().copied().collect());
         }
         let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
-        let opening = in_turn(&self.shared.reading, &self.off, self.start != Start::Journal, move || {
+        // What it is, is kept whether or not its files are ever read: one that is
+        // stopped while it waits its turn to be has not to ask its peers again.
+        let described = opened.clone();
+        let keep = move || {
             keep_description(&state, &swarm, &bytes)?;
             if let Some(layers) = layers {
-                if !opened.holds_layers(&layers) {
+                if !described.holds_layers(&layers) {
                     return Err(io::Error::other(
                         "what the torrent's pieces are to hash to does not come to its files",
                     ));
                 }
                 keep_torrent(&state, &swarm, &bytes, &layers)?;
             }
-            open(opened, with)
-        });
+            Ok(())
+        };
+        let reads = self.start != Start::Journal;
+        let opening = in_turn(&self.shared.reading, &self.off, reads, keep, move || open(opened, with));
         // Its files are read from now, if they are to be, and not from when it is
         // first said how far that has come.
         self.checking = (self.start != Start::Journal).then(|| (0, info.piece_count()));
@@ -3380,15 +3399,13 @@ impl Running {
         self.disk += 1;
         let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check));
         let opened = info.clone();
-        let opening = in_turn(&self.shared.reading, &self.off, true, move || {
-            // All that was asked of the disk is done, and safe, before the files are
-            // read: what could not be made safe may read as if it were, being in the
-            // system's keeping still, and is not to be written down as here for that.
-            if let Some(disk) = disk {
-                disk.close().map_err(io::Error::other)?;
-            }
-            open(opened, with)
-        });
+        // All that was asked of the disk is done, and safe, before the files are
+        // read: what could not be made safe may read as if it were, being in the
+        // system's keeping still, and is not to be written down as here for that.
+        // And it is done whether or not they are read: one that is stopped while it
+        // waits its turn has its disk at rest before anything else is done with it.
+        let close = move || disk.map_or(Ok(()), |disk| disk.close().map_err(io::Error::other));
+        let opening = in_turn(&self.shared.reading, &self.off, true, close, move || open(opened, with));
         (self.checking, self.again) = (Some((0, info.piece_count())), true);
         self.what = What::Opening(info, opening);
         self.tell_the_network();
@@ -4357,26 +4374,45 @@ mod tests {
         let (begin, began) = std::sync::mpsc::channel::<()>();
         let (go_on, gone_on) = std::sync::mpsc::channel::<()>();
         // The first has its turn, and keeps it for as long as its work takes.
-        let reads = in_turn(&reading, &first, true, move || {
-            begin.send(()).unwrap();
-            gone_on.recv().map_err(io::Error::other)
-        });
+        let reads = in_turn(
+            &reading,
+            &first,
+            true,
+            || Ok(()),
+            move || {
+                begin.send(()).unwrap();
+                gone_on.recv().map_err(io::Error::other)
+            },
+        );
         tokio::task::spawn_blocking(move || began.recv().unwrap()).await.unwrap();
-        // The second waits, and is called off: it says so at once, having done nothing.
-        let waits = in_turn(&reading, &second, true, || -> io::Result<()> { panic!("it was called off") });
+        // The second waits, and is called off: it says so at once, having done what
+        // was to be done first, and nothing after.
+        let done_first = Arc::new(AtomicBool::new(false));
+        let did = done_first.clone();
+        let first_of_all = move || {
+            did.store(true, Ordering::Relaxed);
+            Ok(())
+        };
+        let waits =
+            in_turn(&reading, &second, true, first_of_all, || -> io::Result<()> { panic!("it was called off") });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!waits.is_finished());
         second.call();
         let called_off = tokio::time::timeout(Duration::from_secs(5), waits).await.unwrap().unwrap().unwrap_err();
         assert_eq!(called_off.kind(), io::ErrorKind::Interrupted);
+        assert!(done_first.load(Ordering::Relaxed));
+        // One whose first work fails does not go on to the rest, nor wait for a turn.
+        let failed =
+            in_turn(&reading, &second, true, || Err(io::Error::other("no")), || -> io::Result<()> { panic!() });
+        assert_eq!(failed.await.unwrap().unwrap_err().to_string(), "no");
         // One called off before it asks does not wait at all; and what reads nothing
         // through takes no turn.
         third.call();
         assert!(turn(reading.clone(), &third).await.is_err());
-        assert_eq!(in_turn(&reading, &third, false, || Ok(7)).await.unwrap().unwrap(), 7);
+        assert_eq!(in_turn(&reading, &third, false, || Ok(()), || Ok(7)).await.unwrap().unwrap(), 7);
         // The third waits its turn, which comes when the first is done.
         let third = Arc::new(Off::default());
-        let next = in_turn(&reading, &third, true, || Ok(3));
+        let next = in_turn(&reading, &third, true, || Ok(()), || Ok(3));
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!next.is_finished());
         go_on.send(()).unwrap();

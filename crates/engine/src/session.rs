@@ -33,6 +33,8 @@ use torrent_core::{
 };
 use torrent_drive::{Add, Check, Client, Config, Folder, Handle, Order, SpeedLimits, Start, Stats, Wanted};
 
+use crate::takeover::{self, Named};
+
 /// The list, in the folder the session is given.
 const LIST: &str = "list.json";
 /// The folder there that the torrents' files, as they were given, are kept in; and the
@@ -120,6 +122,11 @@ pub(crate) struct Kept {
     /// has it, if the file is not there.
     #[serde(default)]
     pub given: bool,
+    /// Its files may be by the names the engine before this one kept them by, which
+    /// are not all the names they are kept by here ([`crate::takeover`]): they are
+    /// given these before they are next read, and this stays so until they could be.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_before: bool,
     #[serde(default)]
     pub stood: Stood,
 }
@@ -169,6 +176,8 @@ pub(crate) struct New {
     /// How it stood where it comes from, if it comes from a list of another's keeping:
     /// what is shown of it until it runs here, which is when it is known.
     pub stood: Option<Stood>,
+    /// See [`Kept::named_before`].
+    pub named_before: bool,
 }
 
 /// A torrent of the list.
@@ -399,6 +408,8 @@ pub(crate) struct Session {
     next: AtomicUsize,
     /// One writing of the list at a time, each of the list as it is then.
     writing: Mutex<()>,
+    /// How many are adding many torrents now ([`Session::many`]).
+    many: AtomicUsize,
 }
 
 /// A torrent kept from being added by another while this is held.
@@ -461,6 +472,7 @@ impl Session {
             closed: tokio::sync::watch::Sender::new(false),
             next: AtomicUsize::new(next),
             writing: Mutex::default(),
+            many: AtomicUsize::new(0),
         });
         for torrent in session.all() {
             // One that cannot be put there is in the list all the same, and says why.
@@ -505,8 +517,8 @@ impl Session {
         if *self.closed.borrow() {
             return Err(CLOSED.to_owned());
         }
-        let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread, stood } =
-            new;
+        let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread, .. } = new;
+        let (stood, named_before) = (new.stood, new.named_before);
         if let Some(bytes) = &torrent {
             let read =
                 Metainfo::from_bytes(bytes, &Limits::default()).map_err(|e| format!("not a torrent's file: {e}"))?;
@@ -535,9 +547,21 @@ impl Session {
         let order = order.map_err(|_| "there is no number left for another torrent")?;
         // Stopped until it has been started.
         let (paused_until_started, stood) = (true, stood.unwrap_or_default());
-        let paused_now = paused_until_started;
-        let kept =
-            Kept { order, v1, v2, name, folder, paused: paused_now, trackers, web_seeds, wanted, given, unread, stood };
+        let kept = Kept {
+            order,
+            v1,
+            v2,
+            name,
+            folder,
+            paused: paused_until_started,
+            trackers,
+            web_seeds,
+            wanted,
+            given,
+            unread,
+            named_before,
+            stood,
+        };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
         // What is written down of it already, from a run that ended before it was
         // in the list, is not this adding's.
@@ -894,10 +918,11 @@ impl Session {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
         // One whose disk would not open stands still in the client, and has nothing
-        // read: it is taken out, to be put there anew.
-        if here.as_ref().is_some_and(|is| is.handle.stats().error.is_some())
-            && let Some(Here { handle, .. }) = here.take()
-        {
+        // read: it is taken out, to be put there anew. So is one whose files may be by
+        // other names than they are looked for by: they are given these first, which
+        // is done as it is put there.
+        let anew = torrent.kept().named_before || here.as_ref().is_some_and(|is| is.handle.stats().error.is_some());
+        if anew && let Some(Here { handle, .. }) = here.take() {
             torrent.stopped(handle.stats());
             handle.stop().await;
         }
@@ -1181,11 +1206,39 @@ impl Session {
             return Ok(());
         }
         let was_given = kept.given;
+        let mut unread = kept.unread;
+        // Files that may be by the names the engine before this one kept them by are
+        // given those they are kept by here, before they are looked for by these: or
+        // they would be taken for missing, and fetched again beside themselves. Where
+        // one cannot be given its name for what is there by it already, the torrent is
+        // not started: what is there is not its file, to be written over.
+        if kept.named_before && was_given {
+            let (given, folder) = (given.clone(), kept.folder.clone());
+            let named = tokio::task::spawn_blocking(move || {
+                fs::read(&given).map(|torrent| takeover::named_as_kept(&torrent, &folder))
+            });
+            let named = named.await.map_err(|e| e.to_string())?;
+            let named = named.map_err(|e| format!("the torrent's file could not be read: {e}"))?;
+            let (settled, renamed) = (matches!(named, Named::All(_)), named.renamed());
+            {
+                // Files that came to their names are read before they are believed,
+                // whatever was written down of the torrent meanwhile.
+                let mut kept = torrent.kept.lock().unwrap();
+                (kept.named_before, kept.unread) = (!settled, kept.unread || renamed > 0);
+                unread = kept.unread;
+            }
+            if let Named::InTheWay(_, there) = named {
+                return Err(format!(
+                    "a file of it cannot be given the name it is kept by, for what is there by it already: {}",
+                    there.display()
+                ));
+            }
+        }
         let info = tokio::task::spawn_blocking(move || read_given(&given, hash, was_given));
         let info = info.await.map_err(|e| e.to_string())??;
         // Files that were to be read are read before anything is fetched over them,
         // behind the torrent, which is added meanwhile and says how far that has come.
-        let start = if kept.unread { Start::CheckInBackground } else { Start::Journal };
+        let start = if unread { Start::CheckInBackground } else { Start::Journal };
         let add = Add {
             info: info.map(Arc::new),
             info_hash: hash,
@@ -1212,19 +1265,45 @@ impl Session {
     }
 
     /// Writes the list as it is now, whole or not at all. That it could not be
-    /// written is said, and is no reason to undo what was done.
+    /// written is said, and is no reason to undo what was done. Not while many
+    /// torrents are being added by one that writes it when all are ([`Session::many`]).
     fn save(&self) {
+        if self.many.load(Ordering::Relaxed) > 0 {
+            return;
+        }
+        if let Err(e) = self.written() {
+            tracing::error!("{}: the list of torrents could not be written: {e}", self.state.display());
+        }
+    }
+
+    /// Writes the list as it is now, whole or not at all, and says if it could not be:
+    /// for whoever has something to do that holds only if it is written.
+    pub fn written(&self) -> io::Result<()> {
         let _writing = self.writing.lock().unwrap();
         let list = List {
             next: self.next.load(Ordering::Relaxed),
             torrents: self.all().iter().map(|torrent| torrent.kept()).collect(),
         };
-        let written = serde_json::to_vec_pretty(&list)
-            .map_err(io::Error::other)
-            .and_then(|bytes| keep_whole(&self.state.join(LIST), &bytes));
-        if let Err(e) = written {
-            tracing::error!("{}: the list of torrents could not be written: {e}", self.state.display());
-        }
+        let bytes = serde_json::to_vec_pretty(&list).map_err(io::Error::other)?;
+        keep_whole(&self.state.join(LIST), &bytes)
+    }
+
+    /// Many torrents are added from here until what this gives is let go of: the list,
+    /// all of which each of them would write, is not written meanwhile, and is to be
+    /// written when they are all in it ([`Session::written`]). What is not written of
+    /// them if the run ends before that, is to be added again by whoever added it.
+    pub fn many(&self) -> Many<'_> {
+        self.many.fetch_add(1, Ordering::Relaxed);
+        Many(self)
+    }
+}
+
+/// See [`Session::many`].
+pub(crate) struct Many<'a>(&'a Session);
+
+impl Drop for Many<'_> {
+    fn drop(&mut self) {
+        self.0.many.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1408,6 +1487,7 @@ mod tests {
             peers: Vec::new(),
             unread: false,
             stood: None,
+            named_before: false,
         }
     }
 

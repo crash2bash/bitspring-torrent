@@ -302,8 +302,15 @@ impl Engine {
             Err(e) => return Err(e).context("starting the BitTorrent session"),
         };
         // The torrents the engine before this one left are taken into the list, the first
-        // time this one starts where that one ran: before anything looks at the list.
-        takeover::take_over(&session, &paths.state).await;
+        // time this one starts where that one ran: before anything looks at the list. With
+        // how much each of their files is wanted, which that engine was told at every
+        // start and this one keeps.
+        let book = Book::open(paths.state.join("torrents.json"));
+        let levels = |id: &str| {
+            let care = book.get(id);
+            care.files.keys().map(|&file| (file, file_priority(&care, file))).collect()
+        };
+        takeover::take_over(&session, &paths.state, levels).await;
         let web = web_client(&settings)?;
 
         // Without it everything but playing from the app still works.
@@ -331,7 +338,7 @@ impl Engine {
             resolved: Mutex::default(),
             cancel_resolving: Notify::new(),
             streams,
-            book: Book::open(paths.state.join("torrents.json")),
+            book,
             order: Mutex::default(),
             disorder: Arc::default(),
             counts: Mutex::new(Counts { of: HashMap::new(), looked: Instant::now(), saved: Instant::now() }),
@@ -1028,6 +1035,7 @@ impl Engine {
             // What is there is read before anything is fetched over it.
             unread: !there.is_empty(),
             stood: None,
+            named_before: false,
         };
         let (t, already_present) = self.session.add(new).await.map_err(|why| anyhow!(why)).context("adding the torrent")?;
         self.resolved.lock().unwrap().remove(&r.id);

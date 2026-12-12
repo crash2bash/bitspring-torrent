@@ -2,8 +2,8 @@
 //! list of this one, once: the first time it starts where that one ran.
 //!
 //! Each is added as it was left: by its file where that was kept, where its files are,
-//! stopped or not, with its trackers, its web seeds and the files that are wanted. Two
-//! things are not taken on its word.
+//! stopped or not, with its trackers, its web seeds, the files that are wanted and how
+//! much each is. Two things are not taken on its word.
 //!
 //! Which pieces are here: that engine wrote them down some time after the pieces and
 //! never made the two safe together, and believed what it had written at every start.
@@ -17,11 +17,15 @@
 //! ([`torrent_core::metainfo::sanitise`]). A file that is there by the one name and would
 //! be looked for by the other is given the other, in the folder it is in, where nothing
 //! is by that name: or it would be taken for missing, and fetched again beside itself.
+//! Where that cannot be done now (the disk the files are on is not there), it is done
+//! before the files are next read ([`crate::session::Kept::named_before`]); and where
+//! something else is by the name, the torrent is not started until that is gone.
 //!
 //! Nothing of what that engine left is changed, or taken away: it is there for whoever
 //! goes back to it.
 
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::Arc,
@@ -34,6 +38,7 @@ use torrent_core::{
     ids::{self, InfoHash, Sha1Digest},
     metainfo::{Info, Limits, Metainfo},
 };
+use torrent_drive::{NORMAL, SKIP};
 
 use crate::{
     before::{self, Left},
@@ -59,20 +64,54 @@ pub(crate) struct TakenOver {
     pub unread: usize,
     /// Files given the name this engine keeps them by.
     pub renamed: usize,
-    /// Those that could not be added, each by its hash, and why.
-    pub not_added: Vec<(String, String)>,
+    /// Those added stopped whether or not they were left so, each by its hash: a file
+    /// of theirs could not be given its name, for what is there by it, which is this.
+    #[serde(default)]
+    pub in_the_way: Vec<(String, PathBuf)>,
+    /// Those that could not be added.
+    pub not_added: Vec<NotAdded>,
+}
+
+/// A torrent that was left and could not be added.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NotAdded {
+    /// Its hash.
+    pub hash: String,
+    pub why: String,
+    /// It may be that it can be another time (its file could not be read, or kept):
+    /// it is tried at the next start, and only it.
+    #[serde(default)]
+    pub again: bool,
 }
 
 /// Takes the torrents that engine left in `state` into the list, if it left any and
-/// they were not taken over before. Says what came of it, if anything was done.
+/// they were not taken over before; or those of them that could not be added then and
+/// may be now. Says what came of it, if anything was done.
+///
+/// `levels` is how much each file of a torrent (by its hash) is wanted, of those that
+/// are not wanted as any other: that engine was not told it, and the app kept it.
 ///
 /// One that is stopped half way (the app is quit, the power goes) goes on the next time
 /// from where it was: what was added is in the list, and is not added twice.
-pub(crate) async fn take_over(session: &Arc<Session>, state: &Path) -> Option<TakenOver> {
+pub(crate) async fn take_over(
+    session: &Arc<Session>,
+    state: &Path,
+    levels: impl Fn(&str) -> BTreeMap<usize, u8>,
+) -> Option<TakenOver> {
     let (old, marker) = (state.join(BEFORE), state.join(TAKEN_OVER));
-    if fs::symlink_metadata(&marker).is_ok() {
-        return None;
-    }
+    let before = match fs::read(&marker) {
+        Ok(bytes) => match serde_json::from_slice::<TakenOver>(&bytes) {
+            Ok(before) if before.not_added.iter().any(|not| not.again) => Some(before),
+            // Done; or written down as done in a way that is not made out, which is
+            // not a reason to bring back what was taken out of the list.
+            _ => return None,
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            tracing::error!("{}: whether the torrents left were taken over cannot be told: {e}", marker.display());
+            return None;
+        }
+    };
     let read = {
         let old = old.clone();
         tokio::task::spawn_blocking(move || before::read(&old)).await.ok()?
@@ -88,38 +127,68 @@ pub(crate) async fn take_over(session: &Arc<Session>, state: &Path) -> Option<Ta
             return None;
         }
     };
-    if left.torrents.is_empty() && left.unread == 0 {
+    if before.is_none() && left.torrents.is_empty() && left.unread == 0 {
         return None;
     }
-    tracing::info!("taking over {} torrent(s) from {}", left.torrents.len(), old.display());
-    let mut done = TakenOver { unread: left.unread, ..TakenOver::default() };
+    // Of a time after the first, only those that were to be tried again.
+    let again: Option<HashSet<String>> = before
+        .as_ref()
+        .map(|before| before.not_added.iter().filter(|not| not.again).map(|not| not.hash.clone()).collect());
+    let mut done = match before {
+        Some(mut before) => {
+            before.not_added.retain(|not| !not.again);
+            before
+        }
+        None => TakenOver { unread: left.unread, ..TakenOver::default() },
+    };
+    tracing::info!("taking over torrents from {}", old.display());
+    // Each of them would write the whole list: it is written once, when all are in it.
+    let many = session.many();
     for torrent in left.torrents {
         let id = ids::to_hex(&torrent.info_hash);
+        if again.as_ref().is_some_and(|again| !again.contains(&id)) {
+            continue;
+        }
         if session.get(&torrent.info_hash).is_some() {
             done.there_already += 1;
             continue;
         }
         let prepared = {
-            let old = old.clone();
-            tokio::task::spawn_blocking(move || prepare(torrent, &old)).await
+            let (old, levels) = (old.clone(), levels(&id));
+            tokio::task::spawn_blocking(move || prepare(torrent, &old, &levels)).await
         };
-        let added = match prepared {
-            Ok(Ok((new, renamed))) => {
-                done.renamed += renamed;
-                session.add(new).await
+        let not = |why: String, again: bool| NotAdded { hash: id.clone(), why, again };
+        let not_added = match prepared {
+            Ok(Ok(Prepared { new, named })) => {
+                done.renamed += named.renamed();
+                match session.add(new).await {
+                    Ok((_, false)) => {
+                        done.added += 1;
+                        if let Named::InTheWay(_, there) = named {
+                            tracing::warn!(
+                                "{id}: added stopped: a file of it cannot be given its name for {}",
+                                there.display()
+                            );
+                            done.in_the_way.push((id.clone(), there));
+                        }
+                        None
+                    }
+                    Ok((_, true)) => {
+                        done.there_already += 1;
+                        None
+                    }
+                    Err(why) => Some(not(why, true)),
+                }
             }
-            Ok(Err(why)) => Err(why),
-            Err(_) => Err("it could not be read".to_owned()),
+            Ok(Err(Not { why, again })) => Some(not(why, again)),
+            Err(_) => Some(not("it could not be read".to_owned(), true)),
         };
-        match added {
-            Ok((_, false)) => done.added += 1,
-            Ok((_, true)) => done.there_already += 1,
-            Err(why) => {
-                tracing::warn!("{id}: not taken over: {why}");
-                done.not_added.push((id, why));
-            }
+        if let Some(not_added) = not_added {
+            tracing::warn!("{}: not taken over: {}", not_added.hash, not_added.why);
+            done.not_added.push(not_added);
         }
     }
+    drop(many);
     done.at = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     tracing::info!(
         "taken over: {} added, {} there already, {} not added, {} not made out, {} file(s) renamed",
@@ -129,6 +198,12 @@ pub(crate) async fn take_over(session: &Arc<Session>, state: &Path) -> Option<Ta
         done.unread,
         done.renamed
     );
+    // That it was done is written down only when what was done is: or, the list being
+    // as it was at the next start, they would be in it no more and never taken again.
+    if let Err(e) = session.written() {
+        tracing::error!("the list could not be written with the torrents taken over, which are taken again: {e}");
+        return Some(done);
+    }
     let written =
         serde_json::to_vec_pretty(&done).map_err(io::Error::other).and_then(|bytes| fs::write(&marker, bytes));
     if let Err(e) = written {
@@ -139,17 +214,30 @@ pub(crate) async fn take_over(session: &Arc<Session>, state: &Path) -> Option<Ta
     Some(done)
 }
 
-/// A torrent that was left, as it is to be added here; with its files given the names
-/// this engine keeps them by, and how many were.
-fn prepare(left: Left, old: &Path) -> Result<(New, usize), String> {
+/// A torrent that was left, as it is to be added here; and what came of giving its
+/// files the names this engine keeps them by.
+struct Prepared {
+    new: New,
+    named: Named,
+}
+
+/// Why a torrent that was left is not added, and whether it may be another time.
+struct Not {
+    why: String,
+    again: bool,
+}
+
+fn prepare(left: Left, old: &Path, levels: &BTreeMap<usize, u8>) -> Result<Prepared, Not> {
     let hash = InfoHash::V1(Sha1Digest(left.info_hash));
-    let file = left.torrent(old).map_err(|e| format!("its file could not be read: {e}"))?;
+    let file = left.torrent(old).map_err(|e| Not { why: format!("its file could not be read: {e}"), again: true })?;
     let only = |files: usize| match &left.only_files {
         None => Want::All,
         Some(only) => Want::Only(only.iter().filter(|file| **file < files).map(|file| *file as u32).collect()),
     };
     let Some(file) = file else {
-        // A link's, of which nothing came: asked of peers here as it was there.
+        // A link's, of which nothing came; or one whose file that engine could not
+        // keep, and then there may be files of it: asked of peers here as it was there,
+        // and what is there is read before anything is fetched over it.
         let new = New {
             torrent: None,
             hash,
@@ -160,34 +248,32 @@ fn prepare(left: Left, old: &Path) -> Result<(New, usize), String> {
             paused: left.paused,
             wanted: only(usize::MAX),
             peers: Vec::new(),
-            unread: false,
+            unread: true,
             stood: None,
+            named_before: false,
         };
-        return Ok((new, 0));
+        return Ok(Prepared { new, named: Named::All(0) });
     };
+    let never = |why: String| Not { why, again: false };
     let read = Metainfo::from_bytes(&file, &Limits::default())
-        .map_err(|e| format!("its file is not a torrent's as this engine reads one: {e}"))?;
+        .map_err(|e| never(format!("its file is not a torrent's as this engine reads one: {e}")))?;
     if read.info_hash.v1() != hash.v1() {
-        return Err("its file is another torrent's".to_owned());
+        return Err(never("its file is another torrent's".to_owned()));
     }
-    let names = names_before(&file);
+    let names = names_before(&file).filter(|names| names.len() == read.info.files.len());
     // The files are wanted by their numbers, which are that engine's: this one's where
     // the two count the same files. Where they do not, all are wanted, which fetches
     // more than was asked for and nothing less.
-    let same_files = names.as_ref().is_some_and(|names| names.len() == read.info.files.len());
-    let wanted = match same_files {
-        true => only(read.info.files.len()),
-        false => {
-            if left.only_files.is_some() {
+    let wanted = match &names {
+        Some(_) => each(only(read.info.files.len()), read.info.files.len(), levels),
+        None => {
+            if left.only_files.is_some() || !levels.is_empty() {
                 tracing::warn!("{}: which of its files were wanted could not be told: all are", read.info.name);
             }
             Want::All
         }
     };
-    let renamed = match (&names, same_files) {
-        (Some(names), true) => rename_as_kept(&left.folder, names, &read.info),
-        _ => 0,
-    };
+    let named = names.map_or(Named::All(0), |names| name_as_kept(&left.folder, &names, &read.info));
     let had = left.bits(old).ok().flatten().and_then(|bits| before::had(&bits, read.info.piece_count()));
     let new = New {
         stood: Some(stood(&read.info, &wanted, had.as_deref())),
@@ -197,29 +283,50 @@ fn prepare(left: Left, old: &Path) -> Result<(New, usize), String> {
         trackers: left.trackers,
         web_seeds: left.web_seeds.unwrap_or(read.web_seeds),
         folder: left.folder,
-        paused: left.paused,
+        // One with a file that cannot be given its name is not started, for what would
+        // be written over: it is stopped, and says why when it is started.
+        paused: left.paused || matches!(named, Named::InTheWay(..)),
         wanted,
         peers: Vec::new(),
         // Which pieces are here is that engine's word: the files are read.
         unread: true,
+        named_before: !matches!(named, Named::All(_)),
     };
-    Ok((new, renamed))
+    Ok(Prepared { new, named })
+}
+
+/// What is `wanted` of a torrent's `files`, with how much each of those that are not
+/// wanted as any other is (`levels`): one that is not wanted at all is not, whatever
+/// was said of how much.
+fn each(wanted: Want, files: usize, levels: &BTreeMap<usize, u8>) -> Want {
+    if levels.keys().all(|file| *file >= files) {
+        return wanted;
+    }
+    let chosen = chosen(&wanted, files);
+    let level = |file: usize| levels.get(&file).copied().filter(|level| *level != SKIP).unwrap_or(NORMAL);
+    Want::Each(chosen.iter().enumerate().map(|(file, wanted)| if *wanted { level(file) } else { SKIP }).collect())
+}
+
+/// Which of a torrent's `files` are wanted at all.
+fn chosen(wanted: &Want, files: usize) -> Vec<bool> {
+    let mut chosen = vec![!matches!(wanted, Want::Only(_)); files];
+    match wanted {
+        Want::All => {}
+        Want::Only(only) => {
+            for file in only.iter().filter(|file| (**file as usize) < files) {
+                chosen[*file as usize] = true;
+            }
+        }
+        Want::Each(each) => chosen.iter_mut().zip(each).for_each(|(file, wanted)| *file = *wanted != SKIP),
+    }
+    chosen
 }
 
 /// How a torrent stood by that engine's word of which pieces it `had`: shown of one that
 /// is stopped, until it is started and its files are read.
 fn stood(info: &Info, wanted: &Want, had: Option<&[bool]>) -> Stood {
-    let (pieces, files) = (info.piece_count(), info.files.len());
-    let mut file_wanted = vec![!matches!(wanted, Want::Only(_)); files];
-    match wanted {
-        Want::All => {}
-        Want::Only(only) => {
-            for file in only.iter().filter(|file| (**file as usize) < files) {
-                file_wanted[*file as usize] = true;
-            }
-        }
-        Want::Each(each) => file_wanted.iter_mut().zip(each).for_each(|(file, wanted)| *file = *wanted != 0),
-    }
+    let pieces = info.piece_count();
+    let file_wanted = chosen(wanted, info.files.len());
     let mut piece_wanted = vec![false; pieces as usize];
     for (file, _) in info.files.iter().enumerate().filter(|(at, file)| file_wanted[*at] && !file.padding) {
         for piece in info.layout.pieces_of(file) {
@@ -274,34 +381,120 @@ fn names_before(torrent: &[u8]) -> Option<Vec<Vec<String>>> {
     Some(paths.iter().map(|parts| parts.iter().map(read).collect()).collect())
 }
 
+/// What came of giving a torrent's files the names this engine keeps them by.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Named {
+    /// Every one of them that is there is by its name, so many having been given it
+    /// now: there is no more to do, ever.
+    All(usize),
+    /// The folder they are in is not there, and nothing could be looked at: it is to
+    /// be done when it is.
+    NotThere,
+    /// So many were given their names, and one could not be: something else is where
+    /// it would go, which is this. The torrent is not to be started over it.
+    InTheWay(usize, PathBuf),
+}
+
+impl Named {
+    /// How many files were given their names.
+    pub fn renamed(&self) -> usize {
+        match self {
+            Named::All(renamed) | Named::InTheWay(renamed, _) => *renamed,
+            Named::NotThere => 0,
+        }
+    }
+}
+
+/// Gives the files of the torrent of this file, in `folder`, the names this engine
+/// keeps them by, where they are by those the engine before this one kept them by
+/// ([`name_as_kept`]). Of what is not a torrent's file as both read one, or is one
+/// whose files the two count otherwise, there is nothing to do.
+pub(crate) fn named_as_kept(torrent: &[u8], folder: &Path) -> Named {
+    let Ok(read) = Metainfo::from_bytes(torrent, &Limits::default()) else { return Named::All(0) };
+    match names_before(torrent).filter(|names| names.len() == read.info.files.len()) {
+        Some(names) => name_as_kept(folder, &names, &read.info),
+        None => Named::All(0),
+    }
+}
+
 /// Gives each file that is in `folder` by the name that engine kept it by (`names`,
 /// file for file as `info` has them) the name this one keeps it by, where the two are
 /// not one. Only a file, never what a link leads to; only where nothing is by the new
-/// name; and nowhere but under the folder. Says how many were given one. A file that
-/// could not be is left as it is, and is as one that is not there.
-fn rename_as_kept(folder: &Path, names: &[Vec<String>], info: &Info) -> usize {
+/// name; and nowhere but in the folder, by no link out of it.
+fn name_as_kept(folder: &Path, names: &[Vec<String>], info: &Info) -> Named {
     let under = |parts: &[String]| parts.iter().fold(folder.to_owned(), |path, part| path.join(part));
+    let mut to_name: Vec<(&[String], &[String])> = Vec::new();
+    for (was, file) in names.iter().zip(&info.files) {
+        let other = !file.padding && file.symlink.is_none() && *was != file.path;
+        if other && was.iter().all(|part| is_a_name(part)) {
+            to_name.push((was, &file.path));
+        }
+    }
+    if to_name.is_empty() {
+        return Named::All(0);
+    }
+    if !fs::metadata(folder).is_ok_and(|folder| folder.is_dir()) {
+        return Named::NotThere;
+    }
+    let is_a_file = |parts: &[String]| {
+        in_the_folder(folder, parts) && fs::symlink_metadata(under(parts)).is_ok_and(|it| it.is_file())
+    };
+    // By the name each is kept by, the name it was kept by before.
+    let was_by: HashMap<&[String], &[String]> = names
+        .iter()
+        .zip(&info.files)
+        .filter(|(_, file)| !file.padding)
+        .map(|(was, file)| (&file.path[..], &was[..]))
+        .collect();
     let mut left_behind: Vec<PathBuf> = Vec::new();
     let mut renamed = 0;
-    for (was, file) in names.iter().zip(&info.files) {
-        if file.padding || file.symlink.is_some() || *was == file.path || !was.iter().all(|part| is_a_name(part)) {
-            continue;
-        }
-        let (from, to) = (under(was), under(&file.path));
-        let is_a_file = fs::symlink_metadata(&from).is_ok_and(|it| it.is_file());
-        // On a disk to which the two names are one (`Readme` and `README`), it is there
-        // by the new one already.
-        if !is_a_file || fs::symlink_metadata(&to).is_ok() {
-            continue;
-        }
-        let moved = to.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| fs::rename(&from, &to));
-        match moved {
-            Ok(()) => {
-                tracing::info!("{} is {} from now", from.display(), to.display());
-                renamed += 1;
-                left_behind.extend(from.ancestors().skip(1).take_while(|above| *above != folder).map(Path::to_owned));
+    // As often as one was given its name: the name one is to have may be the name
+    // another has until it is given its own.
+    loop {
+        let (before, mut waiting) = (to_name.len(), Vec::new());
+        for (was, is) in std::mem::take(&mut to_name) {
+            let (from, to) = (under(was), under(is));
+            // What is not there, or is no file (a link, a folder), or is under a link
+            // that leads elsewhere, is not this engine's to move: it is as one that is
+            // not there, and is fetched where it is kept.
+            if !is_a_file(was) {
+                continue;
             }
-            Err(e) => tracing::warn!("{} could not be called {}: {e}", from.display(), to.display()),
+            // Where the name it had is the name another is kept by, what is by it may
+            // be that other, given its name already another time: it is this file for
+            // sure only while the other is by the name it had. Otherwise it is left,
+            // sooner than one be taken for the other.
+            if was_by.get(was).is_some_and(|others| !is_a_file(others)) {
+                continue;
+            }
+            if fs::symlink_metadata(&to).is_ok() {
+                // On a disk to which the two names are one (`Readme` and `README`, a
+                // name with a dot after it and without), it is by its name already.
+                if !one_file(&from, &to) {
+                    waiting.push((was, is));
+                }
+                continue;
+            }
+            if !in_the_folder(folder, is) {
+                waiting.push((was, is));
+                continue;
+            }
+            match to.parent().map_or(Ok(()), fs::create_dir_all).and_then(|()| put_by_name(&from, &to)) {
+                Ok(()) => {
+                    tracing::info!("{} is {} from now", from.display(), to.display());
+                    renamed += 1;
+                    left_behind
+                        .extend(from.ancestors().skip(1).take_while(|above| *above != folder).map(Path::to_owned));
+                }
+                Err(e) => {
+                    tracing::warn!("{} could not be called {}: {e}", from.display(), to.display());
+                    waiting.push((was, is));
+                }
+            }
+        }
+        to_name = waiting;
+        if to_name.is_empty() || to_name.len() == before {
+            break;
         }
     }
     // The folders the files were in, where nothing is left in them: the deepest first.
@@ -310,7 +503,53 @@ fn rename_as_kept(folder: &Path, names: &[Vec<String>], info: &Info) -> usize {
     for emptied in left_behind {
         let _ = fs::remove_dir(emptied);
     }
-    renamed
+    match to_name.first() {
+        Some((_, is)) => Named::InTheWay(renamed, under(is)),
+        None => Named::All(renamed),
+    }
+}
+
+/// Whether every folder on the way to a file, by these `parts` of its path under
+/// `folder`, is a folder there or is not there at all: none is a link, which may lead
+/// out of the folder, and none a file.
+fn in_the_folder(folder: &Path, parts: &[String]) -> bool {
+    let mut path = folder.to_owned();
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(it) if it.is_dir() => {}
+            Ok(_) => return false,
+            Err(e) => return e.kind() == io::ErrorKind::NotFound,
+        }
+    }
+    true
+}
+
+/// Whether two paths are one file: by two names that are one to the disk, or by two
+/// links to it.
+fn one_file(one: &Path, other: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let same = |one: &fs::Metadata, other: &fs::Metadata| one.dev() == other.dev() && one.ino() == other.ino();
+        matches!((fs::symlink_metadata(one), fs::symlink_metadata(other)), (Ok(one), Ok(other)) if same(&one, &other))
+    }
+    #[cfg(not(unix))]
+    {
+        matches!((fs::canonicalize(one), fs::canonicalize(other)), (Ok(one), Ok(other)) if one == other)
+    }
+}
+
+/// Gives a file another name, and never the place of what is by that name: as a second
+/// link to it, which is not made where something is, and the first taken away; or, on
+/// a disk that has no such links, as a renaming, where nothing was there a moment ago.
+fn put_by_name(from: &Path, to: &Path) -> io::Result<()> {
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) if fs::symlink_metadata(to).is_ok() => Err(io::ErrorKind::AlreadyExists.into()),
+        Err(_) => fs::rename(from, to),
+    }
 }
 
 /// Whether a part of a path that engine kept a file by is one name, under the folder
@@ -332,6 +571,11 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Of no file was it said how much it is wanted.
+    fn as_any_other(_: &str) -> BTreeMap<usize, u8> {
+        BTreeMap::new()
     }
 
     /// A client that has to do with nobody but this machine.
@@ -471,7 +715,7 @@ mod tests {
         let before: Vec<_> = fs::read_dir(&old).unwrap().map(|entry| entry.unwrap().file_name()).collect();
 
         let session = Session::start(alone(), state.join("list")).await.unwrap();
-        let done = take_over(&session, &state).await.unwrap();
+        let done = take_over(&session, &state, as_any_other).await.unwrap();
         assert_eq!((done.added, done.there_already, done.unread, done.renamed), (1, 0, 0, 0));
         assert!(done.not_added.is_empty() && done.at > 0);
         let id = ids::from_hex::<20>(HASH).unwrap();
@@ -500,12 +744,12 @@ mod tests {
 
         // Not taken over twice: one taken out of the list does not come back, and
         // nothing of what that engine left was touched.
-        assert_eq!(take_over(&session, &state).await, None);
+        assert_eq!(take_over(&session, &state, as_any_other).await, None);
         session.remove(&taken, false).await.unwrap();
         session.close().await;
         drop((taken, session));
         let session = Session::start(alone(), state.join("list")).await.unwrap();
-        assert_eq!(take_over(&session, &state).await, None);
+        assert_eq!(take_over(&session, &state, as_any_other).await, None);
         assert!(session.all().is_empty());
         let after: Vec<_> = fs::read_dir(&old).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         assert_eq!(before, after);
@@ -537,6 +781,13 @@ mod tests {
         // Everything was there by that engine's word, of four pieces.
         let running = left_as(&old, 3, &torrent, &files, false, &[0b1111_0000]);
 
+        // One whose file cannot be read now: something else is where it is kept.
+        let small = torrent_of(b"small", &[(&[b"s.bin"], vec![9; 100])], 16_384);
+        let later = left_as(&old, 8, &small, &dir.join("small"), true, &[0]);
+        let kept_as = old.join(format!("{}.torrent", ids::to_hex(&later)));
+        fs::remove_file(&kept_as).unwrap();
+        fs::create_dir(&kept_as).unwrap();
+
         // One whose file is no torrent's, and one of which there is no file at all.
         let (broken, link) = ([0x1a; 20], [0x2b; 20]);
         let mut list: serde_json::Value = serde_json::from_slice(&fs::read(old.join("session.json")).unwrap()).unwrap();
@@ -551,18 +802,30 @@ mod tests {
         fs::write(old.join(format!("{}.torrent", ids::to_hex(&broken))), b"d4:infoi1ee").unwrap();
 
         let session = Session::start(alone(), state.join("list")).await.unwrap();
-        let done = take_over(&session, &state).await.unwrap();
+        // Of the second file of the one that runs it was said that it is wanted before
+        // the others; and of a file it has not, which is as nothing said.
+        let running_id = ids::to_hex(&running);
+        let levels = |id: &str| match id == running_id {
+            true => BTreeMap::from([(1, torrent_drive::HIGHEST), (9, torrent_drive::HIGHEST)]),
+            false => BTreeMap::new(),
+        };
+        let done = take_over(&session, &state, levels).await.unwrap();
         assert_eq!((done.added, done.there_already, done.unread), (2, 0, 1));
-        assert_eq!(done.not_added.len(), 1);
-        assert!(
-            done.not_added[0].0 == ids::to_hex(&broken) && done.not_added[0].1.contains("not a torrent's"),
-            "{done:?}"
-        );
+        let not = |hash: [u8; 20]| done.not_added.iter().find(|not| not.hash == ids::to_hex(&hash)).unwrap();
+        assert_eq!(done.not_added.len(), 2);
+        assert!(not(broken).why.contains("not a torrent's") && !not(broken).again, "{done:?}");
+        assert!(not(later).why.contains("could not be read") && not(later).again, "{done:?}");
         // In the order they were in, whatever their numbers were.
         let order: Vec<[u8; 20]> = session.all().iter().map(|torrent| torrent.hash.id()).collect();
         assert_eq!(order, [running, link]);
+        // What may be there of one that is asked of peers is read before it is fetched
+        // over, when it is known what it is.
         let of_a_link = session.get(&link).unwrap().kept();
-        assert!(of_a_link.paused && !of_a_link.given && !of_a_link.unread && of_a_link.wanted == Want::Only(vec![0]));
+        assert!(of_a_link.paused && !of_a_link.given && of_a_link.unread && of_a_link.wanted == Want::Only(vec![0]));
+        assert_eq!(
+            session.get(&running).unwrap().kept().wanted,
+            Want::Each(vec![NORMAL, torrent_drive::HIGHEST, NORMAL])
+        );
 
         // Its files are where this engine looks for them, by the names it keeps them
         // by, and are all read as here: nothing is fetched, and nothing is beside them.
@@ -579,7 +842,157 @@ mod tests {
         until("its files to be read", &session, || !taken.kept().unread).await;
         let stats = taken.stats();
         assert!(stats.finished && stats.have == 4 && stats.left == 0 && !taken.paused(), "{stats:?}");
+        assert!(!taken.kept().named_before);
         assert_eq!(fs::read_dir(&files).unwrap().count(), 3);
+
+        // The one that could not be added is tried at the next start, when its file can
+        // be read, and is; and no other is taken again, though it is in the list no more.
+        session.remove(&taken, false).await.unwrap();
+        fs::remove_dir(&kept_as).unwrap();
+        fs::write(&kept_as, &small).unwrap();
+        let again = take_over(&session, &state, as_any_other).await.unwrap();
+        assert_eq!((again.added, again.there_already, again.unread, again.renamed), (3, 0, 1, 2));
+        assert_eq!(
+            again.not_added.iter().map(|not| (not.hash.clone(), not.again)).collect::<Vec<_>>(),
+            [(ids::to_hex(&broken), false)]
+        );
+        let order: Vec<[u8; 20]> = session.all().iter().map(|torrent| torrent.hash.id()).collect();
+        assert_eq!(order, [link, later]);
+        assert_eq!(take_over(&session, &state, as_any_other).await, None);
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Files by the names that engine kept them by, as `names` has them for the files of
+    /// a torrent of so many, each of its own bytes: `(the torrent, the names, the bytes)`.
+    fn named(folder: &Path, names: &[&[&str]], kept_by: &[&[&str]]) -> (Info, Vec<Vec<String>>) {
+        let listed: Vec<(Vec<&[u8]>, Vec<u8>)> = kept_by
+            .iter()
+            .enumerate()
+            .map(|(at, path)| (path.iter().map(|part| part.as_bytes()).collect(), vec![at as u8 + 1; 100]))
+            .collect();
+        let listed: Vec<(&[&[u8]], Vec<u8>)> = listed.iter().map(|(path, bytes)| (&path[..], bytes.clone())).collect();
+        let info = Metainfo::from_bytes(&torrent_of(b"named", &listed, 16_384), &Limits::default()).unwrap().info;
+        let names: Vec<Vec<String>> =
+            names.iter().map(|path| path.iter().map(|part| (*part).to_owned()).collect()).collect();
+        for (at, path) in names.iter().enumerate() {
+            let file = path.iter().fold(folder.to_owned(), |file, part| file.join(part));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, vec![at as u8 + 1; 100]).unwrap();
+        }
+        (info, names)
+    }
+
+    #[test]
+    fn a_file_is_given_its_name_only_where_nothing_is_and_never_through_a_link() {
+        let dir = scratch("naming");
+        let bytes = |folder: &Path, name: &str| fs::read(folder.join(name)).unwrap();
+
+        // The name one is to have is the name another has until it is given its own.
+        let chain = dir.join("chain");
+        let (info, names) = named(&chain, &[&["w"], &["x"]], &[&["x"], &["y"]]);
+        assert_eq!(name_as_kept(&chain, &names, &info), Named::All(2));
+        assert_eq!(
+            (bytes(&chain, "x"), bytes(&chain, "y"), chain.join("w").exists()),
+            (vec![1; 100], vec![2; 100], false)
+        );
+        // Done once, there is nothing to do another time.
+        assert_eq!(name_as_kept(&chain, &names, &info), Named::All(0));
+
+        // Something else is by the name: neither is touched, until it is gone.
+        let taken = dir.join("taken");
+        let (info, names) = named(&taken, &[&["old", "a"], &["b"]], &[&["new", "a"], &["b"]]);
+        fs::create_dir_all(taken.join("new")).unwrap();
+        fs::write(taken.join("new/a"), b"another's").unwrap();
+        assert_eq!(name_as_kept(&taken, &names, &info), Named::InTheWay(0, taken.join("new").join("a")));
+        assert_eq!((bytes(&taken, "old/a"), bytes(&taken, "new/a")), (vec![1; 100], b"another's".to_vec()));
+        fs::remove_file(taken.join("new/a")).unwrap();
+        assert_eq!(name_as_kept(&taken, &names, &info), Named::All(1));
+        assert!(bytes(&taken, "new/a") == vec![1; 100] && !taken.join("old").exists());
+
+        // Two that would each have the other's name are in each other's way.
+        let swapped = dir.join("swapped");
+        let (info, names) = named(&swapped, &[&["y"], &["x"]], &[&["x"], &["y"]]);
+        assert!(matches!(name_as_kept(&swapped, &names, &info), Named::InTheWay(0, _)));
+        assert_eq!((bytes(&swapped, "y"), bytes(&swapped, "x")), (vec![1; 100], vec![2; 100]));
+
+        // By both names already, which are one file's: nothing to do.
+        let one = dir.join("one");
+        let (info, names) = named(&one, &[&["was"]], &[&["is"]]);
+        fs::hard_link(one.join("was"), one.join("is")).unwrap();
+        assert_eq!(name_as_kept(&one, &names, &info), Named::All(0));
+
+        // The folder is not there: it is to be done when it is.
+        let (info, names) = named(&dir.join("elsewhere"), &[&["was"]], &[&["is"]]);
+        assert_eq!(name_as_kept(&dir.join("nowhere"), &names, &info), Named::NotThere);
+
+        // Nothing is moved from under a link, or to under one: where it leads is not
+        // the torrent's folder.
+        #[cfg(unix)]
+        {
+            let (linked, outside) = (dir.join("linked"), dir.join("outside"));
+            let (info, names) = named(&outside, &[&["a"]], &[&["a"]]);
+            drop((info, names));
+            fs::create_dir_all(&linked).unwrap();
+            std::os::unix::fs::symlink(&outside, linked.join("old")).unwrap();
+            let (info, names) = named(&linked, &[&["old", "a"], &["b"]], &[&["new", "a"], &["c"]]);
+            std::os::unix::fs::symlink(&outside, linked.join("there")).unwrap();
+            assert_eq!(name_as_kept(&linked, &names, &info), Named::All(1));
+            assert!(outside.join("a").exists() && !linked.join("new").exists() && linked.join("c").exists());
+            let (info, names) = named(&linked, &[&["d"]], &[&["there", "d"]]);
+            assert_eq!(name_as_kept(&linked, &names, &info), Named::InTheWay(0, linked.join("there").join("d")));
+            assert!(linked.join("d").exists() && !outside.join("d").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// One whose files cannot be given their names when it is taken over, is given them
+    /// when they can be: before they are read, and it is not started over what is in
+    /// the way of one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_that_could_not_be_given_their_names_are_when_the_torrent_is_started() {
+        let dir = scratch("later");
+        let (state, old) = (dir.join("state"), dir.join("state").join(BEFORE));
+        let cyrillic: &[u8] =
+            b"\xcf\xf0\xe8\xe2\xe5\xf2, \xec\xe8\xf0 \xe8 \xe2\xf1\xe5 \xee\xf1\xf2\xe0\xeb\xfc\xed\xfb\xe5.txt";
+        let of = |byte: u8| torrent_of(b"\xd1\xe1\xee\xf0\xed\xe8\xea", &[(&[cyrillic], vec![byte; 10_000])], 16_384);
+        let (away, taken) = (of(1), of(2));
+        let was = names_before(&away).unwrap().remove(0).remove(0);
+        let is = Metainfo::from_bytes(&away, &Limits::default()).unwrap().info.files[0].path[0].clone();
+        assert_ne!(was, is);
+        // The disk one's files are on is not there; and where a file of the other
+        // would go, which ran, something else is.
+        let (not_there, in_the_way) = (dir.join("not there"), dir.join("in the way"));
+        let away = left_as(&old, 0, &away, &not_there, true, &[0b1000_0000]);
+        let taken = left_as(&old, 1, &taken, &in_the_way, false, &[0b1000_0000]);
+        fs::create_dir_all(&in_the_way).unwrap();
+        fs::write(in_the_way.join(&was), vec![2; 10_000]).unwrap();
+        fs::write(in_the_way.join(&is), b"another's").unwrap();
+
+        let session = Session::start(alone(), state.join("list")).await.unwrap();
+        let done = take_over(&session, &state, as_any_other).await.unwrap();
+        assert_eq!((done.added, done.renamed, done.not_added.len()), (2, 0, 0));
+        assert_eq!(done.in_the_way, [(ids::to_hex(&taken), in_the_way.join(&is))]);
+        let (away, taken) = (session.get(&away).unwrap(), session.get(&taken).unwrap());
+        assert!(away.kept().named_before && away.paused() && taken.kept().named_before && taken.paused());
+
+        // Started, it says what is in the way, and nothing is written over that.
+        let why = session.resume(&taken).await.unwrap_err();
+        assert!(why.contains("cannot be given the name") && why.contains(&is), "{why}");
+        assert!(taken.paused() && taken.error().is_some());
+        assert_eq!(fs::read(in_the_way.join(&is)).unwrap(), b"another's");
+        fs::remove_file(in_the_way.join(&is)).unwrap();
+        session.resume(&taken).await.unwrap();
+        until("its files to be read", &session, || !taken.kept().unread).await;
+        assert!(taken.stats().finished && !taken.kept().named_before && !in_the_way.join(&was).exists());
+
+        // The disk is there again: its files are given their names, and read as here.
+        fs::create_dir_all(&not_there).unwrap();
+        fs::write(not_there.join(&was), vec![1; 10_000]).unwrap();
+        session.resume(&away).await.unwrap();
+        until("its files to be read", &session, || !away.kept().unread).await;
+        assert!(away.stats().finished && !away.kept().named_before, "{:?}", away.stats());
+        assert_eq!(fs::read(not_there.join(&is)).unwrap(), vec![1; 10_000]);
         session.close().await;
         fs::remove_dir_all(dir).unwrap();
     }
