@@ -4055,3 +4055,105 @@ async fn where_everything_goes_by_one_network_it_does_and_while_that_is_not_ther
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is_other_bytes_is_not_taken_for_it() {
+    let dirs = ["here-first", "here-decoy", "here-second", "here-seed", "here-link", "here-off"].map(scratch);
+    let [first_dir, decoy_dir, second_dir, seed_dir, link_dir, off_dir] = &dirs;
+    let film = bytes(3 * 1024 * 1024 + 77, 501);
+    // One release of it, whole; and another torrent with a file as long that is not it.
+    let first_files: Vec<(&[&str], Vec<u8>)> = vec![(&["film.bin"], film.clone()), (&["notes.txt"], b"notes".to_vec())];
+    let first = make(&first_dir.join("files"), "first", &first_files, 32 * 1024, &[]);
+    let decoy_files: Vec<(&[&str], Vec<u8>)> = vec![(&["decoy.bin"], bytes(film.len(), 502))];
+    let decoy = make(&decoy_dir.join("files"), "decoy", &decoy_files, 32 * 1024, &[]);
+    // Another release of the same film: by another name, among other files, cut into
+    // pieces of another length that do not begin where the file does.
+    let readme = bytes(5000, 503);
+    let second_files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["extras", "readme.txt"], readme.clone()),
+        (&["the film.bin"], film.clone()),
+        (&["other.bin"], bytes(1024 * 1024, 504)),
+    ];
+    let piece = 16 * 1024;
+    let second = described("second", &second_files, piece, &[], false);
+    let pieces_all_in_the_film = (0..)
+        .take_while(|nth| (nth + 1) * piece <= readme.len() + film.len())
+        .filter(|nth| nth * piece >= readme.len());
+    let in_the_film = pieces_all_in_the_film.count() as u32;
+
+    let ours = client().await;
+    let mut has_first = ours.add(adding(&first, first_dir, Start::Check)).await.unwrap();
+    let mut has_decoy = ours.add(adding(&decoy, decoy_dir, Start::Check)).await.unwrap();
+    whole(&mut has_first).await;
+    whole(&mut has_decoy).await;
+
+    // Added with nobody to ask anything of: what it has, it has from here.
+    let mut has_second = ours.add(adding(&second, second_dir, Start::Journal)).await.unwrap();
+    let stats = until(&mut has_second, |stats| stats.check.is_some() && stats.checking.is_none()).await;
+    assert_eq!((stats.have, stats.downloaded, stats.finished), (in_the_film, 0, false));
+    assert_eq!(stats.check.as_ref().map(|check| check.found), Some(in_the_film));
+    let (was, is) = (first_dir.join("files/first/film.bin"), second_dir.join("files/second/the film.bin"));
+    assert!(fs::read(&is).unwrap() == film && fs::read(&was).unwrap() == film);
+    // Its own file, by its own name: not the other's by a second one.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(fs::metadata(&was).unwrap().ino(), fs::metadata(&is).unwrap().ino());
+    }
+    assert!(!second_dir.join("files/second/other.bin").exists());
+
+    // The rest of it comes from one who has it, and what was here is not asked for.
+    make(&seed_dir.join("files"), "second", &second_files, piece, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&second, seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    has_second.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+    whole(&mut has_second).await;
+    let fetched = has_second.stats().downloaded;
+    assert!(fetched > 0 && fetched < (film.len() / 2) as u64, "{fetched} bytes were fetched");
+    // (Stopped, all it was given is in its files.)
+    has_second.stop().await;
+    same(&seed_dir.join("files/second"), &second_dir.join("files/second"), &second_files);
+    // What the one it was taken from has is as it was: the two went their own ways.
+    assert!(fs::read(&was).unwrap() == film && has_first.stats().finished);
+
+    // One known by a link, of which it is not known what it is until a peer says: the
+    // same is found when it is, before anything of it is fetched.
+    let parsed = Metainfo::from_bytes(&second, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    let link = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let linked = client().await;
+    // (Another client has the first already: this one reads the same files, as its own.)
+    let mut has_first_again = linked.add(adding(&first, first_dir, Start::Check)).await.unwrap();
+    whole(&mut has_first_again).await;
+    let by_link = Add {
+        peers: vec![([127, 0, 0, 1], seeding.port()).into()],
+        ..Add::magnet(&link, link_dir.join("files"), link_dir.join("state"))
+    };
+    let mut from_link = linked.add(by_link).await.unwrap();
+    whole(&mut from_link).await;
+    let stats = from_link.stats();
+    assert_eq!(stats.check.as_ref().map(|check| check.found), Some(in_the_film));
+    assert!(stats.downloaded < (film.len() / 2) as u64, "{} bytes were fetched", stats.downloaded);
+    from_link.stop().await;
+    same(&seed_dir.join("files/second"), &link_dir.join("files/second"), &second_files);
+
+    // Where that is not wanted, nothing is looked for and nothing is taken.
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let plain = started(Config { listen, here_already: false, ..Config::default() }).await;
+    let mut has_first_plain = plain.add(adding(&first, first_dir, Start::Check)).await.unwrap();
+    whole(&mut has_first_plain).await;
+    let alone = plain.add(adding(&second, off_dir, Start::Journal)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let stats = alone.stats();
+    assert_eq!((stats.have, stats.check.is_none(), stats.checking), (0, true, None));
+    assert!(!off_dir.join("files/second/the film.bin").exists());
+
+    for handle in [has_first, has_decoy, seed, has_first_again, has_first_plain, alone] {
+        handle.stop().await;
+    }
+    drop((ours, seeding, linked, plain));
+    for dir in dirs {
+        let _ = fs::remove_dir_all(dir);
+    }
+}

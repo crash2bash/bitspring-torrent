@@ -1133,6 +1133,14 @@ impl Session {
                 (Some(check), Some(before)) => !Arc::ptr_eq(check, before),
                 (check, _) => check.is_some(),
             };
+            // One whose files are being read, whoever began it: they are to be read
+            // still, by a run after this one, if this one ends before they have been.
+            // So of one that was found to have files that are here already, as another
+            // torrent's (`Config::here_already`): they were put where its own go, and
+            // nothing is written down of them until they have been read.
+            if stats.checking.is_some() && !kept.unread {
+                (kept.unread, changed) = (true, true);
+            }
             if kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
                 // What the reading found is what it has, and if that is nothing, it
                 // has nothing anywhere: so it stands from now, whatever is written
@@ -1688,6 +1696,41 @@ mod tests {
     /// Why a torrent was not added.
     async fn leechless(session: &Arc<Session>, new: New) -> String {
         session.add(new).await.map(|_| ()).unwrap_err()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn what_another_torrent_of_the_list_has_whole_is_had_by_one_that_is_added_with_nobody_to_ask() {
+        let dir = scratch("here-already");
+        let (first, second, made, state) = (dir.join("first"), dir.join("second"), dir.join("made"), dir.join("state"));
+        let film: Vec<u8> = (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("film.bin"), &film).unwrap();
+        let (file, read) =
+            torrent_drive::make(&first, Making { piece_length: 32 * 1024, ..Making::default() }, |_, _| true).unwrap();
+        // Another release of it: by another name, beside another file, in pieces of
+        // another length. Only its torrent is here; its files are nowhere.
+        fs::create_dir_all(&made).unwrap();
+        fs::write(made.join("more.bin"), vec![7u8; 100_000]).unwrap();
+        fs::write(made.join("the film.bin"), &film).unwrap();
+        let (other_file, other_read) =
+            torrent_drive::make(&made, Making { piece_length: 16 * 1024, ..Making::default() }, |_, _| true).unwrap();
+        fs::remove_dir_all(&made).unwrap();
+
+        let session = Session::start(alone(), state.clone()).await.unwrap();
+        let (seed, _) = session.add(New { unread: true, ..new(&file, &read, &first) }).await.unwrap();
+        until("the files read", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished);
+        let (leech, _) = session.add(new(&other_file, &other_read, &second)).await.unwrap();
+        let found = |leech: &Torrent| leech.stats().check.is_some() && leech.stats().checking.is_none();
+        until("what is here found", &session, || found(&leech) && !leech.kept().unread).await;
+        let stats = leech.stats();
+        assert!(stats.have > 0 && stats.downloaded == 0 && !stats.finished, "{} of {}", stats.have, stats.pieces);
+        assert!(fs::read(second.join("the film.bin")).unwrap() == film && !second.join("more.bin").exists());
+        // It has something from now, and stands so for the next run.
+        assert!(leech.kept().had && leech.kept().stood.have == stats.have);
+        session.close().await;
+        drop((seed, leech, session));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     /// A disk that is taken away, with the torrents on it, and put back.

@@ -1268,6 +1268,193 @@ pub(crate) fn none_there(dir: &Path, info: &Info, folder: Folder) -> io::Result<
     none_of(&Files::places(dir, info, folder)?)
 }
 
+/// Whether nothing of a torrent is here: no piece written down, and not one of its
+/// files where it would be kept.
+pub(crate) fn nothing_yet(dir: &Path, journal: &Path, info: &Info, id: &[u8; 20], folder: Folder) -> io::Result<bool> {
+    Ok(Journal::read(journal, id, info.piece_count()).none() && none_there(dir, info, folder)?)
+}
+
+/// Where each file of a torrent is, kept in a folder: nowhere, of the filler between
+/// files and of a link.
+pub(crate) fn places(dir: &Path, info: &Info, folder: Folder) -> io::Result<Vec<Option<PathBuf>>> {
+    Files::places(dir, info, folder)
+}
+
+// ---- What is here already ----
+
+/// A file of a torrent that is the same bytes as a file that is here already, as far
+/// as was looked: another torrent's, which has it whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Like {
+    /// Which of the torrent's files, by its place among them.
+    pub file: usize,
+    /// The file that is here.
+    pub at: PathBuf,
+}
+
+/// The first and the last of a torrent's pieces that are all in one of its files, and
+/// where in the file each begins: what a file of the same length is held against, to
+/// say whether it is that file. None, of a file with no piece to itself.
+fn pieces_all_in(info: &Info, file: usize) -> Option<[(u32, u64); 2]> {
+    let layout = &info.layout;
+    let all_in = |piece: u32| {
+        let length = layout.piece_len(piece);
+        let mut slices = layout.slices(piece, 0, length).filter(|slice| slice.length > 0);
+        match (slices.next(), slices.next()) {
+            (Some(only), None) if only.file == file && only.length == length => Some((piece, only.offset)),
+            _ => None,
+        }
+    };
+    let pieces = layout.pieces_of(file);
+    Some([pieces.clone().take(2).find_map(all_in)?, pieces.rev().take(2).find_map(all_in)?])
+}
+
+/// The lengths of those of a torrent's files that another file could be found to be
+/// the same bytes as: wanted, and with a piece to themselves. In order, each once.
+pub(crate) fn lengths_to_look_for(info: &Info, apart: &[bool]) -> Vec<u64> {
+    let looked_for = |file: &usize| {
+        let its_own = info.files.get(*file).is_some_and(|is| !is.padding && is.symlink.is_none());
+        its_own && apart.get(*file) != Some(&true) && pieces_all_in(info, *file).is_some()
+    };
+    let mut lengths: Vec<u64> =
+        (0..info.layout.files().len()).filter(looked_for).map(|file| info.layout.files()[file].length).collect();
+    lengths.sort_unstable();
+    lengths.dedup();
+    lengths
+}
+
+/// Which of a torrent's files are the same bytes as one of the files that are `here`,
+/// each given with its length: as far as the first and the last piece that is all in
+/// the file say, by the torrent's own hashes. That is not all of it, and what is put
+/// in the torrent's place for this is read through after as any file found there is:
+/// this says which are worth that. Given up when `off` says so, with nothing found.
+pub(crate) fn alike(info: &Info, apart: &[bool], here: &[(u64, PathBuf)], off: &AtomicBool) -> Vec<Like> {
+    let (mut like, mut bytes) = (Vec::new(), Vec::new());
+    for (file, extent) in info.layout.files().iter().enumerate() {
+        if off.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let its_own = info.files.get(file).is_some_and(|is| !is.padding && is.symlink.is_none());
+        if !its_own || apart.get(file) == Some(&true) {
+            continue;
+        }
+        let Some(looked_at) = pieces_all_in(info, file) else { continue };
+        let mut same = |at: &Path| -> io::Result<bool> {
+            // A file, and not a link to one: as long as this one is to be.
+            let is = fs::symlink_metadata(at)?;
+            if !is.is_file() || is.len() != extent.length {
+                return Ok(false);
+            }
+            let from = File::open(at)?;
+            for (piece, begins) in looked_at {
+                bytes.resize(info.layout.piece_len(piece) as usize, 0);
+                read_at(&from, &mut bytes, begins)?;
+                if !right_as_read(info, piece, &bytes) {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        let of_its_length = here.iter().filter(|(length, _)| *length == extent.length);
+        if let Some((_, at)) = of_its_length.into_iter().find(|(_, at)| same(at).unwrap_or(false)) {
+            like.push(Like { file, at: at.clone() });
+        }
+    }
+    like
+}
+
+/// Has a file be there by another name as well, with no more of the disk taken for it
+/// and nothing read or written: where the disk it is on can keep one file's bytes for
+/// two, each going its own way from the first byte written to either. Nothing is
+/// there by the new name if it cannot.
+#[cfg(target_vendor = "apple")]
+fn cloned(old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    /// The file itself, and not what a link by its name leads to.
+    const NOT_A_LINK: u32 = 1;
+    let named = |path: &Path| std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(io::Error::other);
+    let (old, new) = (named(old)?, named(new)?);
+    // SAFETY: both are strings that end in a zero and are there for as long as the
+    // call is, which keeps neither.
+    match unsafe { libc::clonefile(old.as_ptr(), new.as_ptr(), NOT_A_LINK) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn cloned(old: &Path, new: &Path) -> io::Result<()> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let from = File::open(old)?;
+    let into = OpenOptions::new().write(true).create_new(true).mode(0o600).open(new)?;
+    // SAFETY: both files are open for as long as the call is, which is told of them
+    // by their numbers and keeps neither.
+    let done = match unsafe { libc::ioctl(into.as_raw_fd(), libc::FICLONE as _, from.as_raw_fd()) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    };
+    if done.is_err() {
+        // Made here, and with nothing in it.
+        drop(into);
+        let _ = fs::remove_file(new);
+    }
+    done
+}
+
+#[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+fn cloned(_old: &Path, _new: &Path) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Puts files that are here already where a torrent's own files go, each by the name
+/// the torrent has for it: as another name for the same bytes where the disk can do
+/// that, and written anew where it cannot. Not where anything is by that name: nothing
+/// is written over. Nor of a file that is not wanted. Says how many it put there; one
+/// that cannot be put there is not, and is fetched as it would have been. Given up
+/// when `off` says so.
+///
+/// What is put there is the torrent's own from then, to write to as it will: nothing
+/// it does to it is done to the file it was taken from.
+pub(crate) fn bring(
+    dir: &Path,
+    info: &Info,
+    folder: Folder,
+    apart: &[bool],
+    like: &[Like],
+    off: &AtomicBool,
+) -> io::Result<usize> {
+    let places = Files::places(dir, info, folder)?;
+    let called_off = || io::Error::new(io::ErrorKind::Interrupted, "the reading of the torrent's files was called off");
+    let mut brought = 0;
+    for Like { file, at } in like {
+        if off.load(Ordering::Relaxed) {
+            return Err(called_off());
+        }
+        let Some(Some(to)) = places.get(*file) else { continue };
+        if apart.get(*file) == Some(&true) || fs::symlink_metadata(to).is_ok() {
+            continue;
+        }
+        if to.parent().is_some_and(|parent| fs::create_dir_all(parent).is_err()) {
+            continue;
+        }
+        let there = cloned(at, to).or_else(|_| anew(at, to, &AtomicU64::new(0), off).map(drop));
+        // The torrent writes to what is its own, whoever might not to what it was.
+        #[cfg(unix)]
+        let there = there.and_then(|()| {
+            use std::os::unix::fs::PermissionsExt;
+            let mut may = fs::metadata(to)?.permissions();
+            may.set_mode(may.mode() | 0o600);
+            fs::set_permissions(to, may)
+        });
+        match there {
+            Ok(()) => brought += 1,
+            Err(_) if off.load(Ordering::Relaxed) => return Err(called_off()),
+            Err(_) => {}
+        }
+    }
+    Ok(brought)
+}
+
 // ---- The journal ----
 
 /// What is said of a file that was written to and is not there to be written to again.
@@ -2266,6 +2453,75 @@ mod tests {
             ("pieces", Item::from(&pieces[..])),
         ]);
         (Info::from_bytes(&info.encode(), &Default::default()).unwrap().0, all)
+    }
+
+    #[test]
+    fn a_file_that_is_here_already_is_told_from_one_as_long_and_put_where_nothing_is_and_the_file_is_wanted() {
+        use torrent_core::bencode::Item;
+        let dir = scratch("alike");
+        // Three files of forty, eighty and forty bytes in pieces of sixteen: the
+        // second has pieces to itself, from the eighth byte of it on.
+        let all: Vec<u8> = (0..160u8).map(|byte| byte.wrapping_mul(7)).collect();
+        let file = |name: &str, length: i64| {
+            Item::dict([("length", Item::from(length)), ("path", Item::list([Item::from(name)]))])
+        };
+        let pieces: Vec<u8> = all.chunks(16).flat_map(|piece| hash::sha1(piece).0).collect();
+        let info = Item::dict([
+            ("files", Item::list([file("a", 40), file("b", 80), file("c", 40)])),
+            ("name", Item::from("three")),
+            ("piece length", Item::from(16i64)),
+            ("pieces", Item::from(&pieces[..])),
+        ]);
+        let info = Info::from_bytes(&info.encode(), &Default::default()).unwrap().0;
+        assert_eq!(pieces_all_in(&info, 1), Some([(3, 8), (6, 56)]));
+        let wanted = [false; 3];
+        assert_eq!(lengths_to_look_for(&info, &wanted), vec![40, 80]);
+        assert_eq!(lengths_to_look_for(&info, &[false, true, false]), vec![40]);
+
+        // Files that are here: the second by another name; one as long that is other
+        // bytes, one that is the same but for its last piece, and a link to the right one.
+        let here = dir.join("here");
+        fs::create_dir_all(&here).unwrap();
+        let (right, other, nearly, link) =
+            (here.join("right"), here.join("other"), here.join("nearly"), here.join("link"));
+        fs::write(&right, &all[40..120]).unwrap();
+        fs::write(&other, vec![9u8; 80]).unwrap();
+        let mut spoiled = all[40..120].to_vec();
+        spoiled[70] ^= 1;
+        fs::write(&nearly, &spoiled).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&right, &link).unwrap();
+        let said = |paths: &[&PathBuf]| paths.iter().map(|path| (80u64, (*path).clone())).collect::<Vec<_>>();
+        let off = AtomicBool::new(false);
+        assert_eq!(alike(&info, &wanted, &said(&[&other, &nearly, &link]), &off), Vec::new());
+        let found = alike(&info, &wanted, &said(&[&other, &nearly, &link, &right]), &off);
+        assert_eq!(found, vec![Like { file: 1, at: right.clone() }]);
+        // Not of a file that is not wanted; nor when it is called off.
+        assert_eq!(alike(&info, &[false, true, false], &said(&[&right]), &off), Vec::new());
+        assert_eq!(alike(&info, &wanted, &said(&[&right]), &AtomicBool::new(true)), Vec::new());
+
+        // Put where the torrent's file goes, by the torrent's name for it, as a file
+        // of its own: what is written to the one is not written to the other.
+        let files = dir.join("files");
+        let put = files.join("three").join("b");
+        assert_eq!(bring(&files, &info, Folder::Named, &[false, true, false], &found, &off).unwrap(), 0);
+        assert!(!put.exists());
+        assert_eq!(bring(&files, &info, Folder::Named, &wanted, &found, &off).unwrap(), 1);
+        assert!(fs::read(&put).unwrap() == all[40..120]);
+        fs::write(&put, b"its own").unwrap();
+        assert!(fs::read(&right).unwrap() == all[40..120]);
+        // Nothing that is there is written over.
+        assert_eq!(bring(&files, &info, Folder::Named, &wanted, &found, &off).unwrap(), 0);
+        assert!(fs::read(&put).unwrap() == b"its own");
+        // One that is not there to be taken is not, and nothing is left by its name.
+        fs::remove_file(&put).unwrap();
+        let gone = vec![Like { file: 1, at: here.join("gone") }];
+        assert_eq!(bring(&files, &info, Folder::Named, &wanted, &gone, &off).unwrap(), 0);
+        assert!(!put.exists());
+        // Written anew, where the disk has no way to have one file's bytes be two's.
+        anew(&right, &put, &AtomicU64::new(0), &off).unwrap();
+        assert!(fs::read(&put).unwrap() == all[40..120]);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

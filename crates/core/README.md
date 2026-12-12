@@ -338,6 +338,18 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    What is not held to the network yet: a name is asked after by the system, of
    whoever it asks, which with a tunnel up is whoever the tunnel had it ask.
 
+   What is here already is not fetched (`Config::here_already` in the driver;
+   `disk.rs`): a torrent that has nothing yet, when its disk is first opened (added by
+   its file, or by a link when a peer has said what it is), asks the other torrents of
+   the client which files they have whole that are as long as its own. One that is the
+   same bytes by the torrent's own hashes, of the first and the last piece that is all
+   in the file, is put where the torrent's file goes: as another name for the same
+   bytes where the disk can do that (APFS, Btrfs, XFS), which takes no time and no
+   room, and written anew where it cannot. The files are then read against the hashes
+   as files found there are, so nothing is taken on the word of two pieces; what is
+   right is here, the rest is fetched, and the file is the torrent's own from then.
+   Not yet: files that are no torrent's, lying somewhere on the disk.
+
 ## What it is for
 
 Things users of every client complain of, that an engine can fix and none has:
