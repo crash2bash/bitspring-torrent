@@ -25,7 +25,9 @@ the piece is right. It is hashed on one of a few threads that do nothing else, h
 many as the machine runs at once and four at the most, which are every torrent's: the
 disk's thread writes meanwhile, and several pieces are hashed at once. A torrent's files
 read against its hashes (`Start::Check`) are read by one thread, in the order they are
-in, and hashed by as many: no more than 64 MiB of them, or a piece, is in memory at once.
+in, and hashed by those same few, however many torrents are read so at once: no more
+than 64 MiB of them, or a piece, is in memory at once. They are begun when there is
+first a piece to hash, and one that only gives has none.
 
 **What was written is written down.** The journal is a file beside the torrent that is only
 added to: a piece goes in it once its bytes are safely in the files (`fsync`, then the

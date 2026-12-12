@@ -1109,116 +1109,115 @@ fn hasher_threads() -> usize {
 }
 
 /// Reads every piece of a torrent from its files and says which are as the torrent
-/// says they are, and how many bytes were hashed for it. One thread reads, in the
-/// order the pieces are in, which is the order a disk gives them fastest in; a few
-/// hash what it read, which is the slower of the two where the disk is a fast one.
+/// says they are, and how many bytes were hashed for it. This thread reads, in the
+/// order the pieces are in, which is the order a disk gives them fastest in; those
+/// that hash, hash what it read, which is the slower of the two where the disk is a
+/// fast one. They are the few there are for every torrent: however many are read at
+/// once, no more threads hash for it.
 /// `told` hears of each piece as it is come to; with `off` set, it is given up.
 fn read_all(
     files: &mut Files,
-    info: &Info,
+    info: &Arc<Info>,
     off: &AtomicBool,
     mut told: impl FnMut(u32),
 ) -> io::Result<(Bitfield, u64)> {
     let pieces = info.piece_count();
     let (mut have, mut hashed) = (Bitfield::new(pieces), 0);
-    let threads = hasher_threads();
-    let ahead = (READ_AHEAD / (info.layout.piece_len(0) as usize).max(1)).clamp(1, 2 * threads);
-    let (to_hash, asked) = mpsc::channel::<(u32, Vec<u8>)>();
+    let ahead = (READ_AHEAD / (info.layout.piece_len(0) as usize).max(1)).clamp(1, 2 * hasher_threads());
+    let hashers = hashers();
     let (found_out, found) = mpsc::channel::<(u32, bool, Vec<u8>)>();
-    let asked = Mutex::new(asked);
-    thread::scope(|scope| {
-        // Its own, to be let go of however this ends: those that hash wait for more
-        // for as long as there is somebody to ask them, and are waited for in turn.
-        let to_hash = to_hash;
-        let hasher = || {
-            loop {
-                let next = asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                let Ok((piece, bytes)) = next else { break };
-                let right = info.piece_hash_v1(piece) == Some(hash::sha1(&bytes));
-                if found_out.send((piece, right, bytes)).is_err() {
-                    break;
-                }
+    let called_off = || {
+        let why = "the reading of the torrent's files was called off";
+        off.load(Ordering::Relaxed).then(|| io::Error::new(io::ErrorKind::Interrupted, why))
+    };
+    // What a piece was read into is read into again, when it has been hashed.
+    let mut spare: Vec<Vec<u8>> = Vec::new();
+    let mut waiting = 0;
+    for piece in 0..pieces {
+        told(piece);
+        while waiting >= ahead && called_off().is_none() {
+            let Ok((piece, right, bytes)) = found.recv() else { break };
+            waiting -= 1;
+            have.set(piece, right);
+            spare.push(bytes);
+        }
+        // Looked at after the waiting too: nothing more is read once it is.
+        if let Some(called_off) = called_off() {
+            return Err(called_off);
+        }
+        let mut bytes = spare.pop().unwrap_or_default();
+        bytes.resize(info.layout.piece_len(piece) as usize, 0);
+        if files.read(piece, 0, &mut bytes).is_err() {
+            spare.push(bytes);
+            continue;
+        }
+        hashed += bytes.len() as u64;
+        // By this thread, where there is none to do it.
+        let asked = match hashers {
+            None => Err(bytes),
+            Some(hashers) => {
+                let reading = Hashing::Read { piece, bytes, info: info.clone(), found: found_out.clone() };
+                hashers.send(reading).map_err(|mpsc::SendError(unasked)| match unasked {
+                    Hashing::Read { bytes, .. } => bytes,
+                    Hashing::Piece { .. } => Vec::new(),
+                })
             }
         };
-        let named = || thread::Builder::new().name("torrent-hash".to_owned());
-        let begun = (0..threads).filter(|_| named().spawn_scoped(scope, hasher).is_ok()).count();
-        // What a piece was read into is read into again, when it has been hashed.
-        let mut spare: Vec<Vec<u8>> = Vec::new();
-        let mut waiting = 0;
-        for piece in 0..pieces {
-            if off.load(Ordering::Relaxed) {
-                let why = "the reading of the torrent's files was called off";
-                return Err(io::Error::new(io::ErrorKind::Interrupted, why));
-            }
-            told(piece);
-            while waiting >= ahead {
-                let Ok((piece, right, bytes)) = found.recv() else { break };
-                waiting -= 1;
-                have.set(piece, right);
+        match asked {
+            Ok(()) => waiting += 1,
+            Err(bytes) => {
+                have.set(piece, info.piece_hash_v1(piece) == Some(hash::sha1(&bytes)));
                 spare.push(bytes);
             }
-            let mut bytes = spare.pop().unwrap_or_default();
-            bytes.resize(info.layout.piece_len(piece) as usize, 0);
-            if files.read(piece, 0, &mut bytes).is_err() {
-                spare.push(bytes);
-                continue;
-            }
-            hashed += bytes.len() as u64;
-            // By this thread, where not one could be begun to do it.
-            let unasked = match begun {
-                0 => Some(bytes),
-                _ => to_hash.send((piece, bytes)).err().map(|mpsc::SendError((_, bytes))| bytes),
-            };
-            match unasked {
-                Some(bytes) => {
-                    have.set(piece, info.piece_hash_v1(piece) == Some(hash::sha1(&bytes)));
-                    spare.push(bytes);
-                }
-                None => waiting += 1,
-            }
         }
-        drop(to_hash);
-        for _ in 0..waiting {
-            let Ok((piece, right, _)) = found.recv() else { break };
-            have.set(piece, right);
-        }
-        Ok(())
-    })?;
+    }
+    for _ in 0..waiting {
+        let Ok((piece, right, _)) = found.recv() else { break };
+        have.set(piece, right);
+    }
     Ok((have, hashed))
 }
 
-/// A piece to be hashed, and the disk that hears whether it is right.
-struct Hashing {
-    piece: u32,
-    blocks: Vec<Held>,
-    info: Arc<Info>,
-    jobs: mpsc::Sender<Job>,
+/// Something to be hashed, and who hears whether it is right.
+enum Hashing {
+    /// A piece that has come, and its disk.
+    Piece { piece: u32, blocks: Vec<Held>, info: Arc<Info>, jobs: mpsc::Sender<Job> },
+    /// A piece read from the files, and whoever reads them: who has what it was read
+    /// into back, to read the next into.
+    Read { piece: u32, bytes: Vec<u8>, info: Arc<Info>, found: mpsc::Sender<(u32, bool, Vec<u8>)> },
 }
 
 /// The threads that hash pieces, for every torrent there is: half as many as the
 /// machine runs at once, and four at the most. A disk writes while its pieces are hashed,
 /// and several are hashed at once, which one thread that does both cannot. They are
 /// begun when the first piece is to be hashed and are there from then on, waiting.
-/// `None` where not one could be begun: a piece is hashed by its disk then.
+/// `None` where not one could be begun: a piece is hashed by whoever has it then.
 fn hashers() -> Option<&'static mpsc::Sender<Hashing>> {
     static HASHERS: OnceLock<Option<mpsc::Sender<Hashing>>> = OnceLock::new();
     let begin = || {
         let (work, asked) = mpsc::channel::<Hashing>();
         let asked = Arc::new(Mutex::new(asked));
-        let threads = hasher_threads();
         let hasher = |asked: Arc<Mutex<mpsc::Receiver<Hashing>>>| {
             move || {
                 loop {
                     // One of them waits for the next piece, and the others for that one.
                     let next = asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
-                    let Ok(Hashing { piece, blocks, info, jobs }) = next else { break };
-                    let right = right(&info, piece, &blocks);
-                    // A disk that is no more has said why it is not.
-                    let _ = jobs.send(Job::Hashed { piece, blocks, right });
+                    // Whoever asked and is no more has said why, or wants it no more.
+                    match next {
+                        Ok(Hashing::Piece { piece, blocks, info, jobs }) => {
+                            let right = right(&info, piece, &blocks);
+                            let _ = jobs.send(Job::Hashed { piece, blocks, right });
+                        }
+                        Ok(Hashing::Read { piece, bytes, info, found }) => {
+                            let right = info.piece_hash_v1(piece) == Some(hash::sha1(&bytes));
+                            let _ = found.send((piece, right, bytes));
+                        }
+                        Err(_) => break,
+                    }
                 }
             }
         };
-        let begun = (0..threads)
+        let begun = (0..hasher_threads())
             .filter(|_| thread::Builder::new().name("torrent-hash".to_owned()).spawn(hasher(asked.clone())).is_ok())
             .count();
         (begun > 0).then_some(work)
@@ -1379,15 +1378,19 @@ impl Disk {
             // It is hashed on a thread that does nothing else, and comes to the disk's
             // when it is: which writes meanwhile. By the disk's own, where there is
             // none such.
-            let job = match (job, hashers()) {
-                (Job::Check { piece, blocks }, Some(hashers)) => {
-                    let hashing = Hashing { piece, blocks, info: self.info.clone(), jobs: jobs.clone() };
-                    match hashers.send(hashing) {
-                        Ok(()) => return,
-                        Err(mpsc::SendError(Hashing { piece, blocks, .. })) => Job::Check { piece, blocks },
+            let job = match job {
+                Job::Check { piece, blocks } => match hashers() {
+                    Some(hashers) => {
+                        let hashing = Hashing::Piece { piece, blocks, info: self.info.clone(), jobs: jobs.clone() };
+                        match hashers.send(hashing) {
+                            Ok(()) => return,
+                            Err(mpsc::SendError(Hashing::Piece { piece, blocks, .. })) => Job::Check { piece, blocks },
+                            Err(_) => return,
+                        }
                     }
-                }
-                (job, _) => job,
+                    None => Job::Check { piece, blocks },
+                },
+                job => job,
             };
             if jobs.send(job).is_err() {
                 self.behind.0.done(self.behind.1, given);
@@ -1864,7 +1867,7 @@ mod tests {
             ("piece length", Item::from(16i64)),
             ("pieces", Item::from(&pieces[..])),
         ]);
-        let info = Info::from_bytes(&info.encode(), &Default::default()).unwrap().0;
+        let info = Arc::new(Info::from_bytes(&info.encode(), &Default::default()).unwrap().0);
         // What is there: a bit wrong in two pieces, and the end of it gone, from the
         // middle of a piece on.
         let mut there = all.clone();
