@@ -216,6 +216,16 @@ impl Drop for Place {
 }
 
 const NOT_FOR_US: &str = "it is on this machine or a network of somebody's own, where a torrent may send nobody";
+/// Why a tracker by a name is not asked through a proxy that looks names up.
+const NOT_A_TRACKERS: &str =
+    "where its name leads is the proxy's to know, and what is asked of it there is not what is asked of a tracker";
+
+/// Whether what is asked is what is asked of a tracker, by its look: one of the parts
+/// of the path begins with `announce`, as it does with trackers and with little else.
+fn a_trackers_by_its_look(path: &str) -> bool {
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    path.split('/').any(|part| part.get(..8).is_some_and(|begins| begins.eq_ignore_ascii_case("announce")))
+}
 
 /// No more addresses of one name are tried than this.
 const MOST_ADDRESSES: usize = 4;
@@ -228,17 +238,23 @@ impl Way {
     /// Goes to a tracker over TCP, at an address that was looked at: by the one gone
     /// to and no other, a name being somewhere else the next time it is asked after
     /// if whoever has it likes.
-    async fn reach(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+    async fn reach(&self, host: &str, port: u16, path: &str) -> Result<TcpStream, String> {
         let said = |error: io::Error| error.to_string();
         // A proxy that looks names up is given the name, and where that leads is not
         // ours to see: what can be told of it is told by how it looks, which keeps
-        // out what a torrent names in passing and nobody who means to get in.
+        // out what a torrent names in passing. One who means to get in has a name
+        // that looks like anybody's lead where the proxy is at home: so by a name
+        // nothing is asked but what is asked of a tracker, which is little use to
+        // such a one, unless trackers on a network of somebody's own may be asked.
         if let Some(proxy) = self.proxy.as_deref().filter(|proxy| proxy.names) {
             let may = match host.parse::<IpAddr>() {
                 Ok(ip) => self.may(ip),
                 // What the proxy might read as an address is not looked at as one
                 // here, and is not given it whatever may be asked otherwise.
-                Err(_) => !ends_in_a_number(host) && (self.local || !local_by_its_look(host)),
+                Err(_) if ends_in_a_number(host) => false,
+                Err(_) if self.local => true,
+                Err(_) if !a_trackers_by_its_look(path) => return Err(NOT_A_TRACKERS.to_owned()),
+                Err(_) => !local_by_its_look(host),
             };
             if !may {
                 return Err(NOT_FOR_US.to_owned());
@@ -267,7 +283,7 @@ impl Way {
 
 async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>, way: &Way) -> Result<Vec<u8>, String> {
     let said = |error: io::Error| error.to_string();
-    let stream = way.reach(url.host, url.port).await?;
+    let stream = way.reach(url.host, url.port, url.path).await?;
     if !url.secure {
         return talk(stream, request).await.map_err(said);
     }
@@ -1206,6 +1222,24 @@ mod tests {
         assert_eq!(over_http(&url, &told(), None, Some(&believing), &Way::default()).await.unwrap_err(), NOT_FOR_US);
         let trusting = Way { trust: Trust { this_machine: true }, ..Way::default() };
         assert_eq!(over_http(&url, &told(), None, Some(&believing), &trusting).await.unwrap().peers.len(), 1);
+
+        // Through a proxy that looks names up, a tracker by a name is asked what is
+        // asked of a tracker and nothing else, the proxy being asked nothing at all
+        // otherwise; by an address it is looked at as ever, whatever is asked.
+        let proxy = Proxy::parse("socks5h://127.0.0.1:1").unwrap();
+        let through = Way { proxy: Some(Arc::new(proxy)), ..Way::default() };
+        for path in ["/", "/admin?do=announce", "/an/nounce", "/x.announce"] {
+            assert_eq!(through.reach("tracker.example", 80, path).await.unwrap_err(), NOT_A_TRACKERS, "{path}");
+        }
+        for path in ["/announce", "/announce.php?passkey=1", "/key/Announce", "/tracker.php/key/announce?x=/"] {
+            let refused = through.reach("tracker.example", 80, path).await.unwrap_err();
+            assert!(refused != NOT_A_TRACKERS && refused != NOT_FOR_US, "{path}: {refused}");
+        }
+        assert_eq!(through.reach("router.lan", 80, "/announce").await.unwrap_err(), NOT_FOR_US);
+        assert_eq!(through.reach("192.168.1.1", 80, "/announce").await.unwrap_err(), NOT_FOR_US);
+        let locally = Way { local: true, ..through.clone() };
+        let refused = locally.reach("router.lan", 80, "/admin").await.unwrap_err();
+        assert!(refused != NOT_A_TRACKERS && refused != NOT_FOR_US, "{refused}");
 
         // As the system has it, a certificate nobody signed is nobody's: nothing is asked.
         let unvouched = ask(&url, &told(), None, &here).await.unwrap_err();

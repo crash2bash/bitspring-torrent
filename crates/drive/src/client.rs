@@ -1375,6 +1375,13 @@ pub enum WebSeedState {
     Lied,
 }
 
+/// Whether a peer at `addr` and the node of the DHT here have anything to say to each
+/// other: the node speaks over IPv4 and no other way, at the socket of IPv4, and a
+/// peer that came over IPv6 would ask at an address where nothing answers.
+fn a_node_is_for(addr: SocketAddr) -> bool {
+    addr.ip().to_canonical().is_ipv4()
+}
+
 /// Where peers come to over IPv6 besides, for a client whose peers come to it at
 /// `listen`: where it was asked, if they come at any address of this machine, or the
 /// address asked is one address. Not everywhere for one that has them come at one
@@ -1812,9 +1819,11 @@ impl Running {
         self.came_forward.push_back(addr);
     }
 
-    fn ours(&self) -> Handshake {
+    /// What is said first to a peer at `to`. That there is a node of the DHT here is
+    /// said to one it could ask, which is one over IPv4.
+    fn ours(&self, to: SocketAddr) -> Handshake {
         let v2 = matches!(&self.what, What::Here(whole) if whole.info.version == Version::Hybrid);
-        let reserved = Reserved::ours(self.in_the_dht(), v2);
+        let reserved = Reserved::ours(self.in_the_dht() && a_node_is_for(to), v2);
         Handshake { reserved, info_hash: self.swarm, peer_id: self.shared.peer_id }
     }
 
@@ -2579,7 +2588,7 @@ impl Running {
                 // That it came is what its end is believed by, when it hears.
                 self.shared.own().came_as_ourselves(self.shared.now());
                 let mut ours = Vec::with_capacity(HANDSHAKE_LEN);
-                self.ours().encode(&mut ours);
+                self.ours(addr).encode(&mut ours);
                 tokio::spawn(stream.say_and_close(ours));
             }
             return;
@@ -2610,7 +2619,7 @@ impl Running {
         let mut greeting = Vec::new();
         if !we_went {
             greeting.reserve(HANDSHAKE_LEN);
-            self.ours().encode(&mut greeting);
+            self.ours(addr).encode(&mut greeting);
         }
         let wrap = move |what| Event::Peer(key, what);
         let (hidden, utp) = (stream.hidden(), stream.over_utp());
@@ -2626,7 +2635,8 @@ impl Running {
             extended: theirs.reserved.extension_protocol(),
             addr: Some(addr),
             dialed: we_went,
-            dht: theirs.reserved.dht(),
+            // Nor is one over IPv6 told the port of ours, or asked for the port of its.
+            dht: theirs.reserved.dht() && a_node_is_for(addr),
             utp,
         };
         let now = self.now();
@@ -2935,7 +2945,7 @@ impl Running {
             {
                 continue;
             }
-            let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
+            let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
             let going = self.shared.going.clone();
             let task = tokio::spawn(async move {
                 let result = peer::dial(addr, ours, encryption, going).await;
@@ -2975,7 +2985,7 @@ impl Running {
         if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
         }
-        let (events, ours, encryption) = (self.events.clone(), self.ours(), config.encryption);
+        let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
         let going = Going { tcp: false, utp: Some(utp), proxy: None };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, going).await;
@@ -3211,6 +3221,15 @@ mod tests {
         assert!(!holes.may(at(8, 1), after(30)));
         assert!(many(1000).all(|addr| holes.may(addr, after(60))));
         assert_eq!(holes.made.len(), MOST_HOLES);
+    }
+
+    #[test]
+    fn a_peer_over_ipv6_is_not_told_of_the_node_of_the_dht() {
+        assert!(a_node_is_for("203.0.114.7:6881".parse().unwrap()));
+        assert!(a_node_is_for("[::ffff:203.0.114.7]:6881".parse().unwrap()));
+        assert!(
+            !a_node_is_for("[2001:4860::7]:6881".parse().unwrap()) && !a_node_is_for("[::1]:6881".parse().unwrap())
+        );
     }
 
     #[test]

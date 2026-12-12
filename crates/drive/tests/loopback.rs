@@ -1030,10 +1030,13 @@ async fn peers_come_over_ipv6_at_the_port_they_come_to_over_ipv4_by_tcp_and_by_u
         }
         None
     };
-    let Some(seeding) = going(Transport::Both).await else {
+    // A machine with no IPv6 to come to itself by has nothing to show here; one that
+    // has it and no port over it for a client has something wrong with it.
+    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
         eprintln!("this machine has no IPv6 to come to itself by: not tried");
         return;
-    };
+    }
+    let seeding = going(Transport::Both).await.expect("a port over IPv6, this machine having it");
     let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
     whole(&mut seed).await;
     // One that has TCP and nothing else, and one that has uTP and nothing else, are

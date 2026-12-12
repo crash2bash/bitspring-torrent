@@ -158,7 +158,9 @@ spoken, over UDP (`Config::listen6`: any address of this machine, unless one is
 said or none). The sockets for it are of IPv6 alone, whatever the system would have
 them hear besides, so that what comes over IPv4 is as it was, and the node of the
 DHT with it; and a peer at an address of IPv6 is gone to over uTP by the one of
-them, which a socket of IPv4 does not get to. It is all of it or none: where one of
+them, which a socket of IPv4 does not get to. One that comes or is gone to over
+IPv6 is not told there is a node of the DHT here, nor its port, the node being
+spoken with over IPv4 alone. It is all of it or none: where one of
 the two cannot be had, or this machine has no IPv6, there is none and the client
 is none the worse (`Client::ipv6`). One who has peers come at one address over
 IPv4 has them come at that and no other: for such a one there is a port over IPv6
@@ -370,6 +372,12 @@ look names up, so that nobody here is asked whose a tracker's name is; a web see
 name cannot then be looked at for where it leads, which may be the proxy's own
 machine or network as soon as not, and that is often this very machine: so through
 such a proxy a web seed is asked by an address, as ever, and by a name not at all.
+A tracker is asked by its name, there being few that are asked any other way: not
+by one that is this machine's or a small network's by its look, and, since a name
+that looks like anybody's may lead to where the proxy is at home, only what is
+asked of a tracker, at a path one of whose parts begins with `announce`; anything
+else by a name only where trackers on a network of somebody's own may be asked
+(`Config::local_trackers`).
 With `socks5://` a name is looked up here, and the address looked at as ever; the
 next of its addresses is asked of the proxy where it could not get to the first,
 and none of them where the proxy is not there or will not let us in. What cannot go through the proxy is not gone to at
@@ -653,7 +661,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of IPv6: the router asked to let peers in over it, where it lets nothing in (PCP);
   a tracker asked over one kind of address told of the other we have; the DHT
   (BEP 32) and local discovery over it, of which more above; and a real network:
-  it was tried on this machine alone, at `::1`.
+  it was tried on this machine alone, at `::1`; and an address of one wire alone
+  (`fe80::`) to have peers come at, which wants the wire said with it.
 - Waiting for a disk that is behind: blocks wait in memory with no limit but the speed of
   the network, and hashing shares the one thread with writing.
 - Checking the pieces that were in the air when a crash came: they are fetched again.
