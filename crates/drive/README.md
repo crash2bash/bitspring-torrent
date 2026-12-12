@@ -397,6 +397,10 @@ move hears what came of it, and not that the torrent was stopped. And a torrent
 that is added while another of its hash is being taken away is refused until that
 is done, as one that is here already.
 
+What is kept of a torrent that is not running is taken away by `forget`, and its
+files with it if that is asked, as of one that runs: for whoever keeps torrents that
+are stopped, which are in no client.
+
 **A tracker on this machine or a network of somebody's own is asked only where that
 is said.** A torrent names its trackers, and one "at" 127.0.0.1 or 192.168.1.1 is a
 stranger's way to what only this machine can reach: so such a one is not asked

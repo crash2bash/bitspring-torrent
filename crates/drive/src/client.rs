@@ -661,6 +661,30 @@ fn take_away(state: &Path, swarm: &[u8; 20], files: Option<(&Path, &Info, Folder
     Ok(left)
 }
 
+/// Takes away what is kept in `state` of a torrent that is not running, as
+/// [`Handle::remove`] does of one that is: and with `files`, the folder they are in
+/// and where in it, its files as well, those it has something in. What the torrent
+/// is, is given, or is what peers gave of it another time, if that was kept; of one
+/// that is not known either way there are no files to take. Gives the files that
+/// are there still.
+///
+/// Not of a torrent that is running in a client: what is written down of it would be
+/// taken from under it.
+pub fn forget(
+    state: &Path,
+    hash: InfoHash,
+    info: Option<&Info>,
+    files: Option<(&Path, Folder)>,
+) -> io::Result<Vec<PathBuf>> {
+    let swarm = hash.id();
+    let kept = match info {
+        Some(_) => None,
+        None => kept_description(state, &swarm, hash),
+    };
+    let info = info.or(kept.as_ref());
+    take_away(state, &swarm, files.and_then(|(dir, folder)| info.map(|info| (dir, info, folder))))
+}
+
 /// Where a torrent's description is kept once peers have given it.
 fn description_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
     state.join(format!("{}.info", torrent_core::ids::to_hex(swarm)))

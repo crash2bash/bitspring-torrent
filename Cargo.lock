@@ -5875,6 +5875,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "torrent-core",
+ "torrent-drive",
  "tracing",
  "url",
 ]

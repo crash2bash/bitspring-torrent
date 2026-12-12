@@ -18,6 +18,9 @@ pub mod model;
 pub mod outside;
 mod rss;
 mod schedule;
+// As `before`: nothing is on it yet.
+#[cfg_attr(not(test), allow(dead_code))]
+mod session;
 mod settings;
 mod shares;
 mod stream;

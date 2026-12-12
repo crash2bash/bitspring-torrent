@@ -9,6 +9,10 @@ description = "BitSpring Torrent's engine: sessions, torrents, and streams of fi
 # The BitTorrent implementation. `rust-tls` keeps the whole tree in Rust (rustls, ring's SHA-1),
 # so the same crate cross-compiles to Windows and Android with no OpenSSL to carry along.
 librqbit = { version = "9.1", default-features = false, features = ["rust-tls"] }
+# Our own: the engine is put on these, a part at a time, and the one above goes when
+# nothing is left on it.
+torrent-core = { path = "../core" }
+torrent-drive = { path = "../drive" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "io-util"] }
 tokio-util = { version = "0.7", features = ["io"] }
 # The local HTTP endpoint players read a downloading file from.
