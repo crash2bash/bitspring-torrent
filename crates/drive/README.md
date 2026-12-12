@@ -12,7 +12,7 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 | `client` | The port peers come to and the torrents behind it. Each torrent is one task that owns its `Torrent` and is the only one to touch it; everything reaches it as an event, and it never waits on a socket or on the disk. One added by a magnet link is asked of peers first, and what it is, is kept beside its journal |
 | `peer` | A peer over TCP or uTP, whichever gets there: the handshake, a task that reads whole messages off the connection and one that writes ours. A message is read only as far as knowing that one of its kind may be that long |
 | `utp` | uTP over the UDP socket at the port peers come to, which the node of the DHT speaks by too: one task that has the socket and every connection over it (the core's `utp`), and streams that are read and written like any other |
-| `disk` | A thread that hashes pieces, writes them and reads blocks back for peers, in the order asked; and the journal |
+| `disk` | A thread that writes pieces and reads blocks back for peers, in the order asked; a few threads, every torrent's, that hash them; and the journal |
 | `limit` | How fast, at the most, for the client and for each torrent: the waiting that the core's `limit` says how long is, by every connection that a block comes or goes by |
 | `make` | A torrent made of a file or a folder on the disk (`make`, `Making`): the folder gone through and the files read, for the core's `make` to hash |
 | `stream` | A file of a torrent read while the torrent comes (`FileStream`: `AsyncRead` and `AsyncSeek`): what is here is read by the torrent's disk thread, what is not is waited for and fetched first |
@@ -21,7 +21,11 @@ next"), the apps run on librqbit and only `bst own` and this crate's tests use i
 
 **A piece is never read back to be checked.** Its blocks stay in memory, each in the
 message it came in, are hashed there when the last has come, and are written in one go if
-the piece is right.
+the piece is right. It is hashed on one of a few threads that do nothing else, half as
+many as the machine runs at once and four at the most, which are every torrent's: the
+disk's thread writes meanwhile, and several pieces are hashed at once. A torrent's files
+read against its hashes (`Start::Check`) are read by one thread, in the order they are
+in, and hashed by as many: no more than 64 MiB of them, or a piece, is in memory at once.
 
 **What was written is written down.** The journal is a file beside the torrent that is only
 added to: a piece goes in it once its bytes are safely in the files (`fsync`, then the
@@ -657,9 +661,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
   does not pay.
 - `cargo test -p torrent-drive --release --test loopback -- --ignored --nocapture`: half a
-  gibibyte between two clients arrives at 1306 MiB/s and is safe on the disk at 1050 MiB/s
-  in the open, and at 757 and 674 MiB/s hidden: the cipher is a byte at a time, on each
-  side (an M4 Max; the network being no limit, this is the clients and the disk).
+  gibibyte between two clients arrives at 1360 MiB/s and is safe on the disk at 1140 MiB/s
+  in the open, and at 643 and 588 MiB/s hidden: the cipher is a byte at a time, on each
+  side (an M4 Max; the network being no limit, this is the clients and the disk). With
+  the disk's own thread hashing, as it did, it was 1297 and 1087, 631 and 578 the same
+  day. Read against its hashes, it is read at 9300 MiB/s; by one thread, at 2650.
+- Of 250 pieces, two with a bit wrong and seven cut off at the end of the file: every
+  one is come to in turn, those are found not to be here and the rest to be, and what
+  could not be read is not counted as hashed.
 
 ## Not here yet
 
@@ -798,7 +807,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   (BEP 32) and local discovery over it, of which more above; and a real network:
   it was tried on this machine alone, at `::1`; and an address of one wire alone
   (`fe80::`) to have peers come at, which wants the wire said with it.
-- Of a disk that is behind: hashing shares the one thread with writing; pieces that
+- Of a disk that is behind: pieces that
   are not whole yet are not counted, and are as many as the torrent is fetching at
   once; what a peer asked us for waits its turn behind what is written; one that
   owes a block and is gone is not found to be for as long as the disk is behind,

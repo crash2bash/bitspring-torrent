@@ -1,14 +1,16 @@
-//! The disk: where pieces are hashed, written and read back for peers, on a thread of
-//! its own, and the journal of what has been written.
+//! The disk: where pieces are written and read back for peers, on a thread of its own,
+//! and the journal of what has been written.
 //!
 //! A piece is in memory, block by block, until all of it has come. It is hashed there,
-//! and written in one go if it is right: nothing is ever read back from the disk to be
-//! checked. What is written is then written down, in a journal beside the torrent, once
-//! the files themselves are safely on the disk: after a crash the journal is believed,
-//! and nothing is checked again.
+//! on one of a few threads that do nothing else and are every torrent's, and written in
+//! one go if it is right: nothing is ever read back from the disk to be checked. What is
+//! written is then written down, in a journal beside the torrent, once the files
+//! themselves are safely on the disk: after a crash the journal is believed, and nothing
+//! is checked again.
 //!
-//! Everything goes through the one thread in the order it was asked, so a block read for
-//! a peer is never read before the piece it is of has been written.
+//! Everything but the hashing goes through the one thread in the order it was asked, a
+//! piece that is hashed coming to it when it is: so a block read for a peer is never read
+//! before the piece it is of has been written, which is asked when it is known to be right.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -16,7 +18,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
@@ -53,6 +55,9 @@ impl Held {
 pub(crate) enum Job {
     /// Hash a piece all of whose blocks are here, in order, and keep them.
     Check { piece: u32, blocks: Vec<Held> },
+    /// A piece that was hashed elsewhere, and whether it is right: to be kept as one
+    /// that was hashed here is. Nobody but the disk asks this of itself.
+    Hashed { piece: u32, blocks: Vec<Held>, right: bool },
     /// The piece that was checked is right: write it.
     Save { piece: u32 },
     /// The piece that was checked is wrong: let go of it, remembering if asked what each
@@ -1068,6 +1073,7 @@ impl Journal {
 pub(crate) struct Disk {
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
+    info: Arc<Info>,
     /// How much it has been given and has not written or let go of yet is counted
     /// here, for whoever would give it more; and what it is called there.
     behind: (Arc<Behind>, u64),
@@ -1076,6 +1082,148 @@ pub(crate) struct Disk {
 /// How many bytes there are in the blocks of a piece.
 fn length_of(blocks: &[Held]) -> u64 {
     blocks.iter().map(|block| block.bytes().len() as u64).sum()
+}
+
+/// Whether the blocks, in order, are the piece the torrent says it is.
+fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
+    let mut begin = 0;
+    let placed = blocks.iter().map(|block| {
+        let at = begin;
+        begin += block.bytes().len() as u32;
+        (at, block.bytes())
+    });
+    let sum = hash::sha1_of_blocks(info.layout.piece_len(piece), placed);
+    sum.is_some_and(|sum| Some(sum) == info.piece_hash_v1(piece))
+}
+
+/// The most threads that hash pieces, however many the machine could run at once: a
+/// piece is hashed faster than most disks write it and most lines bring it.
+const MOST_HASHERS: usize = 4;
+/// How much of a torrent's files is in memory at once, read and not hashed yet, while
+/// they are read against its hashes: and never less than a piece.
+const READ_AHEAD: usize = 64 << 20;
+
+/// How many threads hash: half as many as the machine runs at once, and four at the most.
+fn hasher_threads() -> usize {
+    thread::available_parallelism().map_or(1, |threads| threads.get() / 2).clamp(1, MOST_HASHERS)
+}
+
+/// Reads every piece of a torrent from its files and says which are as the torrent
+/// says they are, and how many bytes were hashed for it. One thread reads, in the
+/// order the pieces are in, which is the order a disk gives them fastest in; a few
+/// hash what it read, which is the slower of the two where the disk is a fast one.
+/// `told` hears of each piece as it is come to; with `off` set, it is given up.
+fn read_all(
+    files: &mut Files,
+    info: &Info,
+    off: &AtomicBool,
+    mut told: impl FnMut(u32),
+) -> io::Result<(Bitfield, u64)> {
+    let pieces = info.piece_count();
+    let (mut have, mut hashed) = (Bitfield::new(pieces), 0);
+    let threads = hasher_threads();
+    let ahead = (READ_AHEAD / (info.layout.piece_len(0) as usize).max(1)).clamp(1, 2 * threads);
+    let (to_hash, asked) = mpsc::channel::<(u32, Vec<u8>)>();
+    let (found_out, found) = mpsc::channel::<(u32, bool, Vec<u8>)>();
+    let asked = Mutex::new(asked);
+    thread::scope(|scope| {
+        // Its own, to be let go of however this ends: those that hash wait for more
+        // for as long as there is somebody to ask them, and are waited for in turn.
+        let to_hash = to_hash;
+        let hasher = || {
+            loop {
+                let next = asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                let Ok((piece, bytes)) = next else { break };
+                let right = info.piece_hash_v1(piece) == Some(hash::sha1(&bytes));
+                if found_out.send((piece, right, bytes)).is_err() {
+                    break;
+                }
+            }
+        };
+        let named = || thread::Builder::new().name("torrent-hash".to_owned());
+        let begun = (0..threads).filter(|_| named().spawn_scoped(scope, hasher).is_ok()).count();
+        // What a piece was read into is read into again, when it has been hashed.
+        let mut spare: Vec<Vec<u8>> = Vec::new();
+        let mut waiting = 0;
+        for piece in 0..pieces {
+            if off.load(Ordering::Relaxed) {
+                let why = "the reading of the torrent's files was called off";
+                return Err(io::Error::new(io::ErrorKind::Interrupted, why));
+            }
+            told(piece);
+            while waiting >= ahead {
+                let Ok((piece, right, bytes)) = found.recv() else { break };
+                waiting -= 1;
+                have.set(piece, right);
+                spare.push(bytes);
+            }
+            let mut bytes = spare.pop().unwrap_or_default();
+            bytes.resize(info.layout.piece_len(piece) as usize, 0);
+            if files.read(piece, 0, &mut bytes).is_err() {
+                spare.push(bytes);
+                continue;
+            }
+            hashed += bytes.len() as u64;
+            // By this thread, where not one could be begun to do it.
+            let unasked = match begun {
+                0 => Some(bytes),
+                _ => to_hash.send((piece, bytes)).err().map(|mpsc::SendError((_, bytes))| bytes),
+            };
+            match unasked {
+                Some(bytes) => {
+                    have.set(piece, info.piece_hash_v1(piece) == Some(hash::sha1(&bytes)));
+                    spare.push(bytes);
+                }
+                None => waiting += 1,
+            }
+        }
+        drop(to_hash);
+        for _ in 0..waiting {
+            let Ok((piece, right, _)) = found.recv() else { break };
+            have.set(piece, right);
+        }
+        Ok(())
+    })?;
+    Ok((have, hashed))
+}
+
+/// A piece to be hashed, and the disk that hears whether it is right.
+struct Hashing {
+    piece: u32,
+    blocks: Vec<Held>,
+    info: Arc<Info>,
+    jobs: mpsc::Sender<Job>,
+}
+
+/// The threads that hash pieces, for every torrent there is: half as many as the
+/// machine runs at once, and four at the most. A disk writes while its pieces are hashed,
+/// and several are hashed at once, which one thread that does both cannot. They are
+/// begun when the first piece is to be hashed and are there from then on, waiting.
+/// `None` where not one could be begun: a piece is hashed by its disk then.
+fn hashers() -> Option<&'static mpsc::Sender<Hashing>> {
+    static HASHERS: OnceLock<Option<mpsc::Sender<Hashing>>> = OnceLock::new();
+    let begin = || {
+        let (work, asked) = mpsc::channel::<Hashing>();
+        let asked = Arc::new(Mutex::new(asked));
+        let threads = hasher_threads();
+        let hasher = |asked: Arc<Mutex<mpsc::Receiver<Hashing>>>| {
+            move || {
+                loop {
+                    // One of them waits for the next piece, and the others for that one.
+                    let next = asked.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).recv();
+                    let Ok(Hashing { piece, blocks, info, jobs }) = next else { break };
+                    let right = right(&info, piece, &blocks);
+                    // A disk that is no more has said why it is not.
+                    let _ = jobs.send(Job::Hashed { piece, blocks, right });
+                }
+            }
+        };
+        let begun = (0..threads)
+            .filter(|_| thread::Builder::new().name("torrent-hash".to_owned()).spawn(hasher(asked.clone())).is_ok())
+            .count();
+        (begun > 0).then_some(work)
+    };
+    HASHERS.get_or_init(begin).as_ref()
 }
 
 struct Worker {
@@ -1144,28 +1292,13 @@ impl Disk {
                 let began = Instant::now();
                 // What was written down as here, to say afterwards what of it is not.
                 let before = Journal::read(journal, &id, pieces);
-                let mut have = Bitfield::new(pieces);
-                let mut piece_bytes = Vec::new();
                 let mut told = Instant::now();
-                let mut hashed = 0;
-                for piece in 0..pieces {
-                    if off.load(Ordering::Relaxed) {
-                        let why = "the reading of the torrent's files was called off";
-                        return Err(io::Error::new(io::ErrorKind::Interrupted, why));
-                    }
+                let (have, hashed) = read_all(&mut files, &info, off, |piece| {
                     if told.elapsed() >= TOLD_EVERY {
                         told = Instant::now();
                         report(Done::Checking { done: piece, of: pieces });
                     }
-                    piece_bytes.resize(info.layout.piece_len(piece) as usize, 0);
-                    let read = files.read(piece, 0, &mut piece_bytes).is_ok();
-                    if read {
-                        hashed += piece_bytes.len() as u64;
-                    }
-                    if read && info.piece_hash_v1(piece) == Some(hash::sha1(&piece_bytes)) {
-                        have.set(piece, true);
-                    }
-                }
+                })?;
                 check = Some(Check::of(&info, &before, &have, hashed, began.elapsed()));
                 // Called off while the last of it was read, or while it was made out
                 // what the reading came to: as if before, with nothing written down.
@@ -1186,7 +1319,7 @@ impl Disk {
         let most = DISK_BEHIND.max(2 * u64::from(info.layout.piece_len(0)));
         let behind = (behind.clone(), behind.begin(most));
         let mut worker = Worker {
-            info,
+            info: info.clone(),
             files,
             journal,
             beside,
@@ -1229,7 +1362,7 @@ impl Disk {
                 error.to_string()
             })
         })?;
-        Ok((Disk { jobs: Some(jobs), thread: Some(thread), behind }, have, check))
+        Ok((Disk { jobs: Some(jobs), thread: Some(thread), info, behind }, have, check))
     }
 
     pub fn ask(&self, job: Job) {
@@ -1243,6 +1376,19 @@ impl Disk {
                 _ => 0,
             };
             self.behind.0.given(self.behind.1, given);
+            // It is hashed on a thread that does nothing else, and comes to the disk's
+            // when it is: which writes meanwhile. By the disk's own, where there is
+            // none such.
+            let job = match (job, hashers()) {
+                (Job::Check { piece, blocks }, Some(hashers)) => {
+                    let hashing = Hashing { piece, blocks, info: self.info.clone(), jobs: jobs.clone() };
+                    match hashers.send(hashing) {
+                        Ok(()) => return,
+                        Err(mpsc::SendError(Hashing { piece, blocks, .. })) => Job::Check { piece, blocks },
+                    }
+                }
+                (job, _) => job,
+            };
             if jobs.send(job).is_err() {
                 self.behind.0.done(self.behind.1, given);
             }
@@ -1265,15 +1411,10 @@ impl Worker {
     fn work(&mut self, job: Job) -> io::Result<Option<Done>> {
         match job {
             Job::Check { piece, blocks } => {
-                let length = self.info.layout.piece_len(piece);
-                let mut begin = 0;
-                let placed = blocks.iter().map(|block| {
-                    let at = begin;
-                    begin += block.bytes().len() as u32;
-                    (at, block.bytes())
-                });
-                let right =
-                    hash::sha1_of_blocks(length, placed).is_some_and(|sum| Some(sum) == self.info.piece_hash_v1(piece));
+                let right = right(&self.info, piece, &blocks);
+                self.work(Job::Hashed { piece, blocks, right })
+            }
+            Job::Hashed { piece, blocks, right } => {
                 let result = if right {
                     // What is not as it was when the piece was wrong is what was wrong.
                     let was = self.remembered.remove(&piece).unwrap_or_default();
@@ -1707,6 +1848,42 @@ mod tests {
         let mut out = [0; 16];
         files.read(1, 0, &mut out).unwrap();
         assert_eq!(out, all[16..32]);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn every_piece_is_read_and_one_that_is_wrong_or_not_all_there_is_told_from_one_that_is_right() {
+        use torrent_core::bencode::Item;
+        let dir = scratch("read-all");
+        // More pieces than are in memory at once, whatever the machine.
+        let all: Vec<u8> = (0..4000u32).map(|at| (at * 7 % 251) as u8).collect();
+        let pieces: Vec<u8> = all.chunks(16).flat_map(|piece| hash::sha1(piece).0).collect();
+        let info = Item::dict([
+            ("length", Item::from(4000i64)),
+            ("name", Item::from("one")),
+            ("piece length", Item::from(16i64)),
+            ("pieces", Item::from(&pieces[..])),
+        ]);
+        let info = Info::from_bytes(&info.encode(), &Default::default()).unwrap().0;
+        // What is there: a bit wrong in two pieces, and the end of it gone, from the
+        // middle of a piece on.
+        let mut there = all.clone();
+        there[3 * 16 + 1] ^= 1;
+        there[177 * 16] ^= 0x80;
+        there.truncate(3900);
+        let files_in = dir.join("files");
+        fs::create_dir_all(&files_in).unwrap();
+        fs::write(files_in.join("one"), &there).unwrap();
+        let mut files = Files::new(&files_in, &info, &dir.join("state/one.parts"), &[false]).unwrap();
+        let mut come_to = Vec::new();
+        let (have, hashed) = read_all(&mut files, &info, &AtomicBool::new(false), |piece| come_to.push(piece)).unwrap();
+        let right: Vec<u32> = (0..243).filter(|piece| ![3, 177].contains(piece)).collect();
+        assert_eq!(have, having(250, &right));
+        assert_eq!(hashed, 243 * 16, "what could not be read was not hashed");
+        assert_eq!(come_to, (0..250).collect::<Vec<u32>>());
+        // Given up, it says so and nothing else.
+        let given_up = read_all(&mut files, &info, &AtomicBool::new(true), |_| {});
+        assert_eq!(given_up.unwrap_err().kind(), io::ErrorKind::Interrupted);
         fs::remove_dir_all(dir).unwrap();
     }
 
