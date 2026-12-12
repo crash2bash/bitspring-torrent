@@ -146,7 +146,11 @@ pub struct Measured {
 
 /// What there is to make a torrent of at `path`, a file or a folder, were it made so
 /// ([`make`]): found, and none of it read. What cannot be made a torrent of is said
-/// here as it would be there.
+/// here as it would be there, by its names and by how much there is; that a file of
+/// it cannot be opened is found by the making, when it is opened, as that it has
+/// changed is. It is begun as the making is, which is room for as many hashes as
+/// there would be pieces: a few thousand where the length of a piece is left to be
+/// chosen, and no more in any case than a torrent may have.
 pub fn measure(path: &Path, making: &Making) -> io::Result<Measured> {
     let (maker, found, _) = begun(path, making.clone())?;
     let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_owned();
