@@ -199,6 +199,14 @@ back for nothing. One a peer says has everything is not gone to at all by one th
 that is a stranger's word, and all it costs to be lied to is that we wait for that
 one to come to us.
 
+**A peer a link names by a name is looked up and gone to.** A magnet link may say
+where peers are (`x.pe`), by a number or by a name. Those by a number are gone to as
+they are; those by a name (`Add::named_peers`) are looked up when the torrent is
+added, each by itself and for ten seconds at the most, and the first four addresses
+of each of the first eight names are gone to as peers the link gave. Not where a
+proxy is to look names up (`socks5h://`): whoever answers for the name would learn
+from here that it was asked for, and such a peer is not gone to at all.
+
 **No more peers of a torrent are at one address than may be.**
 `Config::peers_from_one_address` is how many: four, unless it is said otherwise,
 whatever their ports and whichever way they came or were gone to. Several people may
@@ -593,6 +601,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   third is let go without a word, and a fourth is taken when one of the two has gone;
   told of five at one address, the same client goes to two, and to two more when
   those turn out to be nobody; the fifth is forgotten.
+- One that has only a link, which says where a peer is by the name this machine has
+  for itself, has the torrent of it; through a proxy that looks names up the same
+  link leads to nobody, and neither the proxy nor anybody else is asked anything.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine
@@ -680,7 +691,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   again and found whole, those that were here are gone back to once, whoever they were.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
-- Peers a magnet link names by name and not by number (`x.pe=host:port`).
+- Of peers a magnet link names by a name (`x.pe=host:port`): going to one through a
+  proxy that looks names up, which would have the proxy asked to go to a name; and
+  looking a name up again, when where it led has gone.
 - Torrents of the second version only: their hash trees are not asked of peers yet.
 - Of streams: fetching first the parts of a film that say where everything in it is,
   which is for something that knows what a film is; looking further ahead for one

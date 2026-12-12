@@ -24,7 +24,7 @@ use std::{
 };
 
 use tokio::{
-    net::{TcpListener, UdpSocket},
+    net::{TcpListener, UdpSocket, lookup_host},
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
@@ -172,6 +172,12 @@ pub struct Add {
     pub start: Start,
     /// Peers known already.
     pub peers: Vec<SocketAddr>,
+    /// Peers known already by a name and a port, as a magnet link may have them
+    /// (`x.pe=example.org:6881`): each name is looked up once, when the torrent is
+    /// added, and what it is found to be is gone to as the peers above are. The first
+    /// few names and the first few addresses of each; and none where a proxy is to
+    /// look names up, which is so that nobody here is asked whose they are.
+    pub named_peers: Vec<String>,
     /// Web servers that have the torrent's files (BEP 19): those spoken to over HTTP.
     pub web_seeds: Vec<String>,
     /// How fast, at the most, for this torrent, under what the client has for them
@@ -209,6 +215,7 @@ impl Add {
             state: state.into(),
             start: Start::default(),
             peers: Vec::new(),
+            named_peers: Vec::new(),
             web_seeds: torrent.web_seeds,
             limits: SpeedLimits::default(),
             files: Wanted::All,
@@ -216,9 +223,12 @@ impl Add {
     }
 
     /// A torrent known by a magnet link: its hash, and where to begin looking for peers.
-    /// Each tracker of the link is a way of its own to the swarm. Of the peers the link
-    /// names, those named by number are kept.
+    /// Each tracker of the link is a way of its own to the swarm. The peers the link
+    /// names are gone to: those named by number as they are, and those named by name
+    /// where the name is found to lead.
     pub fn magnet(magnet: &Magnet, dir: impl Into<PathBuf>, state: impl Into<PathBuf>) -> Add {
+        let (peers, named_peers): (Vec<&String>, Vec<&String>) =
+            magnet.peers.iter().partition(|peer| peer.parse::<SocketAddr>().is_ok());
         Add {
             info: None,
             info_hash: magnet.info_hash,
@@ -227,7 +237,8 @@ impl Add {
             dir: dir.into(),
             state: state.into(),
             start: Start::default(),
-            peers: magnet.peers.iter().filter_map(|peer| peer.parse().ok()).collect(),
+            peers: peers.into_iter().filter_map(|peer| peer.parse().ok()).collect(),
+            named_peers: named_peers.into_iter().cloned().collect(),
             web_seeds: magnet.web_seeds.clone(),
             limits: SpeedLimits::default(),
             files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
@@ -923,7 +934,8 @@ impl Client {
     /// all its files takes. One known only by its hash is started at once, and is asked
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
-        let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds, limits, files } = add;
+        let Add { info, info_hash, name, trackers, dir, state, start, peers, named_peers, web_seeds, limits, files } =
+            add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
         // Those a web server can be asked at, each once, and no more than so many: a
@@ -1064,6 +1076,18 @@ impl Client {
         // How it stands is known from the start, not from the first second on.
         running.tell();
         let _ = events.try_send(Event::Found(peers));
+        // Those known by a name are looked up, each by itself and none for long: what
+        // a name is found to be is somewhere to go, on the word of whoever gave the
+        // name. Not where a proxy is to look names up: whoever answers for the name
+        // would learn from here that it was asked for.
+        let asked_here = !self.shared.going.proxy.as_deref().is_some_and(|proxy| proxy.names);
+        for name in named_peers.into_iter().filter(|_| asked_here).take(MOST_NAMED) {
+            let events = events.clone();
+            tokio::spawn(async move {
+                let Ok(Ok(found)) = tokio::time::timeout(NAMED_WITHIN, lookup_host(name)).await else { return };
+                let _ = events.send(Event::Found(found.take(ADDRESSES_OF_A_NAME).collect())).await;
+            });
+        }
         let task = tokio::spawn(running.run(coming));
         Ok(Handle { stats: stats_in, events, task, limits: its_own })
     }
@@ -1515,6 +1539,12 @@ struct Dial {
     /// On a stranger's word alone.
     stranger: bool,
 }
+
+/// How many of the peers a torrent is added with by a name are looked up, how many of
+/// the addresses of each are gone to, and how long a name is waited for.
+const MOST_NAMED: usize = 8;
+const ADDRESSES_OF_A_NAME: usize = 4;
+const NAMED_WITHIN: Duration = Duration::from_secs(10);
 
 /// How many peers that wait to be gone to are put off at one go for being where as
 /// many are as may be: they are looked at again the next time anybody is gone to.

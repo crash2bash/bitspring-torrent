@@ -738,6 +738,46 @@ async fn a_torrent_known_only_by_its_hash_is_asked_of_peers_and_then_fetched() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_peer_a_link_names_by_a_name_is_looked_up_and_gone_to_and_not_where_a_proxy_is_to_look_names_up() {
+    let (seed_dir, leech_dir, far_dir) = (scratch("named-seed"), scratch("named-leech"), scratch("named-far"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(200_000, 3))];
+    let torrent = make(&seed_dir.join("files"), "named", &files, 32 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    // All the other has is a link: the hash, and where somebody that has it is, by
+    // the name this machine has for itself and by a number where nobody is.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let link = format!("magnet:?xt=urn:btih:{hex}&x.pe=localhost:{}&x.pe={nobody}", seeding.port());
+    let magnet = Magnet::parse(&link).unwrap();
+    let from = Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"));
+    assert_eq!((&from.peers, &from.named_peers), (&vec![nobody], &vec![format!("localhost:{}", seeding.port())]));
+    let leeching = client().await;
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    leech.stop().await;
+    same(&seed_dir.join("files/named"), &leech_dir.join("files/named"), &files);
+
+    // One that goes through a proxy that looks names up asks nobody here whose the
+    // name is, and the proxy is not asked to go there either: it hears of nobody.
+    let (port, asked) = socks_proxy(None).await;
+    let far = client_through(&format!("socks5h://127.0.0.1:{port}"), false).await;
+    let alone = Add { peers: Vec::new(), ..Add::magnet(&magnet, far_dir.join("files"), far_dir.join("state")) };
+    let far_off = far.add(alone).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!((far_off.stats().peers, far_off.stats().known, asked.lock().unwrap().len()), (0, 0, 0));
+    far_off.stop().await;
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+    let _ = fs::remove_dir_all(far_dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
     let (seed_dir, leech_dir) = (scratch("dht-seed"), scratch("dht-leech"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(700_001, 5)), (&["b.bin"], bytes(90_000, 6))];
