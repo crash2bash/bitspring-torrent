@@ -19,9 +19,12 @@ use torrent_core::{
     PeerId,
     bencode::Item,
     dht::krpc::{self, Body, Query},
-    exchange, hash, lsd,
+    exchange, hash,
+    ids::InfoHash,
+    lsd,
     magnet::Magnet,
-    metainfo::{Limits, Metainfo, sanitise},
+    merkle,
+    metainfo::{Info, Limits, Metainfo, sanitise},
     punch,
     reach::Trust,
     utp,
@@ -108,6 +111,43 @@ fn described(
     }
     let tiers = trackers.iter().map(|tier| Item::list(tier.iter().map(|url| Item::from(url.as_str()))));
     Item::dict([("announce-list", Item::list(tiers)), ("info", info)]).encode()
+}
+
+/// The `.torrent` of some files as the second version of torrents has them and no
+/// other (BEP 52): the files by their names in one folder, each with the root of its
+/// hash tree, and beside the description the hashes of the pieces of those that are
+/// more than a piece. Written under `dir/name`.
+fn make_v2(
+    dir: &Path,
+    name: &str,
+    files: &[(&[&str], Vec<u8>)],
+    piece_length: usize,
+    trackers: &[&[String]],
+) -> Vec<u8> {
+    let (mut tree, mut layers) = (Vec::new(), Vec::new());
+    for (path, content) in files {
+        fs::create_dir_all(dir.join(name)).unwrap();
+        fs::write(dir.join(name).join(path[0]), content).unwrap();
+        let mut said = Item::dict([("length", Item::from(content.len() as i64))]);
+        if !content.is_empty() {
+            let leaves = merkle::leaves_of(content);
+            let root = merkle::file_root(&leaves).0.to_vec();
+            said.insert("pieces root", root.clone());
+            if content.len() > piece_length {
+                let layer = merkle::piece_layer(&leaves, (piece_length / 16_384) as u32);
+                layers.push((root, Item::from(layer.iter().flat_map(|sum| sum.0).collect::<Vec<u8>>())));
+            }
+        }
+        tree.push((path[0], Item::dict([("", said)])));
+    }
+    let info = Item::dict([
+        ("file tree", Item::dict(tree)),
+        ("meta version", Item::from(2i64)),
+        ("name", Item::from(name)),
+        ("piece length", Item::from(piece_length as i64)),
+    ]);
+    let tiers = trackers.iter().map(|tier| Item::list(tier.iter().map(|url| Item::from(url.as_str()))));
+    Item::dict([("announce-list", Item::list(tiers)), ("info", info), ("piece layers", Item::dict(layers))]).encode()
 }
 
 /// What a tracker was told, each time.
@@ -703,6 +743,78 @@ async fn passing_on(to: u16) -> (SocketAddr, Arc<Mutex<usize>>) {
         }
     });
     (at, came)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes_of_its_blocks() {
+    let (seed_dir, leech_dir, link_dir) = (scratch("v2-seed"), scratch("v2-leech"), scratch("v2-link"));
+    let (tracker, swarms) = http_tracker().await;
+    // Pieces of two blocks. A file of three pieces and a block of a fourth; one of
+    // a block and some, which is a piece by itself; one of nothing; one of a hundred
+    // bytes; one of a piece to the byte, and one of two.
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["a.bin"], bytes(100_000, 91)),
+        (&["b.bin"], bytes(20_000, 92)),
+        (&["c nothing"], Vec::new()),
+        (&["d.bin"], bytes(100, 93)),
+        (&["e.bin"], bytes(32_768, 94)),
+        (&["f.bin"], bytes(65_536, 95)),
+    ];
+    let torrent = make_v2(&seed_dir.join("files"), "second", &files, 32 * 1024, &[&[tracker]]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let InfoHash::V2(long) = parsed.info_hash else { panic!("{:?}", parsed.info_hash) };
+    assert_eq!((parsed.info.piece_count(), parsed.info.v1_pieces.is_none()), (9, true));
+
+    // The one that has the files reads them and finds them whole, by the hashes of
+    // their blocks; the other fetches them, and has them as they are.
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    assert_eq!((seed.stats().have, seed.stats().pieces), (9, 9));
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!(leech.stats().wasted, 0);
+    // Among peers and at a tracker it goes by the first twenty bytes of its hash.
+    assert!(swarms.lock().unwrap().peers.contains_key(&long.0[..20]));
+    leech.stop().await;
+    drop(leeching);
+    same(&seed_dir.join("files/second"), &leech_dir.join("files/second"), &files);
+
+    // One byte of it another, and its files read again: the piece that byte is in is
+    // found wrong and no other, and is fetched again.
+    let spoilt = leech_dir.join("files/second/a.bin");
+    let mut content = fs::read(&spoilt).unwrap();
+    content[40_000] ^= 1;
+    fs::write(&spoilt, content).unwrap();
+    let again = client().await;
+    let mut leech = again.add(adding(&torrent, &leech_dir, Start::Check)).await.unwrap();
+    let found = leech.stats().check.clone().expect("the files were read");
+    assert_eq!(leech.stats().pieces, 9);
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().downloaded, found.good), (32_768, 8));
+    leech.stop().await;
+    same(&seed_dir.join("files/second"), &leech_dir.join("files/second"), &files);
+
+    // Known by no more than its description, what its pieces are to hash to is not
+    // known, and it is not asked of peers yet: it is not taken so; and known by a
+    // link, its description is fetched, and it stands there, saying why.
+    let alone = Info::from_bytes(&parsed.info.raw, &Limits::default()).unwrap().0;
+    let bare = Add { info: Some(Arc::new(alone)), ..adding(&torrent, &link_dir, Start::Journal) };
+    let linking = client().await;
+    assert!(matches!(linking.add(bare).await, Err(torrent_drive::Error::OnlyV2)));
+    let hex = torrent_core::ids::to_hex(&long.0);
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btmh:1220{hex}")).unwrap();
+    assert_eq!(magnet.info_hash, parsed.info_hash);
+    let link = Add::magnet(&magnet, link_dir.join("files"), link_dir.join("state"));
+    let mut linked = linking.add(Add { peers: vec![([127, 0, 0, 1], seeding.port()).into()], ..link }).await.unwrap();
+    let stood = until(&mut linked, |stats| stats.error.is_some()).await;
+    assert!(stood.error.unwrap().contains("second version only"));
+    linked.stop().await;
+    seed.stop().await;
+    for dir in [seed_dir, leech_dir, link_dir] {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

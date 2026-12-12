@@ -33,7 +33,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `bitfield` | A bit for every piece, in words of 64 |
 | `layout` | Which bytes of which files a piece is; blocks; v1 (files end to end) and v2 (every file starts a piece) |
 | `limit` | How fast, at the most: what is to go is counted and told how long to wait, in turn and never refused; how much may be owing under a limit, and how long a peer may then be kept waiting by us |
-| `metainfo` | Reading a `.torrent` file: v1, v2 and hybrid, with everything old torrents do |
+| `metainfo` | Reading a `.torrent` file: v1, v2 and hybrid, with everything old torrents do; and what every piece of a v2 one is to hash to, whether its blocks come to that |
 | `magnet` | Magnet links: hex and base32 hashes, v2 hashes, trackers, web seeds, chosen files |
 | `make` | Making a torrent: of what its files are called and how long they are, and the bytes of them fed in their order, whose pieces it hashes, or the hashes of its pieces in theirs, from whoever hashed them elsewhere. What it makes it reads again as any torrent is read, and gives out only what says what was meant |
 | `hash`, `merkle` | SHA-1 and SHA-256 of pieces as their blocks arrive; the hash trees of v2 |
@@ -288,7 +288,8 @@ said what a torrent is kept as its peer, pieces hashed on threads of their own, 
 end of a file that is read while it comes fetched with its beginning, how a tracker
 did not answer told one way from another, a node of the DHT going by a number made
 from the address it is seen at, a tracker told when more is wanted after all, and the
-pieces of a torrent that is made hashed on threads of their own. `vendor/README.md` is the list.
+pieces of a torrent that is made hashed on threads of their own, and a torrent of the
+second version only fetched and given from its file. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

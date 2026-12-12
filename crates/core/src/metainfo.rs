@@ -215,6 +215,12 @@ pub struct Info {
     pub layout: Layout,
     /// The SHA-1 of every piece, twenty bytes each, one after another. Not in a v2 torrent.
     pub v1_pieces: Option<Vec<u8>>,
+    /// What every piece of a v2 torrent is to hash to, where that is known: of one read
+    /// from a `.torrent` file, which has the layers of its files' trees beside the
+    /// description. The description alone has only their roots, and one read from it
+    /// ([`Info::from_bytes`]) has none of this until the layers have come from peers.
+    /// Not of a hybrid, which is checked as the v1 torrent it also is.
+    pub v2_pieces: Option<Vec<V2Piece>>,
     pub version: Version,
     /// Whether the torrent is one file saved as `name`, and not a folder `name` of files.
     pub single_file: bool,
@@ -222,6 +228,17 @@ pub struct Info {
     pub similar: Vec<[u8; 20]>,
     /// Collections named inside `info`.
     pub collections: Vec<String>,
+}
+
+/// What a piece of a v2 torrent is to hash to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct V2Piece {
+    /// The node of its file's tree that covers it: of a file's `piece layers`, or the
+    /// file's root where the piece is all of the file.
+    pub sum: Sha256Digest,
+    /// The piece is all of its file: the tree under `sum` is as tall as the file's own
+    /// blocks need, and not as a piece's worth of them would.
+    pub alone: bool,
 }
 
 /// One file of a torrent.
@@ -280,8 +297,9 @@ impl Metainfo {
             return Err(Error::NotADictionary);
         }
         let info = root.get("info").filter(|info| info.as_dict().is_some()).ok_or(Error::NoInfo)?;
-        let (info, info_hash) = Info::read(info, limits)?;
+        let (mut info, info_hash) = Info::read(info, limits)?;
         let piece_layers = piece_layers(root, &info)?;
+        info.v2_pieces = v2_pieces(&info, &piece_layers);
         Ok(Metainfo {
             info_hash,
             announce: trackers(root),
@@ -408,6 +426,7 @@ impl Info {
             files,
             layout,
             v1_pieces: pieces.map(<[u8]>::to_vec),
+            v2_pieces: None,
             version,
             single_file,
             similar: unique(similar(node)),
@@ -420,6 +439,16 @@ impl Info {
     pub fn piece_hash_v1(&self, piece: u32) -> Option<Sha1Digest> {
         let hashes = self.v1_pieces.as_ref()?.as_chunks::<20>().0;
         hashes.get(piece as usize).map(|hash| Sha1Digest(*hash))
+    }
+
+    /// Whether a piece whose blocks hash to these, in their order, is the piece a v2
+    /// torrent says it is. `None` where it is not known what its pieces are to hash to.
+    pub fn piece_is_right_v2(&self, piece: u32, blocks: &[Sha256Digest]) -> Option<bool> {
+        let V2Piece { sum, alone } = self.v2_pieces.as_ref()?.get(piece as usize)?;
+        Some(match alone {
+            true => !blocks.is_empty() && merkle::file_root(blocks) == *sum,
+            false => merkle::verify_piece(blocks, self.piece_length / BLOCK, sum),
+        })
     }
 
     pub fn piece_count(&self) -> u32 {
@@ -682,6 +711,32 @@ fn piece_layers(root: &Node<'_>, info: &Info) -> Result<BTreeMap<Sha256Digest, V
         layers.insert(pieces_root, layer);
     }
     Ok(layers)
+}
+
+/// What every piece of a v2 torrent is to hash to, from the roots of its files and the
+/// layers of those that are more than a piece. Every file begins a piece there, and
+/// one that is no more than a piece is that piece, whose hash is the file's root.
+fn v2_pieces(info: &Info, layers: &BTreeMap<Sha256Digest, Vec<Sha256Digest>>) -> Option<Vec<V2Piece>> {
+    if info.version != Version::V2 {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(info.piece_count() as usize);
+    for (file, entry) in info.files.iter().enumerate() {
+        // A file of nothing has no piece and no root.
+        let Some(root) = entry.pieces_root.filter(|_| entry.length > 0) else { continue };
+        let of_file = info.layout.pieces_of(file);
+        if of_file.start as usize != pieces.len() {
+            return None;
+        }
+        match of_file.len() {
+            1 => pieces.push(V2Piece { sum: root, alone: true }),
+            many => {
+                let layer = layers.get(&root).filter(|layer| layer.len() == many)?;
+                pieces.extend(layer.iter().map(|sum| V2Piece { sum: *sum, alone: false }));
+            }
+        }
+    }
+    (pieces.len() == info.piece_count() as usize).then_some(pieces)
 }
 
 /// A string of a torrent as text. Most are UTF-8. Those of old torrents are in whatever
@@ -1289,6 +1344,63 @@ mod tests {
         // A layer for the file that is larger than a piece, and for that one only.
         assert_eq!(meta.piece_layers.len(), 1);
         assert_eq!(meta.piece_layers[&root_of(0x11, 40000)], layer_of(0x11, 3));
+        // And with that, what every piece is to hash to: those of the file that has a
+        // layer what the layer says, and the one that is all of its file, the file's
+        // root. The description alone does not say as much.
+        let sums: Vec<V2Piece> =
+            layer_of(0x11, 3).into_iter().map(|sum| V2Piece { sum, alone: false }).collect::<Vec<_>>();
+        let small = V2Piece { sum: Sha256Digest([0x22; 32]), alone: true };
+        assert_eq!(info.v2_pieces, Some([&sums[..], &[small]].concat()));
+        assert_eq!(Info::from_bytes(&written.encode(), &Limits::default()).unwrap().0.v2_pieces, None);
+    }
+
+    #[test]
+    fn a_piece_of_a_v2_torrent_is_right_by_the_hashes_of_its_blocks() {
+        // Pieces of two blocks: a file of three pieces and a block, one of a block and
+        // some, which is a piece by itself, one of nothing, and one of a hundred bytes.
+        // No two pieces of a file alike: what is in it does not come round with the blocks.
+        let content = |length: usize, seed: usize| (0..length).map(|at| (at * seed % 251) as u8).collect::<Vec<u8>>();
+        let (big, middling, small) = (content(100_000, 3), content(20_000, 5), content(100, 7));
+        let entry = |file: &[u8]| {
+            let root = merkle::file_root(&merkle::leaves_of(file));
+            Item::dict([(
+                "",
+                Item::dict([("length", int(file.len() as u64)), ("pieces root", Item::from(&root.0[..]))]),
+            )])
+        };
+        let nothing = Item::dict([("", Item::dict([("length", int(0))]))]);
+        let written = Item::dict([
+            ("name", Item::from("data")),
+            ("piece length", int(2 * u64::from(BLOCK))),
+            ("meta version", int(2)),
+            ("file tree", tree([("a", entry(&big)), ("b", entry(&middling)), ("c", nothing), ("d", entry(&small))])),
+        ]);
+        let leaves = merkle::leaves_of(&big);
+        let layer: Vec<u8> = merkle::piece_layer(&leaves, 2).iter().flat_map(|sum| sum.0).collect();
+        let layers = Item::dict([(merkle::file_root(&leaves).0.to_vec(), Item::Bytes(layer))]);
+        let info = read(&with(torrent(&written), "piece layers", layers)).unwrap().info;
+        assert_eq!(info.piece_count(), 6);
+        // Every piece, by the blocks it has: the last of a file by as many as are left.
+        let all = [&big[..], &middling[..], &small[..]];
+        let pieces: Vec<&[u8]> = all.iter().flat_map(|file| file.chunks(2 * BLOCK as usize)).collect();
+        let hashes = |piece: &[u8]| piece.chunks(BLOCK as usize).map(sha256).collect::<Vec<Sha256Digest>>();
+        for (piece, bytes) in pieces.iter().enumerate() {
+            assert_eq!(info.layout.piece_len(piece as u32) as usize, bytes.len());
+            assert_eq!(info.piece_is_right_v2(piece as u32, &hashes(bytes)), Some(true), "piece {piece}");
+            // Not with one byte of it another, nor as another piece, nor with a block
+            // too few or none.
+            let mut wrong = bytes.to_vec();
+            wrong[bytes.len() / 2] ^= 1;
+            assert_eq!(info.piece_is_right_v2(piece as u32, &hashes(&wrong)), Some(false));
+            let other = (piece as u32 + 1) % 6;
+            assert_eq!(info.piece_is_right_v2(other, &hashes(bytes)), Some(false));
+            assert_eq!(info.piece_is_right_v2(piece as u32, &[]), Some(false));
+        }
+        assert_eq!(info.piece_is_right_v2(0, &hashes(pieces[0])[..1]), Some(false));
+        // No such piece; and nothing is known of one whose layers are not here.
+        assert_eq!(info.piece_is_right_v2(6, &hashes(pieces[0])), None);
+        let alone = Info::from_bytes(&written.encode(), &Limits::default()).unwrap().0;
+        assert_eq!(alone.piece_is_right_v2(0, &hashes(pieces[0])), None);
     }
 
     #[test]

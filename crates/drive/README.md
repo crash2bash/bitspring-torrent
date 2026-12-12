@@ -500,6 +500,19 @@ peers over uTP alone, through a proxy, is not started. What comes to us comes as
 ever, and the DHT, local discovery and the router are asked as ever: they are
 their own settings, for whoever sets a proxy to be hidden to turn off.
 
+**A torrent of the second version only is fetched and given, from its file.** Such a
+torrent (BEP 52) has no hash of a piece: every file begins a piece and has a tree of
+hashes, the leaves the hashes of its blocks of 16 KiB, and its description has the
+root. A `.torrent` file has beside the description the hashes of the pieces of every
+file that is more than a piece, which are held against the root when it is read; a
+file that is no more than a piece is checked against its root itself. A piece that
+has come, or is read from the files, is right by the hashes of its blocks and what
+those come to. Among peers, at trackers, in the DHT and on the local network it goes
+by the first twenty bytes of its longer hash, and so do its journal and whatever is
+kept of it. One that is both (a hybrid) is the torrent of the first version it also
+is, as before. Known by a link, or by its description alone, it is not taken: see
+below.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -706,6 +719,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   with pieces of 256 KiB and of 4 MiB alike (an M4 Max, four threads hashing). One
   thread reading and hashing made it at 2,700 MiB/s. A disk that reads slower than
   that is what it waits for, and is not hurried by this.
+- A torrent of the second version only, of six files with pieces of two blocks: a
+  file of three pieces and a block, one that is a piece of a block and some, one of
+  nothing, one of a hundred bytes, one of a piece to the byte and one of two. Read by
+  one that has them it is whole; fetched by another, the files are as they were,
+  nothing having come for nothing, and the tracker was asked by the first twenty
+  bytes of its hash. With one byte of a file another and the files read again, eight
+  of nine pieces are here and one piece is fetched. By a link to it, its description
+  is fetched and it stands, saying why.
 - A folder of seven files, three with nothing in them, made a torrent of with pieces
   of 16 KiB, of 256 KiB and of 64 MiB: the hashes are those of its bytes cut at
   every such length, whoever hashed them. A file listed a byte longer or shorter
@@ -843,7 +864,14 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is not answered for, which the system is asked and goes on asking after
   nobody here waits for it any more, as it does of a tracker's name: a client
   that is closed meanwhile is closed when the system has given up.
-- Torrents of the second version only: their hash trees are not asked of peers yet.
+- Of torrents of the second version only: asking peers what its pieces are to hash
+  to, without which one known by a link has its description fetched and stands there,
+  saying why; giving that to a peer that asks, who is told no; saying which block of
+  a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
+  peer, so that all of the piece is fetched again and nobody is blamed for it alone;
+  web servers, which are not asked for one; and going on with one known by a
+  description kept from another time, which has no more than a link has. A hybrid
+  is spoken of to nobody as the second version it also is.
 - Of streams: fetching first just the parts of a film that say where everything in
   it is, wherever in it they are, which is for something that knows what a film is:
   the end of the file comes early whatever the file is; looking further ahead for one

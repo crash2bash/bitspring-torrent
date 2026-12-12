@@ -28,8 +28,8 @@ use std::{
 
 use tokio::sync::oneshot;
 use torrent_core::{
-    Bitfield, Layout, hash,
-    ids::Sha1Digest,
+    BLOCK, Bitfield, Layout, hash,
+    ids::{Sha1Digest, Sha256Digest},
     metainfo::{self, Info},
     picker::PeerKey,
     torrent::Checked,
@@ -1085,8 +1085,14 @@ fn length_of(blocks: &[Held]) -> u64 {
     blocks.iter().map(|block| block.bytes().len() as u64).sum()
 }
 
-/// Whether the blocks, in order, are the piece the torrent says it is.
+/// Whether the blocks, in order, are the piece the torrent says it is. Of a torrent of
+/// the second version only, by the hash of every block and what those come to in the
+/// tree of its file; of any other, by the one hash of all of it.
 fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
+    if info.v1_pieces.is_none() {
+        let hashes: Vec<Sha256Digest> = blocks.iter().map(|block| hash::sha256(block.bytes())).collect();
+        return info.piece_is_right_v2(piece, &hashes) == Some(true);
+    }
     let mut begin = 0;
     let placed = blocks.iter().map(|block| {
         let at = begin;
@@ -1095,6 +1101,16 @@ fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
     });
     let sum = hash::sha1_of_blocks(info.layout.piece_len(piece), placed);
     sum.is_some_and(|sum| Some(sum) == info.piece_hash_v1(piece))
+}
+
+/// Whether these bytes are the piece the torrent says it is: as [`right`] has it, of a
+/// piece that is in one stretch.
+fn right_as_read(info: &Info, piece: u32, bytes: &[u8]) -> bool {
+    if info.v1_pieces.is_none() {
+        let hashes: Vec<Sha256Digest> = bytes.chunks(BLOCK as usize).map(hash::sha256).collect();
+        return info.piece_is_right_v2(piece, &hashes) == Some(true);
+    }
+    info.piece_hash_v1(piece) == Some(hash::sha1(bytes))
 }
 
 /// The most threads that hash pieces, however many the machine could run at once: a
@@ -1184,7 +1200,7 @@ fn read_all(
         match asked {
             Ok(()) => waiting += 1,
             Err(bytes) => {
-                have.set(piece, info.piece_hash_v1(piece) == Some(hash::sha1(&bytes)));
+                have.set(piece, right_as_read(info, piece, &bytes));
                 spare.push(bytes);
             }
         }
@@ -1247,7 +1263,7 @@ fn hashers() -> Option<&'static mpsc::Sender<Hashing>> {
                             let _ = jobs.send(Job::Hashed { piece, blocks, right });
                         }
                         Ok(Hashing::Read { piece, bytes, info, found }) => {
-                            let right = info.piece_hash_v1(piece) == Some(hash::sha1(&bytes));
+                            let right = right_as_read(&info, piece, &bytes);
                             let _ = found.send((piece, right, bytes));
                         }
                         Ok(Hashing::Made { piece, bytes, found }) => {

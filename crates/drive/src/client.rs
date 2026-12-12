@@ -146,9 +146,14 @@ impl Default for Config {
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
-    /// A torrent with the hash trees of v2 and nothing else. They are not asked of peers
-    /// yet, and a piece cannot be checked without them.
-    #[error("a torrent of the second version only cannot be downloaded yet")]
+    /// A torrent with the hash trees of v2 and nothing else, and what its pieces are to
+    /// hash to not known: its description alone, or a link to it. A `.torrent` file
+    /// has that beside the description; it is not asked of peers yet, and a piece
+    /// cannot be checked without it.
+    #[error(
+        "a torrent of the second version only, of which no more than its description is here: \
+         what its pieces are to hash to is in its file, and is not asked of peers yet"
+    )]
     OnlyV2,
     #[error("the torrent is here already")]
     AlreadyHere,
@@ -626,6 +631,12 @@ fn keep_description(state: &Path, swarm: &[u8; 20], bytes: &[u8]) -> io::Result<
     std::fs::rename(&fresh, &path)
 }
 
+/// Whether it is known what the pieces of a torrent are to hash to: of one that is of
+/// the second version only, from more than its description.
+fn checked(info: &Info) -> bool {
+    info.v1_pieces.is_some() || info.v2_pieces.is_some()
+}
+
 /// What the disk of a torrent is opened with.
 struct Open {
     swarm: [u8; 20],
@@ -1013,9 +1024,15 @@ impl Client {
                 WebSeed::take(&mut seeds, url);
             }
         }
-        let Some(swarm) = info_hash.v1().map(|v1| v1.0) else { return Err(Error::OnlyV2) };
-        if info.as_ref().is_some_and(|info| info.v1_pieces.is_none()) {
+        // Among peers, at trackers and in the DHT one of the second version only goes
+        // by the first twenty bytes of its longer hash (BEP 52).
+        let swarm = info_hash.id();
+        if info.as_ref().is_some_and(|info| !checked(info)) {
             return Err(Error::OnlyV2);
+        }
+        // A web server is asked for the files as the first version lays them out.
+        if info_hash.v1().is_none() {
+            seeds.clear();
         }
         let (events, coming) = mpsc::channel(EVENTS);
         {
@@ -1034,7 +1051,7 @@ impl Client {
             let (off, behind) = (off.clone(), limits.disk.clone());
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
-                let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
+                let Some(info) = info.filter(|info| checked(info)) else { return Ok(None) };
                 let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have, check)| Some((info, disk, have, check)))
@@ -2770,6 +2787,10 @@ impl Running {
     fn add_seeds(&mut self, urls: Vec<String>) -> Result<usize, String> {
         if let Some(none) = urls.iter().find(|url| !WebSeed::is_one(url, &self.shared.config)) {
             return Err(format!("{none} is not an address a web seed is asked at"));
+        }
+        // A web server is asked for the files as the first version lays them out.
+        if matches!(&self.what, What::Here(whole) if whole.info.v1_pieces.is_none()) {
+            return Err("a torrent of the second version only is not asked of web servers yet".to_owned());
         }
         let mut new = 0;
         for url in urls {
