@@ -455,6 +455,9 @@ struct Shared {
     own: Mutex<OwnAddresses>,
     /// When the client began: what is known of where we are is forgotten by this clock.
     began: Instant,
+    /// Whose files are read through to find what of a torrent is here, of all the
+    /// torrents: one's at a time ([`in_turn`]).
+    reading: Arc<Semaphore>,
 }
 
 impl Shared {
@@ -884,13 +887,80 @@ struct Open {
     /// again, and what the one before says after that is not heard.
     disk: u32,
     /// The reading of the files is to be given up.
-    off: Arc<AtomicBool>,
+    off: Arc<Off>,
     /// Somebody hears how far the reading of the files has come. While a torrent is
     /// added nobody does, and what was said would lie in the way of what is said
     /// to it first of all.
     heard: bool,
     /// Told how much the disk has been given and has yet to write.
     behind: Arc<Behind>,
+}
+
+/// Of how many torrents at once the files are read through to find what of each is
+/// here. It is the disk that is waited for, which gives no more to two than to one,
+/// and on one that turns, less; the hashing of what is read is on threads of its own
+/// already. So a client started with a thousand torrents to be read does not open a
+/// thousand files at a thousand places at once.
+const READ_AT_ONCE: usize = 1;
+
+/// That the reading of a torrent's files is to be given up, for the thread that reads
+/// them, which looks; and for one that waits its turn to, which is told.
+#[derive(Default)]
+struct Off {
+    said: AtomicBool,
+    told: tokio::sync::Notify,
+}
+
+impl Off {
+    fn call(&self) {
+        self.said.store(true, Ordering::Relaxed);
+        self.told.notify_waiters();
+    }
+}
+
+impl std::ops::Deref for Off {
+    type Target = AtomicBool;
+
+    fn deref(&self) -> &AtomicBool {
+        &self.said
+    }
+}
+
+/// The turn of a torrent to have its files read through, when no other's are being:
+/// or nothing, if that is called off while it waits, which is at once.
+async fn turn(reading: Arc<Semaphore>, off: &Off) -> io::Result<tokio::sync::OwnedSemaphorePermit> {
+    let called_off = || io::Error::new(io::ErrorKind::Interrupted, "the reading of the torrent's files was called off");
+    // Listening before looking: a call between the two is heard.
+    let told = off.told.notified();
+    tokio::pin!(told);
+    told.as_mut().enable();
+    if off.load(Ordering::Relaxed) {
+        return Err(called_off());
+    }
+    tokio::select! {
+        turn = reading.acquire_owned() => turn.map_err(|_| called_off()),
+        _ = told => Err(called_off()),
+    }
+}
+
+/// Does `work`, which opens the disk of a torrent, on a thread that may wait: and
+/// where that `reads` its files through, in its turn among the torrents of the client
+/// ([`READ_AT_ONCE`]), which it has until the work is done.
+fn in_turn<T: Send + 'static>(
+    reading: &Arc<Semaphore>,
+    off: &Arc<Off>,
+    reads: bool,
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> JoinHandle<io::Result<T>> {
+    let (reading, off) = (reading.clone(), off.clone());
+    tokio::spawn(async move {
+        let _turn = match reads {
+            true => Some(turn(reading, &off).await?),
+            false => None,
+        };
+        let done = tokio::task::spawn_blocking(work).await;
+        done.unwrap_or_else(|_| Err(io::Error::other("the disk's thread could not be started")))
+    })
 }
 
 /// Opens the disk of a torrent, on a thread that may wait.
@@ -1077,6 +1147,7 @@ impl Client {
             fetching: AtomicUsize::new(0),
             own: Mutex::default(),
             began: Instant::now(),
+            reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -1331,7 +1402,7 @@ impl Client {
         }
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
-        let off = Arc::new(AtomicBool::new(false));
+        let off = Arc::new(Off::default());
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
@@ -1370,8 +1441,8 @@ impl Client {
             // has just come, and goes on from there when they have been.
             Ok(Some((info, Opened::Later(with)))) => {
                 checking = Some((0, info.piece_count()));
-                let opened = info.clone();
-                What::Opening(info, tokio::task::spawn_blocking(move || open(opened, with)))
+                let (opened, off) = (info.clone(), with.off.clone());
+                What::Opening(info, in_turn(&self.shared.reading, &off, true, move || open(opened, with)))
             }
             Ok(None) => {
                 let fetch = Fetch::new(info_hash, &self.shared.config.torrent.client, Some(self.shared.port));
@@ -2386,7 +2457,7 @@ struct Running {
     /// Which of its disks the torrent has: one more each time its files are read again.
     disk: u32,
     /// The reading of its files is to be given up: it is being stopped.
-    off: Arc<AtomicBool>,
+    off: Arc<Off>,
     /// While its files are read to find what of it is here: how far that has come.
     checking: Option<(u32, u32)>,
     /// Its files are being read again, having been open already.
@@ -3215,7 +3286,7 @@ impl Running {
             self.go_back_to(self.lines.keys().copied().collect());
         }
         let (swarm, state, opened, with) = (self.swarm, self.state.clone(), info.clone(), self.open_with(self.start));
-        let opening = tokio::task::spawn_blocking(move || {
+        let opening = in_turn(&self.shared.reading, &self.off, self.start != Start::Journal, move || {
             keep_description(&state, &swarm, &bytes)?;
             if let Some(layers) = layers {
                 if !opened.holds_layers(&layers) {
@@ -3309,7 +3380,7 @@ impl Running {
         self.disk += 1;
         let (info, disk, with) = (whole.info.clone(), whole.disk.take(), self.open_with(Start::Check));
         let opened = info.clone();
-        let opening = tokio::task::spawn_blocking(move || {
+        let opening = in_turn(&self.shared.reading, &self.off, true, move || {
             // All that was asked of the disk is done, and safe, before the files are
             // read: what could not be made safe may read as if it were, being in the
             // system's keeping still, and is not to be written down as here for that.
@@ -4190,7 +4261,7 @@ impl Running {
     async fn wind_up(mut self, mut coming: mpsc::Receiver<Event>) {
         // Files that are being read to find what is here are read no further, from
         // now: it may be as long as reading all of them, and nothing is lost by it.
-        self.off.store(true, Ordering::Relaxed);
+        self.off.call();
         let completed = *self.phase.borrow() == Phase::Completed;
         self.phase.send_replace(Phase::Stopped { completed });
         // Told for certain, however much else the node has been told and not yet heard.
@@ -4278,6 +4349,40 @@ mod tests {
     use std::net::Ipv6Addr;
 
     use super::*;
+
+    #[tokio::test]
+    async fn the_files_of_one_torrent_at_a_time_are_read_through_and_a_wait_is_called_off_at_once() {
+        let reading = Arc::new(Semaphore::new(READ_AT_ONCE));
+        let (first, second, third) = (Arc::new(Off::default()), Arc::new(Off::default()), Arc::new(Off::default()));
+        let (begin, began) = std::sync::mpsc::channel::<()>();
+        let (go_on, gone_on) = std::sync::mpsc::channel::<()>();
+        // The first has its turn, and keeps it for as long as its work takes.
+        let reads = in_turn(&reading, &first, true, move || {
+            begin.send(()).unwrap();
+            gone_on.recv().map_err(io::Error::other)
+        });
+        tokio::task::spawn_blocking(move || began.recv().unwrap()).await.unwrap();
+        // The second waits, and is called off: it says so at once, having done nothing.
+        let waits = in_turn(&reading, &second, true, || -> io::Result<()> { panic!("it was called off") });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waits.is_finished());
+        second.call();
+        let called_off = tokio::time::timeout(Duration::from_secs(5), waits).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(called_off.kind(), io::ErrorKind::Interrupted);
+        // One called off before it asks does not wait at all; and what reads nothing
+        // through takes no turn.
+        third.call();
+        assert!(turn(reading.clone(), &third).await.is_err());
+        assert_eq!(in_turn(&reading, &third, false, || Ok(7)).await.unwrap().unwrap(), 7);
+        // The third waits its turn, which comes when the first is done.
+        let third = Arc::new(Off::default());
+        let next = in_turn(&reading, &third, true, || Ok(3));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!next.is_finished());
+        go_on.send(()).unwrap();
+        reads.await.unwrap().unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(5), next).await.unwrap().unwrap().unwrap(), 3);
+    }
 
     #[test]
     fn a_torrent_is_held_against_what_those_it_is_known_among_go_by() {

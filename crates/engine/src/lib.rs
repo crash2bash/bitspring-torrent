@@ -6,8 +6,6 @@
 //! (`torrent-drive` on `torrent-core`), does not appear in this crate's public interface,
 //! so the implementation can change without the apps noticing.
 
-// Read by nothing yet: the engine is put on it when the one under it is changed.
-#[cfg_attr(not(test), allow(dead_code))]
 mod before;
 mod care;
 mod engine;
@@ -22,6 +20,7 @@ mod session;
 mod settings;
 mod shares;
 mod stream;
+mod takeover;
 
 pub use care::{Priority, SeedRule};
 /// Whether a host, as an address has it written, is this machine or the local network by

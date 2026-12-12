@@ -182,11 +182,6 @@ fn read_at_most(path: &Path, most: u64) -> io::Result<Option<Vec<u8>>> {
 
 #[cfg(test)]
 mod tests {
-    use librqbit::{
-        AddTorrent, AddTorrentOptions, MakeProgress, MakeTorrentOptions, Session, SessionOptions,
-        SessionPersistenceConfig, make_torrent,
-    };
-
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
@@ -200,63 +195,42 @@ mod tests {
         hash.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// That engine itself is had to leave a session, with nobody to talk to, and what
-    /// it left is read: so what is read is what it writes, and not what is thought of it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn what_the_engine_before_this_one_leaves_is_read_as_it_left_it() {
+    /// What that engine itself left of a session, kept in `fixtures/before` as it wrote
+    /// it (with where the files were written over): a torrent of two files and three
+    /// pieces, its trackers in two tiers, added stopped where the first file was. So
+    /// what is read is what it wrote, and not what is thought of it.
+    #[test]
+    fn what_the_engine_before_this_one_left_is_read_as_it_left_it() {
+        const HASH: &str = "ff01542c569421e3e826415294f1e6fc532cdc18";
+        let torrent = include_bytes!("../fixtures/before/ff01542c569421e3e826415294f1e6fc532cdc18.torrent");
         let dir = scratch("left");
-        let (source, files, session_in) =
-            (dir.join("source/named"), dir.join("files/as it is called"), dir.join("session"));
-        fs::create_dir_all(source.join("b")).unwrap();
-        fs::write(source.join("a.bin"), vec![7; 40_000]).unwrap();
-        fs::write(source.join("b/c.bin"), vec![9; 5_000]).unwrap();
-        let tiers = vec![
-            vec!["http://127.0.0.1:1/first".to_owned(), "http://127.0.0.1:1/second".to_owned()],
-            vec!["http://127.0.0.1:1/third".to_owned()],
-        ];
-        let options =
-            MakeTorrentOptions { piece_length: Some(16 * 1024), trackers: tiers.clone(), ..Default::default() };
-        let made = make_torrent(&source, &options, &MakeProgress::default()).unwrap();
-        // Of its two files the first is where the torrent is added, and the second is
-        // not: two pieces of the three are here, the last having something of both.
-        fs::create_dir_all(&files).unwrap();
-        fs::copy(source.join("a.bin"), files.join("a.bin")).unwrap();
+        let files = dir.join("files/as it is called");
+        let folder = serde_json::to_string(&files).unwrap();
+        let list = include_str!("../fixtures/before/session.json").replace("\"{FILES}\"", &folder);
+        fs::write(dir.join("session.json"), list).unwrap();
+        fs::write(dir.join(format!("{HASH}.torrent")), torrent).unwrap();
+        fs::write(
+            dir.join(format!("{HASH}.bitv")),
+            include_bytes!("../fixtures/before/ff01542c569421e3e826415294f1e6fc532cdc18.bitv"),
+        )
+        .unwrap();
 
-        let options = SessionOptions {
-            dht: None,
-            listen: None,
-            disable_local_service_discovery: true,
-            fastresume: true,
-            persistence: Some(SessionPersistenceConfig::Json { folder: Some(session_in.clone()) }),
-            ..Default::default()
-        };
-        let session = Session::new_with_opts(dir.join("files"), options).await.unwrap();
-        let add = AddTorrentOptions {
-            paused: true,
-            overwrite: true,
-            output_folder: Some(files.to_string_lossy().into_owned()),
-            ..Default::default()
-        };
-        session.add_torrent(AddTorrent::from_bytes(made.bytes.clone()), Some(add)).await.unwrap();
-        let bits = session_in.join(format!("{}.bitv", hex(&made.info_hash.0)));
-        for _ in 0..600 {
-            if bits.exists() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        session.stop().await;
-
-        let before = read(&session_in).unwrap();
+        let before = read(&dir).unwrap();
         assert_eq!(before.unread, 0);
         let [left] = &before.torrents[..] else { panic!("one torrent was left: {before:?}") };
-        assert_eq!((left.order, left.info_hash, left.paused), (0, made.info_hash.0, true));
+        assert_eq!((left.order, hex(&left.info_hash).as_str(), left.paused), (0, HASH, true));
         assert_eq!(left.folder, files);
-        assert_eq!(left.trackers, tiers);
+        let tier = |urls: &[&str]| urls.iter().map(|url| (*url).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            left.trackers,
+            [tier(&["http://127.0.0.1:1/first", "http://127.0.0.1:1/second"]), tier(&["http://127.0.0.1:1/third"])]
+        );
         assert_eq!(left.web_seeds, Some(Vec::new()));
         assert_eq!(left.only_files, None);
-        assert_eq!(left.torrent(&session_in).unwrap().as_deref(), Some(&made.bytes[..]));
-        assert_eq!(had(&left.bits(&session_in).unwrap().unwrap(), made.pieces), Some(vec![true, true, false]));
+        assert_eq!(left.torrent(&dir).unwrap().as_deref(), Some(&torrent[..]));
+        // Of its two files the first was there, and the second was not: two pieces of
+        // the three, the last having something of both.
+        assert_eq!(had(&left.bits(&dir).unwrap().unwrap(), 3), Some(vec![true, true, false]));
         fs::remove_dir_all(dir).unwrap();
     }
 

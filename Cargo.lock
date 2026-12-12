@@ -5865,6 +5865,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
+ "chardetng",
  "chrono",
  "encoding_rs",
  "librqbit",

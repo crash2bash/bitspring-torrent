@@ -166,6 +166,9 @@ pub(crate) struct New {
     /// Files may be there already, from somewhere else: they are read before anything
     /// is fetched over them.
     pub unread: bool,
+    /// How it stood where it comes from, if it comes from a list of another's keeping:
+    /// what is shown of it until it runs here, which is when it is known.
+    pub stood: Option<Stood>,
 }
 
 /// A torrent of the list.
@@ -502,7 +505,8 @@ impl Session {
         if *self.closed.borrow() {
             return Err(CLOSED.to_owned());
         }
-        let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread } = new;
+        let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread, stood } =
+            new;
         if let Some(bytes) = &torrent {
             let read =
                 Metainfo::from_bytes(bytes, &Limits::default()).map_err(|e| format!("not a torrent's file: {e}"))?;
@@ -530,7 +534,7 @@ impl Session {
         let order = self.next.try_update(Ordering::Relaxed, Ordering::Relaxed, |next| next.checked_add(1));
         let order = order.map_err(|_| "there is no number left for another torrent")?;
         // Stopped until it has been started.
-        let (paused_until_started, stood) = (true, Stood::default());
+        let (paused_until_started, stood) = (true, stood.unwrap_or_default());
         let paused_now = paused_until_started;
         let kept =
             Kept { order, v1, v2, name, folder, paused: paused_now, trackers, web_seeds, wanted, given, unread, stood };
@@ -1403,6 +1407,7 @@ mod tests {
             wanted: Want::All,
             peers: Vec::new(),
             unread: false,
+            stood: None,
         }
     }
 

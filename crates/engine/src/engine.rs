@@ -34,6 +34,7 @@ use crate::{
     rss::{self, Feeds, Matcher},
     schedule::{self, Followed},
     session::{New, Session, Torrent, Want},
+    takeover,
     settings::Settings,
     shares::{self, Capacity, Claim, InLine},
     stream::{self, StreamServer},
@@ -300,6 +301,9 @@ impl Engine {
             }
             Err(e) => return Err(e).context("starting the BitTorrent session"),
         };
+        // The torrents the engine before this one left are taken into the list, the first
+        // time this one starts where that one ran: before anything looks at the list.
+        takeover::take_over(&session, &paths.state).await;
         let web = web_client(&settings)?;
 
         // Without it everything but playing from the app still works.
@@ -1023,6 +1027,7 @@ impl Engine {
             peers: r.peers.clone(),
             // What is there is read before anything is fetched over it.
             unread: !there.is_empty(),
+            stood: None,
         };
         let (t, already_present) = self.session.add(new).await.map_err(|why| anyhow!(why)).context("adding the torrent")?;
         self.resolved.lock().unwrap().remove(&r.id);
@@ -2979,6 +2984,61 @@ mod tests {
         assert_eq!(checked(1000, 9, 4), 1000);
         assert_eq!(checked(u64::MAX, 1, 2), u64::MAX / 2);
         assert_eq!(chosen_files(4, [3, 1, 9]), [false, true, false, true]);
+    }
+
+    /// An engine started where the engine before this one ran has that one's torrents in
+    /// its list, as they were left: here the one of `fixtures/before`, stopped, with two
+    /// of its three pieces by that engine's word. Started, its files are read.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_torrents_of_the_engine_before_are_in_the_list_of_this_one() {
+        const HASH: &str = "ff01542c569421e3e826415294f1e6fc532cdc18";
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-before", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, files) = (dir.join("state"), dir.join("files/as it is called"));
+        let old = state.join("session");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("a.bin"), vec![7; 40_000]).unwrap();
+        let folder = serde_json::to_string(&files).unwrap();
+        std::fs::write(old.join("session.json"), include_str!("../fixtures/before/session.json").replace("\"{FILES}\"", &folder)).unwrap();
+        std::fs::write(old.join(format!("{HASH}.torrent")), include_bytes!("../fixtures/before/ff01542c569421e3e826415294f1e6fc532cdc18.torrent")).unwrap();
+        std::fs::write(old.join(format!("{HASH}.bitv")), include_bytes!("../fixtures/before/ff01542c569421e3e826415294f1e6fc532cdc18.bitv")).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+
+        let row = engine.snapshot().torrents.into_iter().next().expect("the torrent that was left");
+        assert_eq!((row.id.as_str(), row.name.as_str(), row.state), (HASH, "named", TorrentState::Paused));
+        assert_eq!((row.progress_bytes, row.total_bytes), (32_768, 45_000));
+        assert_eq!(row.output_folder, files.to_string_lossy());
+        let details = engine.details(HASH).await.unwrap();
+        assert_eq!(details.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.bin", "b/c.bin"]);
+        assert_eq!(details.trackers.iter().map(|t| t.tier).collect::<Vec<_>>(), [0, 0, 1]);
+        // Started, its files are read before anything is asked of anybody: what is there
+        // is there, and it goes on to fetch the rest.
+        engine.resume(HASH).await.unwrap();
+        until("its files to be read", || engine.snapshot().torrents[0].check.is_some()).await;
+        let row = engine.snapshot().torrents.into_iter().next().unwrap();
+        assert_eq!((row.state, row.progress_bytes, row.total_bytes), (TorrentState::Downloading, 32_768, 45_000));
+        engine.shutdown().await;
+        drop(engine);
+
+        // And at the next start it is there as this engine left it, taken over no more.
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        assert_eq!(engine.snapshot().torrents.len(), 1);
+        engine.remove(HASH, false).await.unwrap();
+        engine.shutdown().await;
+        drop(engine);
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        assert!(engine.snapshot().torrents.is_empty(), "one taken out of the list does not come back");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Waits until it is so, for a while.
