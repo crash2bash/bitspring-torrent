@@ -503,8 +503,9 @@ pub struct Client {
     utp: bool,
     ipv6: bool,
     /// What is stopped in order when the client is closed: by whoever holds it, shared
-    /// or not ([`Client::close`]).
-    closing: std::sync::Mutex<Closing>,
+    /// or not ([`Client::close`]). Held throughout, so that a second who closes it is
+    /// done when the first is.
+    closing: tokio::sync::Mutex<Closing>,
 }
 
 /// What a client stops when it is closed, until it is.
@@ -1152,7 +1153,7 @@ impl Client {
             None => (None, None),
         };
         let forwarded = forward.as_ref().map(|forward| forward.state.clone());
-        let closing = std::sync::Mutex::new(Closing { dht: dht_task, forward, udp, udp6 });
+        let closing = tokio::sync::Mutex::new(Closing { dht: dht_task, forward, udp, udp6 });
         Ok(Client { shared, accepting, dht, lsd: local, forwarded, utp, ipv6, closing })
     }
 
@@ -1201,19 +1202,20 @@ impl Client {
         if let Some(lsd) = &self.lsd {
             lsd.abort();
         }
-        let closing = std::mem::take(&mut *self.closing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-        if let Some(forward) = closing.forward {
+        let mut closing = self.closing.lock().await;
+        if let Some(forward) = closing.forward.take() {
             forward.stop().await;
         }
-        if let (Some(commands), Some(task)) = (&self.shared.dht, closing.dht) {
+        if let (Some(commands), Some(task)) = (&self.shared.dht, closing.dht.as_mut()) {
             let _ = commands.send(Command::Stop).await;
             let _ = task.await;
+            closing.dht = None;
         }
         // Whoever is spoken with over uTP is told there is no such connection any more.
-        if let Some(udp) = closing.udp {
+        if let Some(udp) = closing.udp.take() {
             udp.stop().await;
         }
-        if let Some(udp) = closing.udp6 {
+        if let Some(udp) = closing.udp6.take() {
             udp.stop().await;
         }
     }
@@ -1509,8 +1511,7 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.accepting.abort();
-        let closing = self.closing.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(task) = &closing.dht {
+        if let Some(task) = &self.closing.get_mut().dht {
             task.abort();
         }
         if let Some(task) = &self.lsd {

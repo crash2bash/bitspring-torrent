@@ -183,6 +183,11 @@ pub struct Engine {
     /// then and what was wanted: drawn anew in a round of keeping order when that
     /// has changed, and not for each look at the list.
     maps: Mutex<HashMap<String, RowMap>>,
+    /// How many times files were chosen, counted over all torrents; and of each torrent,
+    /// the count at the last time its were. A map drawn of a choice before the last of
+    /// its torrent is drawn again, even where it was being drawn as the choice was made.
+    chosen: AtomicU64,
+    choices: Mutex<HashMap<String, u64>>,
     settings_file: PathBuf,
     /// What the session was started with; network settings changed since need a restart.
     started_with: Settings,
@@ -230,6 +235,8 @@ pub struct Engine {
 struct RowMap {
     have: u32,
     wanted: u64,
+    /// Of which choice of its files ([`Engine::chosen`]).
+    choice: u64,
     map: Vec<u8>,
 }
 
@@ -311,6 +318,8 @@ impl Engine {
             web,
             infos: Mutex::default(),
             maps: Mutex::default(),
+            chosen: AtomicU64::new(0),
+            choices: Mutex::default(),
             settings_file,
             started_with: settings.clone(),
             settings: RwLock::new(settings),
@@ -795,7 +804,7 @@ impl Engine {
 
     pub fn snapshot(&self) -> Snapshot {
         let all = self.all();
-        let stats: Vec<torrent_drive::Stats> = all.iter().map(|t| t.stats()).collect();
+        let (stats, counted): (Vec<torrent_drive::Stats>, Vec<(u64, u64)>) = all.iter().map(|t| t.stats_counted()).unzip();
         let mut torrents: Vec<TorrentSummary> = all.iter().zip(&stats).map(|(t, stats)| self.summarize(t, stats)).collect();
         torrents.sort_by_key(|t| t.order);
 
@@ -823,7 +832,7 @@ impl Engine {
         // What the torrents have done in this run, however often they were stopped: of one
         // that was taken out of the list, nothing any more.
         let sum = |of: fn(&torrent_drive::Stats) -> u64| stats.iter().map(of).sum::<u64>();
-        let (downloaded, uploaded) = all.iter().zip(&stats).map(|(t, s)| t.transferred(s)).fold((0, 0), |(d, u), (td, tu)| (d + td, u + tu));
+        let (downloaded, uploaded) = counted.iter().fold((0, 0), |(d, u), (td, tu)| (d + td, u + tu));
         Snapshot {
             feeds_unread,
             categories: settings.categories.clone(),
@@ -1233,6 +1242,7 @@ impl Engine {
         self.order.lock().unwrap().shares.remove(id);
         self.infos.lock().unwrap().remove(id);
         self.maps.lock().unwrap().remove(id);
+        self.choices.lock().unwrap().remove(id);
         self.disorder.notify_one();
         Ok(())
     }
@@ -1466,11 +1476,12 @@ impl Engine {
         let care = self.book.get(id);
         let chosen = chosen_files(info.files.len(), files.iter().copied());
         let wanted = chosen.iter().enumerate().map(|(f, &c)| if c { file_priority(&care, f) } else { SKIP }).collect();
-        self.session.set_files(&t, wanted).await.map_err(|why| anyhow!(why))?;
+        let set = self.session.set_files(&t, wanted).await.map_err(|why| anyhow!(why));
         // The row's map is of the files chosen: drawn again at the next round, though no
         // more of the torrent is here, nor more or less of it wanted, than before.
-        self.maps.lock().unwrap().remove(id);
-        Ok(())
+        let choice = self.chosen.fetch_add(1, Ordering::SeqCst) + 1;
+        self.choices.lock().unwrap().insert(id.to_owned(), choice);
+        set
     }
 
     // ---------------------------------------------------------------- limits and priorities
@@ -1790,7 +1801,11 @@ impl Engine {
                 continue;
             }
             let Some(info) = self.info_of(&t).await else { continue };
-            let drawn = self.maps.lock().unwrap().get(&id).is_some_and(|m| m.have == stats.have && m.wanted == stats.wanted);
+            // Taken before what is chosen is read: of a choice made meanwhile, the map is
+            // drawn again the next round.
+            let choice = self.chosen.load(Ordering::SeqCst);
+            let last = self.choices.lock().unwrap().get(&id).copied().unwrap_or(0);
+            let drawn = self.maps.lock().unwrap().get(&id).is_some_and(|m| m.have == stats.have && m.wanted == stats.wanted && m.choice >= last);
             if drawn {
                 continue;
             }
@@ -1801,7 +1816,7 @@ impl Engine {
                 let Some(have) = t.asked(async |h| h.have().await.ok()).await.flatten() else { continue };
                 row_map(&info, &t.kept().wanted, &have)
             };
-            self.maps.lock().unwrap().insert(id, RowMap { have: stats.have, wanted: stats.wanted, map });
+            self.maps.lock().unwrap().insert(id, RowMap { have: stats.have, wanted: stats.wanted, choice, map });
         }
     }
 
@@ -2595,11 +2610,13 @@ fn web_seed_entry(url: &str, state: WebSeedState) -> WebSeedEntry {
 /// stands where it says so: one that is stopped has none in the client, and is shown
 /// them all the same, asked nothing.
 fn tracker_rows(kept: &[Vec<String>], asked: &[Tracker], paused: bool) -> Vec<TrackerEntry> {
+    let by_url: HashMap<&str, &Tracker> = asked.iter().map(|t| (t.url.as_str(), t)).collect();
+    let listed: HashSet<&str> = kept.iter().flatten().map(String::as_str).collect();
     let mut rows: Vec<TrackerEntry> = kept
         .iter()
         .enumerate()
         .flat_map(|(tier, urls)| urls.iter().map(move |url| (tier, url)))
-        .map(|(tier, url)| match asked.iter().find(|t| t.url == *url) {
+        .map(|(tier, url)| match by_url.get(url.as_str()) {
             Some(tracker) => TrackerEntry { tier: tier as u32, ..tracker_entry(tracker, paused) },
             None => TrackerEntry {
                 url: url.clone(),
@@ -2615,7 +2632,7 @@ fn tracker_rows(kept: &[Vec<String>], asked: &[Tracker], paused: bool) -> Vec<Tr
         })
         .collect();
     // And any the client has that the list does not: of a tier of their own after the rest.
-    let more = asked.iter().filter(|t| !kept.iter().flatten().any(|url| *url == t.url));
+    let more = asked.iter().filter(|t| !listed.contains(t.url.as_str()));
     let next = kept.len() as u32;
     rows.extend(more.map(|t| TrackerEntry { tier: next + t.tier as u32, ..tracker_entry(t, paused) }));
     rows

@@ -274,7 +274,11 @@ impl Torrent {
 
     /// Why nothing can be asked of it: it is not in the client.
     fn not_here(&self) -> String {
-        let why = self.error().unwrap_or_else(|| "it is being started".to_owned());
+        let waits = self.paused() && self.kept().unread;
+        let why = self.error().unwrap_or_else(|| match waits {
+            true => "it is stopped, and its files are read when it is started".to_owned(),
+            false => "it is being started".to_owned(),
+        });
         format!("the torrent is not to be had as it stands: {why}")
     }
 
@@ -288,11 +292,25 @@ impl Torrent {
         *self.last.lock().unwrap() = stats;
     }
 
-    /// Bytes that came and were kept, and that were sent, in this run: `stats` being
-    /// how it stands ([`Torrent::stats`]), what it did each time it was in the client.
-    pub fn transferred(&self, stats: &Stats) -> (u64, u64) {
-        let before = *self.before.lock().unwrap();
-        (before.0 + stats.downloaded, before.1 + stats.uploaded)
+    /// How it stands ([`Torrent::stats`]), with the bytes that came and were kept, and
+    /// that were sent, in this run: each time it was in the client. The two are of one
+    /// moment: it is not stopped meanwhile, which would count what it did twice.
+    pub fn stats_counted(&self) -> (Stats, (u64, u64)) {
+        let counted = |before: (u64, u64), stats: &Stats| (before.0 + stats.downloaded, before.1 + stats.uploaded);
+        // Stopped by whoever holds it to write, and not while it is held to read.
+        if let Ok(here) = self.here.try_read()
+            && let Some(Here { handle, .. }) = here.as_ref()
+        {
+            let stats = handle.stats();
+            *self.last.lock().unwrap() = stats.clone();
+            let before = *self.before.lock().unwrap();
+            return (stats.clone(), counted(before, &stats));
+        }
+        // What it last stood at and what was counted before are changed together.
+        let before = self.before.lock().unwrap();
+        let stats = still(self.last.lock().unwrap().clone());
+        let counts = counted(*before, &stats);
+        (stats, counts)
     }
 
     /// Something asked of it as it is in the client, stopped or not: how its files
@@ -369,8 +387,8 @@ pub(crate) struct Session {
     /// been, and those being taken away, until nothing is kept of them: each by what
     /// it goes by among peers. One of these is not added meanwhile.
     busy: Mutex<HashSet<[u8; 20]>>,
-    /// Held by each looking at a link's torrent, and whole by the closing of the
-    /// list, which waits so for each of them to be done.
+    /// Held by each looking at a link's torrent and each adding of one, and whole by
+    /// the closing of the list, which waits so for each of them to be done.
     looking: tokio::sync::RwLock<()>,
     /// Whether the list is closed: nothing is looked at from then.
     closed: tokio::sync::watch::Sender<bool>,
@@ -478,6 +496,12 @@ impl Session {
     }
 
     async fn add_now(&self, new: New) -> Result<(Arc<Torrent>, bool), String> {
+        // Nothing is added to a list that is closed, nor to a client that is being: one
+        // that is being added is, before the list is.
+        let _adding = self.looking.read().await;
+        if *self.closed.borrow() {
+            return Err(CLOSED.to_owned());
+        }
         let New { torrent, mut hash, mut name, trackers, web_seeds, folder, paused, wanted, peers, unread } = new;
         if let Some(bytes) = &torrent {
             let read =
@@ -870,6 +894,7 @@ impl Session {
         if here.as_ref().is_some_and(|is| is.handle.stats().error.is_some())
             && let Some(Here { handle, .. }) = here.take()
         {
+            torrent.stopped(handle.stats());
             handle.stop().await;
         }
         let read = match here.as_ref() {
@@ -1144,15 +1169,19 @@ impl Session {
             handle.stop().await;
         }
         let (kept, hash, given) = (torrent.kept(), torrent.hash, self.given(&torrent.hash));
+        // One that is stopped, and whose files are to be read before what is in them is
+        // taken for its own, is not in the client until it is started or that is asked:
+        // what was written down of it is not to be believed meanwhile, and nothing of
+        // it is to be read by whoever plays its files. It stands as it last stood.
+        if kept.unread && quiet && !read {
+            return Ok(());
+        }
         let was_given = kept.given;
         let info = tokio::task::spawn_blocking(move || read_given(&given, hash, was_given));
         let info = info.await.map_err(|e| e.to_string())??;
         // Files that were to be read are read before anything is fetched over them,
-        // behind the torrent, which is added meanwhile and says how far that has come:
-        // when it is started, or when that is asked of one that is stopped. Otherwise a
-        // stopped one is taken as what was written down says, which a reading called
-        // off leaves as it was; and it is read when it is started.
-        let start = if kept.unread && (read || !quiet) { Start::CheckInBackground } else { Start::Journal };
+        // behind the torrent, which is added meanwhile and says how far that has come.
+        let start = if kept.unread { Start::CheckInBackground } else { Start::Journal };
         let add = Add {
             info: info.map(Arc::new),
             info_hash: hash,
