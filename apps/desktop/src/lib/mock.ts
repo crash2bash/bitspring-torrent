@@ -276,6 +276,7 @@ let settings: Settings = {
   seed_in_background: false,
   peers_per_torrent: null,
   proxy: null,
+  network: null,
   video_player: null,
 };
 

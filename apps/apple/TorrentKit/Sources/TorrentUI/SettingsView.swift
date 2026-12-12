@@ -14,6 +14,7 @@ public struct SettingsView: View {
     @State private var ratio = ""
     @State private var minutes = ""
     @State private var proxy = ""
+    @State private var network = ""
 
     public init(model: AppModel) {
         self.model = model
@@ -90,6 +91,13 @@ public struct SettingsView: View {
                             toggle(s.t("settings.lsd"), s.t("settings.lsdHint"), \.localDiscovery)
                             TextField(s.t("settings.proxy"), text: $proxy, prompt: Text(verbatim: "socks5://host:port"))
                                 .onSubmit { model.change { $0.proxy = proxy.trimmingCharacters(in: .whitespaces).isEmpty ? nil : proxy } }
+                            TextField(s.t("settings.network"), text: $network, prompt: Text(verbatim: "utun4, wg0, Wi-Fi"))
+                                .autocorrectionDisabled()
+                                .help(s.t("settings.networkHint"))
+                                .onSubmit {
+                                    let name = network.trimmingCharacters(in: .whitespaces)
+                                    model.change { $0.network = name.isEmpty ? nil : name }
+                                }
                         } footer: {
                             Text(s.t("settings.restartNote")).foregroundStyle(.secondary)
                         }
@@ -108,6 +116,7 @@ public struct SettingsView: View {
                     ratio = settings.seedRatio.map { String(format: "%g", $0) } ?? ""
                     minutes = settings.seedMinutes.map { "\($0)" } ?? ""
                     proxy = settings.proxy ?? ""
+                    network = settings.network ?? ""
                 }
             } else {
                 ProgressView().padding(60)

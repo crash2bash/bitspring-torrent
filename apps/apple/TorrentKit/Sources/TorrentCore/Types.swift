@@ -220,6 +220,9 @@ public struct SessionSummary: Codable, Sendable, Hashable {
     public var ownAddresses: [OwnAddress]
     public var peersPassedOver: UInt64
     public var providerNat: Bool
+    /// The one network everything goes by is away: nothing is sent, nobody can come.
+    /// (Nothing, from an engine that has no such rule.)
+    public var networkAway: Bool? = nil
 }
 
 public struct Category: Codable, Sendable, Hashable, Identifiable {
@@ -380,6 +383,8 @@ public struct Settings: Codable, Sendable, Hashable {
     public var seedInBackground: Bool
     public var peersPerTorrent: Int?
     public var proxy: String?
+    /// Everything goes by this network and no other (a VPN's, by the system's name for it).
+    public var network: String? = nil
     public var videoPlayer: String?
 
     // Optionals are written as null, not left out: the engine reads a missing one as its
@@ -410,6 +415,7 @@ public struct Settings: Codable, Sendable, Hashable {
         try c.encode(seedInBackground, forKey: .seedInBackground)
         try c.encode(peersPerTorrent, forKey: .peersPerTorrent)
         try c.encode(proxy, forKey: .proxy)
+        try c.encode(network, forKey: .network)
         try c.encode(videoPlayer, forKey: .videoPlayer)
     }
 }

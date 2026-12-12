@@ -244,7 +244,7 @@ export interface TorrentSummary {
 
 /** Why nothing is coming to a torrent that is downloading. */
 export interface Holdup {
-  why: "no_peers" | "nobody_has_it" | "all_choking" | "peers_silent";
+  why: "no_peers" | "nobody_has_it" | "all_choking" | "peers_silent" | "network_away";
   /** The pieces no peer has, or the peers that do not send or answer; 0 of nobody. */
   count: number;
 }
@@ -378,6 +378,8 @@ export interface SessionSummary {
   /** The router is behind another NAT, a provider's as a rule: nobody on the internet can
       connect to us, whatever port it forwards. */
   provider_nat: boolean;
+  /** The one network everything goes by is away: nothing is sent, nobody can come. */
+  network_away?: boolean;
 }
 
 /** One of the addresses we are seen at, and what says so. */
@@ -487,6 +489,9 @@ export interface Settings {
   seed_in_background: boolean;
   peers_per_torrent: number | null;
   proxy: string | null;
+  /** Everything goes by this network and no other (a VPN's, by the system's name for
+      it); null for whichever the system sends by. */
+  network?: string | null;
   /** The program videos are watched in; null for BitSpring Video wherever it is installed. */
   video_player: string | null;
 }

@@ -15,7 +15,7 @@ use std::{
 use socket2::{Domain, Socket, Type};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, UdpSocket},
+    net::UdpSocket,
     sync::{oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout, timeout_at},
@@ -27,7 +27,7 @@ use torrent_core::{
     webseed::{self, Chunked},
 };
 
-use crate::announce::AGENT;
+use crate::{announce::AGENT, net::Net};
 
 /// How a client asks its router to let peers in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,17 +144,6 @@ impl Drop for Forwarding {
     }
 }
 
-/// The address this machine goes out into the world by. Nothing is sent to find out: the
-/// system is asked which it would send from.
-fn out_by() -> Option<Ipv4Addr> {
-    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(ip) if !ip.is_unspecified() => Some(ip),
-        _ => None,
-    }
-}
-
 /// Asks the router something by NAT-PMP, and waits for the answer `wanted`: from the
 /// router, and nobody else.
 async fn asked(
@@ -213,13 +202,14 @@ async fn natpmp_port(
 }
 
 async fn natpmp(
+    net: &Net,
     local: Ipv4Addr,
     gateway: SocketAddrV4,
     port: u16,
     udp: bool,
     held: &mut Vec<Held>,
 ) -> Result<(Option<Ipv4Addr>, Duration), String> {
-    let socket = UdpSocket::bind((local, 0)).await.map_err(|error| error.to_string())?;
+    let socket = net.udp((local, 0).into()).await.map_err(|error| error.to_string())?;
     let mut lifetime = natpmp_port(&socket, local, gateway, Protocol::Tcp, port, held).await?;
     // Peers come over TCP whatever comes of the rest: a router that will not let
     // the same port through over UDP still lets them in.
@@ -243,9 +233,10 @@ async fn natpmp(
 
 /// The socket gateways are searched for from: out by the network asked for, and not
 /// far past it.
-fn searching(local: Ipv4Addr) -> io::Result<UdpSocket> {
+fn searching(net: &Net, local: Ipv4Addr) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(socket2::Protocol::UDP))?;
-    socket.bind(&SocketAddrV4::new(local, 0).into())?;
+    let at = net.hold(&socket, (local, 0).into())?;
+    socket.bind(&at.into())?;
     socket.set_multicast_if_v4(&local)?;
     socket.set_multicast_loop_v4(true)?;
     socket.set_multicast_ttl_v4(2)?;
@@ -261,8 +252,8 @@ struct Search {
 }
 
 impl Search {
-    async fn begin(local: Ipv4Addr, group: SocketAddrV4) -> Result<Search, String> {
-        let socket = searching(local).map_err(|error| error.to_string())?;
+    async fn begin(net: &Net, local: Ipv4Addr, group: SocketAddrV4) -> Result<Search, String> {
+        let socket = searching(net, local).map_err(|error| error.to_string())?;
         for target in portmap::TARGETS {
             socket.send_to(&portmap::search(target, group), group).await.map_err(|error| error.to_string())?;
         }
@@ -294,11 +285,11 @@ impl Search {
 
 /// Says something to a gateway over HTTP and reads what it answers: how it went, and
 /// the body, up to the longest a gateway's may be.
-async fn talk(url: &HttpUrl<'_>, request: &[u8]) -> Result<(u16, Vec<u8>), String> {
+async fn talk(net: &Net, url: &HttpUrl<'_>, request: &[u8]) -> Result<(u16, Vec<u8>), String> {
     let said = |error: io::Error| error.to_string();
     // An address, and no name: it was looked at before it came here.
     let at: IpAddr = url.host.parse().map_err(|_| "not an address".to_owned())?;
-    let mut stream = TcpStream::connect((at, url.port)).await.map_err(said)?;
+    let mut stream = net.tcp(SocketAddr::new(at, url.port)).await.map_err(said)?;
     stream.write_all(request).await.map_err(said)?;
     let mut bytes = Vec::new();
     let mut some = [0; 4096];
@@ -365,17 +356,17 @@ impl No {
 }
 
 /// Writes to what lets ports through, and reads what it answers.
-async fn exchange(service: &Service, action: &str, with: &[(&str, String)]) -> Result<(u16, Vec<u8>), No> {
+async fn exchange(net: &Net, service: &Service, action: &str, with: &[(&str, String)]) -> Result<(u16, Vec<u8>), No> {
     let unwritten = |why: &str| No::Said(None, why.to_owned());
     let letter = portmap::letter(service, action, with, AGENT).ok_or_else(|| unwritten("nothing it could read"))?;
     let url = HttpUrl::parse(&service.control).ok_or_else(|| unwritten("nowhere to write to"))?;
-    let answer = timeout(TALKED_WITHIN, talk(&url, &letter)).await;
+    let answer = timeout(TALKED_WITHIN, talk(net, &url, &letter)).await;
     answer.map_err(|_| No::Silent("it does not answer".to_owned()))?.map_err(No::Silent)
 }
 
 /// Writes to what lets ports through, to have it do something.
-async fn write(service: &Service, action: &str, with: &[(&str, String)]) -> Result<Option<Ipv4Addr>, No> {
-    let (status, body) = exchange(service, action, with).await?;
+async fn write(net: &Net, service: &Service, action: &str, with: &[(&str, String)]) -> Result<Option<Ipv4Addr>, No> {
+    let (status, body) = exchange(net, service, action, with).await?;
     portmap::answer(action, status, &body).map_err(|error| match error {
         portmap::Error::Gateway(code) => No::Said(Some(code), error.to_string()),
         error => No::Said(None, error.to_string()),
@@ -385,6 +376,7 @@ async fn write(service: &Service, action: &str, with: &[(&str, String)]) -> Resu
 /// Has what lets ports through in a gateway let ours through: the address the gateway
 /// says the world knows it by, and for how long.
 async fn through(
+    net: &Net,
     service: &Service,
     local: Ipv4Addr,
     port: u16,
@@ -397,11 +389,11 @@ async fn through(
         if !hold(held, holding.clone()) {
             return Err("too many gateways have been asked".to_owned());
         }
-        let mut add = write(service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
+        let mut add = write(net, service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
         // One that lets ports through only for ever is asked for that.
         if matches!(add, Err(No::Said(Some(portmap::ONLY_FOR_EVER), _))) && lease != 0 {
             lease = 0;
-            add = write(service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
+            add = write(net, service, "AddPortMapping", &portmap::to_add(protocol, port, local, lease, WHAT)).await;
         }
         if let Err(no) = add {
             // It said no: the port is not ours, and whoever's it is keeps it. Where
@@ -417,20 +409,20 @@ async fn through(
             return Err(no.why());
         }
     }
-    let address = write(service, "GetExternalIPAddress", &[]).await.ok().flatten();
+    let address = write(net, service, "GetExternalIPAddress", &[]).await.ok().flatten();
     let lasts = if lease == 0 { LATEST * 2 } else { Duration::from_secs(u64::from(lease)) };
     Ok((address, lasts))
 }
 
 /// What in a gateway lets ports through, by what the gateway says of itself at `location`.
-async fn described(location: &str) -> Result<Vec<Service>, String> {
+async fn described(net: &Net, location: &str) -> Result<Vec<Service>, String> {
     let url = HttpUrl::parse(location).ok_or("nowhere a gateway is")?;
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {AGENT}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
         url.path,
         url.host_line()
     );
-    let said = timeout(TALKED_WITHIN, talk(&url, request.as_bytes())).await;
+    let said = timeout(TALKED_WITHIN, talk(net, &url, request.as_bytes())).await;
     let (status, description) = said.map_err(|_| "it does not answer".to_owned())??;
     if status != 200 {
         return Err(format!("it answers {status}"));
@@ -441,13 +433,14 @@ async fn described(location: &str) -> Result<Vec<Service>, String> {
 /// Asks to be let in, one way and then the other. Who let us, and for how long it
 /// lasts. Whatever was asked for on the way is in `held`, let in or not.
 async fn attempt(
+    net: &Net,
     config: &ForwardConfig,
     trust: Trust,
     port: u16,
     udp: bool,
     held: &mut Vec<Held>,
 ) -> Result<(Forwarded, Duration), String> {
-    let local = config.interface.or_else(out_by).ok_or("this machine is on no network")?;
+    let local = config.interface.or_else(|| net.out_by()).ok_or("this machine is on no network")?;
     // On a network of somebody's own, there is a router to ask. With an address anybody
     // can come to, there is nothing to ask for.
     if !portmap::a_router(IpAddr::V4(local), trust) {
@@ -458,19 +451,19 @@ async fn attempt(
     let gateway = config.natpmp.unwrap_or(usual);
     let mut why = String::new();
     if *gateway.ip() != local || config.natpmp.is_some() {
-        match natpmp(local, gateway, port, udp, held).await {
+        match natpmp(net, local, gateway, port, udp, held).await {
             Ok((address, lasts)) => return Ok((Forwarded { by: By::NatPmp, address, port }, lasts)),
             Err(error) => why = error,
         }
     }
-    let mut search = Search::begin(local, config.ssdp).await?;
+    let mut search = Search::begin(net, local, config.ssdp).await?;
     loop {
         let found = search.more(trust).await;
         if found.is_empty() {
             break;
         }
         for location in found {
-            if let Some(let_in) = through_one(&location, local, port, udp, held, &mut why).await {
+            if let Some(let_in) = through_one(net, &location, local, port, udp, held, &mut why).await {
                 return Ok(let_in);
             }
         }
@@ -480,6 +473,7 @@ async fn attempt(
 
 /// Asks one gateway, by where what it says of itself is. Why not, where it would not.
 async fn through_one(
+    net: &Net,
     location: &str,
     local: Ipv4Addr,
     port: u16,
@@ -487,7 +481,7 @@ async fn through_one(
     held: &mut Vec<Held>,
     why: &mut String,
 ) -> Option<(Forwarded, Duration)> {
-    let services = match described(location).await {
+    let services = match described(net, location).await {
         Ok(services) if services.is_empty() => {
             *why = "it lets no ports through".to_owned();
             return None;
@@ -500,7 +494,7 @@ async fn through_one(
     };
     // What a gateway has first is not always what it uses: the rest are tried too.
     for service in services {
-        match through(&service, local, port, udp, held).await {
+        match through(net, &service, local, port, udp, held).await {
             Ok((address, lasts)) => return Some((Forwarded { by: By::Upnp, address, port }, lasts)),
             Err(error) => *why = error,
         }
@@ -509,10 +503,10 @@ async fn through_one(
 }
 
 /// Tells a router we are done with a port of its.
-async fn release(held: Held, port: u16) {
+async fn release(net: Net, held: Held, port: u16) {
     match held {
         Held::NatPmp { local, gateway, protocol } => {
-            let Ok(socket) = UdpSocket::bind((local, 0)).await else { return };
+            let Ok(socket) = net.udp((local, 0).into()).await else { return };
             let gone = |answer: &NatPmp| matches!(answer, NatPmp::Mapped { protocol: of, .. } if *of == protocol);
             let _ = asked(&socket, gateway, &portmap::natpmp_map(protocol, port, 0, 0), gone).await;
         }
@@ -520,9 +514,10 @@ async fn release(held: Held, port: u16) {
             // A gateway is told which port to stop sending on, and not whose: so it is
             // asked whose first, and only what is sent on to us is given back.
             let which = portmap::to_delete(protocol, port);
-            let Ok((status, body)) = exchange(&service, "GetSpecificPortMappingEntry", &which).await else { return };
+            let found = exchange(&net, &service, "GetSpecificPortMappingEntry", &which).await;
+            let Ok((status, body)) = found else { return };
             if portmap::sent_on_to(status, &body) == Ok((local, port)) {
-                let _ = write(&service, "DeletePortMapping", &which).await;
+                let _ = write(&net, &service, "DeletePortMapping", &which).await;
             }
         }
     }
@@ -530,7 +525,7 @@ async fn release(held: Held, port: u16) {
 
 /// Starts asking the router to let peers in at `port`, over TCP and with `udp` over UDP
 /// as well, and goes on asking for as long as the client is there.
-pub(crate) fn start(config: ForwardConfig, trust: Trust, port: u16, udp: bool) -> Forwarding {
+pub(crate) fn start(net: Net, config: ForwardConfig, trust: Trust, port: u16, udp: bool) -> Forwarding {
     let (state, watched) = watch::channel(None);
     let (stop, mut stopped) = oneshot::channel();
     let task = tokio::spawn(async move {
@@ -538,7 +533,7 @@ pub(crate) fn start(config: ForwardConfig, trust: Trust, port: u16, udp: bool) -
         loop {
             let wait = tokio::select! {
                 _ = &mut stopped => break,
-                answer = attempt(&config, trust, port, udp, &mut held) => match answer {
+                answer = attempt(&net, &config, trust, port, udp, &mut held) => match answer {
                     Ok((forwarded, lasts)) => {
                         state.send_replace(Some(forwarded));
                         (lasts / 2).clamp(SOONEST, LATEST)
@@ -556,7 +551,8 @@ pub(crate) fn start(config: ForwardConfig, trust: Trust, port: u16, udp: bool) -
         }
         // Each is told at once, so that one that is slow to answer does not keep the
         // others from hearing; and none is waited for long.
-        let mut telling: Vec<JoinHandle<()>> = held.into_iter().map(|held| tokio::spawn(release(held, port))).collect();
+        let mut telling: Vec<JoinHandle<()>> =
+            held.into_iter().map(|held| tokio::spawn(release(net.clone(), held, port))).collect();
         let told = async {
             for one in &mut telling {
                 let _ = one.await;

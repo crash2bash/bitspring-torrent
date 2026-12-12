@@ -82,6 +82,10 @@ pub struct Settings {
     pub peers_per_torrent: Option<usize>,
     /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
     pub proxy: Option<String>,
+    /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
+    /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,
+    /// nobody can come and nothing is asked of the web; torrents go on when it is back.
+    pub network: Option<String>,
     /// The program a video is played in while it downloads (it is started with the stream's
     /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
     /// this; starting the player is the app's business.
@@ -115,6 +119,7 @@ impl Default for Settings {
             seed_in_background: false,
             peers_per_torrent: None,
             proxy: None,
+            network: None,
             video_player: None,
         }
     }
@@ -190,6 +195,12 @@ impl Settings {
             || self.announce_every_tier != new.announce_every_tier
             || self.peers_per_torrent != new.peers_per_torrent
             || self.proxy != new.proxy
+            || self.network() != new.network()
+    }
+
+    /// The one network everything goes by, if one is named.
+    pub fn network(&self) -> Option<&str> {
+        self.network.as_deref().map(str::trim).filter(|name| !name.is_empty())
     }
 }
 

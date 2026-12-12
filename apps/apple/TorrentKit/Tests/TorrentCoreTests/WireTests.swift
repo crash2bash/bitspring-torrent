@@ -38,10 +38,11 @@ import Testing
     let held = try row(state: "downloading", #","away":false,"holdup":{"why":"all_choking","count":4}"#)
     #expect(held.holdup == Holdup(why: "all_choking", count: 4) && !held.isAway)
     let (en, ru) = (Strings(folder: locales, pick: "en"), Strings(folder: locales, pick: "ru"))
-    for why in ["no_peers", "nobody_has_it", "all_choking", "peers_silent"] {
+    for why in ["no_peers", "nobody_has_it", "all_choking", "peers_silent", "network_away"] {
         #expect(en.has("holdup.\(why)") && ru.t("holdup.\(why)") != en.t("holdup.\(why)"))
     }
     #expect(ru.t("state.away") == "Диск не подключён" && ru.has("away.waits"))
+    #expect(ru.has("status.networkAway") && ru.has("status.networkAwayHint") && ru.has("settings.network") && ru.has("settings.networkHint"))
     let away = try row(state: "error", #","away":true,"holdup":null"#)
     #expect(away.isAway && away.holdup == nil)
     #expect(try !row(state: "paused", #","away":true"#).isAway)

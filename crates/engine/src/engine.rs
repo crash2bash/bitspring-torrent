@@ -311,7 +311,7 @@ impl Engine {
             care.files.keys().map(|&file| (file, file_priority(&care, file))).collect()
         };
         takeover::take_over(&session, &paths.state, levels).await;
-        let web = web_client(&settings)?;
+        let web = web_client(&settings, None)?;
 
         // Without it everything but playing from the app still works.
         let streams = match stream::serve(session.clone()).await {
@@ -780,7 +780,7 @@ impl Engine {
 
     /// What a feed has now, read.
     async fn fetch_feed(&self, url: &str) -> anyhow::Result<rss::Parsed> {
-        let response = self.web.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking the feed")?;
+        let response = self.web()?.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking the feed")?;
         anyhow::ensure!(response.status().is_success(), "the server answered {}", response.status());
         anyhow::ensure!(response.content_length().is_none_or(|n| n as usize <= FEED_LARGEST), "the feed is larger than {} MiB", FEED_LARGEST >> 20);
         // Read a piece at a time and given up on as soon as it is too large: a server that
@@ -866,6 +866,7 @@ impl Engine {
                 own_addresses: own_addresses.clone(),
                 peers_passed_over: client.peers_passed_over(),
                 provider_nat: client.router_hides_its_address() || own_addresses.iter().any(|a| a.router && a.inner),
+                network_away: client.only_by_there() == Some(false),
             },
         }
     }
@@ -1155,7 +1156,7 @@ impl Engine {
 
     /// A .torrent file from an address on the web.
     async fn fetch_torrent(&self, url: &str) -> anyhow::Result<Vec<u8>> {
-        let response = self.web.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking for the torrent")?;
+        let response = self.web()?.get(url).timeout(FEED_TIMEOUT).send().await.map_err(|e| e.without_url()).context("asking for the torrent")?;
         anyhow::ensure!(response.status().is_success(), "the server answered {}", response.status());
         let too_large = || anyhow!("the answer is larger than a .torrent file is, {} MiB", LARGEST_TORRENT_FILE >> 20);
         if response.content_length().is_some_and(|n| n as usize > LARGEST_TORRENT_FILE) {
@@ -2181,6 +2182,15 @@ impl Engine {
         self.session.get(&hash).context("no such torrent")
     }
 
+    /// What feeds and the addresses of .torrent files are asked through: by the one
+    /// network everything goes by, where there is one, as it is now; and nothing is
+    /// asked while that is away. (A name is still asked after by the system.)
+    fn web(&self) -> anyhow::Result<reqwest::Client> {
+        let Some(network) = self.started_with.network() else { return Ok(self.web.clone()) };
+        anyhow::ensure!(self.session.client().only_by_there() != Some(false), NETWORK_AWAY);
+        web_client(&self.started_with, Some(network))
+    }
+
     fn summarize(&self, t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         let mut s = summarize(t, stats);
         let care = self.book.get(&s.id);
@@ -2197,6 +2207,9 @@ impl Engine {
         }
         if s.state != TorrentState::Downloading {
             s.holdup = None;
+        } else if s.download_speed == 0 && self.session.client().only_by_there() == Some(false) {
+            // With the one network everything goes by away, that is why nothing comes.
+            s.holdup = Some(Holdup { why: HoldupWhy::NetworkAway, count: 0 });
         }
         s.in_order = care.in_order;
         (s.uploaded_bytes, s.seeded_secs) = self.counted(&s.id);
@@ -2391,6 +2404,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
         transport: if s.utp { Transport::Both } else { Transport::Tcp },
         limits: SpeedLimits::of(down.unwrap_or(0), up.unwrap_or(0)),
         proxy,
+        only_by: s.network().map(str::to_owned),
         ..Config::default()
     };
     if let Some(peers) = s.peers_per_torrent {
@@ -2399,10 +2413,49 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
     Ok(config)
 }
 
+/// Why nothing is asked of the web while the one network everything goes by is away.
+const NETWORK_AWAY: &str = "the network everything is to go by is not there";
+
 /// What feeds and the addresses of .torrent files are asked through: the proxy of the
-/// settings, if there is one.
-fn web_client(s: &Settings) -> anyhow::Result<reqwest::Client> {
+/// settings, if there is one, and by `network` and no other, if one is given.
+fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut client = reqwest::Client::builder().user_agent(CLIENT_NAME);
+    if let Some(name) = network {
+        // By its name where a socket is held to a network by that, each time one is
+        // made; and elsewhere by an address the network has now.
+        #[cfg(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        ))]
+        {
+            client = client.interface(name);
+        }
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "fuchsia",
+            target_os = "illumos",
+            target_os = "ios",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "solaris",
+            target_os = "tvos",
+            target_os = "visionos",
+            target_os = "watchos",
+        )))]
+        {
+            let there = torrent_drive::network(name).context(NETWORK_AWAY)?;
+            let ours = there.v4.map(std::net::IpAddr::from).or(there.v6.map(std::net::IpAddr::from));
+            client = client.local_address(ours.context(NETWORK_AWAY)?);
+        }
+    }
     if let Some(proxy) = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
         client = client.proxy(reqwest::Proxy::all(proxy).context("the proxy in the settings")?);
     }
@@ -3168,6 +3221,53 @@ mod tests {
         assert_eq!(serde_json::to_value(nobody).unwrap(), serde_json::json!({"why": "no_peers", "count": 0}));
         engine.pause(&added.id).await.unwrap();
         assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// With a network named that everything is to go by, and that network away: the
+    /// engine is an engine all the same, says so of itself and of a torrent that is to
+    /// be fetched, has no port for anybody to come to and asks nothing of the web.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_one_network_away_that_is_said_and_nothing_is_asked_or_sent() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-network", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(source.join("film.mkv"), vec![9; 100_000]).unwrap();
+        let (file, _) = torrent_drive::make(&source, torrent_drive::Making::default(), |_, _| true).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.network = Some(" bs-none0 ".to_owned());
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            assert_eq!(config.only_by.as_deref(), Some("bs-none0"));
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let session = engine.snapshot().session;
+        assert!(session.network_away);
+        let port = session.listen_port.unwrap();
+        assert!(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err(), "nobody can come");
+        engine.add(AddSource::File(file), AddOptions::default()).await.unwrap();
+        let first = |e: &Engine| e.snapshot().torrents.first().map(|t| (t.state, t.holdup));
+        let away = Holdup { why: HoldupWhy::NetworkAway, count: 0 };
+        until("it to say that the network is away", || first(&engine) == Some((TorrentState::Downloading, Some(away)))).await;
+        assert_eq!(serde_json::to_value(away).unwrap(), serde_json::json!({"why": "network_away", "count": 0}));
+        // Nothing is asked of the web: not of a server on this machine, either.
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let link = format!("http://127.0.0.1:{}/a.torrent", listener.local_addr().unwrap().port());
+        let refused = engine.add(AddSource::Link(link), AddOptions::default()).await.unwrap_err();
+        assert!(format!("{refused:#}").contains("is not there"), "{refused:#}");
+        let came = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(came.is_err(), "nobody came to the server");
+        // Another network is a thing to start again for, and the same one is not.
+        let mut other = engine.settings();
+        assert!(!engine.started_with.needs_restart(&other));
+        other.network = Some("bs-none1".to_owned());
+        assert!(engine.started_with.needs_restart(&other));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

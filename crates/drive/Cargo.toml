@@ -25,6 +25,19 @@ rustls-platform-verifier = "0.7"
 # ask for. (It is built already, for what the others here are built on.)
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# The number the system knows a network by, for a socket that is to be held to it: what
+# neither the standard library nor the two above have. (It is built already.)
+libc = "0.2"
+
+# The networks of the machine and their addresses, for the same on Windows, where a
+# socket is held to a network by an address of it. (It is built already.)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
 
 [dev-dependencies]
 # A key and a certificate made anew for each run of the test of trackers over TLS.

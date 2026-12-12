@@ -314,6 +314,13 @@ public sealed partial class SettingsPage : UserControl
             model.Change(st => st with { Proxy = v.Length == 0 ? null : v });
         };
         Add(Card("", S.T("settings.proxy"), null, proxy));
+        var network = new TextBox { Text = s.Network ?? "", Width = 260, PlaceholderText = "Wi-Fi, Ethernet 2" };
+        network.LostFocus += (_, _) =>
+        {
+            var v = network.Text.Trim();
+            model.Change(st => st with { Network = v.Length == 0 ? null : v });
+        };
+        Add(Card("", S.T("settings.network"), S.T("settings.networkHint"), network));
         Group(S.T("details.trackers"));
         Add(Card("", S.T("settings.everyTier"), S.T("settings.everyTierHint"), Switch(s.AnnounceEveryTier, (st, on) => st with { AnnounceEveryTier = on })));
         Add(Card("", S.T("settings.everyTracker"), S.T("settings.everyTrackerHint"), Switch(s.AnnounceEveryTracker, (st, on) => st with { AnnounceEveryTracker = on })));

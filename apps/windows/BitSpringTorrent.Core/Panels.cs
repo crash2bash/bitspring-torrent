@@ -266,8 +266,9 @@ public sealed class SessionPanel : Observable
         (Up, UpUnit) = Parts(x.UploadSpeed, s);
         DownOf = x.DownloadLimit is { } dl ? s.T("mac.of", ("limit", Format.Rate(dl, s))) : s.T("limit.none");
         UpOf = x.UploadLimit is { } ul ? s.T("mac.of", ("limit", Format.Rate(ul, s))) : s.T("limit.none");
-        Port = x.ListenPort is { } p ? s.T("status.port", ("port", p)) : s.T("status.noPort");
-        PortOpen = x.ListenPort != null && !x.ProviderNat;
+        // With the one network everything goes by away, there is no port to come to.
+        Port = x.NetworkAway ? s.T("status.networkAway") : x.ListenPort is { } p ? s.T("status.port", ("port", p)) : s.T("status.noPort");
+        PortOpen = x.ListenPort != null && !x.ProviderNat && !x.NetworkAway;
         Dht = x.DhtNodes is { } n ? s.Plural("status.dht", n) : "";
         Peers = s.Plural("status.peers", (int)x.PeersConnected);
         Second = x.AltLimits;

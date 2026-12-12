@@ -20,7 +20,6 @@ use std::{
 };
 
 use tokio::{
-    net::UdpSocket,
     sync::{mpsc, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
@@ -32,7 +31,10 @@ use torrent_core::{
     time::Time,
 };
 
-use crate::announce::{chance, unguessable};
+use crate::{
+    announce::{chance, unguessable},
+    net::{Net, Udp},
+};
 
 /// The nodes most begin from, when they know no others.
 pub const ROUTERS: [&str; 4] = [
@@ -161,7 +163,8 @@ pub(crate) struct Node {
 /// Starts a node that speaks by `socket` and is given what comes to it in `packets`.
 /// `found` is given what it finds out, for the torrent it is of.
 pub(crate) async fn start(
-    socket: Arc<UdpSocket>,
+    socket: Arc<Udp>,
+    net: Net,
     packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
@@ -191,8 +194,8 @@ pub(crate) async fn start(
         while !routers.is_empty() {
             let mut addrs = Vec::new();
             for router in &routers {
-                if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, tokio::net::lookup_host(router)).await {
-                    addrs.extend(found.filter(SocketAddr::is_ipv4).take(2));
+                if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, net.names(router)).await {
+                    addrs.extend(found.into_iter().filter(SocketAddr::is_ipv4).take(2));
                 }
             }
             if !addrs.is_empty() {
@@ -211,7 +214,7 @@ pub(crate) async fn start(
 
 #[allow(clippy::too_many_arguments)]
 async fn run(
-    socket: Arc<UdpSocket>,
+    socket: Arc<Udp>,
     mut packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
@@ -350,10 +353,10 @@ mod tests {
         keep(&state, &[9; 20], &[]).unwrap();
         let seen = Ipv4Addr::new(84, 124, 73, 14);
         assert!(!goes_by(&[9; 20], seen.into()));
-        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let socket = Arc::new(Udp::of(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let (_packets, coming) = mpsc::channel(8);
         let config = DhtConfig { state: Some(state), ..DhtConfig::default() };
-        let mut node = start(socket, coming, config, Trust::default(), |_, _| {}).await.unwrap();
+        let mut node = start(socket, Net::default(), coming, config, Trust::default(), |_, _| {}).await.unwrap();
         // The number that was kept, and not one made by chance meanwhile.
         assert_eq!(*node.id.borrow_and_update(), [9; 20]);
         // On this machine it is seen by nobody outside; at an address of the

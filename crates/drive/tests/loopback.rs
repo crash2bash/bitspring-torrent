@@ -3965,3 +3965,87 @@ async fn half_a_gibibyte_between_two_clients() {
     }
     fs::remove_dir_all(seed_dir).unwrap();
 }
+
+/// The network this machine speaks to itself by, as the system calls it.
+const ITSELF: &str = if cfg!(windows) {
+    "Loopback Pseudo-Interface 1"
+} else if cfg!(target_vendor = "apple") {
+    "lo0"
+} else {
+    "lo"
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn where_everything_goes_by_one_network_it_does_and_while_that_is_not_there_nothing_goes_at_all() {
+    // A system that will not have a socket held to a network (an old Linux, for one
+    // who is nobody there) has no such rule to try.
+    if cfg!(any(target_os = "linux", target_os = "android")) && torrent_drive::network(ITSELF).is_none() {
+        return;
+    }
+    assert!(torrent_drive::network(ITSELF).is_some());
+    let seed_dir = scratch("one-network-seed");
+    let content = bytes(2_000_000, 77);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let (tracker, swarms) = http_tracker().await;
+    let torrent = make(&seed_dir.join("files"), "one-network", &files, 64 * 1024, &[&[tracker]]);
+    let by = async |network: &str, transport: Transport| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        let only_by = Some(network.to_owned());
+        let local_trackers = true;
+        loop {
+            let config = Config {
+                listen,
+                torrent: torrent.clone(),
+                transport,
+                only_by: only_by.clone(),
+                local_trackers,
+                ..Config::default()
+            };
+            let client = started(config).await;
+            // The port may be somebody else's over UDP: then another is tried.
+            if client.only_by_there() != Some(true) || transport == Transport::Tcp || client.utp() {
+                break client;
+            }
+            client.close().await;
+        }
+    };
+    let seeding = by(ITSELF, Transport::Both).await;
+    assert_eq!(seeding.only_by_there(), Some(true));
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let mut dirs = vec![seed_dir.clone()];
+    // By the one network, over TCP and over uTP: found through the tracker, which is
+    // asked by that network too, and fetched whole.
+    for (transport, name) in [(Transport::Tcp, "one-network-tcp"), (Transport::Utp, "one-network-utp")] {
+        let leech_dir = scratch(name);
+        let leeching = by(ITSELF, transport).await;
+        let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+        whole(&mut leech).await;
+        assert_eq!(leech.stats().downloaded, content.len() as u64, "{name}");
+        leech.stop().await;
+        same(&seed_dir.join("files/one-network"), &leech_dir.join("files/one-network"), &files);
+        leeching.close().await;
+        dirs.push(leech_dir);
+    }
+    // By a network that is not there: a client all the same, that goes to nobody,
+    // asks no tracker, and has no port for anybody to come to.
+    let told = swarms.lock().unwrap().told.len();
+    let away_dir = scratch("one-network-away");
+    let away = by("bs-none0", Transport::Both).await;
+    assert_eq!(away.only_by_there(), Some(false));
+    let peers = vec![([127, 0, 0, 1], seeding.port()).into()];
+    let waiting = away.add(Add { peers, ..adding(&torrent, &away_dir, Start::Journal) }).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let stats = waiting.stats();
+    assert_eq!((stats.peers, stats.downloaded, stats.have), (0, 0, 0));
+    assert_eq!(swarms.lock().unwrap().told.len(), told, "no tracker is asked while the network is away");
+    assert!(TcpStream::connect(("127.0.0.1", away.port())).await.is_err(), "nobody can come");
+    waiting.stop().await;
+    seed.stop().await;
+    away.close().await;
+    seeding.close().await;
+    for dir in dirs.into_iter().chain([away_dir]) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}

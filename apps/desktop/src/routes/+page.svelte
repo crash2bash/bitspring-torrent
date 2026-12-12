@@ -1193,6 +1193,7 @@
       <!-- Where the world sees us: the first address of the internet known (IPv4 if any). -->
       {@const outside = snap.session.own_addresses.find((a) => !a.inner)}
       {#if outside}<span class="wide-only own" title={ownTitle(snap.session)}>{t("status.ip", { ip: outside.ip })}</span>{/if}
+      {#if snap.session.network_away}<span class="nat" title={t("status.networkAwayHint")}>{t("status.networkAway")}</span>{/if}
       {#if snap.session.provider_nat}<span class="wide-only nat" title={t("status.providerNatHint")}><span class="long">{t("status.providerNat")}</span><span class="short" aria-hidden="true">NAT</span></span>{/if}
     {/if}
   </footer>

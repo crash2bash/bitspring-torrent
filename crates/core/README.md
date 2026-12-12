@@ -327,6 +327,17 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
    `model.rs`): the apps say it where a speed of nothing would be, and say of a disk
    that is away that it is not connected, in the person's language.
 
+   Everything goes by one network, where one is named (`network` in the settings,
+   `Config::only_by` in the driver; `net.rs`): every socket of the driver is made by
+   one rule and held to that network as its system holds one (by the device's name on
+   Linux and Android, by its number on Apple's systems, by an address of it on
+   Windows), the engine's own asking of the web with them. While the network is away
+   no socket is made, no name is asked after and nothing is asked of the web; the
+   sockets peers come to are let go, and made anew at the same port when it is back.
+   The wire this machine is on is told nothing under the rule (no local discovery).
+   What is not held to the network yet: a name is asked after by the system, of
+   whoever it asks, which with a tunnel up is whoever the tunnel had it ask.
+
 ## What it is for
 
 Things users of every client complain of, that an engine can fix and none has:

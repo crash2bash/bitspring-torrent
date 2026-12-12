@@ -255,6 +255,8 @@ pub enum HoldupWhy {
     AllChoking,
     /// It has been asked for, and the peers asked have stopped answering.
     PeersSilent,
+    /// The one network everything goes by is away: nothing is sent by another.
+    NetworkAway,
 }
 
 /// What a check of a torrent's files against its hashes found.
@@ -458,6 +460,9 @@ pub struct SessionSummary {
     /// address). Nobody on the internet can connect to us then, whatever port the router
     /// forwards; our own connections out work as ever.
     pub provider_nat: bool,
+    /// The one network everything goes by (the `network` of the settings) is away:
+    /// nothing is sent, nobody can come, and torrents go on when it is back.
+    pub network_away: bool,
 }
 
 /// One of the addresses we are seen at, and what says so.

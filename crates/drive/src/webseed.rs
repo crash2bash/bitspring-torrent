@@ -21,7 +21,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, lookup_host},
+    net::TcpStream,
     sync::{Notify, mpsc},
     time::timeout,
 };
@@ -38,6 +38,7 @@ use torrent_core::{
 use crate::{
     announce::{AGENT, secured},
     limit::Through,
+    net::Net,
     peer::{FromPeer, Line, ToPeer},
     proxy::went,
 };
@@ -80,6 +81,8 @@ pub(crate) struct Seed {
     pub limits: Through,
     /// It is asked through this proxy, and no other way.
     pub proxy: Option<Arc<Proxy>>,
+    /// By this network: any, or the one everything goes by.
+    pub net: Net,
 }
 
 /// The blocks asked for and not begun on.
@@ -183,7 +186,8 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
     if seed.proxy.as_deref().is_some_and(|proxy| proxy.names) && url.host.parse::<IpAddr>().is_err() {
         return Err("by a name, it is not asked through a proxy that looks names up".to_owned());
     }
-    let mut found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?.peekable();
+    let found = seed.net.names((url.host, url.port)).await.map_err(|error| error.to_string())?;
+    let mut found = found.into_iter().peekable();
     let mut why = if found.peek().is_some() { not_for_us() } else { "its name is nobody's".to_owned() };
     // The address gone to is the one that was looked at: a name that is somewhere else
     // the next time it is asked after is looked at again then. Four of those that may
@@ -191,8 +195,8 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
     let may = |addr: &std::net::SocketAddr| webseed::somewhere_to_ask(addr.ip(), seed.nearby, seed.trust);
     for addr in found.filter(may).take(4) {
         let reached = match &seed.proxy {
-            Some(proxy) => went(proxy, To::Addr(addr)).await,
-            None => TcpStream::connect(addr).await.map_err(|error| (true, error)),
+            Some(proxy) => went(&seed.net, proxy, To::Addr(addr)).await,
+            None => seed.net.tcp(addr).await.map_err(|error| (true, error)),
         };
         match reached {
             Ok(stream) => return dressed(stream).await,

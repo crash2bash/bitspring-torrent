@@ -42,7 +42,6 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::UdpSocket,
     sync::{Notify, mpsc, oneshot},
     task::JoinHandle,
 };
@@ -52,7 +51,7 @@ use torrent_core::{
     utp::{self, Connection, Kind, Packet, State, Why},
 };
 
-use crate::announce::unguessable;
+use crate::{announce::unguessable, net::Udp};
 
 /// The most connections there are at once, and the most of them that came and have not
 /// shown yet that they are where they say.
@@ -329,14 +328,14 @@ impl Socket {
     /// are known to be where they say, and connections can be asked for; without, what
     /// is uTP is let lie.
     pub(crate) fn start(
-        udp: Arc<UdpSocket>,
+        udp: Arc<Udp>,
         speaks: bool,
         others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
         came: mpsc::Sender<(Stream, SocketAddr)>,
     ) -> Socket {
         let (prods, prodded) = mpsc::unbounded_channel();
         let mux = Mux {
-            newer: udp.local_addr().is_ok_and(|at| at.is_ipv6()),
+            newer: udp.is_ipv6(),
             waited: false,
             udp,
             prods: prods.downgrade(),
@@ -384,7 +383,7 @@ struct Conn {
 }
 
 struct Mux {
-    udp: Arc<UdpSocket>,
+    udp: Arc<Udp>,
     /// By which the task is told things: its own hold on it is not one that keeps
     /// the task going, which goes on for as long as anybody else has one.
     prods: mpsc::WeakUnboundedSender<Prod>,
@@ -787,6 +786,8 @@ impl Mux {
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    use tokio::net::UdpSocket;
+
     use super::*;
 
     const LONG: Duration = Duration::from_secs(30);
@@ -794,7 +795,7 @@ mod tests {
     /// A socket of this machine's with uTP over it: where it is, how to ask for
     /// connections by it, and those that come to it.
     async fn here(speaks: bool) -> (SocketAddr, Socket, mpsc::Receiver<(Stream, SocketAddr)>) {
-        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp = Arc::new(Udp::of(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let at = udp.local_addr().unwrap();
         let (came, coming) = mpsc::channel(16);
         (at, Socket::start(udp, speaks, None, came), coming)
@@ -883,7 +884,7 @@ mod tests {
         }
         let port = newer.local_addr().unwrap().port();
         let (came, mut coming_to_newer) = mpsc::channel(4);
-        let newer = Socket::start(Arc::new(newer), true, None, came);
+        let newer = Socket::start(Arc::new(Udp::of(newer)), true, None, came);
         let (older_at, older, mut coming_to_older) = here(true).await;
         for (asking, there, coming, whence) in [
             (&newer, older_at, &mut coming_to_older, None),
@@ -943,7 +944,7 @@ mod tests {
     #[tokio::test]
     async fn what_is_not_utp_is_somebody_elses_and_where_utp_is_not_spoken_nobody_answers() {
         // A socket where uTP is spoken, shared with whoever has the rest.
-        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp = Arc::new(Udp::of(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let there = udp.local_addr().unwrap();
         let (others, mut to_others) = mpsc::channel(4);
         let (came, mut coming) = mpsc::channel(1);

@@ -258,6 +258,9 @@ public sealed record SessionSummary
     public List<OwnAddress> OwnAddresses { get; init; } = [];
     public ulong PeersPassedOver { get; init; }
     public bool ProviderNat { get; init; }
+    /// <summary>The one network everything goes by is away: nothing is sent, nobody can
+    /// come.</summary>
+    public bool NetworkAway { get; init; }
 }
 
 public sealed record Category
@@ -388,6 +391,9 @@ public sealed record Settings
     public bool SeedInBackground { get; init; }
     public int? PeersPerTorrent { get; init; }
     public string? Proxy { get; init; }
+    /// <summary>Everything goes by this network and no other (a VPN's, by the system's
+    /// name for it).</summary>
+    public string? Network { get; init; }
     public string? VideoPlayer { get; init; }
 }
 

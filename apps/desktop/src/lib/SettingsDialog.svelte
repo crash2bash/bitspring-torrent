@@ -106,6 +106,7 @@
         seed_minutes: count(seedMinutes, 5_000_000),
         peers_per_torrent: count(peers, 10_000),
         proxy: s.proxy?.trim() ? s.proxy.trim() : null,
+        network: s.network?.trim() ? s.network.trim() : null,
         video_player: s.video_player?.trim() ? s.video_player.trim() : null,
       });
       onsaved(restart);
@@ -257,6 +258,10 @@
           <div class="row">
             <label for="set-proxy">{t("settings.proxy")}</label>
             <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" />
+          </div>
+          <div class="row">
+            <label for="set-network" title={t("settings.networkHint")}>{t("settings.network")}</label>
+            <input id="set-network" class="field" bind:value={s.network} placeholder="utun4, wg0, Wi-Fi" spellcheck="false" autocapitalize="off" title={t("settings.networkHint")} />
           </div>
         {/if}
       {/if}

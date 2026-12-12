@@ -24,7 +24,7 @@ use std::{
 };
 
 use tokio::{
-    net::{TcpListener, UdpSocket, lookup_host},
+    net::{TcpListener, UdpSocket},
     sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
     time::MissedTickBehavior,
@@ -53,6 +53,7 @@ use crate::{
     disk::{self, Carried, Check, Disk, Done, Folder, Held, Job, Start},
     limit::{Behind, Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
+    net::{Listener, Net, Udp},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
     portmap::{self, ForwardConfig, Forwarded, Forwarding},
     stream::{Ask, FileStream, Readers},
@@ -121,6 +122,16 @@ pub struct Config {
     /// up (`socks5h`), only by an address: where the name leads, on the proxy's side,
     /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
+    /// The one network everything goes by, if there is to be one: a network of this
+    /// machine's by the name the system has for it (`utun4`, `wg0`, `Wi-Fi`), as a
+    /// tunnel is that is to keep where we are from those we speak with. Every socket
+    /// there is is then of that network and can send by no other: peers, trackers,
+    /// web seeds, the DHT, the router, the proxy. While it is away nothing is sent
+    /// and nobody can come, no name is asked after, and the client is a client all the
+    /// same ([`Client::only_by_there`]): when it is back, peers come again at the same
+    /// port. Under this rule the wire this machine is on is told nothing: there is no
+    /// local discovery. A name is still asked after by the system, of whoever it asks.
+    pub only_by: Option<String>,
 }
 
 impl Default for Config {
@@ -142,6 +153,7 @@ impl Default for Config {
             transport: Transport::default(),
             limits: SpeedLimits::default(),
             proxy: None,
+            only_by: None,
         }
     }
 }
@@ -520,6 +532,9 @@ impl Shared {
 pub struct Client {
     shared: Arc<Shared>,
     accepting: JoinHandle<()>,
+    /// What looks at the one network everything goes by, where there is one, and has
+    /// the sockets peers come to made anew when it is another.
+    watching: Option<JoinHandle<()>>,
     /// How many nodes of the DHT are known, and the number the node goes by, if there
     /// is a node here.
     dht: Option<(watch::Receiver<usize>, watch::Receiver<[u8; 20]>)>,
@@ -1067,8 +1082,23 @@ impl Client {
             let why = "peers are to be gone to over uTP alone, and through a proxy, which has no way over uTP";
             return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
         }
-        let listener = TcpListener::bind(config.listen).await?;
-        let port = listener.local_addr()?.port();
+        let net = Net::of(config.only_by.as_deref());
+        // The sockets peers come to. Under the rule of one network they are of that
+        // network as it is now, and while it is away there are none, which is no
+        // reason for there to be no client: they are made when it is there. That
+        // they cannot be had while it is there is as much a reason as ever.
+        let first = match sockets(&config, &net, config.listen.port()).await {
+            Ok(first) => first,
+            Err(_) if net.there() == Some(false) => Sockets::default(),
+            Err(error) => return Err(error),
+        };
+        let made_of = first.listener.as_ref().and_then(|_| net.now());
+        let port = match (&first.listener, config.listen.port()) {
+            (Some(listener), _) => listener.local_addr()?.port(),
+            // Whichever is free, where none was asked for and none could be had yet.
+            (None, 0) => std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?.local_addr()?.port(),
+            (None, port) => port,
+        };
         let random = chance().to_le_bytes();
         let more = chance().to_le_bytes();
         let random: [u8; 12] = std::array::from_fn(|at| {
@@ -1082,24 +1112,27 @@ impl Client {
         // port, and a router that lets the one through lets the other. uTP goes by the
         // same socket. Where there is to be a node, or uTP is all peers are gone to
         // by, there is that socket or no client; where it would be for uTP beside
-        // TCP and cannot be had, there is no uTP.
+        // TCP and cannot be had, there is no uTP. Under the rule of one network there
+        // is what was asked for, with a socket to it whenever that network is there.
         let wants_utp = config.transport != Transport::Tcp;
-        let mut udp = None;
-        if config.dht.is_some() || wants_utp {
-            match UdpSocket::bind(SocketAddr::new(config.listen.ip(), port)).await {
-                Ok(socket) => {
-                    let held = socket2::SockRef::from(&socket);
-                    let _ = held.set_recv_buffer_size(UDP_HELD);
-                    let _ = held.set_send_buffer_size(UDP_HELD);
-                    udp = Some(Arc::new(socket));
-                }
-                Err(error) if config.dht.is_some() || config.transport == Transport::Utp => return Err(error),
-                Err(_) => {}
-            }
-        }
+        let Sockets { listener, udp, listener6, udp6 } = first;
+        let has_udp = if net.only() { config.dht.is_some() || wants_utp } else { udp.is_some() };
+        let utp = wants_utp && has_udp;
+        // Over IPv6 peers come to the same port, which is the one they are told of,
+        // at sockets of its own that hear nothing else: so what comes over IPv4 is
+        // as it was. Over uTP likewise, where that is spoken, though the node of the
+        // DHT is not spoken with so. All of it or none of it: one told of the port
+        // comes by whichever way it has. Where it cannot be had there is none.
+        let ipv6 =
+            if net.only() { over_ipv6(config.listen.ip(), config.listen6).is_some() } else { listener6.is_some() };
+        let has_udp6 = if net.only() { ipv6 && utp } else { udp6.is_some() };
+        let listener = Arc::new(Listener::of(listener));
+        let listener6 = ipv6.then(|| Arc::new(Listener::of(listener6)));
+        let udp_held = has_udp.then(|| Arc::new(udp.map_or_else(|| Udp::none(false), Udp::of)));
+        let udp6_held = has_udp6.then(|| Arc::new(udp6.map_or_else(|| Udp::none(true), Udp::of)));
         let mut node = None;
         let mut to_the_node = None;
-        if let (Some(dht), Some(socket)) = (config.dht.clone(), &udp) {
+        if let (Some(dht), Some(socket)) = (config.dht.clone(), &udp_held) {
             let torrents = torrents.clone();
             let found = move |swarm: [u8; 20], found: Found| {
                 let torrent = torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&swarm).cloned();
@@ -1109,32 +1142,11 @@ impl Client {
             };
             let (packets, coming) = mpsc::channel(1024);
             to_the_node = Some(packets);
-            node = Some(dht::start(socket.clone(), coming, dht, config.torrent.trust, found).await?);
+            node = Some(dht::start(socket.clone(), net.clone(), coming, dht, config.torrent.trust, found).await?);
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
-        let utp = wants_utp && udp.is_some();
-        // Over IPv6 peers come to the same port, which is the one they are told of,
-        // at sockets of its own that hear nothing else: so what comes over IPv4 is
-        // as it was. Over uTP likewise, where that is spoken, though the node of the
-        // DHT is not spoken with so. All of it or none of it: one told of the port
-        // comes by whichever way it has. Where it cannot be had there is none.
-        let at6 = over_ipv6(config.listen.ip(), config.listen6).map(|at| SocketAddr::new(at.into(), port));
-        let newer = at6.and_then(|at| {
-            let socket = of_ipv6_alone(at, socket2::Type::STREAM).ok()?;
-            socket.listen(1024).ok()?;
-            let listener = TcpListener::from_std(socket.into()).ok()?;
-            if !utp {
-                return Some((listener, None));
-            }
-            let socket = UdpSocket::from_std(of_ipv6_alone(at, socket2::Type::DGRAM).ok()?.into()).ok()?;
-            let held = socket2::SockRef::from(&socket);
-            let _ = held.set_recv_buffer_size(UDP_HELD);
-            let _ = held.set_send_buffer_size(UDP_HELD);
-            Some((listener, Some(utp::Socket::start(Arc::new(socket), true, None, came_over_utp.clone()))))
-        });
-        let (listener6, udp6) = newer.map_or((None, None), |(listener, udp)| (Some(listener), udp));
-        let ipv6 = listener6.is_some();
-        let udp = udp.map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
+        let udp6 = udp6_held.clone().map(|socket| utp::Socket::start(socket, true, None, came_over_utp.clone()));
+        let udp = udp_held.clone().map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
         // Through a proxy nobody is gone to over uTP, there being no way through it
         // for that; nor then through a hole in its router, which is made over uTP.
         let proxy = config.proxy.clone().map(Arc::new);
@@ -1142,6 +1154,7 @@ impl Client {
             tcp: config.transport != Transport::Utp,
             utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(|socket| socket.dialer().with(udp6.as_ref())),
             proxy,
+            net: net.clone(),
         };
         let (commands, node) = match node {
             Some(node) => (Some(node.commands), Some((node.known, node.id, node.task))),
@@ -1150,8 +1163,10 @@ impl Client {
         let dht_answers = config.dht.as_ref().is_some_and(|dht| !dht.read_only);
         // Local discovery is one more way to hear of peers: where its socket cannot be
         // had (no network, a system that will not share the port), there is none, and
-        // the client is a client all the same.
-        let local = config.lsd.and_then(|lsd| by_the_way_peers_come(lsd, config.listen.ip())).and_then(|lsd| {
+        // the client is a client all the same. Nor is there any where everything goes
+        // by one network: the wire this machine is on is told nothing then.
+        let lsd = config.lsd.filter(|_| !net.only());
+        let local = lsd.and_then(|lsd| by_the_way_peers_come(lsd, config.listen.ip())).and_then(|lsd| {
             let torrents = torrents.clone();
             let found = move |swarm: [u8; 20], peer: SocketAddr| {
                 let torrent = torrents.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(&swarm).cloned();
@@ -1167,7 +1182,7 @@ impl Client {
         let forward = config
             .forward
             .and_then(|forward| to_where_peers_come(forward, config.listen.ip()))
-            .map(|forward| portmap::start(forward, config.torrent.trust, port, dht_answers || utp));
+            .map(|forward| portmap::start(net.clone(), forward, config.torrent.trust, port, dht_answers || utp));
         let limits = Pair::new(config.limits);
         let shared = Arc::new(Shared {
             peer_id,
@@ -1224,6 +1239,56 @@ impl Client {
                 }
             });
         }
+        // Under the rule of one network, the sockets peers come to are of that network
+        // as it was when they were made. It is looked at again and again, and when it
+        // is another than it was, or gone, they are let go, so that nothing is heard
+        // or said by what is left of it; and made anew, at the same port, when it is
+        // there. By one that holds no client here that would be gone otherwise.
+        let watching = net.only().then(|| {
+            let (net, config, held) = (net.clone(), shared.config.clone(), Arc::downgrade(&shared));
+            let sockets_held = (listener.clone(), listener6.clone(), udp_held, udp6_held);
+            tokio::spawn(async move {
+                let (listener, listener6, udp, udp6) = sockets_held;
+                let mut made_of = made_of;
+                loop {
+                    tokio::time::sleep(NETWORK_LOOKED_AT_EVERY).await;
+                    if held.strong_count() == 0 {
+                        return;
+                    }
+                    let now = net.now();
+                    if now == made_of {
+                        continue;
+                    }
+                    let put = |new: Sockets| {
+                        listener.put(new.listener);
+                        listener6.iter().for_each(|held| held.put(None));
+                        udp.iter().for_each(|held| held.put(None));
+                        udp6.iter().for_each(|held| held.put(None));
+                        if let (Some(held), Some(new)) = (&listener6, new.listener6) {
+                            held.put(Some(new));
+                        }
+                        if let (Some(held), Some(new)) = (&udp, new.udp) {
+                            held.put(Some(new));
+                        }
+                        if let (Some(held), Some(new)) = (&udp6, new.udp6) {
+                            held.put(Some(new));
+                        }
+                    };
+                    put(Sockets::default());
+                    made_of = None;
+                    if now.is_none() {
+                        continue;
+                    }
+                    // Whoever reads the old ones lets go of them at its next turn, and
+                    // the port is free to be had again from then.
+                    tokio::time::sleep(LET_GO_WITHIN).await;
+                    if let Ok(new) = sockets(&config, &net, port).await {
+                        put(new);
+                        made_of = now;
+                    }
+                }
+            })
+        });
         let greetings = Arc::new(Semaphore::new(GREETINGS_AT_ONCE));
         let greeting = Greeting::default();
         let accepting = tokio::spawn({
@@ -1232,7 +1297,7 @@ impl Client {
                 loop {
                     let came = tokio::select! {
                         came = listener.accept() => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
-                        came = came_to(listener6.as_ref()) => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
+                        came = came_to(listener6.as_deref()) => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
                         // Those over uTP are known by now to be where they say.
                         Some((stream, addr)) = coming_over_utp.recv() => Ok((Stream::Utp(stream), addr)),
                     };
@@ -1264,7 +1329,14 @@ impl Client {
         };
         let forwarded = forward.as_ref().map(|forward| forward.state.clone());
         let closing = tokio::sync::Mutex::new(Closing { dht: dht_task, forward, udp, udp6 });
-        Ok(Client { shared, accepting, dht, lsd: local, forwarded, utp, ipv6, closing })
+        Ok(Client { shared, accepting, watching, dht, lsd: local, forwarded, utp, ipv6, closing })
+    }
+
+    /// Whether the one network everything goes by is there ([`Config::only_by`]), as it
+    /// was a moment ago: while it is not, nothing is sent and nobody can come. Nothing,
+    /// where there is no such rule.
+    pub fn only_by_there(&self) -> Option<bool> {
+        self.shared.going.net.there()
     }
 
     /// Whether peers can come over IPv6 as well as over IPv4, at the same port: it
@@ -1309,6 +1381,9 @@ impl Client {
     /// to say what it was: torrents in it are to be stopped first.
     pub async fn close(&self) {
         self.accepting.abort();
+        if let Some(watching) = &self.watching {
+            watching.abort();
+        }
         if let Some(lsd) = &self.lsd {
             lsd.abort();
         }
@@ -1524,6 +1599,7 @@ impl Client {
         let config = &self.shared.config;
         let way = Way {
             proxy: self.shared.going.proxy.clone(),
+            net: self.shared.going.net.clone(),
             local: config.local_trackers,
             trust: config.torrent.trust,
             tiers: config.tracker_tiers,
@@ -1615,10 +1691,10 @@ impl Client {
         // would learn from here that it was asked for.
         let asked_here = !quiet && !self.shared.going.proxy.as_deref().is_some_and(|proxy| proxy.names);
         for name in named_peers.into_iter().filter(|_| asked_here).take(MOST_NAMED) {
-            let events = events.clone();
+            let (events, net) = (events.clone(), self.shared.going.net.clone());
             tokio::spawn(async move {
-                let Ok(Ok(found)) = tokio::time::timeout(NAMED_WITHIN, lookup_host(name)).await else { return };
-                let _ = events.send(Event::Found(found.take(ADDRESSES_OF_A_NAME).collect())).await;
+                let Ok(Ok(found)) = tokio::time::timeout(NAMED_WITHIN, net.names(name)).await else { return };
+                let _ = events.send(Event::Found(found.into_iter().take(ADDRESSES_OF_A_NAME).collect())).await;
             });
         }
         let task = tokio::spawn(running.run(coming));
@@ -1629,6 +1705,9 @@ impl Client {
 impl Drop for Client {
     fn drop(&mut self) {
         self.accepting.abort();
+        if let Some(watching) = &self.watching {
+            watching.abort();
+        }
         if let Some(task) = &self.closing.get_mut().dht {
             task.abort();
         }
@@ -2110,7 +2189,7 @@ fn over_ipv6(listen: IpAddr, asked: Option<Ipv6Addr>) -> Option<Ipv6Addr> {
 /// A socket at an address of IPv6 that hears what comes over IPv6 and nothing else,
 /// whatever the system would have it hear besides: what comes over IPv4 has a socket
 /// of its own at the same port.
-fn of_ipv6_alone(at: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
+fn of_ipv6_alone(net: &Net, at: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
     let socket = socket2::Socket::new(socket2::Domain::IPV6, kind, None)?;
     socket.set_only_v6(true)?;
     // As a port that is listened at is asked for everywhere but on Windows, where
@@ -2120,12 +2199,71 @@ fn of_ipv6_alone(at: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Soc
         socket.set_reuse_address(true)?;
     }
     socket.set_nonblocking(true)?;
+    let at = net.hold(&socket, at)?;
     socket.bind(&at.into())?;
     Ok(socket)
 }
 
+/// The sockets peers come to, as they are made at once: over TCP, and over UDP where
+/// there is a node of the DHT or uTP is spoken; and the same over IPv6.
+#[derive(Default)]
+struct Sockets {
+    listener: Option<TcpListener>,
+    udp: Option<UdpSocket>,
+    listener6: Option<TcpListener>,
+    udp6: Option<UdpSocket>,
+}
+
+/// How often the one network everything goes by is looked at, where there is one, and
+/// how long those who read its sockets have to let go of them before others are made
+/// at the same port.
+const NETWORK_LOOKED_AT_EVERY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+const LET_GO_WITHIN: Duration = Duration::from_millis(50);
+
+/// Makes the sockets peers come to, at `port` (whichever is free, for none), by the
+/// network everything goes by where there is one. Over TCP and IPv4 there is one or
+/// there are none; over UDP there is one or none, where it is for a node of the DHT
+/// or uTP is all there is to go by, and otherwise what can be had; and over IPv6
+/// there are all that were asked for, or none.
+async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
+    let listener = net.listener(SocketAddr::new(config.listen.ip(), port)).await?;
+    let port = listener.local_addr()?.port();
+    let wants_utp = config.transport != Transport::Tcp;
+    let roomy = |socket: &UdpSocket| {
+        let held = socket2::SockRef::from(socket);
+        let _ = held.set_recv_buffer_size(UDP_HELD);
+        let _ = held.set_send_buffer_size(UDP_HELD);
+    };
+    let mut udp = None;
+    if config.dht.is_some() || wants_utp {
+        match net.udp(SocketAddr::new(config.listen.ip(), port)).await {
+            Ok(socket) => {
+                roomy(&socket);
+                udp = Some(socket);
+            }
+            Err(error) if config.dht.is_some() || config.transport == Transport::Utp => return Err(error),
+            Err(_) => {}
+        }
+    }
+    let utp = wants_utp && udp.is_some();
+    let at6 = over_ipv6(config.listen.ip(), config.listen6).map(|at| SocketAddr::new(at.into(), port));
+    let newer = at6.and_then(|at| {
+        let socket = of_ipv6_alone(net, at, socket2::Type::STREAM).ok()?;
+        socket.listen(1024).ok()?;
+        let listener = TcpListener::from_std(socket.into()).ok()?;
+        if !utp {
+            return Some((listener, None));
+        }
+        let socket = UdpSocket::from_std(of_ipv6_alone(net, at, socket2::Type::DGRAM).ok()?.into()).ok()?;
+        roomy(&socket);
+        Some((listener, Some(socket)))
+    });
+    let (listener6, udp6) = newer.map_or((None, None), |(listener, udp)| (Some(listener), udp));
+    Ok(Sockets { listener: Some(listener), udp, listener6, udp6 })
+}
+
 /// Whoever comes next to a port that may not be there: nobody, ever, where it is not.
-async fn came_to(listener: Option<&TcpListener>) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+async fn came_to(listener: Option<&Listener>) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
     match listener {
         Some(listener) => listener.accept().await,
         None => std::future::pending().await,
@@ -3944,11 +4082,11 @@ impl Running {
             self.next_key += 1;
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
             let nearby = self.shared.config.nearby_web_seeds;
-            let proxy = self.shared.going.proxy.clone();
+            let (proxy, net) = (self.shared.going.proxy.clone(), self.shared.going.net.clone());
             let wrap = move |what| Event::Peer(key, what);
             let limits = self.limits.clone();
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy, net },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,
@@ -4203,7 +4341,7 @@ impl Running {
         }
         let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
         let open_first = self.open_first(addr);
-        let going = Going { tcp: false, utp: Some(utp), proxy: None };
+        let going = Going { tcp: false, utp: Some(utp), proxy: None, net: self.shared.going.net.clone() };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, open_first, going).await;
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
@@ -4773,5 +4911,57 @@ mod tests {
         // And nothing is said of a port on one network to those on another.
         assert_eq!(by_the_way_peers_come(asked([10, 0, 0, 5]), at([127, 0, 0, 1])), None);
         assert_eq!(by_the_way_peers_come(any, IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
+    }
+
+    /// A client that everything goes by one network for is a client while that network
+    /// is away, with no port to come to and nothing to send by; when the network is
+    /// there its port is, the same one each time, over TCP and for the node of the
+    /// DHT over UDP; and when it goes the port goes with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_port_peers_come_to_is_there_when_the_one_network_is_and_is_not_while_that_is_away() {
+        use crate::net::tests::{ITSELF, stands_for};
+        let name = format!("bs-client-{}", std::process::id());
+        stands_for(&name, None);
+        let config = Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            listen6: None,
+            only_by: Some(name.clone()),
+            dht: Some(DhtConfig { routers: Vec::new(), ..DhtConfig::default() }),
+            lsd: Some(LsdConfig::default()),
+            ..Config::default()
+        };
+        let client = Client::start(config).await.unwrap();
+        let there: SocketAddr = ([127, 0, 0, 1], client.port()).into();
+        assert_ne!(there.port(), 0);
+        // Everything that was asked for is to be, and the wire is told nothing.
+        assert!(client.utp() && client.dht_nodes().is_some() && !client.local_discovery());
+        let comes = async || tokio::net::TcpStream::connect(there).await.is_ok();
+        // A node of the DHT answers whoever asks it who it is: by this it is known
+        // that there is a socket over UDP at the port.
+        let answers = async || {
+            let asking = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            asking.send_to(b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe", there).await.unwrap();
+            let mut packet = [0; 256];
+            tokio::time::timeout(Duration::from_millis(300), asking.recv_from(&mut packet))
+                .await
+                .is_ok_and(|read| read.is_ok())
+        };
+        let stands = async |so: bool| {
+            for _ in 0..100 {
+                if client.only_by_there() == Some(so) && comes().await == so && answers().await == so {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(stands(false).await, "nobody comes while the network is away");
+        for _ in 0..2 {
+            stands_for(&name, Some(ITSELF));
+            assert!(stands(true).await, "peers come when the network is there");
+            stands_for(&name, None);
+            assert!(stands(false).await, "and nobody when it is gone again");
+        }
+        client.close().await;
     }
 }

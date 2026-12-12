@@ -15,7 +15,7 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpStream, UdpSocket, lookup_host},
+    net::{TcpStream, UdpSocket},
     sync::watch,
     task::JoinHandle,
     time::{Instant, sleep_until, timeout, timeout_at},
@@ -31,7 +31,10 @@ use torrent_core::{
     tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, udp},
 };
 
-use crate::proxy::{through, went};
+use crate::{
+    net::Net,
+    proxy::{through, went},
+};
 
 pub(crate) const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
 /// How long a tracker has to answer over HTTP, from reaching it to its last byte.
@@ -144,6 +147,8 @@ pub(crate) async fn secured(
 pub(crate) struct Way {
     /// Through this proxy, and those that cannot be are not asked.
     pub proxy: Option<Arc<Proxy>>,
+    /// By this network: any, or the one everything goes by.
+    pub net: Net,
     /// Trackers on this machine, the wire it is on and networks of somebody's own
     /// are asked as others are.
     pub local: bool,
@@ -267,15 +272,15 @@ impl Way {
             }
             // Whether the name is anybody's is the proxy's to find, and it does not
             // say which it was that there was no getting to.
-            return through(proxy, To::Name(host, port)).await.map_err(unreached);
+            return through(&self.net, proxy, To::Name(host, port)).await.map_err(unreached);
         }
-        let mut found = whose(host, port).await?.into_iter().peekable();
+        let mut found = whose(&self.net, host, port).await?.into_iter().peekable();
         let mut why = if found.peek().is_some() { not_asked(NOT_FOR_US) } else { not_found(NOBODYS) };
         // So many of those that may be asked, however many that may not come before.
         for addr in found.filter(|addr| self.may(addr.ip())).take(MOST_ADDRESSES) {
             let reached = match &self.proxy {
-                Some(proxy) => went(proxy, To::Addr(addr)).await,
-                None => TcpStream::connect(addr).await.map_err(|error| (true, error)),
+                Some(proxy) => went(&self.net, proxy, To::Addr(addr)).await,
+                None => self.net.tcp(addr).await.map_err(|error| (true, error)),
             };
             match reached {
                 Ok(stream) => return Ok(stream),
@@ -290,9 +295,9 @@ impl Way {
 }
 
 /// The addresses a tracker's name is the name of, as whoever the system asks has it.
-async fn whose(host: &str, port: u16) -> Result<Vec<SocketAddr>, Unanswered> {
-    let found = timeout(FOUND_WITHIN, lookup_host((host, port))).await;
-    Ok(found.map_err(|_| not_found("nobody would say whose its name is"))?.map_err(not_found)?.collect())
+async fn whose(net: &Net, host: &str, port: u16) -> Result<Vec<SocketAddr>, Unanswered> {
+    let found = timeout(FOUND_WITHIN, net.names((host, port))).await;
+    found.map_err(|_| not_found("nobody would say whose its name is"))?.map_err(not_found)
 }
 
 async fn fetch(
@@ -371,12 +376,12 @@ async fn exchange<T>(
 
 async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, Unanswered> {
     let (host, port) = tracker::udp_host(url).ok_or_else(|| not_asked(NO_ADDRESS))?;
-    let mut found = whose(host, port).await?.into_iter().peekable();
+    let mut found = whose(&way.net, host, port).await?.into_iter().peekable();
     found.peek().ok_or_else(|| not_found(NOBODYS))?;
     // The address asked is one that was looked at, each time the name is looked up.
     let addr = found.find(|addr| way.may(addr.ip())).ok_or_else(|| not_asked(NOT_FOR_US))?;
     let ours: SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
-    let socket = UdpSocket::bind(ours).await.map_err(unreached)?;
+    let socket = way.net.udp(ours).await.map_err(unreached)?;
     socket.connect(addr).await.map_err(unreached)?;
     let connection = exchange(&socket, |transaction| udp::connect(transaction).to_vec(), udp::connected).await?;
     let packet = |transaction| udp::announce(connection, transaction, announce).to_vec();
