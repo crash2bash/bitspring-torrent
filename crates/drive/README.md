@@ -575,12 +575,16 @@ it again of those and of what comes. One that says no, or sends hashes that come
 something else, or says nothing for ten seconds, or goes, is asked no more about
 that piece, and another is; after three, or with nobody left to ask, the piece is
 wrong and that is all that is known of it, as of a piece of any other torrent. Four
-pieces at once are kept so, and a fifth is let go whole. A piece that is kept, asked
-about or waiting for the blocks that mend it, is not the disk's to write, and nobody
-is held back for it as for a disk that is behind: held back, the blocks it waits for
-would never be read. Nor is a peer late with its answer while nothing is read from
-anybody by no doing of its own; and while a piece is asked about, no block of it is
-taken from anybody or let go.
+pieces at once are kept so, asked about or waiting for the blocks that mend them,
+and a fifth is let go whole. A piece that is kept is not the disk's to write, and
+nobody is held back for it as for a disk that is behind: held back, the blocks it
+waits for would never be read. A peer that owes a block is not late with its answer
+while nothing is read from anybody by no doing of its own, which one that owes none
+is; while a piece is asked about, no block of it is taken from anybody or let go;
+and one that is wanted no more is asked about no more. What the torrent lets go
+of, a piece or blocks of one, is let go before the next block that comes is kept,
+though much else came at once with it: a block that comes in place of one let go
+is not let go with it.
 
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same

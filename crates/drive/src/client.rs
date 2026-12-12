@@ -1988,6 +1988,35 @@ impl Whole {
             disk.ask(job);
         }
     }
+
+    /// A piece is let go, or blocks of it, as the torrent said.
+    fn let_go(&mut self, output: Output) {
+        match output {
+            Output::Discard { piece, remember } => {
+                self.air.remove(&piece);
+                self.mending.remove(&piece);
+                self.ask(Job::Discard { piece, remember });
+            }
+            // Of a piece that is coming still, what is here of it is here. One that
+            // was hashed is with the disk: which keeps the blocks that were right,
+            // and the piece is hashed again of those and of the ones that come in
+            // place of these. And one that is being mended so is in both.
+            Output::DiscardBlocks { piece, blocks } => {
+                let coming = self.air.get_mut(&piece).map(|held| {
+                    for block in &blocks {
+                        if let Some(place) = held.get_mut(*block as usize) {
+                            *place = None;
+                        }
+                    }
+                });
+                if coming.is_none() || self.mending.contains(&piece) {
+                    self.mending.insert(piece);
+                    self.ask(Job::Keep { piece, but: blocks });
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A reader is told there is nothing for it to read, and why: one that asked for
@@ -2375,6 +2404,13 @@ impl Running {
                         let seed = self.lines.get(&key).and_then(|conn| conn.seed);
                         if let Some(seed) = seed.and_then(|seed| self.seeds.get_mut(seed)) {
                             seed.gave = true;
+                        }
+                        // Whatever the torrent has let go of since it was last heard
+                        // out is let go before this is kept: of several things that
+                        // came at once, the block may be one that comes in place of
+                        // what was let go, and would go with it.
+                        while let Some(output) = whole.torrent.poll_let_go() {
+                            whole.let_go(output);
                         }
                         let blocks = whole.info.layout.blocks_in(block.piece) as usize;
                         let piece = whole.air.entry(block.piece).or_insert_with(|| (0..blocks).map(|_| None).collect());
@@ -3562,28 +3598,7 @@ impl Running {
                         });
                     }
                 }
-                Output::Discard { piece, remember } => {
-                    whole.air.remove(&piece);
-                    whole.mending.remove(&piece);
-                    whole.ask(Job::Discard { piece, remember });
-                }
-                // Of a piece that is coming still, what is here of it is here. One
-                // that was hashed is with the disk: which keeps the blocks that were
-                // right, and the piece is hashed again of those and of the ones that
-                // come in place of these. And one that is being mended so is in both.
-                Output::DiscardBlocks { piece, blocks } => {
-                    let coming = whole.air.get_mut(&piece).map(|held| {
-                        for block in &blocks {
-                            if let Some(place) = held.get_mut(*block as usize) {
-                                *place = None;
-                            }
-                        }
-                    });
-                    if coming.is_none() || whole.mending.contains(&piece) {
-                        whole.mending.insert(piece);
-                        whole.ask(Job::Keep { piece, but: blocks });
-                    }
-                }
+                output @ (Output::Discard { .. } | Output::DiscardBlocks { .. }) => whole.let_go(output),
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
