@@ -473,7 +473,8 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                             Failure::NotFound => "was not found",
                             Failure::NotAsked => "was not asked",
                             Failure::Refused => "said no",
-                            Failure::Unreached | Failure::NotUnderstood => "did not answer",
+                            Failure::Unreached => "did not answer",
+                            Failure::NotUnderstood => "answered what no tracker does",
                         };
                         println!("  {} {how}: {why}{again}", tracker.url)
                     }

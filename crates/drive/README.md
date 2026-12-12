@@ -374,9 +374,10 @@ is; and sooner than either if it is asked for by hand, which is said then. Of th
 others of its tier nothing is said, whether they are asked at all being as that one
 answers. Of one that did not answer it is said how, apart from why in words
 (`Failure`): where it is could not be found, which of one that is no more is so from
-then on; it was not asked, being where a torrent may send nobody, or not in a way
-that is asked from here; there was no getting to it, or it said nothing in time;
-what came back is no answer of a tracker; or it understood and said no, in its own
+then on, and ten seconds are waited to be told; it was not asked, being where a torrent may send nobody, or not in a way
+that is asked from here; there was no getting to it, or it said nothing in time, or
+took us in and hung up; what came back is no answer of a tracker, or sent us on
+without end; or it understood and said no, in its own
 words. One that has all it wants and not all there is says `paused` in place of the
 regular word (BEP 21), for a tracker to count it with neither those that have it all
 nor those still fetching: when it comes to be so, the first time, and no sooner than
@@ -688,11 +689,12 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   read to it; with four pieces a reader may wait for, the two, one of the end and one
   more.
 - A tracker that says no, one that says what no tracker says, one whose server
-  answers 502, one at a port nobody is at, one on this machine where that is not said
+  answers 502, one that sends us on to itself three times, one that takes us in and
+  hangs up, one at a port nobody is at, one on this machine where that is not said
   to be asked, what is no address of a tracker, one over UDP with a proxy set, and
   one behind a proxy that is not there: each is said to have not answered in its
-  own way. A name that is nobody's was not looked up for it: only this machine's
-  name is, in a test.
+  own way. A name that is nobody's was not looked up for it, nor one nobody would
+  say anything of in ten seconds: only this machine's name is, in a test.
 - Of 250 pieces, two with a bit wrong and seven cut off at the end of the file: every
   one is come to in turn, those are found not to be here and the rest to be, and what
   could not be read is not counted as hashed.

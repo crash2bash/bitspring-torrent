@@ -38,6 +38,10 @@ pub(crate) const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
 const HTTP_WITHIN: Duration = Duration::from_secs(30);
 /// How long a packet's answer is waited for the first time; twice as long the second.
 const UDP_WITHIN: Duration = Duration::from_secs(15);
+/// How long it is waited to be told whose a tracker's name is: less than a tracker
+/// has to answer in, so that one whose name nobody would say anything of is not
+/// said to have been there and silent.
+const FOUND_WITHIN: Duration = Duration::from_secs(10);
 const UDP_TRIES: u32 = 2;
 /// How long a tracker that is being left is waited for.
 const PARTING_WITHIN: Duration = Duration::from_secs(5);
@@ -265,7 +269,7 @@ impl Way {
             // say which it was that there was no getting to.
             return through(proxy, To::Name(host, port)).await.map_err(unreached);
         }
-        let mut found = lookup_host((host, port)).await.map_err(not_found)?.peekable();
+        let mut found = whose(host, port).await?.into_iter().peekable();
         let mut why = if found.peek().is_some() { not_asked(NOT_FOR_US) } else { not_found(NOBODYS) };
         // So many of those that may be asked, however many that may not come before.
         for addr in found.filter(|addr| self.may(addr.ip())).take(MOST_ADDRESSES) {
@@ -283,6 +287,12 @@ impl Way {
         }
         Err(why)
     }
+}
+
+/// The addresses a tracker's name is the name of, as whoever the system asks has it.
+async fn whose(host: &str, port: u16) -> Result<Vec<SocketAddr>, Unanswered> {
+    let found = timeout(FOUND_WITHIN, lookup_host((host, port))).await;
+    Ok(found.map_err(|_| not_found("nobody would say whose its name is"))?.map_err(not_found)?.collect())
 }
 
 async fn fetch(
@@ -311,6 +321,11 @@ async fn over_http(
         let parsed = HttpUrl::parse(&url).ok_or_else(|| not_asked(NO_ADDRESS))?;
         let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
         let bytes = fetch(&parsed, &request, tls, way).await?;
+        // One that took us in and hung up has said nothing, which is not the same
+        // as having said what a tracker does not.
+        if bytes.is_empty() {
+            return Err(unreached("it hung up and said nothing"));
+        }
         let scheme = if parsed.secure { "https" } else { "http" };
         match tracker::http_reply(&bytes)? {
             HttpReply::Body(body) => return Ok(tracker::http_answer(&body)?),
@@ -322,7 +337,8 @@ async fn over_http(
             HttpReply::Moved(to) => url = to,
         }
     }
-    Err(unreached("it has moved too many times"))
+    // It was got to each time, and what it said each time was to go elsewhere.
+    Err(Unanswered { how: Failure::NotUnderstood, why: "it has moved too many times".to_owned() })
 }
 
 /// Sends a packet and waits for its answer, twice if need be.
@@ -355,7 +371,7 @@ async fn exchange<T>(
 
 async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, Unanswered> {
     let (host, port) = tracker::udp_host(url).ok_or_else(|| not_asked(NO_ADDRESS))?;
-    let mut found = lookup_host((host, port)).await.map_err(not_found)?.peekable();
+    let mut found = whose(host, port).await?.into_iter().peekable();
     found.peek().ok_or_else(|| not_found(NOBODYS))?;
     // The address asked is one that was looked at, each time the name is looked up.
     let addr = found.find(|addr| way.may(addr.ip())).ok_or_else(|| not_asked(NOT_FOR_US))?;
@@ -402,12 +418,12 @@ pub enum Failure {
     /// is asked from here. Asking again finds the same until what may be asked changes.
     NotAsked,
     /// There was no getting to it, or to the proxy before it; it said nothing in
-    /// time, or was not shown to be the one it is said to be. Through a proxy that
+    /// time, or nothing at all, or was not shown to be the one it is said to be. Through a proxy that
     /// looks names up, a name that is nobody's is found so too: the proxy does not
     /// say which it was.
     Unreached,
     /// What came back is no answer of a tracker: something else is at its address,
-    /// or its server is in the way.
+    /// its server is in the way, or it sends us on from one place to another without end.
     NotUnderstood,
     /// It understood and said no, in its own words: the torrent is not one of its,
     /// or we are not let in.
@@ -1376,6 +1392,10 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 35\r\n\r\nd14:failure reason13:not one of use",
             b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: /announce\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: /announce\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 302 Found\r\nLocation: /announce\r\nContent-Length: 0\r\n\r\n",
+            b"",
         ])
         .await;
         let url = format!("http://127.0.0.1:{port}/announce");
@@ -1383,6 +1403,10 @@ mod tests {
         assert_eq!((refused.how, refused.why.as_str()), (Failure::Refused, "the tracker refused: not one of us"));
         assert_eq!(how(&url, &here).await.how, Failure::NotUnderstood);
         assert_eq!(how(&url, &here).await.how, Failure::NotUnderstood);
+        // It sent us on, each time to itself; and then took us in and said nothing.
+        let moved = how(&url, &here).await;
+        assert_eq!((moved.how, moved.why.as_str()), (Failure::NotUnderstood, "it has moved too many times"));
+        assert_eq!(how(&url, &here).await, unreached("it hung up and said nothing"));
         // Nobody is at a port that was somebody's and is let go: there is no getting to it.
         let gone = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
         assert_eq!(how(&format!("http://127.0.0.1:{gone}/announce"), &here).await.how, Failure::Unreached);
