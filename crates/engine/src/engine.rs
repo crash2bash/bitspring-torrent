@@ -2424,10 +2424,15 @@ impl reqwest::dns::Resolve for WhileThere {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let network = self.0.clone();
         Box::pin(async move {
-            if torrent_drive::network(&network).is_none() {
-                return Err(NETWORK_AWAY.into());
-            }
-            let found: Vec<SocketAddr> = tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
+            // Looked at by the one that asks, right before it does, and not by one
+            // that then waits its turn to ask.
+            let asking = tokio::task::spawn_blocking(move || {
+                if torrent_drive::network(&network).is_none() {
+                    return Err(std::io::Error::new(std::io::ErrorKind::NotConnected, NETWORK_AWAY));
+                }
+                std::net::ToSocketAddrs::to_socket_addrs(&(name.as_str(), 0)).map(|found| found.collect::<Vec<_>>())
+            });
+            let found: Vec<SocketAddr> = asking.await??;
             Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
         })
     }

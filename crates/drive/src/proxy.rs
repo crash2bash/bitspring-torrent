@@ -61,7 +61,7 @@ async fn talked(net: &Net, proxy: &Proxy, to: To<'_>, there: &mut bool) -> io::R
 /// by the one network everything goes by, where there is one, as everything else is.
 async fn reached(net: &Net, proxy: &Proxy) -> io::Result<TcpStream> {
     let mut why = io::Error::new(io::ErrorKind::NotFound, "its name is nobody's");
-    for at in net.names((proxy.host.as_str(), proxy.port)).await? {
+    for at in net.names((proxy.host.clone(), proxy.port)).await? {
         match net.tcp(at).await {
             Ok(stream) => return Ok(stream),
             Err(error) => why = error,

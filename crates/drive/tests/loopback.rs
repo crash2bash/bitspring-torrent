@@ -3979,7 +3979,13 @@ const ITSELF: &str = if cfg!(windows) {
 async fn where_everything_goes_by_one_network_it_does_and_while_that_is_not_there_nothing_goes_at_all() {
     // A system that will not have a socket held to a network (an old Linux, for one
     // who is nobody there) has no such rule to try.
-    if cfg!(any(target_os = "linux", target_os = "android")) && torrent_drive::network(ITSELF).is_none() {
+    // Asked of the system itself, and not of what is tried: anything else that is
+    // wrong with the rule is for the trying to find.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
+        && let Err(error) = socket.bind_device(Some(ITSELF.as_bytes()))
+        && error.kind() == std::io::ErrorKind::PermissionDenied
+    {
         return;
     }
     assert!(torrent_drive::network(ITSELF).is_some());

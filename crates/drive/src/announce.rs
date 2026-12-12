@@ -296,7 +296,7 @@ impl Way {
 
 /// The addresses a tracker's name is the name of, as whoever the system asks has it.
 async fn whose(net: &Net, host: &str, port: u16) -> Result<Vec<SocketAddr>, Unanswered> {
-    let found = timeout(FOUND_WITHIN, net.names((host, port))).await;
+    let found = timeout(FOUND_WITHIN, net.names((host.to_owned(), port))).await;
     found.map_err(|_| not_found("nobody would say whose its name is"))?.map_err(not_found)
 }
 

@@ -1696,12 +1696,18 @@ impl Client {
             tokio::spawn(async move {
                 // Where everything goes by one network, when that network is there
                 // and not before: a name is not asked after while it is away, and is
-                // not forgotten for that either.
-                tokio::select! {
-                    () = net.when_there() => {}
-                    () = events.closed() => return,
-                }
-                let Ok(Ok(found)) = tokio::time::timeout(NAMED_WITHIN, net.names(name)).await else { return };
+                // not forgotten for that either, nor for its going away as it was asked.
+                let found = loop {
+                    tokio::select! {
+                        () = net.when_there() => {}
+                        () = events.closed() => return,
+                    }
+                    match tokio::time::timeout(NAMED_WITHIN, net.names(name.clone())).await {
+                        Ok(Ok(found)) => break found,
+                        Ok(Err(error)) if net.only() && error.kind() == io::ErrorKind::NotConnected => {}
+                        _ => return,
+                    }
+                };
                 let _ = events.send(Event::Found(found.into_iter().take(ADDRESSES_OF_A_NAME).collect())).await;
             });
         }
@@ -2274,25 +2280,34 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
         }
     }
     let utp = wants_utp && (udp.is_some() || listener.is_none());
-    let newer = over_ipv6(config.listen.ip(), config.listen6).and_then(|ip| {
-        let socket = of_ipv6_alone(net, SocketAddr::new(ip.into(), port), socket2::Type::STREAM).ok()?;
-        socket.listen(1024).ok()?;
+    let newer = over_ipv6(config.listen.ip(), config.listen6).map(|ip| {
+        let socket = of_ipv6_alone(net, SocketAddr::new(ip.into(), port), socket2::Type::STREAM)?;
+        socket.listen(1024)?;
         // Whichever port was free, where none was asked for and there is none yet.
-        port = socket.local_addr().ok()?.as_socket()?.port();
-        let listener = TcpListener::from_std(socket.into()).ok()?;
+        if let Some(at) = socket.local_addr()?.as_socket() {
+            port = at.port();
+        }
+        let listener = TcpListener::from_std(socket.into())?;
         if !utp {
-            return Some((listener, None));
+            return Ok((listener, None));
         }
         let at = SocketAddr::new(ip.into(), port);
-        let socket = UdpSocket::from_std(of_ipv6_alone(net, at, socket2::Type::DGRAM).ok()?.into()).ok()?;
+        let socket = UdpSocket::from_std(of_ipv6_alone(net, at, socket2::Type::DGRAM)?.into())?;
         roomy(&socket);
-        Some((listener, Some(socket)))
+        Ok((listener, Some(socket)))
     });
-    let (listener6, udp6) = newer.map_or((None, None), |(listener, udp)| (Some(listener), udp));
-    if listener.is_none() && listener6.is_none() {
-        let why = "the network everything is to go by has no address peers could come to";
-        return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, why));
-    }
+    let (listener6, udp6) = match newer {
+        Some(Ok((listener, udp))) => (Some(listener), udp),
+        // Over the newer kind of address alone, why there is nothing is why there is
+        // nothing at all: a port that is taken is said to be, for another to be tried.
+        Some(Err(error)) if listener.is_none() => return Err(error),
+        Some(Err(_)) => (None, None),
+        None if listener.is_none() => {
+            let why = "the network everything is to go by has no address peers could come to";
+            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, why));
+        }
+        None => (None, None),
+    };
     Ok(Sockets { listener, udp, listener6, udp6 })
 }
 

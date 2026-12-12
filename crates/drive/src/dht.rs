@@ -194,7 +194,7 @@ pub(crate) async fn start(
         while !routers.is_empty() {
             let mut addrs = Vec::new();
             for router in &routers {
-                if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, net.names(router)).await {
+                if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, net.names(router.clone())).await {
                     addrs.extend(found.into_iter().filter(SocketAddr::is_ipv4).take(2));
                 }
             }

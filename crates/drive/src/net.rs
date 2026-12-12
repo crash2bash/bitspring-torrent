@@ -54,16 +54,17 @@ pub fn network(name: &str) -> Option<Network> {
     sys::look(&named(name)?)
 }
 
-/// The longest name a network has, where the system says: on the others, as long as
-/// anybody would write.
-const LONGEST_NAME: usize = if cfg!(unix) { 15 } else { 255 };
+/// The longest name a network has: in bytes where it is a device's name, and in the
+/// 16-bit units Windows writes a name in where it is what Windows shows one by.
+const LONGEST_NAME: usize = if cfg!(unix) { 15 } else { 256 };
 
 /// The network a name is the name of, if it can be one's at all. A name with a zero
 /// in it, or longer than a network's is, is nobody's: a system that reads names up to
 /// a zero would take such a one for another, or for none, which is no rule at all.
 fn named(name: &str) -> Option<String> {
     let name = stand_in(name)?;
-    (!name.is_empty() && name.len() <= LONGEST_NAME && !name.contains('\0')).then_some(name)
+    let long = if cfg!(unix) { name.len() } else { name.encode_utf16().count() };
+    (!name.is_empty() && long <= LONGEST_NAME && !name.contains('\0')).then_some(name)
 }
 
 /// The rule every socket is made by: by any network, as the system would have it, or
@@ -180,12 +181,24 @@ impl Net {
     /// The addresses a name is the name of, as whoever the system asks has it. Nobody
     /// is asked while the network everything goes by is away: the system would ask by
     /// whichever network is left. So that network is looked at now, each time, and
-    /// not taken to be there on the word of a moment ago.
-    pub(crate) async fn names<T: ToSocketAddrs>(&self, of: T) -> io::Result<Vec<SocketAddr>> {
-        if self.only() && self.looked_at().is_none() {
-            return Err(not_there());
+    /// not taken to be there on the word of a moment ago: by the one that asks, right
+    /// before it does, and not by one that then waits its turn to ask. (What the
+    /// system does once it was asked, and for how long, is the system's.)
+    pub(crate) async fn names<T>(&self, of: T) -> io::Result<Vec<SocketAddr>>
+    where
+        T: ToSocketAddrs + std::net::ToSocketAddrs + Send + 'static,
+    {
+        if !self.only() {
+            return Ok(lookup_host(of).await?.collect());
         }
-        Ok(lookup_host(of).await?.collect())
+        let net = self.clone();
+        let asking = tokio::task::spawn_blocking(move || {
+            if net.looked_at().is_none() {
+                return Err(not_there());
+            }
+            Ok(std::net::ToSocketAddrs::to_socket_addrs(&of)?.collect())
+        });
+        asking.await.map_err(io::Error::other)?
     }
 
     /// The address this machine goes out into the world by: over the network
@@ -442,6 +455,16 @@ mod sys {
     pub(super) fn hold(socket: &Socket, name: &str, at: SocketAddr) -> io::Result<SocketAddr> {
         use std::os::windows::io::AsRawSocket;
         let network = look(name).ok_or_else(not_there)?;
+        // That it has an address of this kind at all, before anything is asked of the
+        // socket: a network with none is said to have none, whatever the system would
+        // have said of its number.
+        let ours: Option<IpAddr> = if at.is_ipv6() { network.v6.map(Into::into) } else { network.v4.map(Into::into) };
+        let no_address = || io::Error::new(io::ErrorKind::AddrNotAvailable, "that network has no address of this kind");
+        let ours = ours.ok_or_else(no_address)?;
+        // An address that was asked for and is not that network's is not gone by.
+        if !at.ip().is_unspecified() && at.ip() != ours {
+            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "that address is not of that network"));
+        }
         // The network it sends by, by the number the system knows that by: which is
         // written as the wire writes numbers for the older kind of address, and as
         // this machine does for the newer.
@@ -454,13 +477,6 @@ mod sys {
         // four bytes the call is told it is, which it reads and does not keep.
         if unsafe { setsockopt(socket.as_raw_socket() as SOCKET, level, option, number.as_ptr(), 4) } != 0 {
             return Err(io::Error::last_os_error());
-        }
-        let ours: Option<IpAddr> = if at.is_ipv6() { network.v6.map(Into::into) } else { network.v4.map(Into::into) };
-        let no_address = || io::Error::new(io::ErrorKind::AddrNotAvailable, "that network has no address of this kind");
-        let ours = ours.ok_or_else(no_address)?;
-        // An address that was asked for and is not that network's is not gone by.
-        if !at.ip().is_unspecified() && at.ip() != ours {
-            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "that address is not of that network"));
         }
         Ok(SocketAddr::new(ours, at.port()))
     }
@@ -588,7 +604,16 @@ pub(crate) mod tests {
     /// to a network (an old Linux, for one who is nobody there) has nothing to try
     /// it on, which is what the rule is to come to there.
     pub(crate) fn can_be_tried() -> bool {
-        !cfg!(any(target_os = "linux", target_os = "android")) || network(ITSELF).is_some()
+        // Asked of the system itself and not of what is tried: that the system will
+        // not have it for one who is nobody is the one reason not to, and anything
+        // else that is wrong is for the trying to find.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Ok(socket) = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
+            && let Err(error) = socket.bind_device(Some(ITSELF.as_bytes()))
+        {
+            return error.kind() != io::ErrorKind::PermissionDenied;
+        }
+        true
     }
 
     /// The network this machine speaks to itself by, as the system calls it.

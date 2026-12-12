@@ -186,7 +186,7 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
     if seed.proxy.as_deref().is_some_and(|proxy| proxy.names) && url.host.parse::<IpAddr>().is_err() {
         return Err("by a name, it is not asked through a proxy that looks names up".to_owned());
     }
-    let found = seed.net.names((url.host, url.port)).await.map_err(|error| error.to_string())?;
+    let found = seed.net.names((url.host.to_owned(), url.port)).await.map_err(|error| error.to_string())?;
     let mut found = found.into_iter().peekable();
     let mut why = if found.peek().is_some() { not_for_us() } else { "its name is nobody's".to_owned() };
     // The address gone to is the one that was looked at: a name that is somewhere else
