@@ -206,8 +206,9 @@ be behind one address, and all of them are welcome; but one who is there alone i
 not to have every place there is by coming often enough. Over IPv6 it is a network
 of somebody's that is counted, by its first sixty-four bits, an address in it being
 there for the asking. One too many that comes is let go without a word; one too many
-that is heard of is not gone to, and is when it is heard of again, if there is room
-then. And of those that have come and are still saying who they are, for whatever
+that is heard of waits, behind the others and keeping none of them waiting, until
+there is room where it is, those being gone to there counted too, and through a
+hole in a router as any other way. And of those that have come and are still saying who they are, for whatever
 torrent, eight at once are from one place and no more: one that comes and says
 nothing, as often as it likes, keeps out that many of the sixty-four and not all.
 
@@ -588,7 +589,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the two part; told of it again, the first does not go back.
 - Of three that come from one address to a client that will have two from one, the
   third is let go without a word, and a fourth is taken when one of the two has gone;
-  told of three at one address, the same client goes to two.
+  told of three at one address, the same client goes to two, and to the third when
+  those two turn out to be nobody.
 - `cargo test -p torrent-drive --release --lib how_fast -- --ignored --nocapture`: 256 MiB
   over uTP between two sockets of one machine at 99 MiB/s (an M4 Max). It is a packet
   of 1232 bytes and a call to the system each, in one task: what TCP on one machine

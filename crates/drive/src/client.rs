@@ -1516,6 +1516,10 @@ struct Dial {
     stranger: bool,
 }
 
+/// How many peers that wait to be gone to are put off at one go for being where as
+/// many are as may be: they are looked at again the next time anybody is gone to.
+const PUT_OFF_AT_ONCE: usize = 32;
+
 /// How many peers are gone to through holes at once, besides those gone to otherwise:
 /// a hole is there for a moment, and whoever is to go through it does not wait a turn.
 const HOLES_AT_ONCE: usize = 8;
@@ -3043,6 +3047,7 @@ impl Running {
             What::Here(whole) => (true, !whole.torrent.is_finished()),
         };
         let config = &self.shared.config;
+        let mut put_off: Vec<(SocketAddr, usize)> = Vec::new();
         while there
             && self.error.is_none()
             && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
@@ -3058,22 +3063,31 @@ impl Running {
             let vouched = if further { self.known.pop_front() } else { None };
             let heard = if further && vouched.is_none() { self.hearsay.pop_front() } else { None };
             let Some(addr) = forward.or(vouched).or(heard) else { break };
-            self.queued.remove(&addr);
             // Shut out, here, or found to be ourselves, by any torrent, while it waited.
             // Or it came, by one way or another, and was parted from as one that
             // wants nothing, by one that wants nothing either: not gone to for that.
             let idle = !fetching
                 && self.tried.get(&addr).is_some_and(|tried| tried.idle && tried.at.elapsed() < tried.rest(false));
-            // Or as many are where it is as may be, with those being gone to there: it
-            // is gone to when it is heard of again, if there is room for it then.
             if idle
-                || self.peers_there(addr.ip(), true) >= config.peers_from_one_address
                 || self.banned.contains(&addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
             {
+                self.queued.remove(&addr);
                 continue;
             }
+            // As many are where it is as may be, with those being gone to there, of
+            // whom none may turn out to be anybody. It waits its turn again behind the
+            // others, who are not kept waiting by it: and not without end at one go,
+            // where everybody that waits is of such a place.
+            if self.peers_there(addr.ip(), true) >= config.peers_from_one_address {
+                put_off.push((addr, usize::from(forward.is_none()) + usize::from(forward.or(vouched).is_none())));
+                if put_off.len() >= PUT_OFF_AT_ONCE {
+                    break;
+                }
+                continue;
+            }
+            self.queued.remove(&addr);
             let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
             let going = self.shared.going.clone();
             let task = tokio::spawn(async move {
@@ -3082,6 +3096,10 @@ impl Running {
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
             self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger });
+        }
+        // Those put off wait where they waited, each among those it was heard of as.
+        for (addr, among) in put_off {
+            [&mut self.came_forward, &mut self.known, &mut self.hearsay][among].push_back(addr);
         }
     }
 
@@ -3103,8 +3121,10 @@ impl Running {
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
             // One being gone to in the common way has its place among the peers
-            // already: this is the same peer, and one of the two is kept.
-            || (self.lines.len() + self.dialing.len() >= config.most_peers
+            // already, and among those where it is: this is the same peer, and one
+            // of the two is kept.
+            || ((self.lines.len() + self.dialing.len() >= config.most_peers
+                || self.peers_there(addr.ip(), true) >= config.peers_from_one_address)
                 && !self.dialing.contains_key(&(addr, false)))
             || self.dialing.keys().filter(|(_, punched)| *punched).count() >= HOLES_AT_ONCE
         {

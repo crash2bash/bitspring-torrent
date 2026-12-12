@@ -2116,7 +2116,8 @@ async fn no_more_peers_of_a_torrent_are_at_one_address_than_may_be_that_came_or_
     seed.stop().await;
 
     // And of three at one address that it is told of, one that fetches goes to two:
-    // the third is not gone to while those two are, though they say nothing yet.
+    // the third is not gone to while those two are, though they say nothing yet. It
+    // is when they turn out to be nobody: it waited, and was not forgotten.
     let mut there = Vec::new();
     for _ in 0..3 {
         there.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
@@ -2129,7 +2130,9 @@ async fn no_more_peers_of_a_torrent_are_at_one_address_than_may_be_that_came_or_
         came.push(timeout(LONG, listener.accept()).await.expect("one that goes to it").unwrap());
     }
     assert!(timeout(Duration::from_millis(300), there[2].accept()).await.is_err());
-    assert_eq!(leech.stats().peers, 0);
+    assert_eq!((leech.stats().peers, leech.stats().known), (0, 1));
+    drop(came);
+    timeout(LONG, there[2].accept()).await.expect("one that goes to the third").unwrap();
     leech.stop().await;
     for dir in [seed_dir, leech_dir] {
         fs::remove_dir_all(dir).unwrap();
