@@ -14,7 +14,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -60,6 +60,12 @@ use crate::{
 pub struct Config {
     /// Where peers come to. Port 0 is "whichever is free".
     pub listen: SocketAddr,
+    /// Where peers come to over IPv6 besides, at the same port: at any address of
+    /// this machine, unless it is said otherwise. Only where they come at any over
+    /// IPv4 as well, or an address is said here: who has them come at one address
+    /// has them come at that and no other. Where this machine has no IPv6, there is
+    /// none, and the client is a client all the same ([`Client::ipv6`]).
+    pub listen6: Option<Ipv6Addr>,
     /// The most peers one torrent is connected to.
     pub most_peers: usize,
     /// The most peers being reached at once, for one torrent.
@@ -111,6 +117,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             listen: ([0, 0, 0, 0], 6881).into(),
+            listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
             dials_at_once: 8,
             torrent: torrent_core::torrent::Config::default(),
@@ -419,6 +426,9 @@ pub struct Client {
     /// is spoken by it.
     udp: Option<utp::Socket>,
     utp: bool,
+    /// The same over IPv6, for uTP, where peers come over that as well.
+    udp6: Option<utp::Socket>,
+    ipv6: bool,
 }
 
 /// How many that came over uTP wait to be asked who they are.
@@ -627,13 +637,34 @@ impl Client {
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
         let utp = wants_utp && udp.is_some();
+        // Over IPv6 peers come to the same port, which is the one they are told of,
+        // at sockets of its own that hear nothing else: so what comes over IPv4 is
+        // as it was. Over uTP likewise, where that is spoken, though the node of the
+        // DHT is not spoken with so. All of it or none of it: one told of the port
+        // comes by whichever way it has. Where it cannot be had there is none.
+        let at6 = over_ipv6(config.listen.ip(), config.listen6).map(|at| SocketAddr::new(at.into(), port));
+        let newer = at6.and_then(|at| {
+            let socket = of_ipv6_alone(at, socket2::Type::STREAM).ok()?;
+            socket.listen(1024).ok()?;
+            let listener = TcpListener::from_std(socket.into()).ok()?;
+            if !utp {
+                return Some((listener, None));
+            }
+            let socket = UdpSocket::from_std(of_ipv6_alone(at, socket2::Type::DGRAM).ok()?.into()).ok()?;
+            let held = socket2::SockRef::from(&socket);
+            let _ = held.set_recv_buffer_size(UDP_HELD);
+            let _ = held.set_send_buffer_size(UDP_HELD);
+            Some((listener, Some(utp::Socket::start(Arc::new(socket), true, None, came_over_utp.clone()))))
+        });
+        let (listener6, udp6) = newer.map_or((None, None), |(listener, udp)| (Some(listener), udp));
+        let ipv6 = listener6.is_some();
         let udp = udp.map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
         // Through a proxy nobody is gone to over uTP, there being no way through it
         // for that; nor then through a hole in its router, which is made over uTP.
         let proxy = config.proxy.clone().map(Arc::new);
         let going = Going {
             tcp: config.transport != Transport::Utp,
-            utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(utp::Socket::dialer),
+            utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(|socket| socket.dialer().with(udp6.as_ref())),
             proxy,
         };
         let (commands, node) = match node {
@@ -702,17 +733,16 @@ impl Client {
             let shared = shared.clone();
             async move {
                 loop {
-                    let (stream, addr) = tokio::select! {
-                        came = listener.accept() => match came {
-                            Ok((stream, addr)) => (Stream::Tcp(stream), addr),
-                            Err(_) => {
-                                // Out of sockets, most likely: there will be some again.
-                                tokio::time::sleep(Duration::from_millis(100)).await;
-                                continue;
-                            }
-                        },
+                    let came = tokio::select! {
+                        came = listener.accept() => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
+                        came = came_to(listener6.as_ref()) => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
                         // Those over uTP are known by now to be where they say.
-                        Some((stream, addr)) = coming_over_utp.recv() => (Stream::Utp(stream), addr),
+                        Some((stream, addr)) = coming_over_utp.recv() => Ok((Stream::Utp(stream), addr)),
+                    };
+                    let Ok((stream, addr)) = came else {
+                        // Out of sockets, most likely: there will be some again.
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
                     };
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let shared = shared.clone();
@@ -730,7 +760,13 @@ impl Client {
                 }
             }
         });
-        Ok(Client { shared, accepting, dht: node, lsd: local, forward, udp, utp })
+        Ok(Client { shared, accepting, dht: node, lsd: local, forward, udp, utp, udp6, ipv6 })
+    }
+
+    /// Whether peers can come over IPv6 as well as over IPv4, at the same port: it
+    /// was asked for, and this machine has it. Over uTP too, where that is spoken.
+    pub fn ipv6(&self) -> bool {
+        self.ipv6
     }
 
     /// Whether the network this machine is on is told of the torrents here and listened
@@ -769,6 +805,9 @@ impl Client {
         }
         // Whoever is spoken with over uTP is told there is no such connection any more.
         if let Some(udp) = self.udp.take() {
+            udp.stop().await;
+        }
+        if let Some(udp) = self.udp6.take() {
             udp.stop().await;
         }
     }
@@ -1334,6 +1373,43 @@ pub enum WebSeedState {
     NoUse { times: u32 },
     /// It gave what is not the torrent's, and is not asked again.
     Lied,
+}
+
+/// Where peers come to over IPv6 besides, for a client whose peers come to it at
+/// `listen`: where it was asked, if they come at any address of this machine, or the
+/// address asked is one address. Not everywhere for one that has them come at one
+/// address over IPv4, which is to have them come there and nowhere else; and not
+/// where the port they come to is of IPv6 itself.
+fn over_ipv6(listen: IpAddr, asked: Option<Ipv6Addr>) -> Option<Ipv6Addr> {
+    match (listen, asked?) {
+        (IpAddr::V4(at), asked) if at.is_unspecified() || !asked.is_unspecified() => Some(asked),
+        _ => None,
+    }
+}
+
+/// A socket at an address of IPv6 that hears what comes over IPv6 and nothing else,
+/// whatever the system would have it hear besides: what comes over IPv4 has a socket
+/// of its own at the same port.
+fn of_ipv6_alone(at: SocketAddr, kind: socket2::Type) -> io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV6, kind, None)?;
+    socket.set_only_v6(true)?;
+    // As a port that is listened at is asked for everywhere but on Windows, where
+    // this would be to share it with whoever asks next.
+    #[cfg(unix)]
+    if kind == socket2::Type::STREAM {
+        socket.set_reuse_address(true)?;
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&at.into())?;
+    Ok(socket)
+}
+
+/// Whoever comes next to a port that may not be there: nobody, ever, where it is not.
+async fn came_to(listener: Option<&TcpListener>) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match listener {
+        Some(listener) => listener.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Local discovery as it can be for a client whose peers come to it at `listen`: to the
@@ -3135,6 +3211,22 @@ mod tests {
         assert!(!holes.may(at(8, 1), after(30)));
         assert!(many(1000).all(|addr| holes.may(addr, after(60))));
         assert_eq!(holes.made.len(), MOST_HOLES);
+    }
+
+    #[test]
+    fn peers_come_over_ipv6_where_they_come_at_any_address_or_one_is_said() {
+        let (any, one) = (Ipv6Addr::UNSPECIFIED, Ipv6Addr::LOCALHOST);
+        let at = |listen: [u8; 4]| IpAddr::from(listen);
+        // At any address over IPv4: at any over IPv6, or at the one that is said.
+        assert_eq!(over_ipv6(at([0, 0, 0, 0]), Some(any)), Some(any));
+        assert_eq!(over_ipv6(at([0, 0, 0, 0]), Some(one)), Some(one));
+        // At one address over IPv4: not at every one over IPv6 for having said nothing.
+        assert_eq!(over_ipv6(at([127, 0, 0, 1]), Some(any)), None);
+        assert_eq!(over_ipv6(at([127, 0, 0, 1]), Some(one)), Some(one));
+        // Not asked for; and a port that is of IPv6 itself has no other beside it.
+        assert_eq!(over_ipv6(at([0, 0, 0, 0]), None), None);
+        assert_eq!(over_ipv6(IpAddr::V6(any), Some(any)), None);
+        assert_eq!(over_ipv6(IpAddr::V6(one), Some(one)), None);
     }
 
     #[test]

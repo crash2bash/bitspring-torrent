@@ -6,7 +6,7 @@
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] [--local-trackers] ...
-//!     bst own [the same] [--every-tracker] [--one-tier] ...
+//!     bst own [the same] [--every-tracker] [--one-tier] [--no-ipv6] ...
 //!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
@@ -48,6 +48,8 @@
 //!
 //! A peer is gone to over TCP, and over uTP where TCP does not get there, and is taken
 //! whichever way it comes, unless `--no-utp`: then there is TCP and nothing else.
+//! Peers come over IPv6 as over IPv4, at the same port, unless `--no-ipv6` or this
+//! machine has none.
 //!
 //! `--down` and `--up` say how fast it may come and go at the most, in KiB a second:
 //! nothing, or 0, is as fast as it will.
@@ -262,6 +264,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--no-lsd" => config.lsd = None,
             "--no-port-forwarding" => config.forward = None,
             "--no-utp" => config.transport = Transport::Tcp,
+            "--no-ipv6" => config.listen6 = None,
             "--down" | "--up" => {
                 let kib: u32 = args
                     .next()
@@ -344,9 +347,12 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         let one_per_address = !config.torrent.trust.this_machine;
         config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, read_only: false });
     }
-    let asked = config.lsd.is_some();
+    let (asked, over_ipv6) = (config.lsd.is_some(), config.listen6.is_some());
     let client = Client::start(config).await.context("opening the port peers come to")?;
     println!("peers come to port {}; files go to {}", client.port(), downloads.display());
+    if over_ipv6 && !client.ipv6() {
+        println!("that port cannot be had over IPv6 here: peers come over IPv4 alone");
+    }
     if asked && !client.local_discovery() {
         println!("the network here cannot be told or listened to: peers on it are not found that way");
     }

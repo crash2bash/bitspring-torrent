@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     fs,
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
@@ -1009,6 +1009,61 @@ enum Gives {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peers_come_over_ipv6_at_the_port_they_come_to_over_ipv4_by_tcp_and_by_utp() {
+    let seed_dir = scratch("ipv6-seed");
+    let content = bytes(1_000_000, 23);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["only.bin"], content.clone())];
+    let torrent = make(&seed_dir.join("files"), "six", &files, 64 * 1024, &[]);
+    let going = async |transport: Transport| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        // The port is free over IPv4, and may be somebody else's over IPv6 or over
+        // UDP: then another is tried. On a machine with no IPv6 there is none to find.
+        for _ in 0..20 {
+            let listen6 = Some(Ipv6Addr::LOCALHOST);
+            let client = started(Config { listen, listen6, torrent: torrent.clone(), transport, ..Config::default() });
+            let client = client.await;
+            if client.ipv6() && client.utp() == (transport != Transport::Tcp) {
+                return Some(client);
+            }
+            client.close().await;
+        }
+        None
+    };
+    let Some(seeding) = going(Transport::Both).await else {
+        eprintln!("this machine has no IPv6 to come to itself by: not tried");
+        return;
+    };
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    // One that has TCP and nothing else, and one that has uTP and nothing else, are
+    // told of the seed at its address of IPv6 and no other: each has it all from there.
+    let mut dirs = vec![seed_dir.clone()];
+    for (transport, name) in [(Transport::Tcp, "ipv6-tcp"), (Transport::Utp, "ipv6-utp")] {
+        let leech_dir = scratch(name);
+        let leeching = going(transport).await.expect("a port over IPv6, there being one for the seed");
+        let peers = vec![(Ipv6Addr::LOCALHOST, seeding.port()).into()];
+        let mut leech = leeching.add(Add { peers, ..adding(&torrent, &leech_dir, Start::Journal) }).await.unwrap();
+        whole(&mut leech).await;
+        assert_eq!(leech.stats().downloaded, content.len() as u64, "{name}");
+        leech.stop().await;
+        same(&seed_dir.join("files/six"), &leech_dir.join("files/six"), &files);
+        leeching.close().await;
+        dirs.push(leech_dir);
+    }
+    seed.stop().await;
+    seeding.close().await;
+    // One that has peers come at one address over IPv4, and says none over IPv6, has
+    // none come over IPv6.
+    let at_one = client_with(None).await;
+    assert!(!at_one.ipv6());
+    at_one.close().await;
+    for dir in dirs {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_torrent_goes_over_utp_where_that_is_the_way_and_over_tcp_where_either_end_has_nothing_else() {
     let seed_dir = scratch("utp-seed");
     let content = bytes(3_000_000, 21);
@@ -1852,10 +1907,11 @@ async fn where_we_are_seen_is_known_and_a_peer_that_is_ourselves_is_not_gone_to(
     lone.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
     whole(&mut lone).await;
     assert_eq!(alone.peers_passed_over(), 2);
-    same(&seed_dir.join("files/seen"), &own_dir.join("files/seen"), &files);
     for handle in [seed, leech, lone] {
         handle.stop().await;
     }
+    // Stopped, what it has is on the disk.
+    same(&seed_dir.join("files/seen"), &own_dir.join("files/seen"), &files);
     for dir in [seed_dir, leech_dir, own_dir] {
         let _ = fs::remove_dir_all(dir);
     }

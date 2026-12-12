@@ -274,13 +274,26 @@ impl AsyncWrite for Stream {
 #[derive(Clone)]
 pub(crate) struct Dialer {
     prods: mpsc::UnboundedSender<Prod>,
+    /// By which those at the newer kind of address are asked for, where there is a
+    /// socket for that kind apart.
+    newer: Option<mpsc::UnboundedSender<Prod>>,
 }
 
 impl Dialer {
+    /// The same, with those at the newer kind of address gone to by another socket,
+    /// which is of that kind: the one this is of is not, and does not get there.
+    pub(crate) fn with(self, newer: Option<&Socket>) -> Dialer {
+        Dialer { newer: newer.map(|socket| socket.prods.clone()), ..self }
+    }
+
     /// A connection to `addr`, once whoever is there has answered.
     pub(crate) async fn dial(&self, addr: SocketAddr) -> io::Result<Stream> {
         let (reply, made) = oneshot::channel();
-        self.prods.send(Prod::Dial(addr, reply)).map_err(|_| no_socket())?;
+        let prods = match (&self.newer, plain(addr)) {
+            (Some(newer), SocketAddr::V6(_)) => newer,
+            _ => &self.prods,
+        };
+        prods.send(Prod::Dial(addr, reply)).map_err(|_| no_socket())?;
         let stream = made.await.map_err(|_| no_socket())??;
         let shared = stream.handle.shared.clone();
         loop {
@@ -342,7 +355,7 @@ impl Socket {
     }
 
     pub(crate) fn dialer(&self) -> Dialer {
-        Dialer { prods: self.prods.clone() }
+        Dialer { prods: self.prods.clone(), newer: None }
     }
 
     /// Tells every other end there is no such connection any more, and ends.

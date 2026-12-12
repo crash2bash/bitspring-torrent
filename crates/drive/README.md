@@ -151,6 +151,19 @@ client is none the worse (`Client::utp`). A socket of the newer kind of address 
 takes the older kind too goes to both. A client that is let go of and not closed
 leaves the connections of its torrents as they are, over uTP as over TCP.
 
+**Peers come over IPv6 as they do over IPv4, at the same port.** A tracker asked
+over IPv6 tells of us at the address it was asked from and the port we say, which is
+one port: so over IPv6 peers come to that port too, over TCP and, where uTP is
+spoken, over UDP (`Config::listen6`: any address of this machine, unless one is
+said or none). The sockets for it are of IPv6 alone, whatever the system would have
+them hear besides, so that what comes over IPv4 is as it was, and the node of the
+DHT with it; and a peer at an address of IPv6 is gone to over uTP by the one of
+them, which a socket of IPv4 does not get to. It is all of it or none: where one of
+the two cannot be had, or this machine has no IPv6, there is none and the client
+is none the worse (`Client::ipv6`). One who has peers come at one address over
+IPv4 has them come at that and no other: for such a one there is a port over IPv6
+only at an address that is said. `bst own` has it unless `--no-ipv6`.
+
 **One behind a router that lets nothing in is reached with the help of a peer that
 knows both.** Where peers are told of one another and uTP is spoken, a peer that could
 not be reached is asked for of the peer that told of it; when that one says to go,
@@ -415,6 +428,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   byte fetched for nothing. Taken up again it is all there by the journal's word. With a
   file cut short, the 33 pieces past its new end are fetched again and no others.
 - A tracker that is not there, in a tier before one over UDP that is, keeps nothing waiting.
+- A client that has peers come over IPv6 besides gives a torrent to one that goes to
+  it at `::1` over TCP alone, and to one that goes over uTP alone.
 - A torrent taken slowly from one client by another: each says how it stands with
   the other while it comes, who went to whom, what the other is called, how much was
   given and taken; and two that have it all are peers no more.
@@ -635,7 +650,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   and as long as it should be: if somebody takes it away, and the file it is part of
   is there and long enough from a time when it was wanted, the piece is believed
   until the torrent is checked.
-- A port for peers over IPv6. Peers over IPv6 are gone to; they cannot come.
+- Of IPv6: the router asked to let peers in over it, where it lets nothing in (PCP);
+  a tracker asked over one kind of address told of the other we have; the DHT
+  (BEP 32) and local discovery over it, of which more above; and a real network:
+  it was tried on this machine alone, at `::1`.
 - Waiting for a disk that is behind: blocks wait in memory with no limit but the speed of
   the network, and hashing shares the one thread with writing.
 - Checking the pieces that were in the air when a crash came: they are fetched again.
