@@ -692,8 +692,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
 - Of peers a magnet link names by a name (`x.pe=host:port`): going to one through a
-  proxy that looks names up, which would have the proxy asked to go to a name; and
-  looking a name up again, when where it led has gone.
+  proxy that looks names up, which would have the proxy asked to go to a name;
+  looking a name up again, when where it led has gone; and letting go of a name
+  that is not answered for, which the system is asked and goes on asking after
+  nobody here waits for it any more, as it does of a tracker's name: a client
+  that is closed meanwhile is closed when the system has given up.
 - Torrents of the second version only: their hash trees are not asked of peers yet.
 - Of streams: fetching first the parts of a film that say where everything in it is,
   which is for something that knows what a film is; looking further ahead for one
