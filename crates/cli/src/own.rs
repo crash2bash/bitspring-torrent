@@ -6,6 +6,7 @@
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] [--local-trackers] ...
+//!     bst own [the same] [--every-tracker] [--one-tier] ...
 //!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
@@ -32,6 +33,10 @@
 //! A torrent's trackers are asked wherever anybody can reach them, and on this machine
 //! or a network of somebody's own only with `--local-trackers`: a torrent names its
 //! trackers, and such a one is a stranger's way to what only this machine can reach.
+//!
+//! Its trackers are in tiers, those of a tier each other's stand-ins: every tier is
+//! asked, and one tracker of each at a time, unless `--every-tracker` (all of each
+//! tier) or `--one-tier` (only the first tier with a tracker that answers).
 //!
 //! The router is asked to let peers in at the port they come to, by NAT-PMP or UPnP,
 //! unless `--no-port-forwarding`; it is told when we are done.
@@ -267,6 +272,8 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
             "--local-trackers" => config.local_trackers = true,
+            "--every-tracker" => config.tracker_tiers.every_tracker = true,
+            "--one-tier" => config.tracker_tiers.every_tier = false,
             "--proxy" | "--proxy-file" => {
                 let mut said = args.next().with_context(|| format!("{arg} needs a proxy, as socks5://host:port"))?;
                 if arg == "--proxy-file" {

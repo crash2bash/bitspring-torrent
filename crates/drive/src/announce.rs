@@ -141,6 +141,71 @@ pub(crate) struct Way {
     /// are asked as others are.
     pub local: bool,
     pub trust: Trust,
+    /// What of the tiers is asked.
+    pub tiers: Tiers,
+}
+
+/// What of a torrent's tiers of trackers is asked (BEP 12). As it is unless said
+/// otherwise: every tier, and of each tier one tracker at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Tiers {
+    /// Every tracker of a tier is asked, each by itself. Else one of them at a time,
+    /// the others its stand-ins for when it does not answer: the trackers of a tier
+    /// are, as a rule, one tracker at several addresses.
+    pub every_tracker: bool,
+    /// Every tier is asked. Else the first that has a tracker answering, the rest
+    /// kept in reserve for when it has none, as the specification has it.
+    pub every_tier: bool,
+}
+
+impl Default for Tiers {
+    fn default() -> Tiers {
+        Tiers { every_tracker: false, every_tier: true }
+    }
+}
+
+/// How it stands with what is kept of a tier, for those after it to know whether
+/// their turn has come.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// It has not been asked yet, or is being for the first time since its turn came.
+    Trying,
+    /// A tracker of it answered when it was last asked.
+    Up,
+    /// None did.
+    Down,
+}
+
+/// Every tier being kept, by a number of its own, with which tier it is.
+type Board = std::collections::BTreeMap<u64, (usize, Standing)>;
+
+/// A tier's place on the board, which is nobody's once the tier is kept no more.
+struct Place {
+    board: watch::Sender<Board>,
+    id: u64,
+    tier: usize,
+}
+
+impl Place {
+    fn set(&self, standing: Standing) {
+        let new = (self.tier, standing);
+        self.board.send_if_modified(|board| board.insert(self.id, new) != Some(new));
+    }
+
+    /// Whether every tier before this one has nobody answering: then this one is asked,
+    /// where only the first tier that answers is.
+    fn turn(&self) -> bool {
+        let before = |(tier, standing): &(usize, Standing)| *tier >= self.tier || *standing == Standing::Down;
+        self.board.borrow().values().all(before)
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.board.send_modify(|board| {
+            board.remove(&self.id);
+        });
+    }
 }
 
 const NOT_FOR_US: &str = "it is on this machine or a network of somebody's own, where a torrent may send nobody";
@@ -392,6 +457,9 @@ pub(crate) struct Trackers {
     tiers: Vec<JoinHandle<()>>,
     /// The number of the next tier.
     next: usize,
+    board: watch::Sender<Board>,
+    /// How many tiers have been kept, each with a place of its own on the board.
+    kept: u64,
 }
 
 impl Trackers {
@@ -416,7 +484,37 @@ impl Trackers {
             way,
             tiers: Vec::new(),
             next: 0,
+            board: watch::Sender::new(Board::new()),
+            kept: 0,
         }
+    }
+
+    /// Keeps these trackers as a tier, or as part of one, from now: asked until the
+    /// torrent stops or none of them is left.
+    fn keep(&mut self, urls: Vec<String>, tier: usize) {
+        // Its place is taken before it is first asked: those after it wait for that.
+        let place = Place { board: self.board.clone(), id: self.kept, tier };
+        self.kept += 1;
+        place.set(Standing::Trying);
+        let tier = Tier {
+            urls,
+            tier,
+            alone: self.way.tiers.every_tracker,
+            asked: Instant::now(),
+            swarm: self.swarm,
+            peer_id: self.peer_id,
+            port: self.port,
+            key: self.key,
+            counters: self.counters.clone(),
+            phase: self.phase.clone(),
+            word: self.word.subscribe(),
+            states: self.states.clone(),
+            way: self.way.clone(),
+            board: self.board.subscribe(),
+            place,
+        };
+        let found = self.found.clone();
+        self.tiers.push(tokio::spawn(tier.keep(move |peers| found(peers))));
     }
 
     /// Whether this is something a tracker can be asked at.
@@ -445,25 +543,54 @@ impl Trackers {
                 continue;
             }
             new += urls.len();
-            let tier = Tier {
-                urls,
-                tier: self.next,
-                asked: Instant::now(),
-                swarm: self.swarm,
-                peer_id: self.peer_id,
-                port: self.port,
-                key: self.key,
-                counters: self.counters.clone(),
-                phase: self.phase.clone(),
-                word: self.word.subscribe(),
-                states: self.states.clone(),
-                way: self.way.clone(),
-            };
+            let tier = self.next;
             self.next += 1;
-            let found = self.found.clone();
-            self.tiers.push(tokio::spawn(tier.keep(move |peers| found(peers))));
+            if self.way.tiers.every_tracker {
+                urls.into_iter().for_each(|url| self.keep(vec![url], tier));
+            } else {
+                self.keep(urls, tier);
+            }
         }
         new
+    }
+
+    /// Puts a tracker in another of the torrent's tiers, counted from 0 as they stand
+    /// now, or, one past the last of them, in a tier of its own after them. It is the
+    /// last of the tier it goes to; the tier it leaves is told it is leaving if it
+    /// was the one asked there, and the one it goes to asks it when its turn comes.
+    /// Whether it was done: not if it is none of the torrent's, or there is no such
+    /// tier.
+    pub fn set_tier(&mut self, url: &str, to: usize) -> bool {
+        self.tiers.retain(|tier| !tier.is_finished());
+        let (tier, alone) = {
+            let mut states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(at) = states.iter().position(|tracker| tracker.url == url) else { return false };
+            let mut tiers: Vec<usize> = states.iter().map(|tracker| tracker.tier).collect();
+            tiers.dedup();
+            let (tier, new) = match tiers.get(to) {
+                Some(tier) => (*tier, false),
+                None if to == tiers.len() => (self.next, true),
+                None => return false,
+            };
+            if states[at].tier == tier {
+                return true;
+            }
+            let tracker = Tracker { tier, state: TrackerState::NotAsked, ..states.remove(at) };
+            // After the last of the tier it goes to: they stand in the order of their tiers.
+            let place = states.iter().rposition(|other| other.tier <= tier).map_or(0, |last| last + 1);
+            states.insert(place, tracker);
+            if new {
+                self.next += 1;
+            }
+            (tier, new || self.way.tiers.every_tracker)
+        };
+        // A tier there is takes it in when it hears the list has changed; one there
+        // is not, or a tracker asked by itself, is kept from now.
+        if alone {
+            self.keep(vec![url.to_owned()], tier);
+        }
+        self.word.send_modify(|word| word.list += 1);
+        true
     }
 
     /// Takes trackers away: they are asked no more, and one that knew of us is told we
@@ -510,6 +637,9 @@ struct Tier {
     /// Which of the torrent's tiers it is: a tracker taken away and given again is in
     /// another, and is not this one's any more.
     tier: usize,
+    /// These are not all of the tier, each of its trackers being asked by itself: one
+    /// put in the tier is another's to ask.
+    alone: bool,
     /// When a tracker was last asked.
     asked: Instant,
     swarm: [u8; 20],
@@ -521,6 +651,8 @@ struct Tier {
     word: watch::Receiver<Word>,
     states: Arc<Mutex<Vec<Tracker>>>,
     way: Way,
+    board: watch::Receiver<Board>,
+    place: Place,
 }
 
 impl Tier {
@@ -580,7 +712,8 @@ impl Tier {
     /// Leaves out the trackers that were taken off the torrent's list. The one that
     /// knows of us, if it is one of them, is told we are leaving it, and not waited
     /// for long: the next to answer is told the torrent has started, as the first was.
-    /// Says whether it was.
+    /// And takes in those put in this tier since. Says whether the tier is to be asked
+    /// at once for it: the one that knew of us went, or one came where nobody answers.
     async fn leave_out(&mut self, reached: &mut bool, tracker_id: &mut Option<Vec<u8>>) -> bool {
         let first_went = *reached && self.urls.first().is_some_and(|first| !self.listed(first));
         if first_went {
@@ -591,7 +724,36 @@ impl Tier {
         let listed: Vec<bool> = self.urls.iter().map(|url| self.listed(url)).collect();
         let mut listed = listed.into_iter();
         self.urls.retain(|_| listed.next() == Some(true));
-        first_went
+        // And those put in this tier since are taken in, last: its stand-ins.
+        let mut came = false;
+        if !self.alone {
+            let states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            for tracker in states.iter().filter(|tracker| tracker.tier == self.tier) {
+                if !self.urls.contains(&tracker.url) {
+                    self.urls.push(tracker.url.clone());
+                    came = true;
+                }
+            }
+        }
+        first_went || (came && !*reached)
+    }
+
+    /// Stands back for a tier before this one, where only the first tier that answers
+    /// is asked: the tracker that knew of us is told we are leaving it, and nothing is
+    /// asked until something changes. `false` is "there is nothing more to wait for".
+    async fn in_reserve(&mut self, reached: &mut bool, tracker_id: &mut Option<Vec<u8>>) -> bool {
+        if *reached && let Some(first) = self.urls.first().cloned() {
+            let _ = timeout(PARTING_WITHIN, self.tell(&first, Event::Stopped, tracker_id.as_deref())).await;
+        }
+        (*reached, *tracker_id) = (false, None);
+        self.urls.iter().for_each(|url| self.note(url, TrackerState::NotAsked));
+        // When its turn comes it is to be tried, and those after it wait for that.
+        self.place.set(Standing::Trying);
+        tokio::select! {
+            changed = self.board.changed() => changed.is_ok(),
+            changed = self.phase.changed() => changed.is_ok(),
+            changed = self.word.changed() => changed.is_ok(),
+        }
     }
 
     /// Keeps the tier until the torrent stops: tells it the torrent has started, then the
@@ -635,6 +797,16 @@ impl Tier {
             if self.urls.is_empty() {
                 return;
             }
+            // Not while a tier before this one is asked, where only one is.
+            let one_tier = !self.way.tiers.every_tier;
+            self.board.borrow_and_update();
+            if one_tier && !self.place.turn() {
+                failures = 0;
+                if !self.in_reserve(&mut reached, &mut tracker_id).await {
+                    return;
+                }
+                continue;
+            }
             let completing = phase == Phase::Completed && !said_completed;
             let event = match () {
                 () if !reached => Event::Started,
@@ -645,6 +817,7 @@ impl Tier {
                 Ok(answer) => {
                     reached = true;
                     failures = 0;
+                    self.place.set(Standing::Up);
                     // One that first hears of the torrent when it is whole has seen
                     // nobody complete: it is not told so, then or later.
                     said_completed |= event == Event::Completed || phase == Phase::Completed;
@@ -655,6 +828,9 @@ impl Tier {
                 // once, and it is no failing of theirs.
                 Err(true) => continue,
                 Err(false) => {
+                    // The tiers after this one may be asked, where only the first
+                    // that answers is.
+                    self.place.set(Standing::Down);
                     failures += 1;
                     let wait = (FIRST_RETRY * 2u32.saturating_pow(failures - 1).min(64)).min(LONGEST_RETRY);
                     Due::new(self.asked, Instant::now(), wait, None)
@@ -667,6 +843,16 @@ impl Tier {
             loop {
                 tokio::select! {
                     () = &mut waited => break,
+                    changed = self.board.changed(), if one_tier => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        // A tier before this one answers again: this one stands back.
+                        self.board.borrow_and_update();
+                        if !self.place.turn() {
+                            break;
+                        }
+                    }
                     changed = self.phase.changed() => {
                         if changed.is_err() {
                             return;
@@ -689,8 +875,9 @@ impl Tier {
                         }
                         let fewer = word.list != heard.list;
                         heard = word;
-                        // With the one that knew of us gone, the next is asked at once;
-                        // a stand-in gone changes nothing of when.
+                        // With the one that knew of us gone, the next is asked at once,
+                        // as one that comes where nobody answers is; a stand-in gone,
+                        // or come where somebody answers, changes nothing of when.
                         if fewer && (self.leave_out(&mut reached, &mut tracker_id).await || self.urls.is_empty()) {
                             break;
                         }

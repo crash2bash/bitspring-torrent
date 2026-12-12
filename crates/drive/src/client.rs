@@ -43,7 +43,7 @@ use torrent_core::{
 };
 
 use crate::{
-    announce::{Counters, Phase, Tracker, Trackers, Way, chance},
+    announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Check, Disk, Done, Held, Job, Start},
     limit::{Pair, SpeedLimits, Through},
@@ -81,6 +81,9 @@ pub struct Config {
     /// 192.168.1.1 is a stranger's way to what only this machine can reach. So not
     /// unless it is said. The address looked at is the one gone to, each time.
     pub local_trackers: bool,
+    /// What of a torrent's tiers of trackers is asked: every tier and one tracker of
+    /// each at a time, unless it is said otherwise.
+    pub tracker_tiers: Tiers,
     /// Whether the router is asked to let peers in, and how: at the port they come to,
     /// and for the node of the DHT, if there is one, at the same port over UDP.
     pub forward: Option<ForwardConfig>,
@@ -115,6 +118,7 @@ impl Default for Config {
             lsd: None,
             nearby_web_seeds: false,
             local_trackers: false,
+            tracker_tiers: Tiers::default(),
             forward: None,
             transport: Transport::default(),
             limits: SpeedLimits::default(),
@@ -814,8 +818,12 @@ impl Client {
         let found = events.clone();
         let found = move |peers| drop(found.try_send(Event::Found(peers)));
         let config = &self.shared.config;
-        let way =
-            Way { proxy: self.shared.going.proxy.clone(), local: config.local_trackers, trust: config.torrent.trust };
+        let way = Way {
+            proxy: self.shared.going.proxy.clone(),
+            local: config.local_trackers,
+            trust: config.torrent.trust,
+            tiers: config.tracker_tiers,
+        };
         let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, way);
         its_trackers.add(trackers);
 
@@ -898,6 +906,8 @@ impl Drop for Client {
 pub(crate) enum OfTrackers {
     Add(Vec<Vec<String>>),
     Remove(Vec<String>),
+    /// This one is put in that tier, counted from 0 as the tiers stand.
+    Tier(String, usize),
     Now,
 }
 
@@ -1006,6 +1016,15 @@ impl Handle {
     /// leaving it. Says how many of them the torrent had.
     pub async fn remove_trackers(&self, urls: Vec<String>) -> Result<usize, String> {
         self.of_trackers(OfTrackers::Remove(urls)).await
+    }
+
+    /// Puts one of the torrent's trackers in another of its tiers, counted from 0 as
+    /// [`Stats::trackers`] has them in order, or, one past the last, in a tier of its
+    /// own after them. It is the last of the tier it goes to, a stand-in for those
+    /// there; the tier it leaves, if it was the one asked there, is told we are
+    /// leaving it.
+    pub async fn set_tracker_tier(&self, url: String, tier: usize) -> Result<(), String> {
+        self.of_trackers(OfTrackers::Tier(url, tier)).await.map(drop)
     }
 
     /// Asks the torrent's trackers now, each tier the one it uses or the next that
@@ -2299,6 +2318,10 @@ impl Running {
                 self.trackers.add(tiers)
             }
             OfTrackers::Remove(urls) => self.trackers.remove(&urls),
+            OfTrackers::Tier(url, tier) if self.trackers.set_tier(&url, tier) => 1,
+            OfTrackers::Tier(url, tier) => {
+                return Err(format!("{url} is none of the torrent's trackers, or it has no tier {tier} to be put in"));
+            }
             OfTrackers::Now if self.trackers.announce() => self.trackers.list().len(),
             OfTrackers::Now => return Err("the torrent has no trackers".to_owned()),
         };

@@ -32,7 +32,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, Client, Config, DhtConfig, Encryption, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order, Proxy, SKIP,
-    SpeedLimits, Start, Stats, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -1692,6 +1692,91 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     assert_eq!(Client::start(neither).await.err().map(|error| error.kind()), Some(std::io::ErrorKind::InvalidInput));
     for dir in [seed_dir, leech_dir, out_dir] {
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_put_in_another_tier() {
+    let (all_dir, one_dir) = (scratch("tiers-all"), scratch("tiers-one"));
+    let (first, firsts) = http_tracker().await;
+    let (second, seconds) = http_tracker().await;
+    let (third, thirds) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(40_000, 64))];
+    let torrent = described("tiers", &files, 16 * 1024, &[], false);
+    let with = async |tracker_tiers: Tiers| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, tracker_tiers, ..Config::default() }).await
+    };
+    let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
+    let told = |swarms: &Arc<Mutex<Swarms>>| -> Vec<String> {
+        swarms.lock().unwrap().told.iter().map(|told| told.event.clone()).collect()
+    };
+
+    // Every tracker of a tier, where that is said: both of the one tier answer, where
+    // otherwise the second would be the first's stand-in and not be asked.
+    let every = with(Tiers { every_tracker: true, every_tier: true }).await;
+    let trackers = vec![vec![first.clone(), second.clone()]];
+    let mut leech = every.add(Add { trackers, ..adding(&torrent, &all_dir, Start::Journal) }).await.unwrap();
+    let stats = until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
+    assert_eq!((stats.trackers.len(), stats.trackers[0].tier, stats.trackers[1].tier), (2, 0, 0));
+    leech.stop().await;
+    assert_eq!(
+        (told(&firsts), told(&seconds)),
+        (vec!["started".to_owned(), "stopped".to_owned()], vec!["started".to_owned(), "stopped".to_owned()])
+    );
+    for swarms in [&firsts, &seconds] {
+        swarms.lock().unwrap().told.clear();
+    }
+
+    // Only the first tier that answers, where that is said: the first tier is nobody
+    // (a port nothing listens on), so the second is asked; and the third is kept in
+    // reserve, and hears nothing.
+    let nobody = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let gone = format!("http://{nobody}/announce");
+    let one = with(Tiers { every_tracker: false, every_tier: false }).await;
+    let trackers = vec![vec![gone.clone()], vec![second.clone()], vec![third.clone()]];
+    let mut leech = one.add(Add { trackers, ..adding(&torrent, &one_dir, Start::Journal) }).await.unwrap();
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
+    let stats = until(&mut leech, |stats| failed(&stats.trackers[0]) && answered(&stats.trackers[1])).await;
+    assert_eq!(stats.trackers[2].state, TrackerState::NotAsked);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(told(&thirds).is_empty() && leech.stats().trackers[2].state == TrackerState::NotAsked);
+
+    // What is none of its trackers is put nowhere, and none of them in a tier there
+    // is not.
+    assert!(leech.set_tracker_tier("http://another.example/announce".to_owned(), 0).await.is_err());
+    assert!(leech.set_tracker_tier(third.clone(), 4).await.is_err());
+    // The third is put in the first tier, a stand-in for the one that is not there:
+    // it is asked at once, nobody answering there, and answers. So the first tier is
+    // the one asked, and the second stands back: it is told we are leaving it.
+    leech.set_tracker_tier(third.clone(), 0).await.unwrap();
+    let stats = until(&mut leech, |stats| {
+        let third = stats.trackers.iter().find(|tracker| tracker.url == third).unwrap();
+        let second = stats.trackers.iter().find(|tracker| tracker.url == second).unwrap();
+        answered(third) && second.state == TrackerState::NotAsked
+    })
+    .await;
+    let order: Vec<(&str, usize)> = stats.trackers.iter().map(|tracker| (tracker.url.as_str(), tracker.tier)).collect();
+    assert_eq!(order, [(gone.as_str(), 0), (third.as_str(), 0), (second.as_str(), 1)]);
+    assert_eq!(
+        (told(&thirds), told(&seconds)),
+        (vec!["started".to_owned()], vec!["started".to_owned(), "stopped".to_owned()])
+    );
+    // And the second in a tier of its own after the last, which is where it stays in
+    // reserve.
+    leech.set_tracker_tier(second.clone(), 2).await.unwrap();
+    let stats = leech.stats();
+    assert_eq!(
+        (stats.trackers[2].url.as_str(), stats.trackers[2].state.clone()),
+        (second.as_str(), TrackerState::NotAsked)
+    );
+    assert!(stats.trackers[2].tier > 1);
+    leech.stop().await;
+    assert_eq!(told(&thirds), ["started", "stopped"]);
+    assert_eq!(told(&seconds), ["started", "stopped"]);
+    for dir in [all_dir, one_dir] {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 

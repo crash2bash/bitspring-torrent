@@ -271,6 +271,20 @@ in. A tracker that first hears of the torrent when it is whole is not told that 
 completed, then or later: it saw nobody complete. One taken away and given again is
 in a tier of its own, and nothing of the tier it was in is said to it any more.
 
+**Of the tiers of trackers, what is said to be asked is.** As it is unless said
+otherwise, every tier is asked, and of each tier one tracker at a time, the others
+its stand-ins (BEP 12): `Config::tracker_tiers` (`Tiers`) has every tracker of a
+tier asked, each by itself (`--every-tracker`), or only the first tier with a
+tracker that answers, the rest kept in reserve (`--one-tier`), as the
+specification has it. A tier in reserve asks nobody, and is asked when every tier
+before it has nobody answering; when one of those answers again it stands back, and
+the tracker that knew of us is told we are leaving it. Each tier is a task of its
+own, and none of them is anybody's to order about: what each knows of the others is
+on a board they all write on, where the tiers before it stand. `Handle::set_tracker_tier`
+puts one of a torrent's trackers in another of its tiers, last, or in a tier of its
+own after them: the tier it leaves is told we are leaving it if it was the one asked
+there, and the tier it comes to asks it at once if nobody there answers.
+
 **Web seeds are given and taken away while a torrent runs.** `Handle::add_web_seeds`
 gives a torrent more of them, asked from then on as those it came with are, by the
 same rules: each once, no more than sixteen at a time, none in the open where
@@ -364,6 +378,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the peer and the tracker over HTTP are gone to through it, the tracker over UDP is
   not asked at all and it is said why; and with the wrong password nothing is gone
   to, round the proxy or through it.
+- Of two trackers in one tier both are asked where every tracker is to be. And
+  where only the first tier that answers is: of three tiers, the first nobody, the
+  second is asked and the third hears nothing; a tracker of the third put in the
+  first answers there at once, and the second is told we are leaving it and stands
+  back.
 - A client as anybody has it, with a torrent whose trackers are on this machine:
   none is asked, over HTTP or UDP, by an address or by a name, and each says why;
   and all are where it is said that such trackers may be.
@@ -545,9 +564,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   and trying it with a real one, which is somebody's to allow.
 - Of peers: which country each is in, and what part of what we asked of it has
   come; and of those that have gone, anything.
-- Of trackers: saying when each is asked next; moving one to another tier, and
-  asking all of a tier or only the first tier with one that answers, which are
-  the user's to choose in the engine we have now; and telling apart, of one that
+- Of trackers: saying when each is asked next; what of the tiers is asked changed
+  while a client runs, which is set when it is started; one in reserve asked once
+  when it is asked for by name; and telling apart, of one that
   will not answer, the address that could not be found from the tracker that said
   no.
 - Of chosen files: telling a tracker `paused`, as BEP 21 has one that has all it
