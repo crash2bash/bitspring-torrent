@@ -185,15 +185,13 @@ async fn reach(url: &HttpUrl<'_>, seed: &Seed) -> Result<Box<dyn Io>, String> {
     if seed.proxy.as_deref().is_some_and(|proxy| proxy.names) && url.host.parse::<IpAddr>().is_err() {
         return Err("by a name, it is not asked through a proxy that looks names up".to_owned());
     }
-    let found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?;
-    let mut why = "its name is nobody's".to_owned();
+    let mut found = lookup_host((url.host, url.port)).await.map_err(|error| error.to_string())?.peekable();
+    let mut why = if found.peek().is_some() { not_for_us() } else { "its name is nobody's".to_owned() };
     // The address gone to is the one that was looked at: a name that is somewhere else
-    // the next time it is asked after is looked at again then.
-    for addr in found.take(4) {
-        if !webseed::somewhere_to_ask(addr.ip(), seed.nearby, seed.trust) {
-            why = not_for_us();
-            continue;
-        }
+    // the next time it is asked after is looked at again then. Four of those that may
+    // be asked, however many that may not come before them.
+    let may = |addr: &std::net::SocketAddr| webseed::somewhere_to_ask(addr.ip(), seed.nearby, seed.trust);
+    for addr in found.filter(may).take(4) {
         let reached = match &seed.proxy {
             Some(proxy) => went(proxy, To::Addr(addr)).await,
             None => TcpStream::connect(addr).await.map_err(|error| (true, error)),

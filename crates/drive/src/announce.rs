@@ -164,19 +164,19 @@ impl Way {
         if let Some(proxy) = self.proxy.as_deref().filter(|proxy| proxy.names) {
             let may = match host.parse::<IpAddr>() {
                 Ok(ip) => self.may(ip),
-                Err(_) => self.local || !(local_by_its_look(host) || ends_in_a_number(host)),
+                // What the proxy might read as an address is not looked at as one
+                // here, and is not given it whatever may be asked otherwise.
+                Err(_) => !ends_in_a_number(host) && (self.local || !local_by_its_look(host)),
             };
             if !may {
                 return Err(NOT_FOR_US.to_owned());
             }
             return through(proxy, To::Name(host, port)).await.map_err(said);
         }
-        let mut why = "its name is nobody's".to_owned();
-        for addr in lookup_host((host, port)).await.map_err(said)?.take(MOST_ADDRESSES) {
-            if !self.may(addr.ip()) {
-                why = NOT_FOR_US.to_owned();
-                continue;
-            }
+        let mut found = lookup_host((host, port)).await.map_err(said)?.peekable();
+        let mut why = if found.peek().is_some() { NOT_FOR_US } else { "its name is nobody's" }.to_owned();
+        // So many of those that may be asked, however many that may not come before.
+        for addr in found.filter(|addr| self.may(addr.ip())).take(MOST_ADDRESSES) {
             let reached = match &self.proxy {
                 Some(proxy) => went(proxy, To::Addr(addr)).await,
                 None => TcpStream::connect(addr).await.map_err(|error| (true, error)),

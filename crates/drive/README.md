@@ -212,7 +212,7 @@ not written, is not taken to be here. A torrent that is stopped while its files 
 read does not wait for the reading, which is given up with nothing written down of
 it: it stands as it stood before. What a reading came to is said from then on
 (`Stats::check`, a `Check`), of one that was asked for and of one a torrent was
-begun with: how long it took, how many pieces are here and whole, how many were
+begun with: how long it took, how many bytes were held against the hashes, how many pieces are here and whole, how many were
 written down as here and are not (spoiled, or gone with their file), which files
 those are in and how many bytes of each, and how many are here that were not
 written down, as a file somebody put there is.

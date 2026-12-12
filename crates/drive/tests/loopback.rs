@@ -1947,7 +1947,7 @@ async fn files_are_read_again_when_that_is_asked_and_what_something_else_spoiled
     // has had no reading.
     let found = seed.stats().check.expect("its files were read");
     assert_eq!(
-        (found.asked, found.pieces, found.good, found.found, found.lost, found.read),
+        (found.asked, found.pieces, found.good, found.found, found.lost, found.hashed),
         (false, 16, 16, 16, 0, size)
     );
     assert_eq!(leech.stats().check, None);

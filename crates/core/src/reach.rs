@@ -94,7 +94,8 @@ pub fn reach(ip: IpAddr) -> Reach {
 pub fn local_by_its_look(name: &str) -> bool {
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     const ENDS: [&str; 7] = ["localhost", "local", "lan", "home", "internal", "intranet", "home.arpa"];
-    !name.contains('.') || ENDS.iter().any(|end| name.strip_suffix(end).is_some_and(|rest| rest.ends_with('.')))
+    let ends = |end: &&str| name.strip_suffix(*end).is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+    !name.contains('.') || ENDS.iter().any(ends)
 }
 
 /// Whether a name ends as a number does: its last part all digits, or `0x` and what
@@ -172,7 +173,9 @@ mod tests {
 
     #[test]
     fn a_name_of_somebodys_own_network_and_one_that_may_be_read_as_an_address_are_told_by_their_look() {
-        for local in ["localhost", "LOCALHOST.", "nas", "printer.local", "a.b.lan", "router.home", "x.home.arpa"] {
+        for local in
+            ["localhost", "LOCALHOST.", "nas", "printer.local", "a.b.lan", "router.home", "x.home.arpa", "home.arpa"]
+        {
             assert!(local_by_its_look(local), "{local}");
         }
         for not in ["example.com", "local.example.com", "lan.example", "mylocalhost.example", "internal.example.org."] {

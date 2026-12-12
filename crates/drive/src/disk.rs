@@ -80,9 +80,10 @@ pub struct Check {
     pub finished: SystemTime,
     /// How long the reading took.
     pub took: Duration,
-    /// Bytes read, of files wanted or not: all of the torrent's, but for the pieces
-    /// with a byte in a file that is not there or is cut short, which are not read.
-    pub read: u64,
+    /// Bytes held against the hashes, of files wanted or not: those of every piece
+    /// that could be read whole, right or not. All of the torrent's, but for the
+    /// pieces with a byte in a file that is not there or is cut short.
+    pub hashed: u64,
     pub pieces: u32,
     /// Pieces that are here and whole.
     pub good: u32,
@@ -102,7 +103,7 @@ pub struct Check {
 }
 
 impl Check {
-    fn of(info: &Info, before: &Bitfield, have: &Bitfield, read: u64, took: Duration) -> Check {
+    fn of(info: &Info, before: &Bitfield, have: &Bitfield, hashed: u64, took: Duration) -> Check {
         let layout = &info.layout;
         let bytes =
             |pieces: &mut dyn Iterator<Item = u32>| pieces.map(|piece| u64::from(layout.piece_len(piece))).sum();
@@ -121,7 +122,7 @@ impl Check {
             asked: false,
             finished: SystemTime::now(),
             took,
-            read,
+            hashed,
             pieces: have.len(),
             good: have.count(),
             lost: lost().count() as u32,
@@ -905,7 +906,7 @@ impl Disk {
                 let mut have = Bitfield::new(pieces);
                 let mut piece_bytes = Vec::new();
                 let mut told = Instant::now();
-                let mut bytes_read = 0;
+                let mut hashed = 0;
                 for piece in 0..pieces {
                     if off.load(Ordering::Relaxed) {
                         let why = "the reading of the torrent's files was called off";
@@ -918,13 +919,13 @@ impl Disk {
                     piece_bytes.resize(info.layout.piece_len(piece) as usize, 0);
                     let read = files.read(piece, 0, &mut piece_bytes).is_ok();
                     if read {
-                        bytes_read += piece_bytes.len() as u64;
+                        hashed += piece_bytes.len() as u64;
                     }
                     if read && info.piece_hash_v1(piece) == Some(hash::sha1(&piece_bytes)) {
                         have.set(piece, true);
                     }
                 }
-                check = Some(Check::of(&info, &before, &have, bytes_read, began.elapsed()));
+                check = Some(Check::of(&info, &before, &have, hashed, began.elapsed()));
                 // Called off while the last of it was read, or while it was made out
                 // what the reading came to: as if before, with nothing written down.
                 if off.load(Ordering::Relaxed) {
@@ -1345,7 +1346,7 @@ mod tests {
         assert!(journal.exists());
         // Nothing was written down of it: all that is here was found, and none lost.
         let check = check.unwrap();
-        assert_eq!((check.pieces, check.good, check.read), (3, 3, 40));
+        assert_eq!((check.pieces, check.good, check.hashed), (3, 3, 40));
         assert_eq!((check.found, check.found_bytes, check.lost, check.lost_bytes), (3, 40, 0, 0));
         assert!(check.lost_files.is_empty() && !check.asked);
 
@@ -1366,14 +1367,15 @@ mod tests {
         let (disk, _, check) = open(false).unwrap();
         disk.close().unwrap();
         let check = check.unwrap();
-        assert_eq!((check.good, check.lost, check.found, check.read), (2, 0, 0, 40));
+        assert_eq!((check.good, check.lost, check.found, check.hashed), (2, 0, 0, 40));
         // With the last file gone, the piece that is all of it and the one with two
-        // bytes of it are not read at all: the first sixteen bytes are.
+        // bytes of it cannot be read whole, and are held against nothing: the first
+        // sixteen bytes are.
         fs::remove_file(files_in.join("three/c")).unwrap();
         let (disk, have, check) = open(false).unwrap();
         disk.close().unwrap();
         let check = check.unwrap();
-        assert_eq!((have, check.read, check.lost, check.lost_files.clone()), (having(3, &[0]), 16, 1, vec![(2, 8)]));
+        assert_eq!((have, check.hashed, check.lost, check.lost_files.clone()), (having(3, &[0]), 16, 1, vec![(2, 8)]));
         fs::write(files_in.join("three/c"), &all[30..]).unwrap();
         let (disk, have, check) = open(false).unwrap();
         disk.close().unwrap();
