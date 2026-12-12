@@ -535,8 +535,12 @@ description is that of the hash it is given with: the rest is asked of its peers
 or was kept from when it was, and one that wants nothing more is as one given
 whole. One of both versions
 that is given so under its longer hash alone is not taken, and one that a link by
-that hash turns out to be stands: see below. Nor is anything asked of a web server for one, whatever it is doing when it
-is given one. A peer that asks what the pieces of a file are to hash to
+that hash turns out to be stands: see below. A web server that has its files is
+asked for them as for those of any torrent, each by its name: where a file ends in
+the middle of a piece nothing of the torrent is until the next piece begins, and
+nothing is asked for there. It is asked for blocks and no more: what the blocks of
+a piece are to hash to is asked of peers, a server having the files and no hashes.
+A peer that asks what the pieces of a file are to hash to
 (`hash request`), having no more than the description, is told, with the hashes
 above them that prove it, from a tree over the file's pieces that is made when it is
 first asked for and kept; nothing of it is held before that but what the torrent's
@@ -913,9 +917,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   this machine, and nothing was asked of any other.
 - Of web seeds: those over FTP, and those of the other, older kind (`httpseeds`,
   BEP 17); asking a server for more than a piece or so at once, since pieces are asked
-  of it in the order the torrent picks them, which is not one after another; a
-  torrent of the second version only, and the names in the tree of one byte for byte
-  where they are not text. And a real server: it was tried against one on
+  of it in the order the torrent picks them, which is not one after another; and
+  the names in the tree of a torrent of the second version byte for byte, where they
+  are not text. And a real server: it was tried against one on
   this machine and over plain HTTP, the way to a server over TLS being the trackers'.
 - Of local discovery: a network whose machines have addresses anybody can reach (a
   campus, a host with no router before it), since which networks this machine is on is
@@ -961,8 +965,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   piece is; saying which block is the wrong one of a piece that is longer than
   eight megabytes, whose blocks' hashes are more than are asked for at once, or that
   all came from one peer, or that is of a torrent of both versions, so that all of
-  such a piece is fetched again;
-  and web servers, which are not asked for one. A hybrid
+  such a piece is fetched again. A hybrid
   is spoken of to nobody as the second version it also is, and one that a link by
   the longer hash alone turns out to be stands. One whose description is here while
   what its pieces are to hash to is asked for, or that stands for want of it, does

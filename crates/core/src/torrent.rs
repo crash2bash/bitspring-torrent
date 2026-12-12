@@ -351,6 +351,9 @@ pub struct Hello {
     /// known: the first thing said is said once (BEP 6). Only of a torrent that has
     /// nothing: what it has cannot be said first any more.
     pub told_nothing: bool,
+    /// It is a web server that has the torrent's files, and no peer: blocks are asked
+    /// of it, and nothing else that a peer is asked.
+    pub server: bool,
 }
 
 /// A message of ours, owning what it carries.
@@ -647,6 +650,8 @@ struct Peer {
     sent_us: Sometimes,
     /// It has said where its node of the DHT is; it is heard once.
     told_of_node: bool,
+    /// It is a web server, and is asked for blocks and nothing else.
+    server: bool,
 }
 
 impl Peer {
@@ -1178,6 +1183,7 @@ impl Torrent {
             asked_of_us: Sometimes::default(),
             sent_us: Sometimes::default(),
             told_of_node: false,
+            server: hello.server,
         };
         if hello.extended {
             // And where we see it, which it may not know: it is behind a router as
@@ -1523,11 +1529,13 @@ impl Torrent {
     /// was not asked about it before, and is not being asked about another. One that
     /// sent none of it before one that did, which may be the one that sent what is
     /// wrong: it cannot say anything but the truth and be believed, but it can say
-    /// nothing, for as long as it is waited for.
+    /// nothing, for as long as it is waited for. Nor a web server, which has the
+    /// files and no hashes.
     fn to_ask_of_blocks(&self, piece: u32, tried: &[PeerKey]) -> Option<PeerKey> {
         let senders = self.picker.senders(piece);
         let busy = |key: &PeerKey| self.doubts.values().any(|doubt| doubt.asked == *key);
-        let may = |(key, peer): &(&PeerKey, &Peer)| peer.has.get(piece) && !tried.contains(key) && !busy(key);
+        let may =
+            |(key, peer): &(&PeerKey, &Peer)| peer.has.get(piece) && !peer.server && !tried.contains(key) && !busy(key);
         let sent = |key: PeerKey| senders.contains(&Some(key));
         self.peers.iter().filter(may).map(|(key, _)| *key).min_by_key(|key| (sent(*key), *key))
     }
@@ -2325,8 +2333,16 @@ mod tests {
         Time::from_micros(millis * 1000)
     }
 
-    const FAST: Hello =
-        Hello { fast: true, extended: true, addr: None, dialed: false, dht: false, utp: false, told_nothing: false };
+    const FAST: Hello = Hello {
+        fast: true,
+        extended: true,
+        addr: None,
+        dialed: false,
+        dht: false,
+        utp: false,
+        told_nothing: false,
+        server: false,
+    };
     const OLD: Hello = Hello { fast: false, extended: false, ..FAST };
 
     fn empty() -> Torrent {
@@ -4043,6 +4059,10 @@ mod tests {
                 torrent.message(PeerKey(peer), &Message::HaveAll, at(0));
                 torrent.message(PeerKey(peer), &Message::Unchoke, at(0));
             }
+            // And a web server, which has it all and is asked for none of it here: it
+            // would be the first asked what the blocks hash to, if it were a peer.
+            torrent.peer_connected(PeerKey(0), Hello { server: true, ..FAST }, at(0));
+            torrent.message(PeerKey(0), &Message::HaveAll, at(0));
             let (mut now, mut ours) = (0, of.to_vec());
             ours[1] = Sha256Digest([7; 32]);
             let mut found = Some(Checked::BadOf(ours));
@@ -4080,7 +4100,7 @@ mod tests {
         assert!(of == request && second != first && !from.contains(&second));
         torrent.message(PeerKey(second), &Message::Hashes { request, hashes: &wire(&of_a[4..8]) }, at(now));
         let [(third, of)] = asked(&drain(&mut torrent))[..] else { panic!() };
-        assert!(of == request && ![first, second].contains(&third));
+        assert!(of == request && ![first, second].contains(&third) && ![first, second, third].contains(&0));
         let wasted = torrent.wasted();
         torrent.message(PeerKey(third), &Message::Hashes { request, hashes: &right }, at(now));
         // The one block is let go, and whoever sent it; and it comes from another.
@@ -4412,6 +4432,7 @@ mod tests {
                             dht: chance.below(2) == 0,
                             utp: chance.below(2) == 0,
                             told_nothing: false,
+                            server: false,
                         };
                         torrent.peer_connected(key, hello, at(now));
                         there.insert(peer);

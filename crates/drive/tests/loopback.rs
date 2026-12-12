@@ -3392,6 +3392,63 @@ async fn a_web_server_is_believed_no_more_than_a_peer_and_asked_only_where_a_tor
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_of_the_second_version_only_comes_from_a_web_server_and_not_from_one_that_lies() {
+    let (made_dir, dir, lied_to_dir) = (scratch("web-v2-made"), scratch("web-v2"), scratch("web-v2-lied-to"));
+    // Pieces of two blocks. A file that ends in the middle of a piece, after which
+    // nothing of the torrent is until the next piece begins; one of two pieces to
+    // the byte, which the next follows on; one of nothing; and one less than a piece.
+    let files: Vec<(&[&str], Vec<u8>)> = vec![
+        (&["a.bin"], bytes(100_000, 61)),
+        (&["b.bin"], bytes(65_536, 62)),
+        (&["c nothing"], Vec::new()),
+        (&["d.bin"], bytes(20_000, 63)),
+    ];
+    let torrent = make_v2(&made_dir.join("files"), "second web", &files, 32 * 1024, &[]);
+    assert!(Metainfo::from_bytes(&torrent, &Limits::default()).unwrap().info.v1_pieces.is_none());
+
+    // All of it comes from a server that has its files, with nobody else to ask:
+    // each file asked for by its name and for no more than there is of it, the one
+    // of nothing not at all.
+    let (port, asked) = web_server(served("second web", &files), Gives::Parts).await;
+    let leeching = client().await;
+    let from = Add { web_seeds: vec![format!("http://127.0.0.1:{port}/")], ..adding(&torrent, &dir, Start::Check) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    let stats = until(&mut leech, |stats| stats.web_seeds == 0).await;
+    assert_eq!((stats.wasted, stats.peers, stats.left), (0, 0, 0));
+    let asked = asked.lock().unwrap().clone();
+    let of = |name: &str| -> Vec<(u64, u64)> {
+        asked.iter().filter(|(path, ..)| path == name).map(|(_, first, last)| (*first, *last)).collect()
+    };
+    for (name, length) in [("/second%20web/a.bin", 100_000), ("/second%20web/b.bin", 65_536)] {
+        assert!(
+            !of(name).is_empty() && of(name).iter().all(|(first, last)| first <= last && *last < length),
+            "{asked:?}"
+        );
+    }
+    assert_eq!(of("/second%20web/d.bin"), [(0, 19_999)], "{asked:?}");
+    assert_eq!(asked.iter().filter(|(path, ..)| path.ends_with("nothing")).count(), 0);
+    leech.stop().await;
+    same(&made_dir.join("files/second web"), &dir.join("files/second web"), &files);
+
+    // One that is given a server while it runs asks it: and what that server gives
+    // is not what the files are, by the hashes of their blocks. It is asked no more,
+    // nothing of it is kept, and it is not asked what any block is to hash to.
+    let (port, asked) = web_server(served("second web", &files), Gives::Lies).await;
+    let mut leech = leeching.add(adding(&torrent, &lied_to_dir, Start::Check)).await.unwrap();
+    assert_eq!(leech.add_web_seeds(vec![format!("http://127.0.0.1:{port}/")]).await, Ok(1));
+    let stats = until(&mut leech, |stats| stats.wasted > 0 && stats.web_seeds == 0).await;
+    until(&mut leech, |stats| stats.disk_waiting == 0).await;
+    assert_eq!((stats.have, stats.error), (0, None));
+    assert!(!asked.lock().unwrap().is_empty());
+    leech.stop().await;
+
+    for dir in [made_dir, dir, lied_to_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_connections_that_cross_the_one_kept_is_the_one_the_other_side_keeps_too() {
     let (made_dir, dir) = (scratch("cross-made"), scratch("cross"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(100_000, 21))];

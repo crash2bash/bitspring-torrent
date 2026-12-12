@@ -1119,10 +1119,6 @@ impl Client {
                 false => given = Some(whole),
             }
         }
-        // A web server is asked for the files as the first version lays them out.
-        if only_v2 {
-            seeds.clear();
-        }
         let (events, coming) = mpsc::channel(EVENTS);
         {
             let mut torrents = self.shared.torrents();
@@ -3026,11 +3022,6 @@ impl Running {
         if let Some(none) = urls.iter().find(|url| !WebSeed::is_one(url, &self.shared.config)) {
             return Err(format!("{none} is not an address a web seed is asked at"));
         }
-        // A web server is asked for the files as the first version lays them out:
-        // whatever the torrent is doing when it is given one.
-        if self.only_v2 {
-            return Err("a torrent of the second version only is not asked of web servers yet".to_owned());
-        }
         let mut new = 0;
         for url in urls {
             if let Some(took) = WebSeed::take(&mut self.seeds, url) {
@@ -3298,6 +3289,7 @@ impl Running {
             dht: theirs.reserved.dht() && a_node_is_for(addr),
             utp,
             told_nothing: false,
+            server: false,
         };
         // Met while it is asked what the torrent is, what it says is kept for the torrent.
         let asking = matches!(self.what, What::Asking(_));
@@ -3461,7 +3453,7 @@ impl Running {
     /// to the torrent a peer that has everything, and is asked as the torrent asks one.
     fn ask_seeds(&mut self) {
         let What::Here(whole) = &self.what else { return };
-        if self.error.is_some() || whole.torrent.is_finished() || self.only_v2 {
+        if self.error.is_some() || whole.torrent.is_finished() {
             return;
         }
         let mut asking = self.seeds.iter().filter(|seed| seed.asked).count();
@@ -3511,7 +3503,7 @@ impl Running {
             };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
-            let hello = Hello { fast: true, dialed: true, ..Hello::default() };
+            let hello = Hello { fast: true, dialed: true, server: true, ..Hello::default() };
             let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
             whole.torrent.peer_connected(key, hello, now);
             (self.seeds[at].asked, self.seeds[at].gave) = (true, false);
