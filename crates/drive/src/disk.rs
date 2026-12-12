@@ -2436,12 +2436,18 @@ impl Journal {
         if !cfg!(unix) {
             return None;
         }
+        // To be added to, as it will be: one that cannot be is written anew, as one
+        // by more names than this is, which is somebody's copy of it as well.
         let mut options = OpenOptions::new();
-        options.read(true);
+        options.read(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
         let mut file = options.open(path).ok()?;
         let is = file.metadata().ok().filter(|is| is.is_file())?;
+        #[cfg(unix)]
+        if std::os::unix::fs::MetadataExt::nlink(&is) != 1 {
+            return None;
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let (salt, entries) = (Journal::salt(id), bytes.get(HEADER..)?);
@@ -3032,7 +3038,8 @@ impl Disk {
         let beside = journal.parent().map(Path::to_owned);
         // As it was left, where that is what is here: of a torrent that was not read
         // anew, and has every file it had.
-        let journal = match Journal::as_left(journal, &id, &have).filter(|_| start == Start::Journal) {
+        let as_left = if start == Start::Journal { Journal::as_left(journal, &id, &have) } else { None };
+        let journal = match as_left {
             Some(as_left) => as_left,
             None => Journal::begin(journal, &id, &have)?,
         };
@@ -4741,6 +4748,22 @@ mod tests {
         assert!(!as_left(&ID, having(100, &[5, 6])) && !as_left(&ID, having(100, &[5, 6, 7])));
         fs::write(&path, &good[..good.len() - 3]).unwrap();
         assert!(!as_left(&ID, having(100, &[5, 6])) && !as_left(&ID, having(100, &[5])));
+        // Nor one that is by another name as well, which is somebody's copy of it:
+        // nor one that cannot be added to.
+        fs::write(&path, &good).unwrap();
+        let copy = dir.join("copy.journal");
+        fs::hard_link(&path, &copy).unwrap();
+        assert!(!as_left(&ID, having(100, &[5, 6])));
+        fs::remove_file(&copy).unwrap();
+        assert!(as_left(&ID, having(100, &[5, 6])));
+        let mut may = fs::metadata(&path).unwrap().permissions();
+        may.set_readonly(true);
+        fs::set_permissions(&path, may.clone()).unwrap();
+        // (Whoever may write to anything may add to it all the same.)
+        assert!(!as_left(&ID, having(100, &[5, 6])) || OpenOptions::new().append(true).open(&path).is_ok());
+        #[allow(clippy::permissions_set_readonly_false)]
+        may.set_readonly(false);
+        fs::set_permissions(&path, may).unwrap();
         // Nor what a name in its place leads to; nor is there one where there is none.
         fs::write(&path, &good).unwrap();
         let link = dir.join("b.journal");

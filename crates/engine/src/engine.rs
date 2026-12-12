@@ -796,17 +796,19 @@ impl Engine {
 
     /// Stops the session, writing resume data. The engine is of no use after it.
     pub async fn shutdown(&self) {
-        self.shutdown_within(None).await;
+        self.shutdown_within().await;
     }
 
     /// [`Engine::shutdown`], by one that has no time to speak of: a phone's system stops
     /// what it will when it will. What was written is made safe and written down as ever;
-    /// trackers and the router are told, and waited for no longer than this.
+    /// trackers and the router are told, and waited for no longer than this from now,
+    /// by this or by whatever is stopping a torrent already.
     pub async fn shutdown_soon(&self, within: Duration) {
-        self.shutdown_within(Some(within)).await;
+        self.session.hurry(within);
+        self.shutdown_within().await;
     }
 
-    async fn shutdown_within(&self, within: Option<Duration>) {
+    async fn shutdown_within(&self) {
         // First, so nothing is started or stopped by the queue on the way out.
         self.stopped.store(true, Ordering::Relaxed);
         // A move under way is called off: what was moved is put back, and files that
@@ -819,10 +821,7 @@ impl Engine {
         }
         let _round = self.keeping.lock().await;
         self.count(true);
-        match within {
-            Some(within) => self.session.close_soon(within).await,
-            None => self.session.close().await,
-        }
+        self.session.close().await;
     }
 
     // ---------------------------------------------------------------- reading
@@ -1924,6 +1923,10 @@ impl Engine {
     /// with its limit reached is theirs to stop.
     async fn stop_seeding(&self) {
         for t in self.all() {
+            // Nothing more is stopped by the queue on the way out.
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let stats = t.stats();
             // One that stands still is not stopped for having seeded enough: it is not
             // seeding, and one that waits for its disk would not go on when that is back.
@@ -1994,6 +1997,10 @@ impl Engine {
             seats.push((t, id, stopped));
         }
         for ((t, id, stopped), runs) in seats.into_iter().zip(shares::line_up(places, &line)) {
+            // Nothing more is started or stopped by the queue on the way out.
+            if self.stopped.load(Ordering::Relaxed) {
+                return;
+            }
             let done = if runs && stopped {
                 self.session.resume(&t).await.map(|()| false)
             } else if !runs && !stopped {

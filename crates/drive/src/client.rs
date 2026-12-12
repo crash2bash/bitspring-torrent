@@ -527,6 +527,14 @@ struct Shared {
     /// Whose files are read through to find what of a torrent is here, of all the
     /// torrents: one's at a time ([`in_turn`]).
     reading: Arc<Semaphore>,
+    /// By when nothing of the network is waited for any longer, if whoever has the
+    /// client has said ([`Client::hurry`]): a tracker to hear that a torrent
+    /// stopped, the router to hear we are done.
+    no_later: watch::Sender<Option<Instant>>,
+    /// The trackers of torrents that stopped and did not wait for them to hear it:
+    /// what has each say no more. A torrent that is here again has them silent: a
+    /// tracker that heard it stopped after it heard it started would take it for gone.
+    parting: Mutex<HashMap<[u8; 20], Vec<tokio::task::AbortHandle>>>,
 }
 
 impl Shared {
@@ -1444,6 +1452,8 @@ impl Client {
             own: Mutex::default(),
             began: Instant::now(),
             reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
+            no_later: watch::Sender::new(None),
+            parting: Mutex::default(),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -1622,18 +1632,21 @@ impl Client {
     /// closes the port, and tells and writes nothing. Once closed, it is of no use but
     /// to say what it was: torrents in it are to be stopped first.
     pub async fn close(&self) {
-        self.close_within(None).await;
+        self.close_within().await;
     }
 
-    /// Closes it as [`Client::close`] does, by one that has no time to speak of: the
-    /// router is told we are done, and waited for no longer than this; what it gave
-    /// us is ours no longer when the time it gave it for is over, if it did not hear.
-    /// What the DHT knows is written down as ever.
-    pub async fn close_soon(&self, router: Duration) {
-        self.close_within(Some(router)).await;
+    /// From now, nothing of the network is waited for longer than this, by one that
+    /// has no time to speak of: a tracker to hear that a torrent stopped, of every
+    /// torrent that stops or is stopping already, and the router to hear we are done
+    /// ([`Client::close`]). They are told all the same, and hear if the client is
+    /// there long enough after. What is written is made safe as ever, however long
+    /// that is. The sooner of the two holds, said twice.
+    pub fn hurry(&self, within: Duration) {
+        let by = Instant::now() + within;
+        self.shared.no_later.send_modify(|no_later| *no_later = Some(no_later.map_or(by, |was| was.min(by))));
     }
 
-    async fn close_within(&self, router: Option<Duration>) {
+    async fn close_within(&self) {
         self.accepting.abort();
         if let Some(watching) = &self.watching {
             watching.abort();
@@ -1643,10 +1656,7 @@ impl Client {
         }
         let mut closing = self.closing.lock().await;
         if let Some(forward) = closing.forward.take() {
-            match router {
-                Some(within) => drop(tokio::time::timeout(within, forward.stop()).await),
-                None => forward.stop().await,
-            }
+            forward.stop_by(*self.shared.no_later.borrow()).await;
         }
         if let (Some(commands), Some(task)) = (&self.shared.dht, closing.dht.as_mut()) {
             let _ = commands.send(Command::Stop).await;
@@ -1767,6 +1777,9 @@ impl Client {
             }
             torrents.insert(swarm, events.clone());
         }
+        // What was left saying that it stopped says so no more: it is here again.
+        let parting = self.shared.parting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&swarm);
+        parting.into_iter().flatten().for_each(|tier| tier.abort());
         // One that has to do with nobody is not known by the name one that comes
         // hidden asks for it by: it is not here, to whoever asks.
         if !quiet {
@@ -2302,8 +2315,9 @@ impl Handle {
 
     /// Stops it as [`Handle::stop`] does, by one that has no time to speak of: what
     /// was written is made safe before this returns, as ever, and that comes first;
-    /// its trackers are told, and waited for no longer than this. One that has not
-    /// heard by then hears if the client is there long enough after, and else takes
+    /// its trackers are told, and waited for no longer than this from when it is
+    /// told to stop. One that has not heard by then hears if the client is there
+    /// long enough after, unless the torrent is added again first; and else takes
     /// us for gone when we do not come back to it.
     pub async fn stop_within(self, trackers: Duration) {
         let _ = self.events.send(Event::Stop(Some(trackers))).await;
@@ -4862,7 +4876,8 @@ impl Running {
         self.lines.clear();
         // The trackers are told from now, and are waited for when what was written
         // is safe: that is not kept waiting for a tracker that is slow to hear.
-        let parting = self.trackers.parting();
+        let (parting, tiers) = self.trackers.parting();
+        let own = self.parting_within.map(|within| Instant::now() + within);
         // A disk that is still being opened is waited for, and closed as any other: the
         // torrent is not given up while something of it is still writing.
         // What the disk still has to say is heard while it is waited for: it waits
@@ -4902,9 +4917,29 @@ impl Running {
         while let Ok(event) = coming.try_recv() {
             self.moved(Some(event));
         }
-        match self.parting_within {
-            Some(within) => drop(tokio::time::timeout(within, parting).await),
-            None => parting.await,
+        // For as long as whoever stopped it has, or whoever has the client, which
+        // may be said while this waits.
+        let mut no_later = self.shared.no_later.subscribe();
+        let mut parting = std::pin::pin!(parting);
+        let heard = loop {
+            let by = [own, *no_later.borrow_and_update()].into_iter().flatten().min();
+            let until = async {
+                match by {
+                    Some(by) => tokio::time::sleep_until(tokio::time::Instant::from_std(by)).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                () = &mut parting => break true,
+                () = until => break false,
+                _ = no_later.changed() => {}
+            }
+        };
+        // Left saying it, until the torrent is here again.
+        if !heard {
+            let mut parting = self.shared.parting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            parting.retain(|_, tiers| tiers.iter().any(|tier| !tier.is_finished()));
+            parting.insert(self.swarm, tiers);
         }
         if let Some((files, answer)) = self.removing.take() {
             let (state, swarm, dir, folder) = (self.state.clone(), self.swarm, self.dir.clone(), self.folder);

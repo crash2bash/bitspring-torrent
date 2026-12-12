@@ -1349,18 +1349,19 @@ impl Session {
     /// looked at is looked at no longer. Then the client is closed: nothing is to be
     /// added after.
     pub async fn close(&self) {
-        self.close_within(None).await;
+        self.close_within().await;
     }
 
-    /// Closes it as [`Session::close`] does, by one that has no time to speak of, as
-    /// on a phone, whose system stops what it will when it will: what was written is
-    /// made safe and written down as ever, and trackers and the router are told and
-    /// waited for no longer than this ([`torrent_drive::Handle::stop_within`]).
-    pub async fn close_soon(&self, within: Duration) {
-        self.close_within(Some(within)).await;
+    /// From now, nothing of the network is waited for longer than this
+    /// ([`torrent_drive::Client::hurry`]): by one that has no time to speak of, as on
+    /// a phone, whose system stops what it will when it will. Whatever is stopping a
+    /// torrent already waits no longer either, and what was written is made safe as
+    /// ever.
+    pub fn hurry(&self, within: Duration) {
+        self.client.hurry(within);
     }
 
-    async fn close_within(&self, within: Option<Duration>) {
+    async fn close_within(&self) {
         // Whatever is being looked at is looked at no longer, and is out of the
         // client before this is done; and nothing is looked at after.
         self.closed.send_replace(true);
@@ -1375,12 +1376,7 @@ impl Session {
             let mut here = torrent.here.write().await;
             if let Some(Here { handle, .. }) = here.take() {
                 torrent.stopped(handle.stats());
-                stopping.push(tokio::spawn(async move {
-                    match within {
-                        Some(within) => handle.stop_within(within).await,
-                        None => handle.stop().await,
-                    }
-                }));
+                stopping.push(tokio::spawn(handle.stop()));
             }
             held.push(here);
         }
@@ -1391,10 +1387,7 @@ impl Session {
         self.save();
         // With nothing in it, the client: the router is told we are done, and the DHT
         // writes down whom it knows, for the next start.
-        match within {
-            Some(within) => self.client.close_soon(within).await,
-            None => self.client.close().await,
-        }
+        self.client.close().await;
     }
 
     /// What a torrent is, as it was given or as peers gave it, from what is kept of it:
@@ -2415,17 +2408,30 @@ mod tests {
                 .any(|tracker| matches!(tracker.state, torrent_drive::TrackerState::Answered { .. }))
         };
         until("the tracker's answer heard", &session, || seeds.iter().all(answered)).await;
-        // Stopped, with a tenth of a second for whoever is to be told: every one of
-        // them was told, and none was waited for as long as it is given to hear.
+        // One of them is being stopped, by one who waits for its tracker to hear it,
+        // when there is no more time: a tenth of a second for whoever is to be told,
+        // from now. That one waits no longer either, and nor does any of the others:
+        // every one of them was told, and what they had is safe.
+        let stopping = {
+            let (session, seed) = (session.clone(), seeds[0].clone());
+            tokio::spawn(async move { session.pause(&seed).await })
+        };
+        until("one of them told to stop", &session, || stopped.load(Ordering::Relaxed) >= 1).await;
         let began = Instant::now();
-        session.close_soon(Duration::from_millis(100)).await;
+        session.hurry(Duration::from_millis(100));
+        session.close().await;
+        stopping.await.unwrap();
         let took = began.elapsed();
         assert!(took < Duration::from_secs(3), "{took:?}");
+        seeds[0].kept.lock().unwrap().paused = false;
+        session.save();
         drop((session, seeds));
         // And what they had is here the next time, as it was written down.
         let session = Session::start(config, state).await.unwrap();
         assert!(session.all().iter().all(|torrent| torrent.stats().finished));
         until("the trackers told of the stop", &session, || stopped.load(Ordering::Relaxed) >= 4).await;
+        until("the trackers told of the start", &session, || asked.load(Ordering::Relaxed) >= 8).await;
+        until("the trackers' answers heard", &session, || session.all().iter().all(answered)).await;
         // One after another, and waited for, they would be twenty seconds: together
         // they are as long as one.
         let began = Instant::now();

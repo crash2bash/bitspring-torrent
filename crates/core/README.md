@@ -381,11 +381,13 @@ hash to given to peers that ask, the hashes of blocks with it, which say which b
 
    A phone's system stops what it will when it will, and has it all started again:
    so a stop and a start are quick. A torrent that stops makes what was written safe
-   first, and tells its trackers meanwhile; they are waited for after, and by one
-   that has no time (`Engine::shutdown_soon`, `Handle::stop_within`) for no longer
-   than it says, nor is the router. The torrents of a session are stopped all at
-   once, where they were stopped one after another, each for as long as its
-   trackers took. And a journal that says just what is here is taken up as it was
+   first, and tells its trackers meanwhile; they are waited for after. One that has
+   no time says how long it has (`Engine::shutdown_soon`, `Client::hurry`): from
+   then nothing of the network is waited for past that, by any torrent that stops
+   or is stopping already, nor is the router; they are told all the same, and
+   trackers left hearing it are silent if the torrent is here again first. The
+   torrents of a session are stopped all at once, where they were stopped one
+   after another, each for as long as its trackers took. And a journal that says just what is here is taken up as it was
    left when a torrent's disk is opened (`Journal::as_left`), where it was written
    anew and made safe each time, which was most of what a start cost: three hundred
    torrents start in a twentieth of a second where they took near two (the measure

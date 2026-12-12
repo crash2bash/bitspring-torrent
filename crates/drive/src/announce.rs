@@ -810,14 +810,18 @@ impl Trackers {
     }
 
     /// The tiers saying what they say last, the torrent having stopped: to be waited
-    /// for, by whoever has the time. They say it whether they are waited for or not.
-    pub fn parting(&mut self) -> impl Future<Output = ()> + Send + 'static {
+    /// for, by whoever has the time. They say it whether they are waited for or not;
+    /// and with them what has each say no more, for whoever would have them silent
+    /// after all, as when the torrent is here again before they have said it.
+    pub fn parting(&mut self) -> (impl Future<Output = ()> + Send + 'static, Vec<tokio::task::AbortHandle>) {
         let tiers = std::mem::take(&mut self.tiers);
-        async move {
+        let silent = tiers.iter().map(JoinHandle::abort_handle).collect();
+        let said = async move {
             for tier in tiers {
                 let _ = tier.await;
             }
-        }
+        };
+        (said, silent)
     }
 }
 

@@ -129,12 +129,23 @@ pub(crate) struct Forwarding {
 }
 
 impl Forwarding {
-    /// Tells the router we are done, and waits until it is told.
-    pub async fn stop(mut self) {
+    /// Tells the router we are done, and waits until it is told, or until `by` if
+    /// that is sooner: it is told all the same, if what tells it is there for long
+    /// enough after, and it is not for this to stop that.
+    pub async fn stop_by(mut self, by: Option<std::time::Instant>) {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
-        let _ = (&mut self.task).await;
+        match by {
+            None => drop((&mut self.task).await),
+            Some(by) => {
+                let by = tokio::time::Instant::from_std(by);
+                if tokio::time::timeout_at(by, &mut self.task).await.is_err() {
+                    // Let go of, and not called off as one that is dropped is.
+                    drop(std::mem::replace(&mut self.task, tokio::spawn(async {})));
+                }
+            }
+        }
     }
 }
 
