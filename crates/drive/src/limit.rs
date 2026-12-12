@@ -159,11 +159,13 @@ struct Standing {
     waiting: u64,
     most: u64,
     held: bool,
+    /// Peers were held back, for however short a time, since that was last asked.
+    since: bool,
 }
 
 impl Behind {
     pub(crate) fn new() -> Arc<Behind> {
-        let standing = Standing { disk: 0, waiting: 0, most: DISK_BEHIND, held: false };
+        let standing = Standing { disk: 0, waiting: 0, most: DISK_BEHIND, held: false, since: false };
         Arc::new(Behind { standing: Mutex::new(standing), caught_up: Notify::new() })
     }
 
@@ -175,7 +177,8 @@ impl Behind {
     /// waiting. Gives what it is to be called by when it is spoken of.
     pub(crate) fn begin(&self, most: u64) -> u64 {
         let mut standing = self.standing();
-        *standing = Standing { disk: standing.disk + 1, waiting: 0, most, held: false };
+        let since = standing.since || standing.held;
+        *standing = Standing { disk: standing.disk + 1, waiting: 0, most, held: false, since };
         self.caught_up.notify_waiters();
         standing.disk
     }
@@ -186,6 +189,7 @@ impl Behind {
         if standing.disk == disk {
             standing.waiting = standing.waiting.saturating_add(bytes);
             standing.held |= standing.waiting > standing.most;
+            standing.since |= standing.held;
         }
     }
 
@@ -195,7 +199,7 @@ impl Behind {
         if standing.disk == disk {
             standing.waiting = standing.waiting.saturating_sub(bytes);
             if standing.held && standing.waiting <= standing.most / 2 {
-                standing.held = false;
+                (standing.held, standing.since) = (false, true);
                 self.caught_up.notify_waiters();
             }
         }
@@ -207,9 +211,18 @@ impl Behind {
         if standing.disk == disk {
             // And what is said of it after this is of no disk there is: given it
             // now, a piece would wait for ever to be written.
-            *standing = Standing { disk: disk + 1, waiting: 0, held: false, most: standing.most };
+            let (most, since) = (standing.most, standing.since || standing.held);
+            *standing = Standing { disk: disk + 1, waiting: 0, held: false, most, since };
             self.caught_up.notify_waiters();
         }
+    }
+
+    /// Whether peers are held back, or were for however short a time since this was
+    /// last asked, or until a moment before it: a block that waited to be read while
+    /// nobody looked waited all the same.
+    pub(crate) fn held_since_asked(&self) -> bool {
+        let mut standing = self.standing();
+        std::mem::take(&mut standing.since) || standing.held
     }
 
     /// How much waits to be written, and whether peers are held back for it.
@@ -389,6 +402,17 @@ mod behind {
         // Nor is anything given to one that has ended waited for: nobody will write it.
         behind.given(next, 5000);
         assert_eq!(behind.stands(), (0, false));
+        // Held back and let go between two askings: said once, at the next, and at
+        // the one after a hold is over, which was until a moment before it.
+        let brief = behind.begin(1000);
+        assert!(behind.held_since_asked() && !behind.held_since_asked());
+        behind.given(brief, 1001);
+        behind.done(brief, 1001);
+        assert!(behind.stands() == (0, false) && behind.held_since_asked() && !behind.held_since_asked());
+        behind.given(brief, 1001);
+        assert!(behind.held_since_asked() && behind.held_since_asked());
+        behind.done(brief, 1001);
+        assert!(behind.held_since_asked() && !behind.held_since_asked());
         // More is let go of than was given: nothing waits, and not less than nothing.
         let last = behind.begin(1000);
         behind.given(last, 5);

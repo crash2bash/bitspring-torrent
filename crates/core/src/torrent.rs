@@ -1163,11 +1163,12 @@ impl Torrent {
     /// Whoever drives this is reading no blocks from anybody, by no doing of the
     /// peers: its disk is behind with what came, and what comes waits unread, with
     /// whatever each peer said after. To be said before each [`Torrent::tick`] for as
-    /// long as that is so, and once more when it is over. Nobody is gone for a
-    /// silence that was ours, nor late with a block that waited to be read: each is
-    /// waited for as from now.
+    /// long as that is so, and once more when it is over. Nobody that owes a block
+    /// is gone for a silence that was ours, nor late with a block that waited to be
+    /// read: each is waited for as from now. One that owes none has sent none to
+    /// wait behind, and is read from as ever: its silence is its own.
     pub fn not_read(&mut self, now: Time) {
-        for peer in self.peers.values_mut() {
+        for peer in self.peers.values_mut().filter(|peer| !peer.owed.is_empty()) {
             peer.heard = peer.heard.max(now);
             peer.pace.not_read(now);
         }
@@ -3232,24 +3233,40 @@ mod tests {
 
     #[test]
     fn nobody_is_gone_for_a_silence_while_nothing_was_read_from_anybody() {
-        let mut torrent = whole();
-        torrent.peer_connected(PeerKey(1), OLD, at(0));
-        drain(&mut torrent);
-        // Ten minutes of a disk that is behind: whatever the peer said waits unread.
+        let mut torrent = empty();
+        seed_joins(&mut torrent, 1, FAST, at(0));
+        // One that was asked for nothing, having nothing: it is read from as ever.
+        torrent.peer_connected(PeerKey(2), OLD, at(0));
+        let asked = requests(&drain(&mut torrent), 1);
+        assert_eq!(asked.len(), 2);
+        // Ten minutes of a disk that is behind: what the first sent waits unread, and
+        // whatever it said after. It is not gone, nor is a block taken back from it
+        // as from one that is late; the other said nothing, and that is its own.
+        let mut closed = Vec::new();
         for second in 1..=600 {
             torrent.not_read(at(second * 1000));
             torrent.tick(at(second * 1000));
+            let outputs = drain(&mut torrent);
+            assert!(said(&outputs, 1).iter().all(|said| !matches!(said, Outgoing::Cancel(_))), "{second}");
+            closed.extend(outputs.into_iter().filter(|output| matches!(output, Output::Close { .. })));
         }
-        assert!(drain(&mut torrent).iter().all(|output| !matches!(output, Output::Close { .. })));
+        assert_eq!(closed, [Output::Close { peer: PeerKey(2), why: Why::Silent }]);
         assert_eq!(torrent.peer_count(), 1);
-        // That over, it has as long to be heard from as anybody: from then.
-        for second in 601..=839 {
+        // That over, it has as long as anybody: from then. Half a minute for a block
+        // of one nothing is known of, and four minutes to be heard from at all.
+        for second in 601..=630 {
+            torrent.tick(at(second * 1000));
+        }
+        assert_eq!(drain(&mut torrent), []);
+        torrent.tick(at(631_000));
+        assert_eq!(said(&drain(&mut torrent), 1), [Outgoing::Cancel(asked[1])]);
+        for second in 632..=839 {
             torrent.tick(at(second * 1000));
         }
         assert_eq!(torrent.peer_count(), 1);
         drain(&mut torrent);
         torrent.tick(at(840_000));
-        assert_eq!(drain(&mut torrent), [Output::Close { peer: PeerKey(1), why: Why::Silent }]);
+        assert!(drain(&mut torrent).contains(&Output::Close { peer: PeerKey(1), why: Why::Silent }));
     }
 
     #[test]
