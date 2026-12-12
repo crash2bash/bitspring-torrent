@@ -533,6 +533,8 @@ struct Elsewhere {
     root: PathBuf,
     opened: std::sync::atomic::AtomicUsize,
     removed: std::sync::atomic::AtomicUsize,
+    /// Whether it cannot say for now how long the file by one name is.
+    cannot_say: std::sync::atomic::AtomicBool,
 }
 
 impl torrent_drive::Storage for Elsewhere {
@@ -547,6 +549,9 @@ impl torrent_drive::Storage for Elsewhere {
 
     fn length(&self, path: &Path) -> std::io::Result<Option<u64>> {
         use std::io::ErrorKind::{NotADirectory, NotFound};
+        if self.cannot_say.load(std::sync::atomic::Ordering::Relaxed) && path.ends_with("two.bin") {
+            return Err(std::io::Error::other("the card is busy"));
+        }
         match fs::metadata(self.root.join(path)) {
             Ok(is) => Ok(is.is_file().then_some(is.len())),
             Err(error) if matches!(error.kind(), NotFound | NotADirectory) => Ok(None),
@@ -556,19 +561,19 @@ impl torrent_drive::Storage for Elsewhere {
 
     fn remove(&self, path: &Path) -> std::io::Result<()> {
         self.removed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match fs::remove_file(self.root.join(path)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    fn remove_empty(&self, folder: &Path) -> std::io::Result<()> {
+        fs::remove_dir(self.root.join(folder))
+    }
+
+    fn anything_at(&self, path: &Path) -> std::io::Result<bool> {
         let at = self.root.join(path);
-        match fs::remove_file(&at) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        let mut folder = at.parent();
-        while let Some(empty) = folder.filter(|folder| *folder != self.root && folder.starts_with(&self.root)) {
-            if fs::remove_dir(empty).is_err() {
-                break;
-            }
-            folder = empty.parent();
-        }
-        Ok(())
+        Ok(at.is_file() || fs::read_dir(at).is_ok_and(|mut in_it| in_it.next().is_some()))
     }
 }
 
@@ -594,8 +599,11 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     // known to it by a name of the app's own, under which there is nothing.
     let chosen = leech_dir.join("chosen by the person");
     let known_as = leech_dir.join("known/as this");
-    let (opened, removed) = Default::default();
-    let storage = Arc::new(Elsewhere { root: chosen.clone(), opened, removed });
+    let elsewhere = |root: PathBuf| {
+        let (opened, removed, cannot_say) = Default::default();
+        Arc::new(Elsewhere { root, opened, removed, cannot_say })
+    };
+    let storage = elsewhere(chosen.clone());
     torrent_drive::mount(&known_as, storage.clone()).unwrap();
     let kept = |start: Start| {
         let torrent = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
@@ -622,6 +630,24 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
 
     // Taken up again, it is all there by the journal's word, and by how long the
     // storage says its files are: nobody is asked for anything.
+    let leeching = client().await;
+    let mut leech = leeching.add(kept(Start::Journal)).await.unwrap();
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    leech.stop().await;
+    drop(leeching);
+
+    // One that cannot say how long a file is has not said that it is gone: the
+    // torrent stands still for it, and nothing that was written down is lost.
+    storage.cannot_say.store(true, Relaxed);
+    let leeching = client().await;
+    if let Ok(mut leech) = leeching.add(kept(Start::Journal)).await {
+        let stood = until(&mut leech, |stats| stats.error.is_some() || stats.finished).await;
+        assert!(stood.error.is_some_and(|why| why.contains("the card is busy")));
+        leech.stop().await;
+    }
+    drop(leeching);
+    storage.cannot_say.store(false, Relaxed);
     let leeching = client().await;
     let mut leech = leeching.add(kept(Start::Journal)).await.unwrap();
     whole(&mut leech).await;
@@ -656,6 +682,10 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     let mut leech = leeching.add(kept(Start::Check)).await.unwrap();
     whole(&mut leech).await;
     assert_eq!((leech.stats().have, leech.stats().downloaded), (leech.stats().pieces, 0));
+    // Whatever is known by the name after, it goes by the one it has its files
+    // open in: here another, that has nothing.
+    let another = elsewhere(leech_dir.join("another the person chose"));
+    torrent_drive::mount(&known_as, another.clone()).unwrap();
     let third = client().await;
     let mut other = third.add(adding(&torrent, &third_dir, Start::Journal)).await.unwrap();
     whole(&mut other).await;
@@ -664,14 +694,16 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     drop(third);
     same(&chosen.join("downloads/stuff"), &third_dir.join("files/stuff"), &files);
     until(&mut leech, |stats| stats.uploaded == size).await;
+    assert_eq!(another.opened.load(Relaxed), 0);
+    torrent_drive::mount(&known_as, storage.clone()).unwrap();
 
     // Taken away with its files, they are taken away by whoever opens them there,
-    // with the folders that leaves empty: and what is not its own stays.
-    fs::write(chosen.join("downloads/somebody's.txt"), b"not the torrent's").unwrap();
+    // with the folders that leaves empty: and never the folder it was added to.
     let left = leech.remove(true).await.unwrap();
     assert!(left.is_empty(), "{left:?}");
     assert_eq!(storage.removed.load(Relaxed), 4);
-    assert!(!chosen.join("downloads/stuff").exists() && chosen.join("downloads/somebody's.txt").exists());
+    let downloads = chosen.join("downloads");
+    assert!(downloads.is_dir() && fs::read_dir(&downloads).unwrap().next().is_none());
     assert!(nothing_by_name());
     drop(leeching);
 
@@ -681,7 +713,7 @@ async fn a_torrent_kept_in_storage_that_is_not_reached_by_name_is_written_read_g
     let leeching = client().await;
     assert!(leeching.add(kept(Start::Journal)).await.is_err(), "added where nothing can be written");
     drop(leeching);
-    assert!(nothing_by_name() && !chosen.join("downloads/stuff").exists());
+    assert!(nothing_by_name() && fs::read_dir(&downloads).unwrap().next().is_none());
 
     for dir in [seed_dir, leech_dir, third_dir] {
         fs::remove_dir_all(dir).unwrap();

@@ -22,6 +22,10 @@
 //! What is done by names alone is not done there, and says so: files are not taken
 //! to or from such a folder, nor looked for under other names, nor put there from
 //! another torrent's.
+//!
+//! A torrent whose files are open goes by the storage that was known by the name
+//! when they were first opened, for as long as it runs: whatever is known by the
+//! name after is for those added after.
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -51,10 +55,48 @@ pub trait Storage: Send + Sync {
     /// How long a file is: none if there is no file there, which a folder is not.
     fn length(&self, path: &Path) -> io::Result<Option<u64>>;
 
-    /// Takes a file away, and the folders it was in that are left with nothing in
-    /// them, up to the folder this is and never that one. One that is not there is
-    /// taken away already.
+    /// Takes a file away, and nothing else: not the folder it was in. One that is
+    /// not there is taken away already.
     fn remove(&self, path: &Path) -> io::Result<()>;
+
+    /// Takes a folder away if there is nothing in it, and says so if it did not:
+    /// asked of the folders a torrent's files were in, once those are taken away,
+    /// and never of the folder the torrent was added to.
+    fn remove_empty(&self, folder: &Path) -> io::Result<()>;
+
+    /// Whether anything is there: a file, or a folder with something in it. A
+    /// folder with nothing in it is what a card that was taken out may leave.
+    fn anything_at(&self, path: &Path) -> io::Result<bool>;
+}
+
+/// A storage and the name it is known by, as they were when this was asked for:
+/// what is gone by for as long as files are open there, whatever is known by the
+/// name after.
+#[derive(Clone)]
+pub(crate) struct Bound {
+    at: PathBuf,
+    storage: Arc<dyn Storage>,
+}
+
+impl Bound {
+    /// The storage a path is under, if it is under one: the nearest, where one is
+    /// known by a name under another's.
+    pub(crate) fn of(path: &Path) -> Option<Bound> {
+        let mounted = mounted();
+        if mounted.is_empty() {
+            return None;
+        }
+        let path = said(path)?;
+        let (at, storage) =
+            mounted.iter().filter(|(at, _)| path.starts_with(at)).max_by_key(|(at, _)| at.components().count())?;
+        Some(Bound { at: at.clone(), storage: storage.clone() })
+    }
+
+    /// The storage, and the part of a path that is under its name: nothing, of a
+    /// path that is not under it.
+    pub(crate) fn through(&self, path: &Path) -> Option<(Arc<dyn Storage>, PathBuf)> {
+        Some((self.storage.clone(), said(path)?.strip_prefix(&self.at).ok()?.to_owned()))
+    }
 }
 
 type Mounted = (PathBuf, Arc<dyn Storage>);
@@ -84,9 +126,8 @@ fn said(path: &Path) -> Option<PathBuf> {
 pub fn mount(at: &Path, storage: Arc<dyn Storage>) -> io::Result<()> {
     let wrong = |why: &str| io::Error::new(io::ErrorKind::InvalidInput, why.to_owned());
     let at = said(at).ok_or_else(|| wrong("a storage is known by a path that goes up nowhere"))?;
-    match fs::symlink_metadata(&at) {
-        Ok(is) if is.is_file() => {}
-        Ok(_) => return Err(wrong("a storage is known by the name of a file, and something else is by this one")),
+    let a_file = |at: &Path| fs::symlink_metadata(at).map(|is| is.is_file());
+    let is_one = match a_file(&at) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = at.parent() {
                 fs::create_dir_all(parent)?;
@@ -96,8 +137,13 @@ pub fn mount(at: &Path, storage: Arc<dyn Storage>) -> io::Result<()> {
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
+            // Whatever came to be there meanwhile, if it was not this that made it.
+            a_file(&at)?
         }
-        Err(error) => return Err(error),
+        is_one => is_one?,
+    };
+    if !is_one {
+        return Err(wrong("a storage is known by the name of a file, and something else is by this one"));
     }
     let mut mounted = MOUNTED.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     mounted.retain(|(known, _)| *known != at);
@@ -118,14 +164,23 @@ pub fn unmount(at: &Path) -> bool {
 /// The storage a path is under, if it is under one, and the part of it that is under
 /// that storage's name: the nearest, where one is known by a name under another's.
 pub(crate) fn through(path: &Path) -> Option<(Arc<dyn Storage>, PathBuf)> {
-    let mounted = mounted();
-    if mounted.is_empty() {
-        return None;
-    }
-    let path = said(path)?;
-    let (at, storage) =
-        mounted.iter().filter(|(at, _)| path.starts_with(at)).max_by_key(|(at, _)| at.components().count())?;
-    Some((storage.clone(), path.strip_prefix(at).ok()?.to_owned()))
+    Bound::of(path)?.through(path)
+}
+
+/// How long the file at a path under a storage's name is, as whoever opens the
+/// files there has it, and none if no file is there: nothing, of a path that is
+/// under no storage, which is looked at by its name.
+pub fn length_in_storage(path: &Path) -> Option<io::Result<Option<u64>>> {
+    let (storage, within) = through(path)?;
+    Some(storage.length(&within))
+}
+
+/// Whether anything is at a path under a storage's name, a file or a folder with
+/// something in it, as whoever opens the files there has it: nothing, of a path
+/// that is under no storage.
+pub fn anything_in_storage(path: &Path) -> Option<io::Result<bool>> {
+    let (storage, within) = through(path)?;
+    Some(storage.anything_at(&within))
 }
 
 /// Whether a path is under a storage's name ([`mount`]): what is there is not to be
@@ -169,6 +224,14 @@ mod tests {
         fn remove(&self, _: &Path) -> io::Result<()> {
             Ok(())
         }
+
+        fn remove_empty(&self, _: &Path) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn anything_at(&self, _: &Path) -> io::Result<bool> {
+            Ok(self.0 > 1)
+        }
     }
 
     #[test]
@@ -193,6 +256,18 @@ mod tests {
         assert_eq!(which(&outer.join("downloads/a.bin")), Some((Some(1), PathBuf::from("downloads/a.bin"))));
         assert_eq!(which(&outer), Some((Some(1), PathBuf::new())));
         assert_eq!(file_at(&outer.join("a.bin")), Some(true));
+        assert!(matches!(length_in_storage(&outer.join("a.bin")), Some(Ok(Some(1)))));
+        assert!(matches!(anything_in_storage(&outer.join("a")), Some(Ok(false))));
+        assert!(length_in_storage(&dir.join("a.bin")).is_none() && anything_in_storage(&dir).is_none());
+        // One that has files open there goes by the storage it found there, whatever
+        // is known by the name after; and by none, for what is not under the name.
+        let bound = Bound::of(&outer.join("downloads")).unwrap();
+        assert!(Bound::of(&dir.join("made")).is_none() && bound.through(&dir.join("made/x")).is_none());
+        mount(&outer, Arc::new(Nothing(7))).unwrap();
+        let still = bound.through(&outer.join("downloads/a.bin")).unwrap();
+        assert_eq!((still.0.length(&still.1).unwrap(), still.1), (Some(1), PathBuf::from("downloads/a.bin")));
+        assert_eq!(which(&outer.join("a.bin")).map(|(is, _)| is), Some(Some(7)));
+        mount(&outer, Arc::new(Nothing(1))).unwrap();
         // What is beside it is under none, whatever its name begins with; nor what goes up.
         assert!(!in_storage(&dir.join("made/for it too")) && !in_storage(&dir.join("made")));
         assert!(!in_storage(&outer.join("downloads/../../other")));

@@ -1340,6 +1340,11 @@ impl Engine {
         if to == from {
             return Ok(nothing(&to));
         }
+        // Files are taken from one name to another, and a folder that is not reached by
+        // name has none: said before anything is looked for by a name there.
+        if torrent_drive::in_storage(&from) || torrent_drive::in_storage(&to) {
+            bail!("the torrent's files are not taken there: {}", torrent_drive::NOT_BY_NAME);
+        }
         // Which of its files are where they were, and which of its names are taken in the
         // new folder by files that are not where they were: moved there by hand before, or
         // somebody's own that only share a name.
@@ -2677,7 +2682,14 @@ fn same_disk(one: &Path, other: &Path) -> bool {
 
 /// The files of a torrent, by index, that exist in `folder` already.
 fn existing(folder: &Path, files: &[FileEntry]) -> Vec<usize> {
-    files.iter().filter(|f| folder.join(&f.path).exists()).map(|f| f.index).collect()
+    // In a folder that is not reached by name, as whoever opens the files there has
+    // it: and one that could not say is taken to have the file, which is then read
+    // before anything is written to it.
+    let there = |path: &Path| match torrent_drive::length_in_storage(path) {
+        Some(said) => said.map_or(true, |is| is.is_some()),
+        None => path.exists(),
+    };
+    files.iter().filter(|f| there(&folder.join(&f.path))).map(|f| f.index).collect()
 }
 
 /// The addresses in what a person typed or pasted: one to a line, blank lines between

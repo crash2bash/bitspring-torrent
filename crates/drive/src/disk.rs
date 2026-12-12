@@ -914,6 +914,8 @@ pub(crate) fn take_away(
     let apart: BTreeSet<(u32, usize)> =
         kept_apart(&parts)?.0.into_iter().map(|(piece, file, _)| (piece, file)).collect();
     let mut left = Vec::new();
+    // The folder it was added to, as whoever opens the files there is asked for it.
+    let under = storage::through(dir).map(|(_, under)| under);
     for (file, path) in Files::places(dir, info, folder, &names(journal)?)?.into_iter().enumerate() {
         let Some(path) = path else { continue };
         let length = info.layout.files().get(file).map_or(0, |extent| extent.length);
@@ -921,11 +923,25 @@ pub(crate) fn take_away(
         let has_some = length == 0 || info.layout.pieces_of(file).any(has);
         // In a storage: a file that is there, no longer than the torrent says it is
         // and with something of the torrent's in it, is taken away by whoever opens
-        // the files there, and so are the folders that leaves with nothing in them.
+        // the files there.
         if let Some((storage, within)) = storage::through(&path) {
             match storage.length(&within) {
                 Ok(None) => {}
-                Ok(Some(is)) if is <= length && has_some && storage.remove(&within).is_ok() => {}
+                Ok(Some(is)) if is <= length && has_some && storage.remove(&within).is_ok() => {
+                    // And the folders that leaves with nothing in them: those under
+                    // the folder the torrent was added to, and never that one.
+                    let mut folder = within.parent();
+                    while let Some(empty) =
+                        folder.filter(|folder| under.as_deref().is_some_and(|under| under != *folder))
+                    {
+                        if !under.as_deref().is_some_and(|under| empty.starts_with(under))
+                            || storage.remove_empty(empty).is_err()
+                        {
+                            break;
+                        }
+                        folder = empty.parent();
+                    }
+                }
                 Ok(Some(_)) | Err(_) => left.push(path),
             }
             continue;
@@ -1076,6 +1092,10 @@ struct Files {
     /// The folder they are kept in, and where in it.
     dir: PathBuf,
     folder: Folder,
+    /// Whoever opens them, where the folder is not reached by name: the one that
+    /// did when these were first looked at, and no other for as long as they are
+    /// kept here, so that no piece is written half by one and half by another.
+    bound: Option<storage::Bound>,
     /// Where each file is; nowhere for the filler between files, which is never written.
     paths: Vec<Option<PathBuf>>,
     /// The names of those that are not by their own, which they keep wherever the
@@ -1124,6 +1144,7 @@ impl Files {
             layout: Arc::new(info.layout.clone()),
             dir: dir.to_owned(),
             folder,
+            bound: storage::Bound::of(dir),
             paths: Vec::new(),
             names: names(&parts.with_extension("names"))?,
             open: HashMap::new(),
@@ -1159,6 +1180,12 @@ impl Files {
             }
         }
         Ok(files)
+    }
+
+    /// Whoever opens the file at a path, where it is not opened by its name, and
+    /// the part of the path it is asked for by.
+    fn through(&self, path: &Path) -> Option<(Arc<dyn storage::Storage>, PathBuf)> {
+        self.bound.as_ref()?.through(path)
     }
 
     /// The files are gone by these names from now on.
@@ -1200,7 +1227,11 @@ impl Files {
         let layout = self.layout.clone();
         // Whether what a piece has of a file is on the disk to be read: of one that
         // is nothing on a disk, it is all there is of it.
-        let is_file = |path: &Path| storage::file_at(path).unwrap_or_else(|| path.is_file());
+        let bound = self.bound.clone();
+        let is_file = |path: &Path| match bound.as_ref().and_then(|bound| bound.through(path)) {
+            Some((storage, within)) => storage.length(&within).is_ok_and(|is| is.is_some()),
+            None => path.is_file(),
+        };
         let there = |files: &Files, piece: u32, file: usize| match files.paths[file].as_deref() {
             Some(path) => files.parted.contains(&(piece, file)) || is_file(path),
             None => true,
@@ -1359,7 +1390,7 @@ impl Files {
             let was_open = self.was_open.get(index) == Some(&true);
             let make = create && !was_open;
             // By whoever opens the files there, where the folder is not reached by name.
-            let through = storage::through(path);
+            let through = self.bound.as_ref().and_then(|bound| bound.through(path));
             let both = match &through {
                 Some((storage, within)) => storage.open(within, true, make),
                 None => {
@@ -1600,7 +1631,7 @@ impl Files {
     /// can be read, which a link to nowhere or a folder by its name is not. Not
     /// being let look is not there being nothing, and is said as it is.
     fn none_there(&self) -> io::Result<bool> {
-        none_of(&self.paths)
+        none_of(&self.paths, &|path| self.through(path))
     }
 
     /// Whether any of these pieces has something of it in one of the torrent's
@@ -1628,14 +1659,23 @@ impl Files {
 
     /// Takes out of `have` every piece that reaches past the end of a file as it is: a
     /// file that is gone or was cut short does not hold what the journal says it does.
-    fn believe(&self, have: &mut Bitfield) {
+    /// One that whoever opens the files there could not say the length of is neither:
+    /// that is said, and nothing is taken for gone by it.
+    fn believe(&self, have: &mut Bitfield) -> io::Result<()> {
+        let mut lengths = Vec::with_capacity(self.paths.len());
+        for path in &self.paths {
+            lengths.push(match path.as_deref().map(|path| (path, self.through(path))) {
+                None => 0,
+                Some((_, Some((storage, within)))) => storage.length(&within)?.unwrap_or(0),
+                Some((path, None)) => fs::metadata(path).map_or(0, |meta| meta.len()),
+            });
+        }
         for (index, path) in self.paths.iter().enumerate() {
-            let Some(path) = path else { continue };
+            if path.is_none() {
+                continue;
+            }
             let extent = self.layout.files()[index];
-            let length = match storage::through(path) {
-                Some((storage, within)) => storage.length(&within).ok().flatten().unwrap_or(0),
-                None => fs::metadata(path).map_or(0, |meta| meta.len()),
-            };
+            let length = lengths[index];
             if length >= extent.length {
                 continue;
             }
@@ -1653,13 +1693,14 @@ impl Files {
                 }
             }
         }
+        Ok(())
     }
 }
 
 /// Whether not one of these is there, as a file that can be read.
-fn none_of(paths: &[Option<PathBuf>]) -> io::Result<bool> {
+fn none_of(paths: &[Option<PathBuf>], through: &dyn Fn(&Path) -> Option<Through>) -> io::Result<bool> {
     for path in paths.iter().flatten() {
-        if let Some((storage, within)) = storage::through(path) {
+        if let Some((storage, within)) = through(path) {
             if storage.length(&within)?.is_some() {
                 return Ok(false);
             }
@@ -1675,6 +1716,9 @@ fn none_of(paths: &[Option<PathBuf>]) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Whoever opens a file that is not opened by its name, and what it is asked for by.
+type Through = (Arc<dyn storage::Storage>, PathBuf);
+
 /// Whether not one of a torrent's files is where it would be kept in a folder: as
 /// [`Disk::open`] asks it of a torrent with pieces written down, for whoever knows by
 /// something else that a torrent had files there ([`crate::Add::had`]).
@@ -1687,7 +1731,7 @@ pub(crate) fn none_there(dir: &Path, info: &Info, folder: Folder, journal: &Path
         Pending::Here { by, .. } => by,
         Pending::Nothing | Pending::Over => kept_by,
     };
-    none_of(&Files::places(dir, info, folder, &by)?)
+    none_of(&Files::places(dir, info, folder, &by)?, &storage::through)
 }
 
 /// Makes the folder a torrent's files go in and the one its journal is kept in, and
@@ -2117,14 +2161,15 @@ pub(crate) fn found_again(
     not: impl FnOnce() -> Vec<PathBuf>,
     off: &AtomicBool,
 ) -> io::Result<Option<Found>> {
-    let Some(NotThere { was, places, have, there, gone }) = gone(dir, journal, info, id, folder, apart)? else {
-        return Ok(None);
-    };
     // Files are looked for by going through folders, name by name, and a storage
-    // that is not reached by name has none to go through: nothing is found there.
+    // that is not reached by name has none to go through: nothing is found there,
+    // and whoever opens the files there is not asked of each for that.
     if storage::in_storage(dir) {
         return Ok(None);
     }
+    let Some(NotThere { was, places, have, there, gone }) = gone(dir, journal, info, id, folder, apart)? else {
+        return Ok(None);
+    };
     let layout = &info.layout;
     let as_ways = |names: &Names| names.iter().map(|(file, way)| (*file, way.iter().collect())).collect();
     // Asked only now that something is gone: it may be much to find out. With what
@@ -3059,7 +3104,7 @@ impl Disk {
         let have = match start {
             Start::Journal => {
                 let mut have = Journal::read(journal, &id, pieces);
-                files.believe(&mut have);
+                files.believe(&mut have)?;
                 have
             }
             Start::Check | Start::CheckInBackground => {
@@ -3317,7 +3362,7 @@ impl Worker {
                 let looked = |to: &Path| -> io::Result<(PathBuf, bool, bool)> {
                     // Files are taken from one name to another, and in a storage
                     // there are no names to take them by.
-                    if storage::in_storage(to) || storage::in_storage(&self.files.dir) {
+                    if storage::in_storage(to) || self.files.bound.is_some() {
                         return Err(storage::by_name_only("the torrent's files are not taken there"));
                     }
                     // The folders made for it are named in those they are in, safely.
@@ -4726,7 +4771,7 @@ mod tests {
         let mut files = Files::new(&files_in, &info, &parts, &[true, false, true], Folder::Named).unwrap();
         assert_eq!(files.parted, BTreeSet::from([(0, 0), (1, 2)]));
         let mut have = having(3, &[0, 1, 2]);
-        files.believe(&mut have);
+        files.believe(&mut have).unwrap();
         assert_eq!(have, having(3, &[0, 1]));
         assert_eq!(read(&mut files, 1, 0, 16).unwrap(), all[16..32]);
 

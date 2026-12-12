@@ -1843,9 +1843,10 @@ fn own(others: Vec<Other>, described: &Path) -> Vec<PathBuf> {
 pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
     let not_there = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
     // A folder that is not reached by name ([`torrent_drive::mount`]) is not looked
-    // at by name: whoever opens the files there says whether they are there.
-    if torrent_drive::in_storage(folder) {
-        return true;
+    // at by name: whoever opens the files there says what is there, and what it
+    // cannot say is not taken for not there either.
+    if let Some(there) = torrent_drive::anything_in_storage(file.unwrap_or(folder)) {
+        return there.unwrap_or(true);
     }
     match file {
         Some(file) => fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true),
@@ -2512,8 +2513,8 @@ mod tests {
         assert!(!something_there(&full, Some(&full.join("b"))) && !something_there(&full, Some(&full.join("a/b"))));
         // What is kept in a folder that is not reached by name is not looked for by
         // name: whoever opens the files there says what is there, when it is asked.
-        struct Nobody;
-        impl torrent_drive::Storage for Nobody {
+        struct Says(Option<bool>);
+        impl torrent_drive::Storage for Says {
             fn open(&self, _: &Path, _: bool, _: bool) -> io::Result<fs::File> {
                 Err(io::ErrorKind::NotFound.into())
             }
@@ -2523,13 +2524,28 @@ mod tests {
             fn remove(&self, _: &Path) -> io::Result<()> {
                 Ok(())
             }
+            fn remove_empty(&self, _: &Path) -> io::Result<()> {
+                Ok(())
+            }
+            fn anything_at(&self, path: &Path) -> io::Result<bool> {
+                let said = self.0.ok_or_else(|| io::Error::other("it cannot be looked at"))?;
+                Ok(said && path != Path::new("downloads/b"))
+            }
         }
         let known_as = dir.join("known as");
-        assert!(!something_there(&known_as.join("downloads"), None));
-        torrent_drive::mount(&known_as, std::sync::Arc::new(Nobody)).unwrap();
-        assert!(something_there(&known_as.join("downloads"), None));
-        assert!(something_there(&known_as, Some(&known_as.join("a"))));
-        assert!(torrent_drive::unmount(&known_as) && !something_there(&known_as.join("downloads"), None));
+        let (downloads, mount) = (known_as.join("downloads"), |says| {
+            torrent_drive::mount(&known_as, std::sync::Arc::new(Says(says))).unwrap();
+        });
+        assert!(!something_there(&downloads, None));
+        mount(Some(true));
+        assert!(something_there(&downloads, None) && something_there(&downloads, Some(&downloads.join("a"))));
+        assert!(!something_there(&downloads, Some(&downloads.join("b"))));
+        // With the card out, nothing is there; and what cannot be said is not that.
+        mount(Some(false));
+        assert!(!something_there(&downloads, None) && !something_there(&downloads, Some(&downloads.join("a"))));
+        mount(None);
+        assert!(something_there(&downloads, None) && something_there(&downloads, Some(&downloads.join("a"))));
+        assert!(torrent_drive::unmount(&known_as) && !something_there(&downloads, None));
         // A folder that may be gone into and not listed is not one with nothing in it.
         #[cfg(unix)]
         {
