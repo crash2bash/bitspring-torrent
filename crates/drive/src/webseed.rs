@@ -137,6 +137,7 @@ impl<E, W: Fn(FromPeer) -> E> Sink<'_, E, W> {
     async fn take(&mut self, bytes: &[u8]) -> Result<(), String> {
         // Counted against what may come before more is read: what is left unread
         // is what tells the server to send no faster, as it tells a peer.
+        self.limits.room().await;
         if let Some(mut turn) = self.limits.coming(bytes.len()) {
             turn.over().await;
         }

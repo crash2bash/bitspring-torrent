@@ -421,6 +421,17 @@ may fetch (its own limit, or its part of the client's among the torrents that ar
 fetching), and asks for no more than a few seconds of that. It is blocks that are
 counted; the rest of what goes between peers is not, and is a little on top.
 
+**Nothing is read faster than the disk takes it, past so much.** A piece that is
+whole is given to the disk's thread to be hashed and written, and what comes
+faster than that waits there, in memory: on a slow disk and a fast line, or while
+the files are being taken to another disk, that was without end. What the disk has
+been given and has neither written nor let go of is counted (`Stats::disk_waiting`),
+and with more than 32 MiB of it, or two pieces where they are longer, the disk is
+behind (`Stats::disk_behind`): no block is read from any peer or web server until
+it has caught up with half, the same way a limit on speed is kept, by leaving what
+comes unread. What is not a block is read as ever, up to the next block. A disk
+that ends, for whatever reason, holds nobody back.
+
 **Of two connections that cross, both sides keep the same one.** When each of two peers
 goes to the other at the one moment, each sees two connections to one peer. The one kept
 is the one gone on by whichever has the greater name, so neither keeps what the other
@@ -562,10 +573,7 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   room for all of a file on a disk that keeps nothing as nothing (FAT), and for each
   stretch of something apart on one that gives itself out in more at a time than the
   old; reading no further than where something ends in a file, which the system
-  also says; giving up a move that is under way; holding peers back meanwhile,
-  which is for when the disk is behind at all
-  (what comes while files are written anew waits in memory for as long as that
-  takes); a folder among them that is a link, which is gone through, as it is
+  also says; giving up a move that is under way; a folder among them that is a link, which is gone through, as it is
   when the files are written; and on Windows, giving a file the new name in place
   of the old where it has no second one (exFAT), which is asked of the system
   itself there and not through what Rust has: until then such a move is a copy.
@@ -663,6 +671,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   (BEP 32) and local discovery over it, of which more above; and a real network:
   it was tried on this machine alone, at `::1`; and an address of one wire alone
   (`fe80::`) to have peers come at, which wants the wire said with it.
-- Waiting for a disk that is behind: blocks wait in memory with no limit but the speed of
-  the network, and hashing shares the one thread with writing.
+- Of a disk that is behind: hashing shares the one thread with writing; pieces that
+  are not whole yet are not counted, and are as many as the torrent is fetching at
+  once; a peer held back for long is, to the torrent, one that sends nothing, and
+  what it was asked for is asked of another in time, which is held back as well;
+  and what a peer asked us for waits its turn behind what is written.
 - Checking the pieces that were in the air when a crash came: they are fetched again.

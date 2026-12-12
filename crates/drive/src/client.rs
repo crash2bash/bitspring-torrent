@@ -47,7 +47,7 @@ use crate::{
     announce::{Counters, Phase, Tiers, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Carried, Check, Disk, Done, Held, Job, Start},
-    limit::{Pair, SpeedLimits, Through},
+    limit::{Behind, Pair, SpeedLimits, Through},
     lsd::{self, LsdConfig},
     peer::{self, Encryption, FromPeer, Going, Line, Sock, Stream, ToPeer, Transport},
     portmap::{self, ForwardConfig, Forwarded, Forwarding},
@@ -248,6 +248,11 @@ pub struct Stats {
     /// bytes of the files that are there, and of how many. To a folder of the disk
     /// they are on that is at once; to another disk they are written anew.
     pub moved: Option<(u64, u64)>,
+    /// Bytes of pieces that are whole and wait for the disk to have written them, and
+    /// whether that is so much that no block is read from anybody until it is less:
+    /// the disk is behind what comes.
+    pub disk_waiting: u64,
+    pub disk_behind: bool,
     pub pieces: u32,
     pub have: u32,
     /// Bytes of all its pieces; of the pieces that are wanted, which is all of them
@@ -533,11 +538,13 @@ struct Open {
     /// added nobody does, and what was said would lie in the way of what is said
     /// to it first of all.
     heard: bool,
+    /// Told how much the disk has been given and has yet to write.
+    behind: Arc<Behind>,
 }
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, start, chosen, events, disk, off, heard } = with;
+    let Open { swarm, dir, state, start, chosen, events, disk, off, heard, behind } = with;
     let journal = state.join(format!("{}.journal", torrent_core::ids::to_hex(&swarm)));
     let report = move |done| match done {
         // How far it has come is said to whoever is listening, and not waited with.
@@ -546,7 +553,7 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         done => drop(events.blocking_send(Event::Disk(disk, done))),
     };
     let apart = apart(&info, &chosen);
-    Disk::open(&dir, &journal, info, swarm, start, &apart, &off, report)
+    Disk::open(&dir, &journal, info, swarm, start, &apart, &off, report, behind)
 }
 
 /// How much each file of a torrent is wanted, from what was said of them. The filler
@@ -862,7 +869,7 @@ impl Client {
     /// of peers.
     pub async fn add(&self, add: Add) -> Result<Handle, Error> {
         let Add { info, info_hash, name, trackers, dir, state, start, peers, web_seeds, limits, files } = add;
-        let limits = Through { client: self.shared.limits.clone(), torrent: Pair::new(limits) };
+        let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
         // Those a web server can be asked at, each once, and no more than so many: a
         // torrent may name as many as it likes.
@@ -890,11 +897,11 @@ impl Client {
         let off = Arc::new(AtomicBool::new(false));
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
-            let off = off.clone();
+            let (off, behind) = (off.clone(), limits.disk.clone());
             tokio::task::spawn_blocking(move || {
                 let info = info.or_else(|| kept_description(&state, &swarm, info_hash).map(Arc::new));
                 let Some(info) = info.filter(|info| info.v1_pieces.is_some()) else { return Ok(None) };
-                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false };
+                let with = Open { swarm, dir, state, start, chosen, events, disk: 0, off, heard: false, behind };
                 let opened = open(info.clone(), with);
                 opened.map(|(disk, have, check)| Some((info, disk, have, check)))
             })
@@ -2350,6 +2357,7 @@ impl Running {
             disk: self.disk,
             off: self.off.clone(),
             heard: true,
+            behind: self.limits.disk.clone(),
         }
     }
 
@@ -3058,6 +3066,7 @@ impl Running {
         };
         stats.checking = self.checking;
         stats.check = self.check.clone();
+        (stats.disk_waiting, stats.disk_behind) = self.limits.disk.stands();
         stats.moved = self.moving.as_ref().map(|carried| {
             // How far before of how many: so that something is never of nothing.
             let done = carried.done.load(Ordering::Acquire);

@@ -472,8 +472,9 @@ pub(crate) async fn greeted(
 const PIECE: u8 = 7;
 
 /// Reads messages until the peer is gone or sends what is no message. A block is
-/// counted against what may come before it is read: what is left unread is what tells
-/// the peer to send no faster.
+/// counted against what may come before it is read, and is not read while the disk is
+/// behind with what came before: what is left unread is what tells the peer to send
+/// no faster.
 async fn read<E>(
     mut socket: Reading<ReadHalf>,
     decoder: Decoder,
@@ -498,10 +499,12 @@ async fn read<E>(
                 Ok(None) => return "a message with no length".to_owned(),
                 Err(error) => return error.to_string(),
             };
-            if head[4] == PIECE
-                && let Some(mut turn) = limits.coming(needed.saturating_sub(PIECE_HEADER_LEN))
-            {
-                turn.over().await;
+            if head[4] == PIECE {
+                // Not before the disk has room for it; and then as fast as may be.
+                limits.room().await;
+                if let Some(mut turn) = limits.coming(needed.saturating_sub(PIECE_HEADER_LEN)) {
+                    turn.over().await;
+                }
             }
             let mut frame = vec![0; needed];
             frame[..5].copy_from_slice(&head);
@@ -661,6 +664,37 @@ mod tests {
     use torrent_core::{ids::PeerId, wire::Reserved};
 
     use super::*;
+
+    #[tokio::test]
+    async fn no_block_is_read_from_a_peer_while_the_disk_is_behind_and_what_is_no_block_is() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = listener.local_addr().unwrap();
+        let (theirs, ours) = tokio::join!(TcpStream::connect(there), listener.accept());
+        let (mut theirs, ours) = (theirs.unwrap(), ours.unwrap().0);
+        let reading = Reading { socket: Stream::Tcp(ours), cipher: None, already: Vec::new(), at: 0 };
+        let limits = Through::nothing();
+        // The disk has more to write than it may have waiting.
+        let disk = limits.disk.begin(1000);
+        limits.disk.given(disk, 1001);
+        let (events, mut heard) = mpsc::channel(8);
+        let sock = Sock { reading, cipher: None };
+        let line = run(sock, Vec::new(), Decoder::new(1 << 20), 8, limits.clone(), events, |what| what);
+        // That it has a piece is heard; the block that comes after is left where it
+        // is, and so is what comes after that, which is no block.
+        let (has, block) = (vec![0, 0, 0, 5, 4, 0, 0, 0, 1], vec![0, 0, 0, 13, 7, 0, 0, 0, 2, 0, 0, 0, 0, 1, 2, 3, 4]);
+        theirs.write_all(&[has.clone(), block.clone(), has.clone()].concat()).await.unwrap();
+        let next = async |heard: &mut mpsc::Receiver<FromPeer>| match heard.recv().await {
+            Some(FromPeer::Frame(frame)) => frame,
+            _ => panic!("the line is closed"),
+        };
+        assert_eq!(next(&mut heard).await, has);
+        assert!(timeout(Duration::from_millis(200), heard.recv()).await.is_err());
+        // The disk has caught up: the block is read, and what came after it.
+        limits.disk.done(disk, 600);
+        assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), block);
+        assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), has);
+        drop(line);
+    }
 
     #[tokio::test]
     async fn a_peer_is_reached_over_tcp_where_that_gets_there_and_over_utp_where_it_does_not() {

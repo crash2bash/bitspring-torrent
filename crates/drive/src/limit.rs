@@ -18,7 +18,10 @@ use std::{
     time::Instant,
 };
 
-use tokio::{sync::watch, time::sleep_until};
+use tokio::{
+    sync::{Notify, watch},
+    time::sleep_until,
+};
 use torrent_core::{
     limit::{Bucket, Rate, rescaled},
     time::Time,
@@ -135,18 +138,123 @@ impl Pair {
     }
 }
 
-/// What a torrent's connections count against: the client's limits and its own.
+/// How much a disk is given to write, at the least, before peers are held back for
+/// it: more than that waiting, and it is behind.
+pub(crate) const DISK_BEHIND: u64 = 32 << 20;
+
+/// How much a torrent's disk has been given and has neither written nor let go of
+/// yet. What comes from peers faster than the disk takes it waits in memory, and
+/// there is no end to that but this one: past so much, no block is read from anybody
+/// until the disk has caught up with half of it. What is left unread is what tells a
+/// peer to send no faster, as with a limit on speed.
+pub(crate) struct Behind {
+    standing: Mutex<Standing>,
+    caught_up: Notify,
+}
+
+struct Standing {
+    /// Which of the torrent's disks is counted: it has another after its files are
+    /// read again, and what is said of the one before is nothing to this.
+    disk: u64,
+    waiting: u64,
+    most: u64,
+    held: bool,
+}
+
+impl Behind {
+    pub(crate) fn new() -> Arc<Behind> {
+        let standing = Standing { disk: 0, waiting: 0, most: DISK_BEHIND, held: false };
+        Arc::new(Behind { standing: Mutex::new(standing), caught_up: Notify::new() })
+    }
+
+    fn standing(&self) -> MutexGuard<'_, Standing> {
+        self.standing.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A disk begins, with nothing given it, which is behind with more than `most`
+    /// waiting. Gives what it is to be called by when it is spoken of.
+    pub(crate) fn begin(&self, most: u64) -> u64 {
+        let mut standing = self.standing();
+        *standing = Standing { disk: standing.disk + 1, waiting: 0, most, held: false };
+        self.caught_up.notify_waiters();
+        standing.disk
+    }
+
+    /// The disk was given so much to write.
+    pub(crate) fn given(&self, disk: u64, bytes: u64) {
+        let mut standing = self.standing();
+        if standing.disk == disk {
+            standing.waiting = standing.waiting.saturating_add(bytes);
+            standing.held |= standing.waiting > standing.most;
+        }
+    }
+
+    /// The disk has written so much of what it was given, or let go of it.
+    pub(crate) fn done(&self, disk: u64, bytes: u64) {
+        let mut standing = self.standing();
+        if standing.disk == disk {
+            standing.waiting = standing.waiting.saturating_sub(bytes);
+            if standing.held && standing.waiting <= standing.most / 2 {
+                standing.held = false;
+                self.caught_up.notify_waiters();
+            }
+        }
+    }
+
+    /// The disk is no more: nobody waits for one that will write nothing.
+    pub(crate) fn ended(&self, disk: u64) {
+        let mut standing = self.standing();
+        if standing.disk == disk {
+            (standing.waiting, standing.held) = (0, false);
+            self.caught_up.notify_waiters();
+        }
+    }
+
+    /// How much waits to be written, and whether peers are held back for it.
+    pub(crate) fn stands(&self) -> (u64, bool) {
+        let standing = self.standing();
+        (standing.waiting, standing.held)
+    }
+
+    /// Waits until the disk is not behind: no time at all, as a rule.
+    pub(crate) async fn room(&self) {
+        loop {
+            // Listened for from before it is looked at, so that nothing is missed between.
+            let caught_up = self.caught_up.notified();
+            tokio::pin!(caught_up);
+            caught_up.as_mut().enable();
+            if !self.standing().held {
+                return;
+            }
+            caught_up.await;
+        }
+    }
+}
+
+/// What a torrent's connections count against: the client's limits and its own, and
+/// how far behind its disk is.
 #[derive(Clone)]
 pub(crate) struct Through {
     pub client: Arc<Pair>,
     pub torrent: Arc<Pair>,
+    pub disk: Arc<Behind>,
 }
 
 impl Through {
     /// With no limit on anything.
     #[cfg(test)]
     pub(crate) fn nothing() -> Through {
-        Through { client: Pair::new(SpeedLimits::default()), torrent: Pair::new(SpeedLimits::default()) }
+        Through::of(Pair::new(SpeedLimits::default()), Pair::new(SpeedLimits::default()))
+    }
+
+    /// Under these limits, with a disk that is not behind.
+    pub(crate) fn of(client: Arc<Pair>, torrent: Arc<Pair>) -> Through {
+        Through { client, torrent, disk: Behind::new() }
+    }
+
+    /// A block is about to be read: not before the disk has room for it.
+    pub(crate) async fn room(&self) {
+        self.disk.room().await;
     }
 
     /// So many bytes of a block are about to be read. The wait, if there is one.
@@ -223,6 +331,53 @@ impl Drop for Wait {
 }
 
 #[cfg(test)]
+mod behind {
+    use std::time::Duration;
+
+    use tokio::time::timeout;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn peers_are_held_back_while_the_disk_is_behind_and_until_it_has_caught_up_with_half() {
+        let behind = Behind::new();
+        let waits = async |behind: &Behind| timeout(Duration::from_millis(50), behind.room()).await.is_err();
+        let disk = behind.begin(1000);
+        // Up to what it may have waiting, nobody waits; past it, everybody does.
+        behind.given(disk, 1000);
+        assert!(!waits(&behind).await && behind.stands() == (1000, false));
+        behind.given(disk, 1);
+        assert!(waits(&behind).await && behind.stands() == (1001, true));
+        // Not until half of it is written: or peers would be let go and held by turns.
+        behind.done(disk, 500);
+        assert!(waits(&behind).await);
+        let waiting = tokio::spawn({
+            let behind = behind.clone();
+            async move { behind.room().await }
+        });
+        tokio::task::yield_now().await;
+        behind.done(disk, 1);
+        timeout(Duration::from_secs(5), waiting).await.expect("let go at once").unwrap();
+        assert_eq!(behind.stands(), (500, false));
+        // What is said of a disk that is no more is nothing to the one there is: and
+        // one that ends holds nobody back, whatever it was given.
+        let next = behind.begin(1000);
+        behind.given(disk, 5000);
+        behind.done(disk, 5000);
+        assert_eq!(behind.stands(), (0, false));
+        behind.given(next, 5000);
+        assert!(waits(&behind).await);
+        behind.ended(disk);
+        assert!(waits(&behind).await);
+        behind.ended(next);
+        assert!(!waits(&behind).await && behind.stands() == (0, false));
+        // More is let go of than was given: nothing waits, and not less than nothing.
+        behind.done(next, 7);
+        assert_eq!(behind.stands(), (0, false));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -258,10 +413,7 @@ mod tests {
         // Six of a tenth of a second's worth take half a second: what goes first is not
         // waited for. By the client's limit, by the torrent's, by the lower.
         for (client, torrent) in [(100_000, 0), (0, 100_000), (100_000, 400_000), (1_000_000, 100_000)] {
-            let through = Through {
-                client: Pair::new(SpeedLimits::of(client, 0)),
-                torrent: Pair::new(SpeedLimits::of(0, torrent)),
-            };
+            let through = Through::of(Pair::new(SpeedLimits::of(client, 0)), Pair::new(SpeedLimits::of(0, torrent)));
             // The client's is on what comes here and the torrent's on what goes: each
             // is felt only by its own.
             let (coming, going) = (client != 0, torrent != 0);
@@ -270,8 +422,7 @@ mod tests {
             let took = taking(&through, 6, 10_000, false).await;
             assert!(if going { near(took, 500 * 100_000 / torrent as u64) } else { took < Duration::from_millis(50) });
         }
-        let both =
-            Through { client: Pair::new(SpeedLimits::of(400_000, 0)), torrent: Pair::new(SpeedLimits::of(100_000, 0)) };
+        let both = Through::of(Pair::new(SpeedLimits::of(400_000, 0)), Pair::new(SpeedLimits::of(100_000, 0)));
         assert!(near(taking(&both, 11, 10_000, true).await, 1000));
         // Of the client's limit a torrent has its part, and all of its own at the most.
         assert_eq!(
@@ -284,8 +435,7 @@ mod tests {
     #[tokio::test]
     async fn a_limit_that_changes_is_felt_by_those_that_wait_already() {
         // Half a minute's wait: and the limit is taken off.
-        let through =
-            Through { client: Pair::new(SpeedLimits::of(1000, 0)), torrent: Pair::new(SpeedLimits::default()) };
+        let through = Through::of(Pair::new(SpeedLimits::of(1000, 0)), Pair::new(SpeedLimits::default()));
         assert!(through.coming(30_000).is_none());
         let mut wait = through.coming(1).expect("thirty seconds");
         let waiting = tokio::spawn(async move { wait.over().await });
@@ -295,8 +445,7 @@ mod tests {
         assert_eq!(through.client.limits(), SpeedLimits::default());
 
         // Ten seconds' wait, at a limit that is then made ten times what it was: a second.
-        let through =
-            Through { client: Pair::new(SpeedLimits::default()), torrent: Pair::new(SpeedLimits::of(0, 1000)) };
+        let through = Through::of(Pair::new(SpeedLimits::default()), Pair::new(SpeedLimits::of(0, 1000)));
         assert!(through.going(10_000).is_none());
         let mut wait = through.going(1).expect("ten seconds");
         let began = Instant::now();
@@ -305,8 +454,7 @@ mod tests {
         assert!(near(began.elapsed(), 1000), "{:?}", began.elapsed());
         // What waits under one limit is counted against the other when that is set,
         // though there was none when it came: taken off the first, it waits still.
-        let through =
-            Through { client: Pair::new(SpeedLimits::default()), torrent: Pair::new(SpeedLimits::of(0, 1000)) };
+        let through = Through::of(Pair::new(SpeedLimits::default()), Pair::new(SpeedLimits::of(0, 1000)));
         assert!(through.going(60_000).is_none());
         let mut waits = [through.going(5000).expect("a minute"), through.going(5000).expect("and more")];
         through.client.set(SpeedLimits::of(0, 10_000));
@@ -317,8 +465,7 @@ mod tests {
         }
         assert!(near(began.elapsed(), 500), "{:?}", began.elapsed());
         // And one that was being waited out and was let go of goes on where it was.
-        let through =
-            Through { client: Pair::new(SpeedLimits::of(0, 10_000)), torrent: Pair::new(SpeedLimits::default()) };
+        let through = Through::of(Pair::new(SpeedLimits::of(0, 10_000)), Pair::new(SpeedLimits::default()));
         assert!(through.going(1000).is_none());
         let mut wait = through.going(5000).expect("a tenth of a second");
         let mut wait_again = through.going(1).expect("half a second more");
@@ -334,8 +481,8 @@ mod tests {
         // A torrent with ten blocks waiting to go stops: each would have been a second
         // of the client's limit, and another torrent's block goes as if they had not been.
         let client = Pair::new(SpeedLimits::of(0, 16_000));
-        let stops = Through { client: client.clone(), torrent: Pair::new(SpeedLimits::default()) };
-        let stays = Through { client, torrent: Pair::new(SpeedLimits::default()) };
+        let stops = Through::of(client.clone(), Pair::new(SpeedLimits::default()));
+        let stays = Through::of(client, Pair::new(SpeedLimits::default()));
         assert!(stops.going(16_000).is_none());
         let waits: Vec<Wait> = (0..10).map(|_| stops.going(16_000).expect("a turn to wait for")).collect();
         let mut behind = stays.going(16_000).expect("eleven seconds");
@@ -353,8 +500,8 @@ mod tests {
         // Nor is one whose turn under the client's limit came long ago, and which
         // waits on under its torrent's: what is owing there by then is another's.
         let client = Pair::new(SpeedLimits::of(0, 32_000));
-        let slow = Through { client: client.clone(), torrent: Pair::new(SpeedLimits::of(0, 1000)) };
-        let other = Through { client, torrent: Pair::new(SpeedLimits::default()) };
+        let slow = Through::of(client.clone(), Pair::new(SpeedLimits::of(0, 1000)));
+        let other = Through::of(client, Pair::new(SpeedLimits::default()));
         assert!(slow.going(16_000).is_none());
         let waits_on = slow.going(16_000).expect("half a second, and then sixteen");
         tokio::time::sleep(Duration::from_millis(550)).await;

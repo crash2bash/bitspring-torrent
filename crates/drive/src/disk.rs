@@ -33,6 +33,8 @@ use torrent_core::{
     wire::BlockRequest,
 };
 
+use crate::limit::{Behind, DISK_BEHIND};
+
 /// A block as it came from a peer: the message it came in, and where in it the block is.
 /// Kept as it came, so that a block is not copied until its piece is put together to be
 /// written.
@@ -1066,12 +1068,22 @@ impl Journal {
 pub(crate) struct Disk {
     jobs: Option<mpsc::Sender<Job>>,
     thread: Option<thread::JoinHandle<Result<(), String>>>,
+    /// How much it has been given and has not written or let go of yet is counted
+    /// here, for whoever would give it more; and what it is called there.
+    behind: (Arc<Behind>, u64),
+}
+
+/// How many bytes there are in the blocks of a piece.
+fn length_of(blocks: &[Held]) -> u64 {
+    blocks.iter().map(|block| block.bytes().len() as u64).sum()
 }
 
 struct Worker {
     info: Arc<Info>,
     files: Files,
     journal: Journal,
+    /// Told of every piece that is written or let go of.
+    behind: (Arc<Behind>, u64),
     /// The folder the journal is kept in.
     beside: Option<PathBuf>,
     /// Pieces that were hashed and wait to be written or let go of.
@@ -1103,6 +1115,7 @@ impl Disk {
         apart: &[bool],
         off: &AtomicBool,
         report: impl Fn(Done) + Send + 'static,
+        behind: Arc<Behind>,
     ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart)?;
         // A torrent names its own files, and may name one as the journal is named, or a
@@ -1168,11 +1181,16 @@ impl Disk {
         files.choose(apart)?;
         let beside = journal.parent().map(Path::to_owned);
         let journal = Journal::begin(journal, &id, &have)?;
+        // Behind with more waiting than so much, and never with less than two pieces:
+        // a piece is hashed whole, and is not written by halves.
+        let most = DISK_BEHIND.max(2 * u64::from(info.layout.piece_len(0)));
+        let behind = (behind.clone(), behind.begin(most));
         let mut worker = Worker {
             info,
             files,
             journal,
             beside,
+            behind: behind.clone(),
             held: HashMap::new(),
             remembered: HashMap::new(),
             whole: Vec::new(),
@@ -1180,6 +1198,14 @@ impl Disk {
         };
         let (jobs, asked) = mpsc::channel();
         let thread = thread::Builder::new().name("torrent-disk".to_owned()).spawn(move || {
+            // However it ends, nobody is held back for a disk that writes no more.
+            struct Ended(Arc<Behind>, u64);
+            impl Drop for Ended {
+                fn drop(&mut self) {
+                    self.0.ended(self.1);
+                }
+            }
+            let _ended = Ended(worker.behind.0.clone(), worker.behind.1);
             loop {
                 let job = match asked.recv_timeout(FLUSH_EVERY) {
                     Ok(job) => Some(job),
@@ -1203,13 +1229,23 @@ impl Disk {
                 error.to_string()
             })
         })?;
-        Ok((Disk { jobs: Some(jobs), thread: Some(thread) }, have, check))
+        Ok((Disk { jobs: Some(jobs), thread: Some(thread), behind }, have, check))
     }
 
     pub fn ask(&self, job: Job) {
         // A thread that is gone said why when it went.
         if let Some(jobs) = &self.jobs {
-            let _ = jobs.send(job);
+            // A piece to be hashed is so much more for the disk to have written, from
+            // now until it is: counted before it is given, or it might be written
+            // before it was counted.
+            let given = match &job {
+                Job::Check { blocks, .. } => length_of(blocks),
+                _ => 0,
+            };
+            self.behind.0.given(self.behind.1, given);
+            if jobs.send(job).is_err() {
+                self.behind.0.done(self.behind.1, given);
+            }
         }
     }
 
@@ -1248,7 +1284,10 @@ impl Worker {
                 } else {
                     Checked::Bad
                 };
-                self.held.insert(piece, blocks);
+                // One held under that number already is held no more.
+                if let Some(was) = self.held.insert(piece, blocks) {
+                    self.behind.0.done(self.behind.1, length_of(&was));
+                }
                 Ok(Some(Done::Checked { piece, result }))
             }
             Job::Save { piece } => {
@@ -1260,12 +1299,16 @@ impl Worker {
                 let whole = std::mem::take(&mut self.whole);
                 let written = self.files.write(piece, &whole);
                 self.whole = whole;
+                self.behind.0.done(self.behind.1, length_of(&blocks));
                 written?;
                 self.journal.pending.push(piece);
                 Ok(None)
             }
             Job::Discard { piece, remember } => {
                 let blocks = self.held.remove(&piece);
+                if let Some(blocks) = &blocks {
+                    self.behind.0.done(self.behind.1, length_of(blocks));
+                }
                 if let Some(blocks) = blocks.filter(|_| remember) {
                     self.remembered.insert(piece, blocks.iter().map(|block| hash::sha1(block.bytes()).0).collect());
                 }
@@ -1679,7 +1722,17 @@ mod tests {
         let info = Arc::new(info);
         let open = |off: bool| {
             let off = AtomicBool::new(off);
-            Disk::open(&files_in, &journal, info.clone(), [7; 20], Start::Check, &[false; 3], &off, |_| {})
+            Disk::open(
+                &files_in,
+                &journal,
+                info.clone(),
+                [7; 20],
+                Start::Check,
+                &[false; 3],
+                &off,
+                |_| {},
+                Behind::new(),
+            )
         };
         assert_eq!(open(true).map(|_| ()).unwrap_err().kind(), io::ErrorKind::Interrupted);
         assert!(!journal.exists());
@@ -1725,8 +1778,18 @@ mod tests {
         assert_eq!((have, check.unwrap().found), (having(3, &[0, 2]), 1));
         // And believed as it was written down, nothing is said of a reading.
         let off = AtomicBool::new(false);
-        let (disk, have, check) =
-            Disk::open(&files_in, &journal, info.clone(), [7; 20], Start::Journal, &[false; 3], &off, |_| {}).unwrap();
+        let (disk, have, check) = Disk::open(
+            &files_in,
+            &journal,
+            info.clone(),
+            [7; 20],
+            Start::Journal,
+            &[false; 3],
+            &off,
+            |_| {},
+            Behind::new(),
+        )
+        .unwrap();
         disk.close().unwrap();
         assert_eq!((have, check), (having(3, &[0, 2]), None));
         fs::remove_dir_all(dir).unwrap();

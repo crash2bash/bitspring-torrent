@@ -412,6 +412,8 @@ async fn a_torrent_goes_from_one_client_to_another_and_is_not_checked_when_taken
     whole(&mut leech).await;
     let stats = leech.stats();
     assert_eq!((stats.downloaded, stats.wasted, stats.left, stats.have), (size, 0, 0, stats.pieces));
+    // And all of it is written: nothing waits for the disk, which is not behind.
+    until(&mut leech, |stats| (stats.disk_waiting, stats.disk_behind) == (0, false)).await;
     assert!(matches!(stats.trackers[0].state, TrackerState::Answered { peers: 1, .. }), "{:?}", stats.trackers);
     leech.stop().await;
     same(&seed_dir.join("files/stuff"), &leech_dir.join("files/stuff"), &files);
@@ -2511,6 +2513,8 @@ async fn a_web_server_is_believed_no_more_than_a_peer_and_asked_only_where_a_tor
     let from = Add { web_seeds: vec![seed.clone()], ..adding(&torrent, &leech_dir, Start::Check) };
     let mut leech = leeching.add(from).await.unwrap();
     let stats = until(&mut leech, |stats| stats.wasted > 0 && stats.web_seeds == 0).await;
+    // What was wrong is let go of, and does not wait for the disk for ever.
+    until(&mut leech, |stats| stats.disk_waiting == 0).await;
     assert_eq!(stats.have, 0);
     let so_far = asked.lock().unwrap().len();
     assert!(so_far > 0);
