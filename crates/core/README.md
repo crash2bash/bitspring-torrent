@@ -178,7 +178,8 @@ only is made where that is asked for: of each file a tree of the hashes of its
 blocks, grown as the bytes are fed and no more of it held than a piece's worth of
 blocks and the file's pieces, and read back as any other, which is where what is
 beside the description is held against the roots in it. Its files are in the order
-of their names, and are refused in another. Pieces are a power of two and no
+of their names, and are refused in another. Each begins a piece, and where nobody
+says how long pieces are that is counted. Pieces are a power of two and no
 less than a block, and when nobody says how long, the shortest that makes no more
 than some two thousand of them, up to sixteen megabytes.
 

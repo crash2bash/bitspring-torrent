@@ -154,6 +154,19 @@ impl Maker {
         let size = size.ok_or(Error::TooLarge)?;
         if plan.piece_length == 0 {
             plan.piece_length = piece_length_for(size);
+            // Of the second version each file begins a piece, and many files that
+            // are a little more than a piece are twice the pieces: longer ones, if
+            // those are few enough, and as by the bytes if none are.
+            let pieces = |length: u32| {
+                plan.files.iter().fold(0u64, |sum, (_, of)| sum.saturating_add(of.div_ceil(u64::from(length))))
+            };
+            let mut longer = plan.piece_length;
+            while plan.second_version && longer < LONGEST_CHOSEN && pieces(longer) > PIECES_AIMED_AT {
+                longer *= 2;
+            }
+            if plan.second_version && pieces(longer) <= PIECES_AIMED_AT {
+                plan.piece_length = longer;
+            }
         }
         if !plan.piece_length.is_power_of_two() || plan.piece_length < BLOCK {
             return Err(Error::PieceLength(plan.piece_length));
@@ -176,7 +189,8 @@ impl Maker {
         // And each in no more folders than a torrent is read through: it is a tree
         // of them that is written, as deep as the deepest.
         let too_deep = |(path, _): &&(Vec<String>, u64)| path.len() > limits.bencode.depth;
-        if let Some((path, _)) = plan.files.iter().filter(|_| plan.second_version).find(too_deep) {
+        let in_a_tree = plan.second_version && !plan.single_file;
+        if let Some((path, _)) = plan.files.iter().filter(|_| in_a_tree).find(too_deep) {
             return Err(Error::Name(path.join("/")));
         }
         for pair in plan.files.windows(2).filter(|_| plan.second_version && !plan.single_file) {
@@ -679,6 +693,24 @@ mod tests {
         // A file so far down in folders that it would not be read is not written.
         let deep: Vec<&str> = vec!["d"; 200];
         assert_eq!(made(&[(&deep, 1)]), Err(Error::Name(deep.join("/"))));
+        // Where one file is all there is, in no folder, where it was is not looked at.
+        let alone = Plan { single_file: true, second_version: true, ..plan(&[(&deep, 1)]) };
+        assert!(Maker::new(alone, &Limits::default()).is_ok());
+        // Nobody saying how long pieces are, they are as long as makes few enough of
+        // them with every file beginning one: and as by the bytes where none does.
+        let names: Vec<String> = (0..3000).map(|at| format!("{at:04}")).collect();
+        let of = |length: u64| Plan {
+            second_version: true,
+            piece_length: 0,
+            files: names.iter().map(|name| (vec![name.clone()], length)).collect(),
+            ..plan(&[])
+        };
+        let chosen = |plan: Plan| Maker::new(plan, &Limits::default()).unwrap().piece_length();
+        assert_eq!(
+            (piece_length_for(1600 * 17_000), chosen(Plan { files: of(17_000).files[..1600].to_vec(), ..of(0) })),
+            (BLOCK, 2 * BLOCK)
+        );
+        assert_eq!(chosen(of(1000)), BLOCK);
         // As many pieces as its files have, each of which begins one.
         let limits = Limits { max_pieces: 2, ..Limits::default() };
         let many = Plan { second_version: true, ..plan(&[(&["a"], 1), (&["b"], 1), (&["c"], 1)]) };
