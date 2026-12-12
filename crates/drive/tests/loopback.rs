@@ -125,8 +125,6 @@ struct Swarms {
     /// The tracker says no to one that says `paused`, as one that never heard the
     /// word may.
     no_paused: bool,
-    /// Where the tracker over HTTP says it saw whoever asks, if not where it did.
-    seen_at: Option<Ipv4Addr>,
 }
 
 impl Swarms {
@@ -207,8 +205,7 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                     asked["numwant"].parse().unwrap(),
                 );
                 // And where it saw whoever asks, as some trackers say (BEP 24).
-                let seen_at = swarms.lock().unwrap().seen_at.unwrap_or(*from.ip());
-                let seen_at = Item::from(&seen_at.octets()[..]);
+                let seen_at = Item::from(&from.ip().octets()[..]);
                 let said = [("external ip", seen_at), ("interval", Item::from(1800u32)), ("peers", Item::from(others))];
                 let body = Item::dict(said).encode();
                 let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
@@ -2039,42 +2036,6 @@ async fn of_the_tiers_of_trackers_what_is_said_to_be_asked_is_and_a_tracker_is_p
     for dir in [all_dir, one_dir] {
         let _ = fs::remove_dir_all(dir);
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_node_of_the_dht_goes_by_a_number_made_from_the_address_we_are_seen_at() {
-    use torrent_core::dht::number::goes_by;
-    let dir = scratch("dht-number");
-    let (tracker, swarms) = http_tracker().await;
-    // An address of the internet, as a tracker outside would see us at: it is a
-    // number here and nothing is sent to it, the node knowing nobody.
-    let seen = Ipv4Addr::new(84, 124, 73, 14);
-    swarms.lock().unwrap().seen_at = Some(seen);
-    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(50_000, 42))];
-    let tiers = [&tracker].map(std::slice::from_ref);
-    let torrent = make(&dir.join("files"), "numbered", &files, 16 * 1024, &tiers);
-    let alone = DhtConfig { routers: Vec::new(), state: None, one_per_address: false, read_only: false };
-    let numbered = client_with(Some(alone)).await;
-    // By chance until then: one number in two hundred and sixty thousand is that
-    // address's, and a node on this machine alone is told of no address to go by.
-    let was = numbered.dht_id().unwrap();
-    assert!(!goes_by(&was, seen.into()) && client().await.dht_id().is_none());
-    let mut seed = numbered.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
-    until(&mut seed, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. })).await;
-    assert_eq!(numbered.own_addresses().first().map(|own| (own.ip, own.tracker)), Some((seen.into(), true)));
-    let renumbered = async {
-        while numbered.dht_id() == Some(was) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    timeout(LONG, renumbered).await.expect("in a minute");
-    let id = numbered.dht_id().unwrap();
-    assert!(goes_by(&id, seen.into()), "{id:?}");
-    // Told again every two seconds, it is who it is.
-    tokio::time::sleep(Duration::from_secs(5)).await;
-    assert_eq!(numbered.dht_id(), Some(id));
-    seed.stop().await;
-    let _ = fs::remove_dir_all(dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

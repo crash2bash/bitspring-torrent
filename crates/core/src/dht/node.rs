@@ -210,14 +210,21 @@ pub struct Dht {
     allowed_at: Time,
     /// Those that asked us something, and may be nodes worth knowing.
     to_meet: VecDeque<(NodeId, SocketAddrV4)>,
-    /// When the number we go by was last made anew from an address.
-    renumbered: Option<Time>,
+    /// When the number we go by was last made anew from an address, and how long
+    /// from then it is not made anew.
+    renumbered: Option<(Time, Duration)>,
+    /// We go by a number, and those nearest it have yet to be looked for.
+    unlooked_for: bool,
 }
 
-/// A number is made anew from an address no sooner than this after the last time: a
+/// A number is made anew from an address no sooner than this after the first time,
+/// and twice as long after each time as after the one before, a day at the most: a
 /// node that is one and then another is none that anybody knows, and of two
 /// addresses we are said to be seen at by turns, one is gone by for that long.
+/// Whoever could have us told of one address after another has so many numbers of
+/// us in a day and no more.
 const RENUMBERED_NO_SOONER: Duration = Duration::from_secs(10 * 60);
+const RENUMBERED_SELDOM: Duration = Duration::from_secs(24 * 60 * 60);
 
 const FIRST_AGAIN: Duration = Duration::from_secs(5);
 
@@ -249,6 +256,7 @@ impl Dht {
             allowed_at: now,
             to_meet: VecDeque::new(),
             renumbered: None,
+            unlooked_for: false,
         };
         dht.secrets = [dht.draw(), dht.draw()];
         dht
@@ -266,15 +274,16 @@ impl Dht {
     /// that number here, and comes to know us again as anybody does.
     pub fn seen_at(&mut self, ip: Ipv4Addr, now: Time) -> bool {
         let ip = IpAddr::V4(ip);
-        let too_soon = self.renumbered.is_some_and(|at| now.since(at) < RENUMBERED_NO_SOONER);
+        let too_soon = self.renumbered.is_some_and(|(at, wait)| now.since(at) < wait);
         if reach(ip) != Reach::World || number::goes_by(self.table.own(), ip) || too_soon {
             return false;
         }
         let id = number::number_for(ip, self.draw());
         self.table.go_by(id, now);
-        self.renumbered = Some(now);
-        self.again_after = FIRST_AGAIN;
-        self.begin(now);
+        let wait = self.renumbered.map_or(RENUMBERED_NO_SOONER, |(_, wait)| (wait * 2).min(RENUMBERED_SELDOM));
+        self.renumbered = Some((now, wait));
+        // Now, or when there is room for one more search (`Dht::tick`).
+        self.unlooked_for = !self.look(id, Kind::Nodes, now);
         true
     }
 
@@ -815,6 +824,10 @@ impl Dht {
             }
         }
 
+        if self.unlooked_for {
+            let own = *self.table.own();
+            self.unlooked_for = !self.look(own, Kind::Nodes, now);
+        }
         // With few nodes known, it is begun again from whoever is known and the routers,
         // and each time less soon.
         if self.table.len() >= K {
@@ -958,6 +971,55 @@ mod tests {
         assert_eq!(*dht.id(), id);
         assert!(dht.seen_at(elsewhere, at(1 + 600_000)));
         assert!(number::goes_by(dht.id(), elsewhere.into()) && *dht.id() != id && dht.len() == 8);
+        // Back where it was seen first: in twenty minutes from then and no sooner, and
+        // after that in forty; and however often, never later than a day after.
+        let second = 1 + 600_000;
+        assert!(!dht.seen_at(seen, at(second + 1_199_000)) && dht.seen_at(seen, at(second + 1_200_000)));
+        let third = second + 1_200_000;
+        assert!(!dht.seen_at(elsewhere, at(third + 2_399_000)) && dht.seen_at(elsewhere, at(third + 2_400_000)));
+        let (mut last, day) = (third + 2_400_000, 24 * 60 * 60 * 1000);
+        for turn in 0..12 {
+            let (to, back) = if turn % 2 == 0 { (seen, elsewhere) } else { (elsewhere, seen) };
+            assert!(dht.seen_at(to, at(last + day)), "{turn}");
+            last += day;
+            assert!(!dht.seen_at(back, at(last + 4_799_000)), "{turn}");
+        }
+    }
+
+    #[test]
+    fn one_that_goes_by_a_new_number_looks_for_who_is_near_it_when_there_is_room_to_look() {
+        let mut dht = node(1);
+        for which in 2..10 {
+            introduce(&mut dht, which, at(0));
+        }
+        // As many torrents are looked for as may be at once.
+        let mut looked_for = 0u32;
+        while dht.search(hash::sha1(&looked_for.to_le_bytes()).0, None, at(0)) {
+            looked_for += 1;
+        }
+        assert_eq!(looked_for as usize, MOST_SEARCHES);
+        sent(&mut dht);
+        let seen: Ipv4Addr = [84, 124, 73, 14].into();
+        assert!(dht.seen_at(seen, at(1)));
+        let id = *dht.id();
+        let for_itself = |sent: &[(SocketAddr, Vec<u8>)]| {
+            let asks = |packet: &Vec<u8>| match krpc::decode(packet).unwrap().body {
+                Body::Query { query: Query::FindNode { target }, .. } => target == id,
+                _ => false,
+            };
+            sent.iter().filter(|(_, packet)| asks(packet)).count()
+        };
+        // Nobody is asked who is near it while there is no room to ask; told the time,
+        // nor then; one torrent given up, and it is asked the next time.
+        assert_eq!(for_itself(&sent(&mut dht)), 0);
+        dht.tick(at(2));
+        assert_eq!(for_itself(&sent(&mut dht)), 0);
+        dht.give_up(&hash::sha1(&0u32.to_le_bytes()).0);
+        dht.tick(at(3));
+        assert!(for_itself(&sent(&mut dht)) > 0);
+        // Once: not each time the time is told.
+        dht.tick(at(4));
+        assert_eq!(for_itself(&sent(&mut dht)), 0);
     }
 
     #[test]

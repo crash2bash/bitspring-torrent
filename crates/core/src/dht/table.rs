@@ -171,6 +171,11 @@ impl Table {
         if id == self.own || (self.one_per_address && self.addresses.contains(addr.ip())) {
             return;
         }
+        // One that has room already is not given it twice: it may be waiting for it
+        // as well, from before it had.
+        if self.find(&id).is_some() {
+            return;
+        }
         loop {
             let at = self.bucket_of(&id);
             let last = at + 1 == self.buckets.len();
@@ -197,6 +202,8 @@ impl Table {
                 self.addresses.remove(failing.addr.ip());
                 *failing = new;
                 self.addresses.insert(*addr.ip());
+                // It waits no longer, if it did.
+                bucket.spare.retain(|node| node.id != id);
                 return;
             }
             bucket.spare.retain(|node| node.id != id && node.addr != addr);
@@ -345,6 +352,34 @@ mod tests {
         // The number of one that is known is gone by: that one is not known any more.
         table.go_by(near, at(10));
         assert!(table.nodes().all(|node| node.id != near) && table.len() == knows.len() - 1);
+    }
+
+    #[test]
+    fn one_that_waited_and_has_room_is_one_node_by_whatever_number_we_go() {
+        // Nine as far off as can be, of one address or of many: eight have room and
+        // the ninth waits; one of the eight fails, and the ninth answers again.
+        let mut table = Table::new(OWN, false, at(0));
+        for which in 1..=9u8 {
+            table.answered(id(&OWN, 0, which), addr(which), at(0));
+        }
+        let (failing, waited) = (id(&OWN, 0, 3), id(&OWN, 0, 9));
+        assert!(table.len() == 8 && table.nodes().all(|node| node.id != waited));
+        table.failed(&failing, addr(3));
+        table.answered(waited, addr(9), at(1));
+        assert!(table.len() == 8 && table.nodes().any(|node| node.id == waited));
+        assert!(table.buckets.iter().all(|bucket| bucket.spare.iter().all(|node| node.id != waited)));
+        // By a number next to theirs there is room for every one of them, and for
+        // none of them twice.
+        let mut near = waited;
+        near[19] ^= 0x80;
+        table.go_by(near, at(2));
+        let known: BTreeSet<NodeId> = table.nodes().map(|node| node.id).collect();
+        assert_eq!((table.len(), known.len(), known.contains(&waited)), (8, 8, true));
+        // Nor is one that waits and is put where it belongs twice, there twice: as it
+        // was when it had room and waited still.
+        let again = Node { id: waited, addr: addr(9), heard: at(2), asked: at(2), fails: 0 };
+        table.place(again);
+        assert_eq!(table.nodes().filter(|node| node.id == waited).count(), 1);
     }
 
     #[test]

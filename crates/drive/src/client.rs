@@ -14,7 +14,7 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -35,7 +35,7 @@ use torrent_core::{
     metadata::{self, Fetch},
     metainfo::{Info, Limits, Metainfo, Version},
     mse,
-    own::{OwnAddress, OwnAddresses},
+    own::{self, OwnAddress, OwnAddresses},
     picker::{HIGHEST, NORMAL, Order, PeerKey, SKIP},
     socks::Proxy,
     time::Time,
@@ -535,6 +535,29 @@ const FIRST_REDIAL: Duration = Duration::from_secs(60);
 /// it goes by, and the task that is the node.
 type NodeOfTheDht = (watch::Receiver<usize>, watch::Receiver<[u8; 20]>, JoinHandle<()>);
 
+/// The address the node of the DHT is to go by a number of (BEP 42): of those we
+/// are believed to be seen at, the first over IPv4 that is of the internet and that
+/// more than a stranger's word says is ours. The router's word is that, and a
+/// connection that came back to us; a tracker's is not, a torrent bringing what
+/// trackers it likes, nor is two peers', but a tracker's and two peers' together
+/// are. Whoever is both the tracker and the peers can still give us a number, and
+/// so seldom that it is no use (`Dht::seen_at`).
+///
+/// With everything gone to through a proxy it is the proxy that trackers and peers
+/// see, and the node speaks from here: their word is not taken at all then, which
+/// would make the node's number one of the proxy's address, and a mark set by
+/// whoever chose what to say, to be looked for among nodes where we are.
+fn for_the_node(believed: &[OwnAddress], through_a_proxy: bool) -> Option<Ipv4Addr> {
+    let ours = |own: &&OwnAddress| {
+        let said = !through_a_proxy && own.tracker && own.peers >= own::PEERS_TO_BELIEVE;
+        own.outer() && (own.router || own.itself || said)
+    };
+    believed.iter().filter(ours).find_map(|own| match own.ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    })
+}
+
 /// How often the node of the DHT is told where we are seen from outside.
 const SEEN_TOLD_EVERY: Duration = Duration::from_secs(2);
 /// How often what the router says of its address is taken down again: sooner than it
@@ -801,10 +824,9 @@ impl Client {
             began: Instant::now(),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
-        // be known and when it is another: the address most say, of those over IPv4
-        // that are of the internet. Told again and again, which is nothing to a node
-        // that goes by a number of that address already; and by one that holds no
-        // client here that would be gone otherwise.
+        // be known and when it is another (`for_the_node`). Told again and again,
+        // which is nothing to a node that goes by a number of that address already;
+        // and by one that holds no client here that would be gone otherwise.
         if shared.dht.is_some() {
             let shared = Arc::downgrade(&shared);
             tokio::spawn(async move {
@@ -813,11 +835,7 @@ impl Client {
                     let Some(shared) = shared.upgrade() else { return };
                     let Some(dht) = shared.dht.as_ref().filter(|dht| !dht.is_closed()) else { return };
                     let believed = shared.own().believed(shared.now());
-                    let seen = believed.iter().find_map(|own| match own.ip {
-                        IpAddr::V4(ip) if own.outer() => Some(ip),
-                        _ => None,
-                    });
-                    if let Some(ip) = seen {
+                    if let Some(ip) = for_the_node(&believed, shared.config.proxy.is_some()) {
                         let _ = dht.try_send(Command::SeenAt(ip));
                     }
                 }
@@ -3591,7 +3609,7 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv6Addr;
 
     use super::*;
 
@@ -3822,6 +3840,37 @@ mod tests {
         // And over IPv6 nothing a router sends on is sure to be heard.
         assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::LOCALHOST)), None);
         assert_eq!(to_where_peers_come(asked(None), IpAddr::V6(Ipv6Addr::UNSPECIFIED)), None);
+    }
+
+    #[test]
+    fn the_node_of_the_dht_goes_by_an_address_more_than_a_strangers_word_says_is_ours() {
+        let nobody =
+            OwnAddress { ip: [84, 124, 73, 14].into(), router: false, tracker: false, peers: 0, itself: false };
+        let seen = Some(Ipv4Addr::new(84, 124, 73, 14));
+        // A tracker's word, or two peers', or a tracker's and one peer's, is a
+        // stranger's; the router's is not, nor is a connection that came back, nor
+        // a tracker and two peers saying the same.
+        let tracker = OwnAddress { tracker: true, ..nobody };
+        for strangers in [tracker, OwnAddress { peers: 3, ..nobody }, OwnAddress { peers: 1, ..tracker }] {
+            assert_eq!(for_the_node(&[strangers], false), None, "{strangers:?}");
+        }
+        let together = OwnAddress { peers: 2, ..tracker };
+        for ours in [OwnAddress { router: true, ..nobody }, OwnAddress { itself: true, ..nobody }, together] {
+            assert_eq!(for_the_node(&[ours], false), seen, "{ours:?}");
+        }
+        // Through a proxy, what trackers and peers see is the proxy: their word is
+        // not taken together either, and the router's is as ever.
+        assert_eq!(for_the_node(&[together], true), None);
+        assert_eq!(for_the_node(&[OwnAddress { router: true, ..together }], true), seen);
+        assert_eq!(for_the_node(&[OwnAddress { itself: true, ..nobody }], true), seen);
+        // Not an address of a provider's network or of another router, whoever says
+        // it; nor one over IPv6, the node speaking over IPv4. The first that will do
+        // of those believed, which are in the order of how much says so.
+        let inner = OwnAddress { ip: [100, 64, 0, 9].into(), router: true, ..nobody };
+        let newer = OwnAddress { ip: "2001:4860::1".parse().unwrap(), router: true, ..nobody };
+        assert_eq!(for_the_node(&[inner, newer], false), None);
+        assert_eq!(for_the_node(&[inner, tracker, OwnAddress { router: true, ..nobody }, newer], false), seen);
+        assert_eq!(for_the_node(&[], false), None);
     }
 
     #[test]

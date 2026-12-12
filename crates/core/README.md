@@ -103,7 +103,9 @@ of answers are sent in a second, whoever asks. What tokens and transactions are 
 is given by whoever makes the node: there is none it would make do with. Told where it
 is seen from outside, it goes by a number made from that address (`dht::number`, BEP 42):
 one address has eight beginnings of a number to choose from, and cannot choose to stand
-next to a torrent. What others go by is not held against them yet.
+next to a torrent. It does so no sooner than ten minutes after the first time and twice
+as long after each, a day at the most, whoever says where it is seen. What others go by
+is not held against them yet.
 
 **Encryption hides, and keeps no secret.** `mse` is what every client calls protocol
 encryption: it hides what this is from equipment that slows BitTorrent down by the look of

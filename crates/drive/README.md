@@ -70,12 +70,18 @@ description comes forgets what strangers said of it, calls off those it was goin
 their word, and does not go back to those it went to so, unless a tracker or the user
 has told of them since. A torrent that is stopped is no longer looked for or spoken of.
 The number the node goes by (`Client::dht_id`) is one kept from another time, or made by
-chance; when we are known to be seen at an address of the internet over IPv4, by the
-router, a tracker, a connection that came back or two peers, and the number is not one
-that address may go by (BEP 42), the node goes by one that is from then on, knowing whom
-it knew as far as there is room by the new number, and looks for who is near that. It
+chance; when we are known to be seen at an address of the internet over IPv4, and the
+number is not one that address may go by (BEP 42), the node goes by one that is from
+then on, knowing whom it knew as far as there is room by the new number, and looks for
+who is near that, when there is room to look. Known by more than a stranger's word: the
+router's, or a connection that came back to us, or a tracker and two peers saying the
+same; not a tracker alone, a torrent bringing what trackers it likes, nor peers alone.
+With a proxy set it is the proxy that trackers and peers see, and the node speaks from
+here: their word is not taken at all then, the router's being as good as ever. The node
 is told the address every two seconds, which is nothing to one that goes by a number of
-it already, and changes its number no sooner than ten minutes after it last did.
+it already, and changes its number no sooner than ten minutes after the first time,
+twice as long after each time as after the one before, and a day at the most: whoever
+is the tracker and the peers both can give us a number, and so seldom that it is no use.
 
 **What goes between peers is hidden where the peer will have it so.** `Config::encryption`
 is `Preferred` unless said otherwise: a peer we go to is asked to hide first
@@ -695,10 +701,13 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the end; none of the end twice by one that reads near it, and none by one that has
   read to it; with four pieces a reader may wait for, the two, one of the end and one
   more.
-- A node of the DHT alone on this machine, told by a tracker that it is seen at
-  84.124.73.14: when it is next told, a few seconds later, it goes by a number of
-  that address, and by the same one five seconds after that. The five addresses BEP 42 writes out make the numbers
-  it writes for them.
+- A node of the DHT alone on this machine, begun with a number kept from another
+  time: it says that number from the first; told it is seen at 84.124.73.14 it goes
+  by a number of that address, and by the same one told again; told it is seen at
+  this machine, by none. The five addresses BEP 42 writes out make the numbers it
+  writes for them. That a client tells its node the address was not measured between
+  clients, there being no address of the internet to be seen at on one machine: what
+  it would tell, of what it is believed to be seen at, was.
 - A tracker that says no, one that says what no tracker says, one whose server
   answers 502, one that sends us on to itself three times, one that takes us in and
   hangs up, one at a port nobody is at, one on this machine where that is not said

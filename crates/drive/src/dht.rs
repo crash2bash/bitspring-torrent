@@ -172,7 +172,15 @@ pub(crate) async fn start(
     let made = (unguessable()?, unguessable()?);
     let (commands, coming) = mpsc::channel(1024);
     let (known_out, known) = watch::channel(0);
-    let (id_out, id) = watch::channel(made.0);
+    // The number it went by another time, if that was kept, and the nodes it knew:
+    // read before anybody is told what it goes by, so that nobody is told another.
+    let was = {
+        let path = config.state.clone();
+        tokio::task::spawn_blocking(move || path.as_deref().and_then(kept)).await.ok().flatten()
+    };
+    let (goes_by, nodes) = was.unwrap_or_else(|| (made.0, Vec::new()));
+    let (id_out, id) = watch::channel(goes_by);
+    let made = (goes_by, made.1, nodes);
     // The names of the routers are looked up meanwhile: it may take long, or never end.
     let routers = config.routers.clone();
     let to_node = commands.clone();
@@ -207,21 +215,15 @@ async fn run(
     mut packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     trust: Trust,
-    (fresh, secret): (NodeId, [u8; 20]),
+    (id, secret, nodes): (NodeId, [u8; 20], Vec<SocketAddr>),
     mut coming: mpsc::Receiver<Command>,
     (known, goes_by): (watch::Sender<usize>, watch::Sender<NodeId>),
     found: impl Fn([u8; 20], Found),
 ) {
     let began = Instant::now();
     let now = || Time::from_micros(began.elapsed().as_micros() as u64);
-    let was = {
-        let path = config.state.clone();
-        tokio::task::spawn_blocking(move || path.as_deref().and_then(kept)).await.ok().flatten()
-    };
-    let (id, nodes) = was.unwrap_or_else(|| (fresh, Vec::new()));
     let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
     let mut dht = Dht::new(id, secret, core, now());
-    goes_by.send_replace(id);
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {
         dht.add_node(node, now());
@@ -334,6 +336,38 @@ mod tests {
         fs::write(&path, vec![b'x'; 70_000]).unwrap();
         assert_eq!(kept(&path), None);
         assert_ne!(unguessable().unwrap(), unguessable().unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_says_what_it_goes_by_from_the_first_and_goes_by_a_number_of_where_it_is_seen() {
+        use torrent_core::dht::number::goes_by;
+        let dir = std::env::temp_dir().join(format!("torrent-drive-test-{}-dht-number", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let state = dir.join("dht.nodes");
+        // It went by a number another time, and knew nobody: nothing is sent anywhere.
+        fs::create_dir_all(&dir).unwrap();
+        keep(&state, &[9; 20], &[]).unwrap();
+        let seen = Ipv4Addr::new(84, 124, 73, 14);
+        assert!(!goes_by(&[9; 20], seen.into()));
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let (_packets, coming) = mpsc::channel(8);
+        let config = DhtConfig { state: Some(state), ..DhtConfig::default() };
+        let mut node = start(socket, coming, config, Trust::default(), |_, _| {}).await.unwrap();
+        // The number that was kept, and not one made by chance meanwhile.
+        assert_eq!(*node.id.borrow_and_update(), [9; 20]);
+        // On this machine it is seen by nobody outside; at an address of the
+        // internet it is, and goes by a number of that address from then.
+        node.commands.send(Command::SeenAt(Ipv4Addr::LOCALHOST)).await.unwrap();
+        node.commands.send(Command::SeenAt(seen)).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), node.id.changed()).await.expect("in a minute").unwrap();
+        let id = *node.id.borrow_and_update();
+        assert!(goes_by(&id, seen.into()), "{id:?}");
+        // Told again, it is who it is.
+        node.commands.send(Command::SeenAt(seen)).await.unwrap();
+        node.commands.send(Command::Stop).await.unwrap();
+        (&mut node.task).await.unwrap();
+        assert_eq!(*node.id.borrow(), id);
         fs::remove_dir_all(dir).unwrap();
     }
 }
