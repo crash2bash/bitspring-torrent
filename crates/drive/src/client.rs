@@ -1682,8 +1682,8 @@ struct Running {
     tried: HashMap<SocketAddr, Tried>,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
-    /// The last peers to have gone, and where each was.
-    gone: VecDeque<(PeerKey, Whence)>,
+    /// The last peers to have gone, where each was, and where it could be gone to.
+    gone: VecDeque<(PeerKey, Whence, Option<SocketAddr>)>,
     /// Peers being gone to, each in the one way or through a hole in its router or
     /// both: a hole is made when a peer says, whatever else is being tried.
     dialing: HashMap<(SocketAddr, bool), Dial>,
@@ -2488,7 +2488,7 @@ impl Running {
             if let Some(took) = WebSeed::take(&mut self.seeds, url) {
                 // What is remembered of whoever had the place before is not of this one.
                 if let Some(at) = took {
-                    self.gone.retain(|(_, whence)| !matches!(whence, Whence::Seed(seed) if *seed == at));
+                    self.gone.retain(|(_, whence, _)| !matches!(whence, Whence::Seed(seed) if *seed == at));
                 }
                 new += 1;
             }
@@ -2720,12 +2720,21 @@ impl Running {
         }
     }
 
-    /// One that lied is let go, and nothing from where it is is taken again.
+    /// One the torrent will have no more is let go. One that lied, and nothing from
+    /// where it is is taken again; one that wants nothing where nothing is wanted of
+    /// it (`idle`), and it is told what was still to be said to it first.
     fn shut_out(&mut self, peer: PeerKey, lied: bool, idle: bool) {
         let Some(conn) = self.lines.remove(&peer) else {
             // It went of itself a moment before it was to be let go.
             if lied {
                 self.lied_and_left(peer);
+            }
+            // The last it said was that it has everything, and it was gone before
+            // that was looked at: it was parted from as anyone is. It is the one that
+            // wanted nothing all the same, where it is remembered.
+            let listens = self.gone.iter().rev().find(|(key, ..)| *key == peer).and_then(|(.., listens)| *listens);
+            if let (true, Some(tried)) = (idle, listens.and_then(|listens| self.tried.get_mut(&listens))) {
+                tried.idle = true;
             }
             return;
         };
@@ -2739,6 +2748,12 @@ impl Running {
         if let Some(listens) = conn.listens {
             self.leave_alone(listens, false, conn.stranger, idle);
         }
+        // That the last piece is here, and that nothing more is wanted, was said to it
+        // a moment ago and may not have gone yet: unsaid, it would take us for one
+        // that went with something still to fetch, and come back for nothing.
+        if idle {
+            conn.line.end_when_said();
+        }
     }
 
     /// Where a peer that is gone was is remembered for a while.
@@ -2747,13 +2762,13 @@ impl Running {
             self.gone.pop_front();
         }
         let whence = conn.seed.map_or(Whence::Addr(conn.addr.ip()), Whence::Seed);
-        self.gone.push_back((key, whence));
+        self.gone.push_back((key, whence, conn.listens.filter(|_| conn.seed.is_none())));
     }
 
     /// One that has gone already turns out to have lied: nothing from where it was is
     /// taken again, as if it had been found out while it was here.
     fn lied_and_left(&mut self, peer: PeerKey) {
-        match self.gone.iter().find(|(key, _)| *key == peer).map(|(_, whence)| *whence) {
+        match self.gone.iter().find(|(key, ..)| *key == peer).map(|(_, whence, _)| *whence) {
             Some(Whence::Addr(ip)) => {
                 self.banned.insert(ip);
             }
@@ -2977,7 +2992,12 @@ impl Running {
             let Some(addr) = forward.or(vouched).or(heard) else { break };
             self.queued.remove(&addr);
             // Shut out, here, or found to be ourselves, by any torrent, while it waited.
-            if self.banned.contains(&addr.ip())
+            // Or it came, by one way or another, and was parted from as one that
+            // wants nothing, by one that wants nothing either: not gone to for that.
+            let idle = !fetching
+                && self.tried.get(&addr).is_some_and(|tried| tried.idle && tried.at.elapsed() < tried.rest(false));
+            if idle
+                || self.banned.contains(&addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
             {

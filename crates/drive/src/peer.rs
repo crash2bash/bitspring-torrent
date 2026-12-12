@@ -605,14 +605,44 @@ async fn write<E>(
 /// ends it.
 pub(crate) struct Line {
     pub to_write: mpsc::Sender<ToPeer>,
+    /// What reads it, and what writes to it.
     pub tasks: [tokio::task::AbortHandle; 2],
+    /// What waits to be written is written before it ends (`Line::end_when_said`).
+    said_first: bool,
 }
 
 impl Drop for Line {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
+        let [reader, writer] = &self.tasks;
+        reader.abort();
+        if !self.said_first {
+            writer.abort();
         }
+    }
+}
+
+/// How long what waits to be written to a peer that is let go has to be written in.
+const SAID_WITHIN: Duration = Duration::from_secs(5);
+
+impl Line {
+    /// A connection that is running: what is put in `to_write` is written by the
+    /// second of the two tasks, and the first is what reads.
+    pub(crate) fn of(to_write: mpsc::Sender<ToPeer>, tasks: [tokio::task::AbortHandle; 2]) -> Line {
+        Line { to_write, tasks, said_first: false }
+    }
+
+    /// Ends it when what waits to be written to it has been: at once if nothing
+    /// does, and in a few seconds whether or not it has, for one that does not read.
+    /// Nothing more is read of it, and nothing more comes of it.
+    pub(crate) fn end_when_said(mut self) {
+        // The writer ends of itself when all that was put here for it is written and
+        // nothing more can be: which is when this, where it is put, is no more.
+        self.said_first = true;
+        let writer = self.tasks[1].clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(SAID_WITHIN).await;
+            writer.abort();
+        });
     }
 }
 
@@ -646,7 +676,7 @@ where
         let why = write(writing, write_cipher, greeting, queued, limits, &events, &wrap).await;
         let _ = events.send(wrap(FromPeer::Closed(why))).await;
     });
-    Line { to_write, tasks: [reader.abort_handle(), writer.abort_handle()] }
+    Line::of(to_write, [reader.abort_handle(), writer.abort_handle()])
 }
 
 #[cfg(test)]
@@ -691,6 +721,39 @@ mod tests {
         assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), block);
         assert_eq!(timeout(HANDSHAKE_WITHIN, next(&mut heard)).await.unwrap(), has);
         drop(line);
+    }
+
+    #[tokio::test]
+    async fn what_was_to_be_said_to_one_that_is_let_go_is_said_first_where_that_is_asked() {
+        use tokio::io::AsyncReadExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let there = listener.local_addr().unwrap();
+        let has = |piece: u8| vec![0, 0, 0, 5, 4, 0, 0, 0, piece];
+        for said_first in [true, false] {
+            let (theirs, ours) = tokio::join!(TcpStream::connect(there), listener.accept());
+            let (mut theirs, ours) = (theirs.unwrap(), ours.unwrap().0);
+            let reading = Reading { socket: Stream::Tcp(ours), cipher: None, already: Vec::new(), at: 0 };
+            let (events, _heard) = mpsc::channel(8);
+            let sock = Sock { reading, cipher: None };
+            let line = run(sock, Vec::new(), Decoder::new(1 << 20), 8, Through::nothing(), events, |what| what);
+            // Two things to say, put where they wait before anything gets to write
+            // them: this is one thread, and nothing else runs until it waits.
+            for piece in [1, 2] {
+                line.to_write.try_send(ToPeer::Message(Outgoing::Have(piece))).unwrap();
+            }
+            if said_first {
+                line.end_when_said()
+            } else {
+                drop(line)
+            }
+            // It is over either way, and at once: with both said, or with neither.
+            let mut all = Vec::new();
+            let over = timeout(Duration::from_secs(2), theirs.read_to_end(&mut all)).await;
+            // One that is dropped may be let go so that the other end hears it as broken.
+            assert!(over.is_ok(), "it is not over");
+            let said = if said_first { [has(1), has(2)].concat() } else { Vec::new() };
+            assert_eq!(all, said);
+        }
     }
 
     #[tokio::test]

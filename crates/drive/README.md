@@ -191,8 +191,11 @@ goes while half its places for peers are empty (`Config::most_peers`), the rest 
 for those that come, who are known to want something; those on its own network that
 said they have the torrent are gone to whatever. Whoever turns out to want nothing
 either is parted from, whichever of the two says so first, and is not gone back to
-for an hour, whoever tells of it again, unless more of the torrent is wanted by
-then. One a peer says has everything is not gone to at all by one that wants nothing:
+for an hour, whoever tells of it again and however long it had waited its turn to be
+gone to, unless more of the torrent is wanted by then. It is told first what was
+still to be said to it, within a few seconds: that the last piece is here, without
+which it would take us for one that left with something still to fetch, and come
+back for nothing. One a peer says has everything is not gone to at all by one that wants nothing:
 that is a stranger's word, and all it costs to be lied to is that we wait for that
 one to come to us.
 
@@ -651,7 +654,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
 - Of one that has everything going to those it hears of: that one of them wants
   nothing either is known only by going to it, once an hour, and is forgotten when
   the torrent is stopped; and what a peer said of who has everything, while there was
-  nothing to fetch, is not there when more is wanted after all.
+  nothing to fetch, is not there when more is wanted after all. Through a hole in a
+  router it goes whether or not half its places are taken, there being no telling
+  there one it asked for from one that asked for it; and when its files are read
+  again and found whole, those that were here are gone back to once, whoever they were.
 - Keeping the peers that gave a description: they are let go and gone back to at once,
   since they were greeted by one who could not read what they said they have.
 - Peers a magnet link names by name and not by number (`x.pe=host:port`).

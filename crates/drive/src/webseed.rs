@@ -475,5 +475,5 @@ where
         let why = give(seed, &asked, &events, &wrap).await;
         let _ = events.send(wrap(FromPeer::Closed(why))).await;
     });
-    Line { to_write, tasks: [taker.abort_handle(), giver.abort_handle()] }
+    Line::of(to_write, [taker.abort_handle(), giver.abort_handle()])
 }
