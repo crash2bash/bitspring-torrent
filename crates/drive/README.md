@@ -307,8 +307,11 @@ is among another's files; or straight in the folder given, for whoever gives eac
 torrent a folder of its own by whatever name, or has its files so from a client that
 kept them so. Its files are found there when they are read, taken with it when it is
 moved, straight into the folder they are taken to, and taken away with it; the
-folder itself, which was given and not made, is never taken away. A torrent of one
-file has that file in the folder given either way.
+folder itself, which was given and not made, is never taken away. A torrent that is
+one file has that file in the folder given either way; one that is a folder with one
+file in it is a folder. The journal does not know where the files it speaks of are:
+a torrent added again in another folder, or the other way in the same one, is added
+with `Start::Check`.
 
 **The files are read again when that is asked.** `Handle::recheck` reads all of a
 torrent's files and takes nothing on trust of what is here: for when something else

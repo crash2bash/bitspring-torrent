@@ -707,7 +707,8 @@ pub enum Folder {
     Named,
     /// Straight in it: for whoever gives each torrent a folder of its own, by
     /// whatever name, or has its files so from a client that kept them so. A torrent
-    /// of one file has that file in the folder given either way.
+    /// that is one file has that file in the folder given either way; one that is a
+    /// folder with one file in it is a folder, and goes by this as any other.
     Own,
 }
 

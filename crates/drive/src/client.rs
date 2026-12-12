@@ -185,8 +185,11 @@ pub struct Add {
     /// The folder its journal is kept in.
     pub state: PathBuf,
     pub start: Start,
-    /// Where in `dir` its files go, if it has many: in a folder of its name there,
-    /// unless it is said otherwise.
+    /// Where in `dir` its files go, if it is a folder of them: in a folder of its
+    /// name there, unless it is said otherwise. What the journal says is here is said
+    /// of the files where they were: a torrent added again with another of these, as
+    /// with another `dir`, is one whose files are read ([`Start::Check`]), or files
+    /// that happen to be there by its names are taken for its own.
     pub folder: Folder,
     /// Peers known already.
     pub peers: Vec<SocketAddr>,
