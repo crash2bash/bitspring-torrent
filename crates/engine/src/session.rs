@@ -209,9 +209,9 @@ pub(crate) struct Torrent {
     /// It stands still, and nothing of its files was where they are kept when that
     /// was last looked at ([`Session::come_back`]): a disk that is away.
     away: AtomicBool,
-    /// Where its file is, if it is a torrent of one file and not of a folder of them:
-    /// known from when it was last put in the client.
-    one_file: Mutex<Option<PathBuf>>,
+    /// Its file, in the folder it is kept in, if it is a torrent of one file and not of
+    /// a folder of them; and nothing here until it is known which it is.
+    one_file: Mutex<Option<Option<PathBuf>>>,
     /// What the last reading of its files had come to when this one was asked for:
     /// it is this one that is waited for, and not that one taken for it.
     read_before: Mutex<Option<Arc<Check>>>,
@@ -323,11 +323,12 @@ impl Torrent {
         format!("the torrent is not to be had as it stands: {why}")
     }
 
-    /// Its one file, where that is what is looked for to tell whether its files are
-    /// where they are kept ([`something_there`]): not of one whose files may be by
-    /// other names than their own.
+    /// Its one file, where it is kept now, if that is what is looked for to tell
+    /// whether its files are where they are kept ([`something_there`]): not of one
+    /// whose files may be by other names than their own.
     fn mark(&self, kept: &Kept) -> Option<PathBuf> {
-        self.one_file.lock().unwrap().clone().filter(|_| !kept.named_before)
+        let file = self.one_file.lock().unwrap().clone().flatten().filter(|_| !kept.named_before);
+        file.map(|file| kept.folder.join(file))
     }
 
     /// It is out of the client, as it stood then.
@@ -1134,8 +1135,10 @@ impl Session {
             };
             if kept.unread && stats.checking.is_none() && stats.error.is_none() && this_one {
                 // What the reading found is what it has, and if that is nothing, it
-                // has nothing anywhere.
+                // has nothing anywhere: so it stands from now, whatever is written
+                // of how it stood before, for a run that ends without stopping it.
                 (kept.unread, kept.had, changed) = (false, stats.have > 0, true);
+                kept.stood = Stood::of(&stats);
             }
             if stats.have > 0 && stats.error.is_none() && !kept.had {
                 (kept.had, changed) = (true, true);
@@ -1157,21 +1160,38 @@ impl Session {
         for torrent in self.all() {
             let stands = torrent.error().is_some() || torrent.stats().error.is_some();
             match stands.then(|| torrent.kept()).filter(|kept| kept.had) {
-                Some(kept) => standing.push((kept.folder.clone(), torrent.mark(&kept), torrent)),
+                Some(kept) => standing.push((kept, torrent)),
                 None => torrent.away.store(false, Ordering::Relaxed),
             }
         }
         if standing.is_empty() {
             return;
         }
-        let places: Vec<_> = standing.iter().map(|(folder, file, _)| (folder.clone(), file.clone())).collect();
+        // Of one that peers said what it is after it was put in the client, whether it
+        // is one file is not known yet: it is, by what is kept of what they said.
+        let unknown = |torrent: &Torrent| torrent.one_file.lock().unwrap().is_none().then_some(torrent.hash);
+        let places: Vec<_> = standing
+            .iter()
+            .map(|(kept, torrent)| (kept.folder.clone(), torrent.mark(kept), unknown(torrent)))
+            .collect();
+        let described = self.state.join(KEPT);
         let looked = tokio::task::spawn_blocking(move || {
-            places.iter().map(|(folder, file)| something_there(folder, file.as_deref())).collect()
+            let look = |(folder, file, unknown): &(PathBuf, Option<PathBuf>, Option<InfoHash>)| {
+                let found =
+                    unknown.and_then(|hash| torrent_drive::described(&described, hash)).map(|info| one_file(&info));
+                let file = file.clone().or_else(|| found.clone().flatten().map(|file| folder.join(file)));
+                (something_there(folder, file.as_deref()), found)
+            };
+            places.iter().map(look).collect()
         });
-        let Ok::<Vec<bool>, _>(there) = looked.await else { return };
+        let Ok::<Vec<(bool, Option<Option<PathBuf>>)>, _>(there) = looked.await else { return };
         // Each of them would write the whole list: it is written once, after them all.
         let mut many = None;
-        for ((folder, _, torrent), there) in standing.into_iter().zip(there) {
+        for ((kept, torrent), (there, found)) in standing.into_iter().zip(there) {
+            let folder = kept.folder;
+            if found.is_some() {
+                torrent.one_file.lock().unwrap().get_or_insert(found.flatten());
+            }
             let was_away = torrent.away.swap(!there, Ordering::Relaxed);
             if was_away && there {
                 many.get_or_insert_with(|| self.many());
@@ -1325,11 +1345,16 @@ impl Session {
         // made. Not where the reading was asked for, by one who says where they are
         // now. Files that may be by other names are not looked for by their own.
         let had = kept.had && !read;
-        let (folder, by_its_own) = (kept.folder.clone(), !kept.named_before);
+        let (folder, by_its_own, described) = (kept.folder.clone(), !kept.named_before, self.state.join(KEPT));
         let reading = tokio::task::spawn_blocking(move || {
             let given = read_given_whole(&given, hash, was_given)?;
-            let one_file = given.as_ref().and_then(|(info, _)| one_file(&folder, info));
-            let away = had && !something_there(&folder, one_file.as_deref().filter(|_| by_its_own));
+            // Of one that was given by a link, by what peers said it is, if they have.
+            let one_file = match &given {
+                Some((info, _)) => Some(one_file(info)),
+                None => torrent_drive::described(&described, hash).map(|info| one_file(&info)),
+            };
+            let file = one_file.clone().flatten().filter(|_| by_its_own).map(|file| folder.join(file));
+            let away = had && !something_there(&folder, file.as_deref());
             Ok::<_, String>((given, one_file, away))
         });
         let (given, one_file, away) = reading.await.map_err(|e| e.to_string())??;
@@ -1384,7 +1409,20 @@ impl Session {
             // long after this, if it waits its turn to be read.
             had,
         };
-        let handle = self.client.add(add).await.map_err(|e| e.to_string())?;
+        let handle = match self.client.add(add).await {
+            Ok(handle) => handle,
+            // Not one of its files is there, of a torrent that had them: by its
+            // journal, if nothing else said so, which is then as good as said. Looked
+            // for again, they are not there since they were looked for above, as of a
+            // disk taken away that moment; or they are gone from where the rest is.
+            Err(error) if error.files_gone() => {
+                torrent.kept.lock().unwrap().had = true;
+                let (kept, file) = (torrent.kept(), torrent.mark(&torrent.kept()));
+                let looked = tokio::task::spawn_blocking(move || something_there(&kept.folder, file.as_deref()));
+                return Err(if looked.await.unwrap_or(true) { error.to_string() } else { AWAY.to_owned() });
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         if torrent.in_order() {
             let _ = handle.set_order(Order::InOrder).await;
         }
@@ -1516,23 +1554,25 @@ fn tiers_as_kept(tiers: Vec<Vec<String>>) -> Vec<Vec<String>> {
     kept
 }
 
-/// Where the file of a torrent of one file is kept, in the folder it is given: as the
-/// client has it, which keeps such a file straight in the folder.
-fn one_file(folder: &Path, info: &Info) -> Option<PathBuf> {
+/// The file of a torrent of one file, in the folder it is kept in: as the client has
+/// it, which keeps such a file straight in the folder. Nothing of a folder of files.
+fn one_file(info: &Info) -> Option<PathBuf> {
     let file = info.files.iter().find(|file| !file.padding)?;
-    info.single_file.then(|| file.path.iter().fold(folder.to_owned(), |at, part| at.join(part)))
+    info.single_file.then(|| file.path.iter().collect())
 }
 
 /// Whether something is where a torrent's files are kept: its file, of a torrent of
 /// one file; or else its folder with anything in it. A folder with nothing in it is
-/// what a disk that was taken away may leave where it was; and one that cannot be
-/// looked into has nothing in it that can be read. This is one look, to be had of
-/// every torrent that stands still, now and then: whether each of its files is there
-/// is asked by the client when its disk is opened ([`Add::had`]).
+/// what a disk that was taken away may leave where it was. What cannot be looked at
+/// is not taken for not there: a folder may be gone into by one who may not list it,
+/// and whoever opens the files says what is wrong with them. This is one look, to be
+/// had of every torrent that stands still, now and then: whether each of its files
+/// is there is asked by the client when its disk is opened ([`Add::had`]).
 pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
+    let not_there = |error: &io::Error| matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory);
     match file {
-        Some(file) => fs::metadata(file).is_ok(),
-        None => fs::read_dir(folder).is_ok_and(|mut in_it| in_it.next().is_some()),
+        Some(file) => fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true),
+        None => fs::read_dir(folder).map_or_else(|error| !not_there(&error), |mut in_it| in_it.next().is_some()),
     }
 }
 
@@ -1744,6 +1784,7 @@ mod tests {
         session.recheck(&seed).await.unwrap();
         until("the files read", &session, || !seed.kept().unread).await;
         assert!(!seed.kept().had && seed.stats().have == 0 && !stands(&seed));
+        assert_eq!(seed.kept().stood.have, 0, "written down as it stands, for a run that ends at once");
         session.remove(&seed, false).await.unwrap();
         fs::write(source.join("a.bin"), &content).unwrap();
 
@@ -1760,7 +1801,7 @@ mod tests {
         // And at the next run, the same; until the disk is back, and they are read.
         session.close().await;
         drop((seed, session));
-        let session = Session::start(alone(), state).await.unwrap();
+        let session = Session::start(alone(), state.clone()).await.unwrap();
         let seed = session.get(&id).unwrap();
         assert!(seed.away() && !seed.paused() && !disk.exists());
         fs::rename(&elsewhere, &disk).unwrap();
@@ -1768,6 +1809,82 @@ mod tests {
         until("the files read", &session, || !seed.kept().unread).await;
         assert!(seed.stats().finished && !stands(&seed));
         session.close().await;
+        drop((seed, session));
+
+        // A run that ended before it was written in the list that the torrent has
+        // anything: its journal says so, which is as good, and it waits as any other.
+        let list = state.join(LIST);
+        let mut written: serde_json::Value = serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+        let of_it = written["torrents"][0].as_object_mut().unwrap();
+        assert_eq!(of_it.remove("had"), Some(true.into()));
+        of_it["stood"]["have"] = 0.into();
+        fs::write(&list, serde_json::to_vec(&written).unwrap()).unwrap();
+        fs::rename(&disk, &elsewhere).unwrap();
+        let session = Session::start(alone(), state).await.unwrap();
+        let seed = session.get(&id).unwrap();
+        assert!(seed.away() && seed.kept().had && !seed.paused() && !disk.exists(), "{:?}", seed.error());
+        fs::rename(&elsewhere, &disk).unwrap();
+        session.come_back().await;
+        assert!(seed.stats().finished && !stands(&seed) && seed.stats().check.is_none());
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A torrent of one file, kept in a folder with other things in it: the folder
+    /// being there says nothing of the file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_torrent_of_one_file_is_away_when_its_file_is_and_is_looked_for_where_it_is_kept_now() {
+        let dir = scratch("away-one");
+        let (shared, other, state) = (dir.join("shared"), dir.join("other"), dir.join("state"));
+        fs::create_dir_all(&shared).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(shared.join("one.bin"), (0..100_000u32).map(|i| (i % 241) as u8).collect::<Vec<u8>>()).unwrap();
+        fs::write(shared.join("another's.txt"), b"not the torrent's").unwrap();
+        let making = Making { piece_length: 32 * 1024, ..Making::default() };
+        let (file, read) = torrent_drive::make(&shared.join("one.bin"), making, |_, _| true).unwrap();
+        assert!(read.info.single_file);
+        let stands = |seed: &Torrent| seed.error().is_some() || seed.stats().error.is_some();
+
+        let session = Session::start(alone(), state).await.unwrap();
+        let (seed, _) = session.add(New { unread: true, ..new(&file, &read, &shared) }).await.unwrap();
+        until("the file read", &session, || !seed.kept().unread).await;
+        assert!(seed.stats().finished);
+        // Taken to another folder, it is there that its file is looked for.
+        assert_eq!(session.move_to(&seed, other.clone()).await, Ok(Vec::new()));
+        session.pause(&seed).await;
+        fs::rename(other.join("one.bin"), dir.join("one.away")).unwrap();
+        fs::write(other.join("something.txt"), b"so that the folder is not empty").unwrap();
+        fs::write(shared.join("one.bin"), b"where it was before, which is not where it is kept").unwrap();
+        assert!(session.resume(&seed).await.unwrap_err().contains("are not where"));
+        session.come_back().await;
+        assert!(seed.away() && !seed.paused() && !other.join("one.bin").exists());
+        fs::rename(dir.join("one.away"), other.join("one.bin")).unwrap();
+        session.come_back().await;
+        assert!(!stands(&seed) && seed.stats().finished && seed.stats().check.is_none());
+        session.come_back().await;
+        assert!(!seed.away());
+        session.close().await;
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn what_is_there_of_a_torrents_files_is_told_by_one_look() {
+        let dir = scratch("there");
+        let (empty, full) = (dir.join("empty"), dir.join("full"));
+        fs::create_dir_all(&empty).unwrap();
+        fs::create_dir_all(&full).unwrap();
+        fs::write(full.join("a"), b"a").unwrap();
+        assert!(something_there(&full, None) && something_there(&full, Some(&full.join("a"))));
+        assert!(!something_there(&empty, None) && !something_there(&dir.join("gone"), None));
+        assert!(!something_there(&full, Some(&full.join("b"))) && !something_there(&full, Some(&full.join("a/b"))));
+        // A folder that may be gone into and not listed is not one with nothing in it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&full, fs::Permissions::from_mode(0o311)).unwrap();
+            assert!(something_there(&full, None) && something_there(&full, Some(&full.join("a"))));
+            fs::set_permissions(&full, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

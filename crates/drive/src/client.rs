@@ -169,6 +169,16 @@ pub enum Error {
     AlreadyHere,
 }
 
+impl Error {
+    /// Whether this is of a torrent that had files, by its journal or by whoever added
+    /// it ([`Add::had`]), and has not one of them where they were kept: it was not
+    /// opened, and nothing was made there.
+    pub fn files_gone(&self) -> bool {
+        let said = |error: &io::Error| error.get_ref().map(|said| said.to_string());
+        matches!(self, Error::Io(error) if said(error).is_some_and(|said| said == disk::FILES_GONE || said == disk::FILES_AWAY))
+    }
+}
+
 /// A torrent to add.
 #[derive(Debug, Clone)]
 pub struct Add {

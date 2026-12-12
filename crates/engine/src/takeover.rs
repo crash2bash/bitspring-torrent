@@ -1166,6 +1166,13 @@ mod tests {
         fs::write(folder.join("in").join(&was), vec![3; 10_000]).unwrap();
         let shut = |mode| fs::set_permissions(folder.join("in"), fs::Permissions::from_mode(mode)).unwrap();
         shut(0o000);
+        // Whoever may look into anything, as the first of a machine's users, is not
+        // kept out by this: there is nothing to see here then.
+        if fs::read_dir(folder.join("in")).is_ok() {
+            shut(0o755);
+            fs::remove_dir_all(dir).unwrap();
+            return;
+        }
         let id = left_as(&old, 0, &torrent, &folder, false, &[0b1000_0000]);
 
         let session = Session::start(alone(), state.join("list")).await.unwrap();
