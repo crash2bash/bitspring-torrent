@@ -240,6 +240,21 @@ never the folder the torrent was kept in. The journal stays where it is, which i
 not among the files: a folder the journal is under is refused. A torrent of which
 only the hash is known has no files to take, and is asked again when it has.
 
+**A tracker on this machine or a network of somebody's own is asked only where that
+is said.** A torrent names its trackers, and one "at" 127.0.0.1 or 192.168.1.1 is a
+stranger's way to what only this machine can reach: so such a one is not asked
+unless `Config::local_trackers` (`--local-trackers`) says it may be, over HTTP or
+UDP, and it is said of it why (`TrackerState::Failed`;
+`torrent_core::tracker::somewhere_to_ask`). The address looked at is the one gone
+to, each time a name is looked up, and each time a tracker says it has moved. One
+on this machine is asked too where this machine is believed about itself
+(`Trust::this_machine`), as a web seed there is. Through a proxy that looks names
+up, where a name leads is the proxy's to know: an address written out is looked at
+as ever, and a name is refused by its look alone, one that is local by it
+(`localhost`, `nas`, `printer.local`) or that the proxy might read as an address
+where we do not (`127.1`, `0x7f.0.0.1`); which keeps out what a torrent names in
+passing, and nobody who has a name of their own lead there.
+
 **Trackers are given and taken away while a torrent runs.** `Handle::add_trackers`
 gives a torrent more of them, in tiers: the trackers of a tier are each other's
 stand-ins, and each tier given is asked by itself from then on, as those the torrent
@@ -349,6 +364,9 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   the peer and the tracker over HTTP are gone to through it, the tracker over UDP is
   not asked at all and it is said why; and with the wrong password nothing is gone
   to, round the proxy or through it.
+- A client as anybody has it, with a torrent whose trackers are on this machine:
+  none is asked, over HTTP or UDP, by an address or by a name, and each says why;
+  and all are where it is said that such trackers may be.
 - A web seed asked through a proxy that looks names up: not by a name, of this
   machine or anybody's, nor by one the proxy might read as an address, whatever may
   be asked otherwise, none of which the proxy is given; by its address, through the

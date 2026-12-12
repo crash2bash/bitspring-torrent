@@ -1629,13 +1629,11 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     let (over_http, swarms) = http_tracker().await;
     let (over_udp, others) = udp_tracker().await;
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(500_001, 61))];
-    let torrent = make(
-        &seed_dir.join("files"),
-        "through",
-        &files,
-        32 * 1024,
-        &[std::slice::from_ref(&over_http), std::slice::from_ref(&over_udp)],
-    );
+    // The third is the first by a name that is this machine's: a proxy that looks
+    // names up is not given such a one, where it leads being the proxy's to say.
+    let by_name = over_http.replace("127.0.0.1", "localhost");
+    let tiers = [&over_http, &over_udp, &by_name].map(std::slice::from_ref);
+    let torrent = make(&seed_dir.join("files"), "through", &files, 32 * 1024, &tiers);
     // The one that has it tells no tracker: nobody hears of the other from one, and
     // nobody goes to it but through what it goes through.
     let seeding = client().await;
@@ -1652,9 +1650,12 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     whole(&mut leech).await;
     let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(_));
     let stats = until(&mut leech, |stats| {
-        matches!(stats.trackers[0].state, TrackerState::Answered { .. }) && failed(&stats.trackers[1])
+        matches!(stats.trackers[0].state, TrackerState::Answered { .. }) && stats.trackers[1..].iter().all(failed)
     })
     .await;
+    let TrackerState::Failed(why) = &stats.trackers[2].state else { unreachable!() };
+    assert!(why.contains("where a torrent may send nobody"), "{why}");
+    assert!(asked.lock().unwrap().iter().all(|to| !to.starts_with("localhost")));
     // The proxy was asked to go to the peer and to the tracker over HTTP, and the
     // tracker saw what came from it; the tracker over UDP was not asked at all, there
     // being no way to it through the proxy.
@@ -1691,6 +1692,42 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     assert_eq!(Client::start(neither).await.err().map(|error| error.kind()), Some(std::io::ErrorKind::InvalidInput));
     for dir in [seed_dir, leech_dir, out_dir] {
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracker_on_this_machine_is_asked_only_where_it_is_said_that_such_may_be() {
+    let (dir, local_dir) = (scratch("local-trackers"), scratch("local-trackers-said"));
+    let (over_http, swarms) = http_tracker().await;
+    let (over_udp, others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(40_000, 63))];
+    let tiers = [&over_http, &over_udp].map(std::slice::from_ref);
+    let torrent = described("local", &files, 16 * 1024, &tiers, false);
+    // A client as anybody has it, which believes nothing of this machine: a torrent
+    // is anybody's to write, and what it names as its trackers, at this machine, is
+    // not asked over HTTP or UDP, by an address or by a name.
+    let listen: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let strict = started(Config { listen, ..Config::default() }).await;
+    let by_name = over_http.replace("127.0.0.1", "localhost");
+    let trackers = vec![vec![over_http.clone()], vec![over_udp.clone()], vec![by_name]];
+    let mut leech = strict.add(Add { trackers, ..adding(&torrent, &dir, Start::Journal) }).await.unwrap();
+    let not_for_us = "where a torrent may send nobody";
+    let failed = |tracker: &Tracker| matches!(&tracker.state, TrackerState::Failed(why) if why.contains(not_for_us));
+    until(&mut leech, |stats| stats.trackers.len() == 3 && stats.trackers.iter().all(failed)).await;
+    assert!(swarms.lock().unwrap().told.is_empty() && others.lock().unwrap().told.is_empty());
+    leech.stop().await;
+
+    // Where it is said that trackers on this machine and its networks are asked,
+    // they are, as any other.
+    let saying = started(Config { listen, local_trackers: true, ..Config::default() }).await;
+    let mut leech = saying.add(adding(&torrent, &local_dir, Start::Journal)).await.unwrap();
+    let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
+    until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
+    assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == saying.port()));
+    assert!(others.lock().unwrap().told.iter().any(|told| told.port == saying.port()));
+    leech.stop().await;
+    for dir in [dir, local_dir] {
+        let _ = fs::remove_dir_all(dir);
     }
 }
 

@@ -276,7 +276,7 @@ wants nothing gives the turn back at once, so there are never more turns than we
 3. **Everything librqbit does for us now.** Here so far: trackers over HTTPS, magnet links
    (`metadata`), peer exchange (`exchange`), the DHT (`dht`), encryption (`mse`), local
    discovery (`lsd`), web seeds (`webseed`), port forwarding (`portmap`), uTP
-   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, and a proxy everything is gone to through (`socks`). `vendor/README.md` is the list.
+   (`utp`), holepunching (`punch`), speed limits (`limit`), streams (`stream`), choosing files (`choice`), making torrents (`make`), reading the files again when asked and saying what that came to, moving them, trackers and web seeds given and taken away while a torrent runs, how it stands with each peer, a proxy everything is gone to through (`socks`), and trackers on this machine or a network of somebody's own asked only where that is said. `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.
 5. **What no other engine does** (below).

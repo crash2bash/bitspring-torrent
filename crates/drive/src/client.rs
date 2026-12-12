@@ -43,7 +43,7 @@ use torrent_core::{
 };
 
 use crate::{
-    announce::{Counters, Phase, Tracker, Trackers, chance},
+    announce::{Counters, Phase, Tracker, Trackers, Way, chance},
     dht::{self, Command, DhtConfig, Found},
     disk::{Check, Disk, Done, Held, Job, Start},
     limit::{Pair, SpeedLimits, Through},
@@ -76,6 +76,11 @@ pub struct Config {
     /// to write, and names what it likes as a seed of its: on such a network are things
     /// that do as they are asked without asking who asks. So not unless it is said.
     pub nearby_web_seeds: bool,
+    /// Whether a tracker is asked on this machine, the wire it is on or a network of
+    /// somebody's own. A torrent names its trackers, and one "at" 127.0.0.1 or
+    /// 192.168.1.1 is a stranger's way to what only this machine can reach. So not
+    /// unless it is said. The address looked at is the one gone to, each time.
+    pub local_trackers: bool,
     /// Whether the router is asked to let peers in, and how: at the port they come to,
     /// and for the node of the DHT, if there is one, at the same port over UDP.
     pub forward: Option<ForwardConfig>,
@@ -109,6 +114,7 @@ impl Default for Config {
             encryption: Encryption::default(),
             lsd: None,
             nearby_web_seeds: false,
+            local_trackers: false,
             forward: None,
             transport: Transport::default(),
             limits: SpeedLimits::default(),
@@ -807,7 +813,10 @@ impl Client {
         let ours = (swarm, self.shared.peer_id, self.shared.port, self.shared.key);
         let found = events.clone();
         let found = move |peers| drop(found.try_send(Event::Found(peers)));
-        let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, self.shared.going.proxy.clone());
+        let config = &self.shared.config;
+        let way =
+            Way { proxy: self.shared.going.proxy.clone(), local: config.local_trackers, trust: config.torrent.trust };
+        let mut its_trackers = Trackers::new(ours, counters_in, phase_in, found, way);
         its_trackers.add(trackers);
 
         let decoder = match &what {

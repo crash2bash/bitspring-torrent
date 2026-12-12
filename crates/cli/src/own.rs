@@ -5,7 +5,7 @@
 //!     bst own [the same] 'magnet:?xt=urn:btih:...'
 //!     bst own [the same] [--no-dht] [--router HOST:PORT]... [--this-machine] ...
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
-//!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] ...
+//!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] [--local-trackers] ...
 //!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] FILE-OR-FOLDER
@@ -28,6 +28,10 @@
 //! for them as peers are, and believed no more than peers are: one on a network of
 //! somebody's own only with `--nearby-web-seeds`, and with `--encryption required` only
 //! one that is asked over `https`.
+//!
+//! A torrent's trackers are asked wherever anybody can reach them, and on this machine
+//! or a network of somebody's own only with `--local-trackers`: a torrent names its
+//! trackers, and such a one is a stranger's way to what only this machine can reach.
 //!
 //! The router is asked to let peers in at the port they come to, by NAT-PMP or UPnP,
 //! unless `--no-port-forwarding`; it is told when we are done.
@@ -262,6 +266,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
                 only = Some(numbers.context("--files needs the numbers of the files to have, as 0,2")?);
             }
             "--nearby-web-seeds" => config.nearby_web_seeds = true,
+            "--local-trackers" => config.local_trackers = true,
             "--proxy" | "--proxy-file" => {
                 let mut said = args.next().with_context(|| format!("{arg} needs a proxy, as socks5://host:port"))?;
                 if arg == "--proxy-file" {

@@ -14,8 +14,24 @@ use std::{
 use crate::{
     bencode,
     ids::PeerId,
+    reach::{Reach, Trust, reach},
     wire::{parse_compact_v4, parse_compact_v6},
 };
+
+/// Whether a tracker at this address is one to ask, the torrent having said to. A
+/// torrent is anybody's to write, and names its trackers: one "at" this machine or a
+/// network of somebody's own is a stranger's way to what only this machine can reach.
+/// So one anybody can reach is asked; one on this machine, the wire it is on or a
+/// network of somebody's own, only where whoever drives this has said so (`local`),
+/// or, of this machine, where it is believed about itself; and nowhere, never.
+pub fn somewhere_to_ask(ip: IpAddr, local: bool, trust: Trust) -> bool {
+    match reach(ip) {
+        Reach::World => true,
+        Reach::Private | Reach::Link => local,
+        Reach::Here => local || trust.this_machine,
+        Reach::Nowhere => false,
+    }
+}
 
 /// What has happened since the tracker was last told anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

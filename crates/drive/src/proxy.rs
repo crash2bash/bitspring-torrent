@@ -5,7 +5,7 @@ use std::io;
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpStream, lookup_host},
+    net::TcpStream,
 };
 use torrent_core::socks::{self, Proxy, Rest, To, Way};
 
@@ -54,26 +54,3 @@ async fn talked(proxy: &Proxy, to: To<'_>, there: &mut bool) -> io::Result<TcpSt
     stream.read_exact(&mut from[..rest]).await?;
     Ok(stream)
 }
-
-/// Goes through the proxy to a server known by its name: the proxy looks the name up
-/// if it is one that does, and nobody here is asked whose it is; else it is looked up
-/// here and the proxy asked to go to the address, and to the next the name has where
-/// it could not get to that one, as one going there itself would: a proxy may have no
-/// way to addresses of one kind.
-pub(crate) async fn through_to(proxy: &Proxy, host: &str, port: u16) -> io::Result<TcpStream> {
-    if proxy.names {
-        return through(proxy, To::Name(host, port)).await;
-    }
-    let mut why = io::Error::new(io::ErrorKind::NotFound, "its name is nobody's");
-    for addr in lookup_host((host, port)).await?.take(MOST_ADDRESSES) {
-        match went(proxy, To::Addr(addr)).await {
-            Ok(stream) => return Ok(stream),
-            Err((true, error)) => why = error,
-            Err((false, error)) => return Err(error),
-        }
-    }
-    Err(why)
-}
-
-/// No more addresses of one name are tried than this.
-const MOST_ADDRESSES: usize = 4;

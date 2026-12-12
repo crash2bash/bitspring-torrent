@@ -8,7 +8,7 @@
 
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
@@ -26,11 +26,12 @@ use tokio_rustls::{
 };
 use torrent_core::{
     PeerId,
-    socks::Proxy,
+    reach::{Trust, ends_in_a_number, local_by_its_look},
+    socks::{Proxy, To},
     tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, udp},
 };
 
-use crate::proxy::through_to;
+use crate::proxy::{through, went};
 
 pub(crate) const AGENT: &str = concat!("BitSpring/", env!("CARGO_PKG_VERSION"));
 /// How long a tracker has to answer over HTTP, from reaching it to its last byte.
@@ -131,18 +132,70 @@ pub(crate) async fn secured(
     }
 }
 
-async fn fetch(
-    url: &HttpUrl<'_>,
-    request: &[u8],
-    tls: Option<&TlsConnector>,
-    proxy: Option<&Proxy>,
-) -> Result<Vec<u8>, String> {
+/// How trackers are gone to, and which of them are.
+#[derive(Clone, Default)]
+pub(crate) struct Way {
+    /// Through this proxy, and those that cannot be are not asked.
+    pub proxy: Option<Arc<Proxy>>,
+    /// Trackers on this machine, the wire it is on and networks of somebody's own
+    /// are asked as others are.
+    pub local: bool,
+    pub trust: Trust,
+}
+
+const NOT_FOR_US: &str = "it is on this machine or a network of somebody's own, where a torrent may send nobody";
+
+/// No more addresses of one name are tried than this.
+const MOST_ADDRESSES: usize = 4;
+
+impl Way {
+    fn may(&self, ip: IpAddr) -> bool {
+        tracker::somewhere_to_ask(ip, self.local, self.trust)
+    }
+
+    /// Goes to a tracker over TCP, at an address that was looked at: by the one gone
+    /// to and no other, a name being somewhere else the next time it is asked after
+    /// if whoever has it likes.
+    async fn reach(&self, host: &str, port: u16) -> Result<TcpStream, String> {
+        let said = |error: io::Error| error.to_string();
+        // A proxy that looks names up is given the name, and where that leads is not
+        // ours to see: what can be told of it is told by how it looks, which keeps
+        // out what a torrent names in passing and nobody who means to get in.
+        if let Some(proxy) = self.proxy.as_deref().filter(|proxy| proxy.names) {
+            let may = match host.parse::<IpAddr>() {
+                Ok(ip) => self.may(ip),
+                Err(_) => self.local || !(local_by_its_look(host) || ends_in_a_number(host)),
+            };
+            if !may {
+                return Err(NOT_FOR_US.to_owned());
+            }
+            return through(proxy, To::Name(host, port)).await.map_err(said);
+        }
+        let mut why = "its name is nobody's".to_owned();
+        for addr in lookup_host((host, port)).await.map_err(said)?.take(MOST_ADDRESSES) {
+            if !self.may(addr.ip()) {
+                why = NOT_FOR_US.to_owned();
+                continue;
+            }
+            let reached = match &self.proxy {
+                Some(proxy) => went(proxy, To::Addr(addr)).await,
+                None => TcpStream::connect(addr).await.map_err(|error| (true, error)),
+            };
+            match reached {
+                Ok(stream) => return Ok(stream),
+                // The next of its addresses, where there was no getting to this one;
+                // none of them where the proxy is not there or will not let us in.
+                Err((true, error)) => why = error.to_string(),
+                Err((false, error)) => return Err(error.to_string()),
+            }
+        }
+        Err(why)
+    }
+}
+
+async fn fetch(url: &HttpUrl<'_>, request: &[u8], tls: Option<&TlsConnector>, way: &Way) -> Result<Vec<u8>, String> {
     let said = |error: io::Error| error.to_string();
-    let stream = match proxy {
-        Some(proxy) => through_to(proxy, url.host, url.port).await,
-        None => TcpStream::connect((url.host, url.port)).await,
-    };
-    let stream = stream.map_err(said)?;
+    let stream = way.reach(url.host, url.port).await?;
     if !url.secure {
         return talk(stream, request).await.map_err(said);
     }
@@ -154,14 +207,14 @@ async fn over_http(
     announce: &Announce,
     tracker_id: Option<&[u8]>,
     tls: Option<&TlsConnector>,
-    proxy: Option<&Proxy>,
+    way: &Way,
 ) -> Result<Answer, String> {
     let mut url = url.to_owned();
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
         let parsed = HttpUrl::parse(&url).ok_or("not an address of a tracker")?;
         let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
-        let bytes = fetch(&parsed, &request, tls, proxy).await?;
+        let bytes = fetch(&parsed, &request, tls, way).await?;
         let scheme = if parsed.secure { "https" } else { "http" };
         match tracker::http_reply(&bytes).map_err(|error| error.to_string())? {
             HttpReply::Body(body) => return tracker::http_answer(&body).map_err(|error| error.to_string()),
@@ -204,10 +257,12 @@ async fn exchange<T>(
     Err("no answer".to_owned())
 }
 
-async fn over_udp(url: &str, announce: &Announce) -> Result<Answer, String> {
+async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, String> {
     let (host, port) = tracker::udp_host(url).ok_or("not an address of a tracker")?;
-    let mut found = lookup_host((host, port)).await.map_err(|error| error.to_string())?;
-    let addr = found.next().ok_or("its name is nobody's")?;
+    let mut found = lookup_host((host, port)).await.map_err(|error| error.to_string())?.peekable();
+    found.peek().ok_or("its name is nobody's")?;
+    // The address asked is one that was looked at, each time the name is looked up.
+    let addr = found.find(|addr| way.may(addr.ip())).ok_or(NOT_FOR_US)?;
     let ours: SocketAddr = if addr.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { ([0u16; 8], 0).into() };
     let socket = UdpSocket::bind(ours).await.map_err(|error| error.to_string())?;
     socket.connect(addr).await.map_err(|error| error.to_string())?;
@@ -221,17 +276,17 @@ pub(crate) async fn ask(
     url: &str,
     announce: &Announce,
     tracker_id: Option<&[u8]>,
-    proxy: Option<&Proxy>,
+    way: &Way,
 ) -> Result<Answer, String> {
     if tracker::udp_host(url).is_some() {
         // What is to go through a proxy goes through it or not at all: asked from
         // here, it would be told where we are, which the proxy is there to keep.
-        if proxy.is_some() {
+        if way.proxy.is_some() {
             return Err("a tracker over UDP is not asked through a proxy".to_owned());
         }
-        over_udp(url, announce).await
+        over_udp(url, announce, way).await
     } else {
-        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None, proxy)).await;
+        let asked = timeout(HTTP_WITHIN, over_http(url, announce, tracker_id, None, way)).await;
         asked.unwrap_or_else(|_| Err("no answer".to_owned()))
     }
 }
@@ -332,8 +387,8 @@ pub(crate) struct Trackers {
     word: watch::Sender<Word>,
     /// Given the peers a tracker names.
     found: Found,
-    /// Trackers are asked through this proxy, and those that cannot be are not asked.
-    proxy: Option<Arc<Proxy>>,
+    /// How they are gone to, and which of them are.
+    way: Way,
     tiers: Vec<JoinHandle<()>>,
     /// The number of the next tier.
     next: usize,
@@ -345,7 +400,7 @@ impl Trackers {
         counters: watch::Receiver<Counters>,
         phase: watch::Receiver<Phase>,
         found: impl Fn(Vec<SocketAddr>) + Send + Sync + 'static,
-        proxy: Option<Arc<Proxy>>,
+        way: Way,
     ) -> Trackers {
         let (states, word) = (Arc::default(), watch::Sender::new(Word::default()));
         Trackers {
@@ -358,7 +413,7 @@ impl Trackers {
             states,
             word,
             found: Arc::new(found),
-            proxy,
+            way,
             tiers: Vec::new(),
             next: 0,
         }
@@ -402,7 +457,7 @@ impl Trackers {
                 phase: self.phase.clone(),
                 word: self.word.subscribe(),
                 states: self.states.clone(),
-                proxy: self.proxy.clone(),
+                way: self.way.clone(),
             };
             self.next += 1;
             let found = self.found.clone();
@@ -465,7 +520,7 @@ struct Tier {
     phase: watch::Receiver<Phase>,
     word: watch::Receiver<Word>,
     states: Arc<Mutex<Vec<Tracker>>>,
-    proxy: Option<Arc<Proxy>>,
+    way: Way,
 }
 
 impl Tier {
@@ -487,7 +542,7 @@ impl Tier {
         let want = if left == 0 || event == Event::Stopped { 0 } else { WANT };
         let Tier { swarm, peer_id, port, key, .. } = *self;
         let announce = Announce { swarm, peer_id, port, uploaded, downloaded, left, event, want, key };
-        ask(url, &announce, tracker_id, self.proxy.as_deref()).await
+        ask(url, &announce, tracker_id, &self.way).await
     }
 
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
@@ -813,20 +868,27 @@ mod tests {
             .with_root_certificates(roots)
             .with_no_client_auth();
         let believing = TlsConnector::from(Arc::new(config));
+        // It is on this machine, where trackers are asked only if that is said.
+        let here = Way { local: true, ..Way::default() };
 
         let url = format!("https://localhost:{port}/announce");
-        let answer = over_http(&url, &told(), None, Some(&believing), None).await.unwrap();
+        let answer = over_http(&url, &told(), None, Some(&believing), &here).await.unwrap();
         assert_eq!(answer.interval, Duration::from_secs(900));
         assert_eq!(answer.peers, ["10.0.0.1:6881".parse::<SocketAddr>().unwrap()]);
         // Moved within the same place it is followed; moved into the open it is not.
-        let here = format!("https://localhost:{port}/here");
-        assert_eq!(over_http(&here, &told(), None, Some(&believing), None).await.unwrap().peers.len(), 1);
+        let within = format!("https://localhost:{port}/here");
+        assert_eq!(over_http(&within, &told(), None, Some(&believing), &here).await.unwrap().peers.len(), 1);
         let moved = format!("https://localhost:{port}/moved");
-        let refused = over_http(&moved, &told(), None, Some(&believing), None).await.unwrap_err();
+        let refused = over_http(&moved, &told(), None, Some(&believing), &here).await.unwrap_err();
         assert_eq!(refused, "it has moved to where nothing is secret");
+        // Where that is not said, it is not asked: nor where only this machine is
+        // believed about itself, by a name that is this machine's.
+        assert_eq!(over_http(&url, &told(), None, Some(&believing), &Way::default()).await.unwrap_err(), NOT_FOR_US);
+        let trusting = Way { trust: Trust { this_machine: true }, ..Way::default() };
+        assert_eq!(over_http(&url, &told(), None, Some(&believing), &trusting).await.unwrap().peers.len(), 1);
 
         // As the system has it, a certificate nobody signed is nobody's: nothing is asked.
-        let unvouched = ask(&url, &told(), None, None).await.unwrap_err();
+        let unvouched = ask(&url, &told(), None, &here).await.unwrap_err();
         assert!(!unvouched.is_empty() && unvouched != "no answer", "{unvouched}");
     }
 }
