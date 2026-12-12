@@ -940,6 +940,60 @@ async fn a_torrent_of_the_second_version_only_is_fetched_and_given_by_the_hashes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_a_piece_found_wrong_the_block_that_is_wrong_is_fetched_again_and_whoever_sent_it_is_let_go() {
+    let (seed_dir, leech_dir) = (scratch("v2-liar-seed"), scratch("v2-liar-leech"));
+    // Pieces of four blocks, and a file of four of them.
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(4 * 65_536, 71))];
+    let torrent = make_v2(&seed_dir.join("files"), "liar", &files, 65_536, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let InfoHash::V2(long) = parsed.info_hash else { panic!("{:?}", parsed.info_hash) };
+    let root = parsed.info.files[0].pieces_root.unwrap();
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = client().await;
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+
+    // One that has the first piece, by its own word, gives one block of it, which is
+    // not what it is to be, and no other. Then, and no sooner, there is one that has
+    // it all as it is: the rest of the piece comes from that one, and the piece is
+    // found wrong. What its blocks are to hash to is asked of the one that came
+    // first, which will not say; and of the other, which reads the piece and says.
+    let mut liar = Stranger::shake(leeching.port(), long.truncated()).await;
+    liar.say(Message::HaveNone).await;
+    liar.say(Message::Have(0)).await;
+    liar.say(Message::Unchoke).await;
+    let all_of_it = HashRequest { pieces_root: root.0, base_layer: 0, index: 0, length: 4, proof_layers: 0 };
+    let (mut gave, mut asked) = (false, false);
+    while let Some(frame) = liar.hear().await {
+        match Decoder::default().decode(&frame).unwrap().unwrap().0 {
+            Message::Request(request) if !gave => {
+                gave = true;
+                assert_eq!((request.piece, request.length), (0, 16_384));
+                let rubbish = vec![9; request.length as usize];
+                liar.say(Message::Piece { piece: 0, begin: request.begin, data: &rubbish }).await;
+                leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+            }
+            Message::Request(request) => liar.say(Message::RejectRequest(request)).await,
+            Message::HashRequest(request) => {
+                asked = true;
+                assert_eq!(request, all_of_it);
+                liar.say(Message::HashReject(request)).await;
+            }
+            _ => {}
+        }
+    }
+    // It was let go, for the one block: which is all that came twice, the rest of the
+    // piece being kept while it did.
+    assert!(gave && asked);
+    whole(&mut leech).await;
+    assert_eq!((leech.stats().wasted, leech.stats().error.clone()), (16_384, None));
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/liar"), &leech_dir.join("files/liar"), &files);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_that_said_what_a_torrent_is_is_its_peer_from_then_and_is_not_gone_to_again() {
     let (seed_dir, leech_dir, checked_dir) = (scratch("kept-seed"), scratch("kept-leech"), scratch("kept-checked"));
     let files: Vec<(&[&str], Vec<u8>)> = vec![(&["big.bin"], bytes(4 * 1024 * 1024 + 5, 17))];

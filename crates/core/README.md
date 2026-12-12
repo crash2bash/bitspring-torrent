@@ -304,7 +304,7 @@ did not answer told one way from another, a node of the DHT going by a number ma
 from the address it is seen at, a tracker told when more is wanted after all, and the
 pieces of a torrent that is made hashed on threads of their own, and a torrent of the
 second version only fetched and given from its file, with what its pieces are to
-hash to given to peers that ask, the hashes of blocks with it, and asked of them for one known by a link
+hash to given to peers that ask, the hashes of blocks with it, which say which block of a wrong piece is the wrong one, and asked of them for one known by a link
 (`layers`). `vendor/README.md` is the list.
 4. **The engine changes over.** `torrent-engine` runs on this crate, reads the session
    librqbit left (`session.json`, `.torrent`, `.bitv`), and `vendor/` goes.

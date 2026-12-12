@@ -57,9 +57,15 @@ impl Held {
 pub(crate) enum Job {
     /// Hash a piece all of whose blocks are here, in order, and keep them.
     Check { piece: u32, blocks: Vec<Held> },
-    /// A piece that was hashed elsewhere, and whether it is right: to be kept as one
-    /// that was hashed here is. Nobody but the disk asks this of itself.
-    Hashed { piece: u32, blocks: Vec<Held>, right: bool },
+    /// A piece that was hashed elsewhere, and what is wrong with it, if anything: to
+    /// be kept as one that was hashed here is. Nobody but the disk asks this of itself.
+    Hashed { piece: u32, blocks: Vec<Held>, wrong: Option<Checked> },
+    /// The piece that was checked is wrong in these blocks and no others: let go of
+    /// them, and keep the rest until they have come again ([`Job::Mended`]).
+    Keep { piece: u32, but: Vec<u32> },
+    /// The blocks that came again of a piece the rest of which was kept, each where
+    /// it is in the piece: hash it of those and what was kept, and keep it.
+    Mended { piece: u32, blocks: Vec<Option<Held>> },
     /// The piece that was checked is right: write it.
     Save { piece: u32 },
     /// The piece that was checked is wrong: let go of it, remembering if asked what each
@@ -1097,13 +1103,15 @@ fn length_of(blocks: &[Held]) -> u64 {
     blocks.iter().map(|block| block.bytes().len() as u64).sum()
 }
 
-/// Whether the blocks, in order, are the piece the torrent says it is. Of a torrent of
-/// the second version only, by the hash of every block and what those come to in the
-/// tree of its file; of any other, by the one hash of all of it.
-fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
+/// What is wrong with the blocks, in order, as the piece the torrent says it is; or
+/// nothing. Of a torrent of the second version only, by the hash of every block and
+/// what those come to in the tree of its file: and where that is not what it is to
+/// be, the blocks' hashes say which of them it is, to one who knows what they are to
+/// be. Of any other, by the one hash of all of it.
+fn wrong(info: &Info, piece: u32, blocks: &[Held]) -> Option<Checked> {
     if info.v1_pieces.is_none() {
         let hashes: Vec<Sha256Digest> = blocks.iter().map(|block| hash::sha256(block.bytes())).collect();
-        return info.piece_is_right_v2(piece, &hashes) == Some(true);
+        return (info.piece_is_right_v2(piece, &hashes) != Some(true)).then_some(Checked::BadOf(hashes));
     }
     let mut begin = 0;
     let placed = blocks.iter().map(|block| {
@@ -1112,7 +1120,7 @@ fn right(info: &Info, piece: u32, blocks: &[Held]) -> bool {
         (at, block.bytes())
     });
     let sum = hash::sha1_of_blocks(info.layout.piece_len(piece), placed);
-    sum.is_some_and(|sum| Some(sum) == info.piece_hash_v1(piece))
+    (!sum.is_some_and(|sum| Some(sum) == info.piece_hash_v1(piece))).then_some(Checked::Bad)
 }
 
 /// How long the longest piece of a torrent is. Where every file begins a piece, which
@@ -1284,8 +1292,8 @@ fn hashers() -> Option<&'static mpsc::Sender<Hashing>> {
                     // Whoever asked and is no more has said why, or wants it no more.
                     match next {
                         Ok(Hashing::Piece { piece, blocks, info, jobs }) => {
-                            let right = right(&info, piece, &blocks);
-                            let _ = jobs.send(Job::Hashed { piece, blocks, right });
+                            let wrong = wrong(&info, piece, &blocks);
+                            let _ = jobs.send(Job::Hashed { piece, blocks, wrong });
                         }
                         Ok(Hashing::Read { piece, bytes, info, found }) => {
                             let right = right_as_read(&info, piece, &bytes);
@@ -1317,6 +1325,9 @@ struct Worker {
     beside: Option<PathBuf>,
     /// Pieces that were hashed and wait to be written or let go of.
     held: HashMap<u32, Vec<Held>>,
+    /// Of pieces found wrong in some of their blocks, the others: until those have
+    /// come again.
+    kept: HashMap<u32, Vec<Option<Held>>>,
     /// For a piece that was wrong and nobody yet to blame: what each block of it was.
     remembered: HashMap<u32, Vec<[u8; 20]>>,
     whole: Vec<u8>,
@@ -1406,6 +1417,7 @@ impl Disk {
             beside,
             behind: behind.clone(),
             held: HashMap::new(),
+            kept: HashMap::new(),
             remembered: HashMap::new(),
             whole: Vec::new(),
             flushed: Instant::now(),
@@ -1454,6 +1466,7 @@ impl Disk {
             // before it was counted.
             let given = match &job {
                 Job::Check { blocks, .. } => length_of(blocks),
+                Job::Mended { blocks, .. } => blocks.iter().flatten().map(|block| block.bytes().len() as u64).sum(),
                 _ => 0,
             };
             self.behind.0.given(self.behind.1, given);
@@ -1496,20 +1509,18 @@ impl Worker {
     fn work(&mut self, job: Job) -> io::Result<Option<Done>> {
         match job {
             Job::Check { piece, blocks } => {
-                let right = right(&self.info, piece, &blocks);
-                self.work(Job::Hashed { piece, blocks, right })
+                let wrong = wrong(&self.info, piece, &blocks);
+                self.work(Job::Hashed { piece, blocks, wrong })
             }
-            Job::Hashed { piece, blocks, right } => {
-                let result = if right {
+            Job::Hashed { piece, blocks, wrong } => {
+                let result = wrong.unwrap_or_else(|| {
                     // What is not as it was when the piece was wrong is what was wrong.
                     let was = self.remembered.remove(&piece).unwrap_or_default();
                     let differs = |(index, block): (usize, &Held)| {
                         was.get(index).filter(|was| **was != hash::sha1(block.bytes()).0).map(|_| index as u32)
                     };
                     Checked::Good { differed: blocks.iter().enumerate().filter_map(differs).collect() }
-                } else {
-                    Checked::Bad
-                };
+                });
                 // One held under that number already is held no more.
                 if let Some(was) = self.held.insert(piece, blocks) {
                     self.behind.0.done(self.behind.1, length_of(&was));
@@ -1530,7 +1541,44 @@ impl Worker {
                 self.journal.pending.push(piece);
                 Ok(None)
             }
+            Job::Keep { piece, but } => {
+                let Some(blocks) = self.held.remove(&piece) else { return Ok(None) };
+                let mut kept: Vec<Option<Held>> = blocks.into_iter().map(Some).collect();
+                for block in but {
+                    if let Some(gone) = kept.get_mut(block as usize).and_then(Option::take) {
+                        self.behind.0.done(self.behind.1, gone.bytes().len() as u64);
+                    }
+                }
+                self.kept.insert(piece, kept);
+                Ok(None)
+            }
+            Job::Mended { piece, blocks } => {
+                // Each block is the one that came again, or else the one that was kept.
+                let mut all = self.kept.remove(&piece).unwrap_or_default();
+                all.resize_with(all.len().max(blocks.len()), || None);
+                for (place, came) in all.iter_mut().zip(blocks) {
+                    if let Some(came) = came
+                        && let Some(was) = place.replace(came)
+                    {
+                        self.behind.0.done(self.behind.1, was.bytes().len() as u64);
+                    }
+                }
+                let held: u64 = all.iter().flatten().map(|block| block.bytes().len() as u64).sum();
+                match all.into_iter().collect::<Option<Vec<Held>>>() {
+                    Some(blocks) => self.work(Job::Check { piece, blocks }),
+                    // The torrent counted blocks that are not here: it is told the
+                    // piece is wrong, and fetches it again.
+                    None => {
+                        self.behind.0.done(self.behind.1, held);
+                        Ok(Some(Done::Checked { piece, result: Checked::Bad }))
+                    }
+                }
+            }
             Job::Discard { piece, remember } => {
+                if let Some(kept) = self.kept.remove(&piece) {
+                    let held = kept.iter().flatten().map(|block| block.bytes().len() as u64).sum();
+                    self.behind.0.done(self.behind.1, held);
+                }
                 let blocks = self.held.remove(&piece);
                 if let Some(blocks) = &blocks {
                     self.behind.0.done(self.behind.1, length_of(blocks));

@@ -563,6 +563,20 @@ whole there is no answer that would prove anything, and none is given. Of files
 that are the same file, whichever has the pieces answers. It is what
 one who has a piece that is wrong asks, to know which block of it is the wrong one.
 
+And it is asked here. A piece of such a torrent that is found wrong, and did not all
+come from one peer, is kept as it is, and a peer that has it is asked what its
+blocks are to hash to: all of them at once, which the piece's own hash proves with
+nothing above it. One that sent none of the piece is asked before one that did, and
+none about two pieces at once. Hashes that come to the piece's hash are the right
+ones, whoever sent them, and the blocks that hash to something else are the wrong
+ones: those are let go and fetched again, whoever sent them is let go as one that
+lied, and nobody else is; the disk keeps the rest of the piece meanwhile, and hashes
+it again of those and of what comes. One that says no, or sends hashes that come to
+something else, or says nothing for ten seconds, or goes, is asked no more about
+that piece, and another is; after three, or with nobody left to ask, the piece is
+wrong and that is all that is known of it, as of a piece of any other torrent. Four
+pieces at once are kept so, and a fifth is let go whole.
+
 **A torrent is made of what is on the disk.** `make` takes a file, or a folder and
 every file under it by the name it has, in the order of the names, so that the same
 folder makes the same torrent on any disk. A link is not followed: what it leads to
@@ -935,9 +949,10 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   that is closed meanwhile is closed when the system has given up.
 - Of torrents of the second version only: giving the hashes of the blocks of pieces
   longer than sixteen megabytes, which are as much to read for one answer as the
-  piece is; saying which block of
-  a piece that is wrong is the wrong one, which wants the hashes of its blocks from a
-  peer, so that all of the piece is fetched again and nobody is blamed for it alone;
+  piece is; saying which block is the wrong one of a piece that is longer than
+  eight megabytes, whose blocks' hashes are more than are asked for at once, or that
+  all came from one peer, or that is of a torrent of both versions, so that all of
+  such a piece is fetched again;
   and web servers, which are not asked for one. A hybrid
   is spoken of to nobody as the second version it also is, and one that a link by
   the longer hash alone turns out to be stands. One whose description is here while

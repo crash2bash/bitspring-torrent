@@ -32,7 +32,7 @@ use crate::{
     limit,
     merkle::{self, FileTree, PieceLayers},
     metadata,
-    metainfo::Info,
+    metainfo::{Info, V2Piece},
     pace::{self, Allowance, Pace, Tuning},
     picker::{Order, PeerKey, Picker},
     punch::{self, Punch, Sometimes},
@@ -61,6 +61,29 @@ pub const LEAVES_AT_ONCE: usize = 2;
 /// is in, and less than a piece is proved by all of the piece, however long pieces
 /// are. Where that is more than this, it is told no.
 pub const MOST_READ_FOR_LEAVES: u64 = 16 << 20;
+
+/// How many pieces at once are kept, found wrong, while a peer is asked what their
+/// blocks hash to: whoever drives this holds all of each meanwhile.
+pub const DOUBTED_AT_ONCE: usize = 4;
+/// How long a peer has to say what the blocks of such a piece hash to, and of how
+/// many peers that is asked, one after another, before the piece is let go whole.
+const BLOCKS_SAID_WITHIN: Duration = Duration::from_secs(10);
+const BLOCKS_ASKED_OF: usize = 3;
+
+/// A piece found wrong, kept while a peer is asked what its blocks hash to: which
+/// says which of them are wrong, and so who sent them.
+#[derive(Debug)]
+struct Doubt {
+    /// What its blocks hash to as they are here.
+    ours: Vec<Sha256Digest>,
+    request: HashRequest,
+    /// What the hashes asked for come to if they are the right ones: the piece's own.
+    sum: Sha256Digest,
+    /// Whom it is asked of now and since when, and whom it has been asked of.
+    asked: PeerKey,
+    since: Time,
+    tried: Vec<PeerKey>,
+}
 
 /// The most requests for hashes that wait, of all peers together, for the trees of files
 /// that are being made elsewhere: whoever asks beyond that is told no.
@@ -128,6 +151,25 @@ impl Hashes {
             Some(pieces) => Asked::Read { pieces },
             None => self.proved(&request).map_or(Asked::No, Asked::Given),
         }
+    }
+
+    /// What to ask a peer to know what the blocks of a piece hash to, and what those
+    /// hashes are to come to: all the piece's at once, which its own hash proves with
+    /// nothing above it. `None` where that is more than is asked for at once, which is
+    /// of a piece of more than eight megabytes; and of a piece of one block.
+    fn of_blocks(&self, piece: u32) -> Option<(HashRequest, Sha256Digest)> {
+        let V2Piece { sum, alone } = *self.info.v2_pieces.as_ref()?.get(piece as usize)?;
+        let of_file = |at: usize| self.info.layout.pieces_of(at);
+        let at =
+            (0..self.info.files.len()).find(|at| self.info.files[*at].length > 0 && of_file(*at).contains(&piece))?;
+        let (blocks, per_piece) = (self.info.layout.blocks_in(piece), self.info.piece_length / BLOCK);
+        let (index, length) = match alone {
+            true => (0, blocks.checked_next_power_of_two()?),
+            false => ((piece - of_file(at).start).checked_mul(per_piece)?, per_piece),
+        };
+        let pieces_root = self.info.files[at].pieces_root?.0;
+        let request = HashRequest { pieces_root, base_layer: 0, index, length, proof_layers: 0 };
+        (blocks > 1 && (2..=merkle::MAX_HASHES).contains(&length)).then_some((request, sum))
     }
 
     /// The pieces of the torrent that hold what a request for the hashes of a file's
@@ -484,6 +526,10 @@ pub enum Checked {
     Good { differed: Vec<u32> },
     /// It is wrong, and there is no saying where.
     Bad,
+    /// It is wrong, of a v2 torrent, and these are what its blocks hash to, in their
+    /// order: a peer that says what they are to hash to says which are wrong. The
+    /// piece is kept as it is until [`Output::Discard`] or [`Output::DiscardBlocks`].
+    BadOf(Vec<Sha256Digest>),
     /// These blocks of it are wrong and the rest are right, which a v2 torrent can tell.
     BadBlocks(Vec<u32>),
 }
@@ -650,6 +696,8 @@ pub struct Torrent {
     hashes: Option<Hashes>,
     /// For how many requests pieces are being read to make the hashes of their blocks.
     leaves_read: usize,
+    /// Pieces found wrong, of a v2 torrent, of which a peer is being asked which blocks.
+    doubts: BTreeMap<u32, Doubt>,
 }
 
 fn say(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time, message: Outgoing) {
@@ -690,6 +738,7 @@ impl Torrent {
             punch: Punch::default(),
             hashes: None,
             leaves_read: 0,
+            doubts: BTreeMap::new(),
         }
     }
 
@@ -874,7 +923,7 @@ impl Torrent {
         };
         let useful: Vec<&Peer> = self.peers.iter().filter(would_ask).map(|(_, peer)| peer).collect();
         if useful.is_empty() {
-            let pieces = self.checking.len() as u32;
+            let pieces = (self.checking.len() + self.doubts.len()) as u32;
             return Some(if self.picker.unavailable() == 0 && pieces > 0 {
                 Holdup::Checking { pieces }
             } else {
@@ -963,6 +1012,7 @@ impl Torrent {
             let came = (0u32..).zip(&here).filter(|(_, from)| from.is_some());
             self.wasted += came.map(|(index, _)| u64::from(self.layout.block_len(Block { piece, index }))).sum::<u64>();
             self.picker.piece_failed(piece);
+            self.doubts.remove(&piece);
             self.out.push_back(Output::Discard { piece, remember: false });
         }
     }
@@ -1144,7 +1194,8 @@ impl Torrent {
                     self.out.push_back(Output::Node { addr });
                 }
             }
-            Message::Hashes { .. } | Message::HashReject(_) => {}
+            Message::Hashes { request, hashes } => self.blocks_said(key, &request, Some(hashes), now),
+            Message::HashReject(request) => self.blocks_said(key, &request, None, now),
             Message::Choke => {
                 peer.choking_us = true;
                 // With the fast extension a peer answers every request, by a block or by
@@ -1398,6 +1449,106 @@ impl Torrent {
         if !self.checking.remove(&piece) {
             return;
         }
+        // Wrong, and it is known what each block of it hashes to: a peer is asked what
+        // they are to hash to, where there is one to ask, and the piece is kept until
+        // it says.
+        let result = match result {
+            Checked::BadOf(ours) => match self.doubt(piece, ours, now) {
+                true => return,
+                false => Checked::Bad,
+            },
+            result => result,
+        };
+        self.judged(piece, result, now);
+    }
+
+    /// A piece found wrong is kept, and a peer asked what its blocks are to hash to:
+    /// of a v2 torrent, whose pieces' hashes prove those. False, and nothing kept,
+    /// where it all came from one peer, which sent what is wrong whichever block it
+    /// is; where as many are kept so as may be; and where there is nobody to ask.
+    fn doubt(&mut self, piece: u32, ours: Vec<Sha256Digest>, now: Time) -> bool {
+        let Some((request, sum)) = self.hashes.as_ref().and_then(|hashes| hashes.of_blocks(piece)) else {
+            return false;
+        };
+        let senders = self.picker.senders(piece);
+        let from: BTreeSet<PeerKey> = senders.iter().flatten().copied().collect();
+        if from.len() < 2 || ours.len() != senders.len() || self.doubts.len() >= DOUBTED_AT_ONCE {
+            return false;
+        }
+        let Some(asked) = self.to_ask_of_blocks(piece, &[]) else { return false };
+        self.doubts.insert(piece, Doubt { ours, request, sum, asked, since: now, tried: vec![asked] });
+        if let Some(peer) = self.peers.get_mut(&asked) {
+            say(&mut self.out, asked, peer, now, Outgoing::HashRequest(request));
+        }
+        true
+    }
+
+    /// Whom to ask what the blocks of a piece are to hash to: one that has it, that
+    /// was not asked about it before, and is not being asked about another. One that
+    /// sent none of it before one that did, which may be the one that sent what is
+    /// wrong: it cannot say anything but the truth and be believed, but it can say
+    /// nothing, for as long as it is waited for.
+    fn to_ask_of_blocks(&self, piece: u32, tried: &[PeerKey]) -> Option<PeerKey> {
+        let senders = self.picker.senders(piece);
+        let busy = |key: &PeerKey| self.doubts.values().any(|doubt| doubt.asked == *key);
+        let may = |(key, peer): &(&PeerKey, &Peer)| peer.has.get(piece) && !tried.contains(key) && !busy(key);
+        let sent = |key: PeerKey| senders.contains(&Some(key));
+        self.peers.iter().filter(may).map(|(key, _)| *key).min_by_key(|key| (sent(*key), *key))
+    }
+
+    /// The next peer is asked about a piece in doubt; or it is in doubt no more, and
+    /// wrong is all that is known of it, where enough were asked or nobody is left.
+    fn ask_another_of_blocks(&mut self, piece: u32, now: Time) {
+        let Some(doubt) = self.doubts.get(&piece) else { return };
+        let next = match doubt.tried.len() < BLOCKS_ASKED_OF {
+            true => self.to_ask_of_blocks(piece, &doubt.tried),
+            false => None,
+        };
+        match (next, self.doubts.get_mut(&piece)) {
+            (Some(next), Some(doubt)) => {
+                (doubt.asked, doubt.since) = (next, now);
+                doubt.tried.push(next);
+                let request = doubt.request;
+                if let Some(peer) = self.peers.get_mut(&next) {
+                    say(&mut self.out, next, peer, now, Outgoing::HashRequest(request));
+                }
+            }
+            _ => {
+                self.doubts.remove(&piece);
+                self.judged(piece, Checked::Bad, now);
+            }
+        }
+    }
+
+    /// A peer sent hashes, or said no to a request for them: where that is what it was
+    /// asked of a piece in doubt, and the hashes come to what the piece is to hash
+    /// to, the blocks that hash to something else are the wrong ones, and whoever
+    /// sent those lied. Hashes that come to anything else say nothing, as a no does,
+    /// and another is asked. What nobody asked for is passed by.
+    fn blocks_said(&mut self, key: PeerKey, request: &HashRequest, hashes: Option<&[u8]>, now: Time) {
+        let asked = |doubt: &Doubt| doubt.asked == key && doubt.request == *request;
+        let Some((piece, doubt)) = self.doubts.iter().find(|(_, doubt)| asked(doubt)) else { return };
+        let piece = *piece;
+        // As many as were asked for; or no more than the piece has blocks, from one
+        // that sends none for what is past the end of a file.
+        let right = hashes.and_then(|hashes| {
+            let (hashes, rest) = hashes.as_chunks::<32>();
+            let hashes: Vec<Sha256Digest> = hashes.iter().map(|hash| Sha256Digest(*hash)).collect();
+            let all = rest.is_empty() && hashes.len() >= doubt.ours.len();
+            (all && merkle::verify_piece(&hashes, request.length, &doubt.sum)).then_some(hashes)
+        });
+        let Some(right) = right else { return self.ask_another_of_blocks(piece, now) };
+        let Some(doubt) = self.doubts.remove(&piece) else { return };
+        let wrong: Vec<u32> = (0..)
+            .zip(doubt.ours.iter().zip(&right))
+            .filter(|(_, (is, ought))| is != ought)
+            .map(|(block, _)| block)
+            .collect();
+        self.judged(piece, Checked::BadBlocks(wrong), now);
+    }
+
+    /// What is done with a piece by what it was found to be.
+    fn judged(&mut self, piece: u32, result: Checked, now: Time) {
         // Whether the blocks said to be wrong are blocks that are here at all.
         let somewhere = matches!(&result, Checked::BadBlocks(blocks) if {
             let senders = self.picker.senders(piece);
@@ -1442,7 +1593,7 @@ impl Torrent {
                 }
             }
             // Wrong, and nothing said of where that makes sense: wrong is all that is known.
-            Checked::Bad | Checked::BadBlocks(_) => {
+            Checked::Bad | Checked::BadBlocks(_) | Checked::BadOf(_) => {
                 let senders = self.picker.senders(piece);
                 let from = self.picker.piece_failed(piece);
                 self.wasted += u64::from(self.layout.piece_len(piece));
@@ -1521,6 +1672,15 @@ impl Torrent {
         }
         for key in dead {
             self.close(key, Why::Silent);
+        }
+        // Of a piece in doubt, one that was asked and is gone, or has said nothing for
+        // as long as it is waited for: another is asked.
+        let gone =
+            |doubt: &Doubt| !self.peers.contains_key(&doubt.asked) || now.since(doubt.since) >= BLOCKS_SAID_WITHIN;
+        let unanswered: Vec<u32> =
+            self.doubts.iter().filter(|(_, doubt)| gone(doubt)).map(|(piece, _)| *piece).collect();
+        for piece in unanswered {
+            self.ask_another_of_blocks(piece, now);
         }
         self.part_ways();
         self.exchange(now);
@@ -3792,6 +3952,129 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_found_wrong_is_kept_until_a_peer_says_which_of_its_blocks_are() {
+        use crate::{
+            make::{Maker, Plan},
+            merkle, metainfo,
+        };
+        // Pieces of four blocks: a file of two of them, and one of three blocks, which
+        // is one piece.
+        let content: Vec<u8> = (0..11 * BLOCK as usize).map(|at| (at * 31 % 251) as u8).collect();
+        let (a, b) = content.split_at(8 * BLOCK as usize);
+        let file = |name: &str, of: &[u8]| (vec![name.to_owned()], of.len() as u64);
+        let plan = Plan {
+            name: "two".to_owned(),
+            files: vec![file("a", a), file("b", b)],
+            piece_length: 4 * BLOCK,
+            second_version: true,
+            ..Plan::default()
+        };
+        let mut maker = Maker::new(plan, &metainfo::Limits::default()).unwrap();
+        maker.feed(&content).unwrap();
+        let info = Arc::new(maker.finish().unwrap().1.info);
+        let (of_a, of_b) = (merkle::leaves_of(a), merkle::leaves_of(b));
+        let (root_a, root_b) = (info.files[0].pieces_root.unwrap(), info.files[1].pieces_root.unwrap());
+        // Five that have it all; and the piece asked about is found wrong the first
+        // time, by what its blocks hash to, of which the second is not what it is to be.
+        let fetching = |peers: u32, wrong: u32, of: &[Sha256Digest]| {
+            let mut torrent = Torrent::new(Arc::new(info.layout.clone()), &Bitfield::new(3), Config::default());
+            torrent.give_hashes(info.clone());
+            for peer in 1..=peers {
+                torrent.peer_connected(PeerKey(peer), FAST, at(0));
+                torrent.message(PeerKey(peer), &Message::HaveAll, at(0));
+                torrent.message(PeerKey(peer), &Message::Unchoke, at(0));
+            }
+            let (mut now, mut ours) = (0, of.to_vec());
+            ours[1] = Sha256Digest([7; 32]);
+            let mut found = Some(Checked::BadOf(ours));
+            let rest = serve(&mut torrent, &mut now, |_, _| true, |piece| found.take_if(|_| piece == wrong));
+            // Whom each block of it came from, while it is kept.
+            let from: Vec<u32> = torrent.picker.senders(wrong).iter().flatten().map(|key| key.0).collect();
+            (torrent, now, rest, from)
+        };
+        let asked = |outputs: &[Output]| -> Vec<(u32, HashRequest)> {
+            let of = |output: &Output| match output {
+                Output::Send { peer, message: Outgoing::HashRequest(request) } => Some((peer.0, *request)),
+                _ => None,
+            };
+            outputs.iter().filter_map(of).collect()
+        };
+        let let_go = |outputs: &[Output]| outputs.iter().any(|output| matches!(output, Output::Discard { .. }));
+        let wire = |hashes: &[Sha256Digest]| -> Vec<u8> { hashes.iter().flat_map(|hash| hash.0).collect() };
+
+        // All the blocks of the piece are asked for at once, with nothing above them:
+        // the piece's own hash is what they come to. Of one that sent none of it.
+        let (mut torrent, now, rest, from) = fetching(5, 0, &of_a[..4]);
+        let request = HashRequest { pieces_root: root_a.0, base_layer: 0, index: 0, length: 4, proof_layers: 0 };
+        let [(first, of)] = asked(&rest)[..] else { panic!("{rest:?}") };
+        assert!(of == request && !from.contains(&first) && !let_go(&rest) && !torrent.is_finished());
+        // What nobody asked for is nothing, from whoever: nor what was asked for, from another.
+        let right = wire(&of_a[..4]);
+        torrent.message(PeerKey(from[0]), &Message::Hashes { request, hashes: &right }, at(now));
+        let other = HashRequest { index: 4, ..request };
+        torrent.message(PeerKey(first), &Message::Hashes { request: other, hashes: &right }, at(now));
+        assert_eq!(drain(&mut torrent), []);
+        // One that says no, and another is asked; whose hashes do not come to what the
+        // piece hashes to, and say nothing; and the third's do.
+        torrent.message(PeerKey(first), &Message::HashReject(request), at(now));
+        let [(second, of)] = asked(&drain(&mut torrent))[..] else { panic!() };
+        assert!(of == request && second != first && !from.contains(&second));
+        torrent.message(PeerKey(second), &Message::Hashes { request, hashes: &wire(&of_a[4..8]) }, at(now));
+        let [(third, of)] = asked(&drain(&mut torrent))[..] else { panic!() };
+        assert!(of == request && ![first, second].contains(&third));
+        let wasted = torrent.wasted();
+        torrent.message(PeerKey(third), &Message::Hashes { request, hashes: &right }, at(now));
+        // The one block is let go, and whoever sent it; and it comes from another.
+        assert_eq!(torrent.wasted() - wasted, u64::from(BLOCK));
+        let mut later = now;
+        let rest = serve(&mut torrent, &mut later, |_, _| true, |_| None);
+        assert!(rest.contains(&Output::DiscardBlocks { piece: 0, blocks: vec![1] }) && !let_go(&rest));
+        let lied = |output: &&Output| matches!(output, Output::Close { why: Why::Lied, .. });
+        let liar = Output::Close { peer: PeerKey(from[1]), why: Why::Lied };
+        assert_eq!(rest.iter().filter(lied).collect::<Vec<_>>(), [&liar]);
+        assert!(torrent.is_finished());
+
+        // One that says nothing for ten seconds, one that goes, and a third that says
+        // nothing either: and wrong is all that is known of the piece.
+        let (mut torrent, mut now, rest, _) = fetching(5, 0, &of_a[..4]);
+        let [(first, _)] = asked(&rest)[..] else { panic!("{rest:?}") };
+        let mut waited = |torrent: &mut Torrent, until: &dyn Fn(&[Output]) -> bool| {
+            (1..=12).find(|_| {
+                now += 1000;
+                torrent.tick(at(now));
+                until(&drain(torrent))
+            })
+        };
+        let seconds = waited(&mut torrent, &|outputs| !asked(outputs).is_empty());
+        assert!(seconds.is_some_and(|seconds| seconds >= 9), "{seconds:?}");
+        let second = torrent.doubts[&0].asked;
+        assert!(second != PeerKey(first));
+        torrent.peer_closed(second, at(0));
+        assert_eq!(waited(&mut torrent, &|outputs| !asked(outputs).is_empty()), Some(1));
+        let wasted = torrent.wasted();
+        let seconds = waited(&mut torrent, &|outputs| let_go(outputs));
+        assert!(seconds.is_some_and(|seconds| seconds >= 9) && torrent.doubts.is_empty());
+        assert_eq!(torrent.wasted() - wasted, u64::from(4 * BLOCK));
+
+        // The one piece of a file is asked about by the file's root, as many hashes as
+        // its tree is wide: and those of its blocks alone are an answer.
+        let (mut torrent, now, rest, from) = fetching(5, 2, &of_b);
+        let request = HashRequest { pieces_root: root_b.0, base_layer: 0, index: 0, length: 4, proof_layers: 0 };
+        let [(first, of)] = asked(&rest)[..] else { panic!("{rest:?}") };
+        assert_eq!(of, request);
+        torrent.message(PeerKey(first), &Message::Hashes { request, hashes: &wire(&of_b) }, at(now));
+        let rest = drain(&mut torrent);
+        assert!(rest.contains(&Output::DiscardBlocks { piece: 2, blocks: vec![1] }));
+        assert!(rest.contains(&Output::Close { peer: PeerKey(from[1]), why: Why::Lied }));
+
+        // A piece that all came from one is that one's doing, and nobody is asked.
+        let (torrent, _, rest, _) = fetching(1, 0, &of_a[..4]);
+        assert!(asked(&rest).is_empty() && torrent.doubts.is_empty());
+        assert!(rest.contains(&Output::Close { peer: PeerKey(1), why: Why::Lied }));
+        assert!(rest.contains(&Output::Discard { piece: 0, remember: false }));
+    }
+
+    #[test]
     fn a_v2_torrent_names_the_block_and_so_the_peer() {
         let mut torrent = empty();
         seed_joins(&mut torrent, 1, FAST, at(0));
@@ -4064,9 +4347,10 @@ mod tests {
                     }
                     3 => {
                         if let Some(piece) = to_check.pop() {
-                            let result = match chance.below(4) {
+                            let result = match chance.below(5) {
                                 0 => Checked::Bad,
                                 1 => Checked::BadBlocks(vec![chance.below(BLOCKS + 1)]),
+                                2 => Checked::BadOf(vec![Sha256Digest([0; 32]); chance.below(BLOCKS + 1) as usize]),
                                 _ => Checked::Good { differed: vec![chance.below(BLOCKS + 1)] },
                             };
                             torrent.checked(piece, result, at(now));

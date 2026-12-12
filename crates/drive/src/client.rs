@@ -1920,6 +1920,9 @@ struct Whole {
     disk: Option<Disk>,
     /// Blocks of pieces that are not whole yet.
     air: HashMap<u32, Vec<Option<Held>>>,
+    /// Pieces found wrong in some of their blocks, of which the disk keeps the others
+    /// until those have come again.
+    mending: HashSet<u32>,
     /// Bytes of the pieces that are wanted, and of those of them that are not here.
     wanted: u64,
     left: u64,
@@ -1954,7 +1957,16 @@ impl Whole {
         if info.v1_pieces.is_none() {
             torrent.give_hashes(info.clone());
         }
-        let mut whole = Whole { info, torrent, disk: Some(disk), air: HashMap::new(), wanted: 0, left: 0, missing };
+        let mut whole = Whole {
+            info,
+            torrent,
+            disk: Some(disk),
+            air: HashMap::new(),
+            mending: HashSet::new(),
+            wanted: 0,
+            left: 0,
+            missing,
+        };
         // Nobody is connected yet, and nothing is said to anybody for this.
         whole.want(chosen, Time::START);
         whole
@@ -3492,6 +3504,11 @@ impl Running {
                 // The disk reads them in its turn, behind what was asked of it before,
                 // and hashes their blocks on its own thread.
                 Output::Leaves { peer, request, pieces } => whole.ask(Job::Leaves { peer, request, pieces }),
+                // Of one the disk keeps the rest of, what came again goes to join it.
+                Output::Check { piece } if whole.mending.remove(&piece) => {
+                    let blocks = whole.air.remove(&piece).unwrap_or_default();
+                    whole.ask(Job::Mended { piece, blocks });
+                }
                 Output::Check { piece } => {
                     let blocks: Option<Vec<Held>> =
                         whole.air.remove(&piece).and_then(|blocks| blocks.into_iter().collect());
@@ -3547,16 +3564,15 @@ impl Running {
                 }
                 Output::Discard { piece, remember } => {
                     whole.air.remove(&piece);
+                    whole.mending.remove(&piece);
                     whole.ask(Job::Discard { piece, remember });
                 }
+                // The piece is with the disk, where it was hashed: which keeps the
+                // blocks that were right, and the piece is hashed again of those and
+                // of the ones that come in place of these.
                 Output::DiscardBlocks { piece, blocks } => {
-                    if let Some(held) = whole.air.get_mut(&piece) {
-                        for block in blocks {
-                            if let Some(place) = held.get_mut(block as usize) {
-                                *place = None;
-                            }
-                        }
-                    }
+                    whole.mending.insert(piece);
+                    whole.ask(Job::Keep { piece, but: blocks });
                 }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),
