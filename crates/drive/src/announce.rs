@@ -849,11 +849,17 @@ struct Tier {
 
 impl Tier {
     /// Whether one of its trackers was asked for by hand, by its name, since this was
-    /// last looked at: which it is from now heard to have been.
+    /// last looked at: which it is from now heard to have been. Its trackers as they
+    /// are written down for the torrent, and not as this has them: one put in another
+    /// tier a moment before is that tier's to hear of, though this has yet to let it
+    /// go and that one to take it in. Where each is asked by itself, the one this
+    /// keeps; otherwise whatever is of this tier, which is this one's to take in.
     fn asked_by_name(&self) -> bool {
+        let states = self.states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let its = |tracker: &Tracker| tracker.tier == self.tier && (!self.alone || tracker.kept == self.place.id);
         let mut named = self.named.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let were = named.len();
-        named.retain(|url| !self.urls.contains(url));
+        named.retain(|url| !states.iter().any(|tracker| tracker.url == *url && its(tracker)));
         named.len() != were
     }
 
