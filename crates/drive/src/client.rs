@@ -1841,7 +1841,7 @@ impl Running {
 
     /// How many peers are where this one is: those that are here, and, if it is asked,
     /// those being gone to as well. A web server is no peer, for this.
-    fn from_there(&self, ip: IpAddr, with_those_gone_to: bool) -> usize {
+    fn peers_there(&self, ip: IpAddr, with_those_gone_to: bool) -> usize {
         let there = place(ip);
         let here = self.lines.values().filter(|conn| conn.seed.is_none() && place(conn.addr.ip()) == there).count();
         let gone_to = self.dialing.keys().filter(|(addr, _)| with_those_gone_to && place(addr.ip()) == there);
@@ -2705,7 +2705,8 @@ impl Running {
         }
         // No place for one more, or none for one more from where this one is.
         let config = &self.shared.config;
-        if self.lines.len() >= config.most_peers || self.from_there(addr.ip(), false) >= config.peers_from_one_address {
+        if self.lines.len() >= config.most_peers || self.peers_there(addr.ip(), false) >= config.peers_from_one_address
+        {
             return;
         }
         let key = PeerKey(self.next_key);
@@ -3066,7 +3067,7 @@ impl Running {
             // Or as many are where it is as may be, with those being gone to there: it
             // is gone to when it is heard of again, if there is room for it then.
             if idle
-                || self.from_there(addr.ip(), true) >= config.peers_from_one_address
+                || self.peers_there(addr.ip(), true) >= config.peers_from_one_address
                 || self.banned.contains(&addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
