@@ -1156,9 +1156,32 @@ impl Files {
         Ok(())
     }
 
-    /// Whether not one of the torrent's files is where it is kept.
-    fn none_there(&self) -> bool {
-        self.paths.iter().flatten().all(|path| fs::symlink_metadata(path).is_err())
+    /// Whether not one of the torrent's files is where it is kept: as a file that
+    /// can be read, which a link to nowhere or a folder by its name is not. Not
+    /// being let look is not there being nothing, and is said as it is.
+    fn none_there(&self) -> io::Result<bool> {
+        for path in self.paths.iter().flatten() {
+            match fs::metadata(path) {
+                Ok(is) if is.is_file() => return Ok(false),
+                Ok(_) => {}
+                Err(error) if matches!(error.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether any of these pieces has something of it in one of the torrent's
+    /// files: not in the filler between them alone, which is in no file, nor only
+    /// in what is kept apart of files that are not wanted.
+    fn written_in(&self, have: &Bitfield) -> bool {
+        (0..have.len()).filter(|piece| have.get(*piece)).any(|piece| {
+            let mut slices = self.layout.slices(piece, 0, self.layout.piece_len(piece));
+            slices.any(|slice| {
+                let in_a_file = self.paths.get(slice.file).is_some_and(Option::is_some);
+                in_a_file && slice.length > 0 && !self.parted.contains(&(piece, slice.file))
+            })
+        })
     }
 
     /// Files of nothing are files all the same, and no piece will ever make them.
@@ -1580,7 +1603,7 @@ impl Disk {
         // away. Which of the two is not for this to say, and what was written down is
         // not written over with nothing for it: nothing is made where they were, and
         // whoever has the torrent is told, to put them back or have them read.
-        if start == Start::Journal && files.none_there() && !Journal::read(journal, &id, pieces).none() {
+        if start == Start::Journal && files.none_there()? && files.written_in(&Journal::read(journal, &id, pieces)) {
             return Err(io::Error::new(io::ErrorKind::NotFound, FILES_GONE));
         }
         // A torrent names its own files, and may name one as the journal is named, or a

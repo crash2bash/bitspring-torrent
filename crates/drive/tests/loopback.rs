@@ -3483,6 +3483,15 @@ async fn what_was_written_down_is_kept_when_none_of_a_torrents_files_is_there() 
     let refused = one.add(adding(&torrent, &dir, Start::Journal)).await.err().unwrap();
     assert!(refused.to_string().contains("none of its files"), "{refused}");
     assert!(!kept.exists());
+    // Nor with a link to nowhere by a file's name, as one to a disk that is not there.
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(&kept).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere"), kept.join("a.bin")).unwrap();
+        let refused = one.add(adding(&torrent, &dir, Start::Journal)).await.err().unwrap();
+        assert!(refused.to_string().contains("none of its files"), "{refused}");
+        fs::remove_dir_all(&kept).unwrap();
+    }
     // Put back, it has all of it by what was written down, with nothing read.
     fs::rename(&away, &kept).unwrap();
     let mut here = one.add(adding(&torrent, &dir, Start::Journal)).await.unwrap();

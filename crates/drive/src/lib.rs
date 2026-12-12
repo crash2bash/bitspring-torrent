@@ -21,7 +21,9 @@ mod utp;
 mod webseed;
 
 pub use announce::{Failure, Tiers, Tracker, TrackerState};
-pub use client::{Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState, forget};
+pub use client::{
+    Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState, forget, written_down,
+};
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::{Check, Folder, Start};
 pub use limit::SpeedLimits;

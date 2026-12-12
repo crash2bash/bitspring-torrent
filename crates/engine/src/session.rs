@@ -442,6 +442,9 @@ impl Session {
         let kept =
             Kept { order, v1, v2, name, folder, paused: paused_now, trackers, web_seeds, wanted, given, unread, stood };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
+        // What is written down of it already, from a run that ended before it was
+        // in the list or from its having been looked at, is not this adding's.
+        let written_before = torrent_drive::written_down(&self.state.join(KEPT), added.hash);
         let started = async {
             if let Some(bytes) = torrent {
                 let given = self.given(&added.hash);
@@ -454,9 +457,13 @@ impl Session {
         };
         if let Err(why) = started.await {
             // Nothing of it stays: it was never in the list, and what was begun to
-            // be written down of it goes.
+            // be written down of it goes. Not what was written down before: one
+            // that is not added for its files not being there has them still, and
+            // what it has of them, when they are.
             let _ = fs::remove_file(self.given(&added.hash));
-            let _ = torrent_drive::forget(&self.state.join(KEPT), added.hash, None, None);
+            if !written_before {
+                let _ = torrent_drive::forget(&self.state.join(KEPT), added.hash, None, None);
+            }
             return Err(why);
         }
         self.torrents.write().unwrap().insert(order, added.clone());
@@ -634,31 +641,38 @@ impl Session {
     async fn recheck_now(&self, torrent: &Torrent) -> Result<(), String> {
         // Held as by one that starts or stops it: nobody looks at it meanwhile
         // ([`Session::look`]), to take what the last reading came to for this one.
-        let here = torrent.here.write().await;
+        let mut here = torrent.here.write().await;
         if !self.ours(torrent) {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
-        match here.as_ref() {
+        // One whose disk would not open stands still in the client, and has nothing
+        // read: it is taken out, to be put there anew.
+        if here.as_ref().is_some_and(|is| is.handle.stats().error.is_some())
+            && let Some(Here { handle, .. }) = here.take()
+        {
+            handle.stop().await;
+        }
+        let read = match here.as_ref() {
             Some(Here { handle, .. }) => {
                 let before = handle.stats().check;
                 handle.recheck().await?;
                 *torrent.read_before.lock().unwrap() = before;
                 torrent.kept.lock().unwrap().unread = true;
-                drop(here);
-                self.save();
                 Ok(())
             }
-            // One that is not in the client is put there, as it was to be, with its
-            // files to be read: which is what is asked for one whose files were
-            // not where they were kept, and are to be taken as they are now.
+            // One that is not in the client is put there, stopped or not as it is,
+            // with its files to be read: which is what is asked for one whose
+            // files were not where they were kept, and are to be taken as they
+            // are now.
             None => {
-                drop(here);
                 torrent.kept.lock().unwrap().unread = true;
-                let put = self.put(torrent, Vec::new(), torrent.paused()).await;
-                self.save();
-                put
+                let quiet = torrent.paused();
+                self.put_held(&mut here, torrent, Vec::new(), quiet).await
             }
-        }
+        };
+        drop(here);
+        self.save();
+        read
     }
 
     /// Gives a torrent more trackers, in tiers after those it has; one it has already
@@ -750,22 +764,11 @@ impl Session {
             true => handle.add_web_seeds(urls.clone()).await?,
             false => handle.remove_web_seeds(urls.clone()).await?,
         };
-        // Those it took are the torrent's from now, and not one it had no place
-        // for: that one would be asked in the next run, though it was said here
-        // that it was not taken.
-        let took = handle.stats().seeds;
-        let mut kept = torrent.kept.lock().unwrap();
-        match add {
-            true => {
-                for url in urls {
-                    if took.iter().any(|(has, _)| *has == url) && !kept.web_seeds.contains(&url) {
-                        kept.web_seeds.push(url);
-                    }
-                }
-            }
-            false => kept.web_seeds.retain(|url| !urls.contains(url)),
-        }
-        drop(kept);
+        // Those it has are the torrent's from now, and no other: not one it had no
+        // place for, now or when it was put there, which would take the place of
+        // one of these in the next run.
+        let has = handle.stats().seeds.into_iter().map(|(url, _)| url).collect();
+        torrent.kept.lock().unwrap().web_seeds = has;
         drop(here);
         self.save();
         Ok(done)
@@ -855,7 +858,18 @@ impl Session {
         if torrent.gone.load(Ordering::Relaxed) {
             return Err(NOT_IN_THE_LIST.to_owned());
         }
-        let put = self.put_there(&mut here, torrent, peers, quiet).await;
+        self.put_held(&mut here, torrent, peers, quiet).await
+    }
+
+    /// As [`Session::put`], by whoever holds the torrent already.
+    async fn put_held(
+        &self,
+        here: &mut Option<Here>,
+        torrent: &Torrent,
+        peers: Vec<SocketAddr>,
+        quiet: bool,
+    ) -> Result<(), String> {
+        let put = self.put_there(here, torrent, peers, quiet).await;
         if put.is_ok() || quiet {
             torrent.kept.lock().unwrap().paused = quiet;
         }
@@ -1223,9 +1237,22 @@ mod tests {
         assert_eq!((leech.stats().finished, leech.stats().have), (true, stood.pieces));
         assert!(leeching.resume(&leech).await.is_err() && leech.paused() && !fetched.exists());
         assert!(leeching.move_to(&leech, away.clone()).await.unwrap_err().contains("none of its files"));
+        // Read as they are now, when that is asked, there are none, and it has
+        // nothing; put back and read again, it has all of it. Stopped throughout.
+        leeching.recheck(&leech).await.unwrap();
+        until("nothing found", &leeching, || !leech.kept().unread).await;
+        assert!(leech.paused() && leech.error().is_none() && leech.stats().have == 0);
         leeching.close().await;
         drop((leech, leeching));
+        let _ = fs::remove_dir_all(&fetched);
         fs::rename(&away, &fetched).unwrap();
+        let leeching = Session::start(alone(), dir.join("leech/state")).await.unwrap();
+        let leech = leeching.get(&id).unwrap();
+        leeching.recheck(&leech).await.unwrap();
+        until("all of it found", &leeching, || !leech.kept().unread && leech.stats().finished).await;
+        assert!(leech.paused());
+        leeching.close().await;
+        drop((leech, leeching));
         let leeching = Session::start(alone(), dir.join("leech/state")).await.unwrap();
         let leech = leeching.get(&id).unwrap();
         assert!(leech.paused() && leech.error().is_none() && leech.stats().trackers.is_empty());

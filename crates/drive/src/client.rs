@@ -715,6 +715,16 @@ pub fn forget(
     take_away(state, &swarm, files.and_then(|(dir, folder)| info.map(|info| (dir, info, folder))))
 }
 
+/// Whether anything is written down of a torrent in `state`: which pieces of it are
+/// here, or what it is. For whoever adds one and, where that comes to nothing, lets go
+/// of what was written down by it, and not of what was there before.
+pub fn written_down(state: &Path, hash: InfoHash) -> bool {
+    let swarm = hash.id();
+    [journal_path(state, &swarm), description_path(state, &swarm)]
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok())
+}
+
 /// Where a torrent's description is kept once peers have given it.
 fn description_path(state: &Path, swarm: &[u8; 20]) -> PathBuf {
     state.join(format!("{}.info", torrent_core::ids::to_hex(swarm)))
