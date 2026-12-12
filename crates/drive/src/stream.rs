@@ -50,6 +50,8 @@ type Given = oneshot::Sender<io::Result<Vec<u8>>>;
 /// What one that reads a file is told when the file is not wanted, and what it reads
 /// of it is not here and will not come.
 pub(crate) const NOT_WANTED: &str = "the file is not one of those that are wanted";
+/// Why nothing comes of a torrent that has to do with nobody but what is here.
+pub(crate) const NOT_COMING: &str = "the torrent has to do with nobody as it stands, and no more of it comes";
 
 /// What a reader asks of its torrent.
 pub(crate) enum Ask {
@@ -90,14 +92,15 @@ impl Readers {
     }
 
     /// Bytes of a reader's file are asked for. Where their piece is here, what the disk
-    /// is to be asked; where it is not, they wait for it ([`Readers::saved`]).
+    /// is to be asked; where it is not, they wait for it ([`Readers::saved`]), unless
+    /// it does not come, which `comes` says with why.
     pub(crate) fn read(
         &mut self,
         layout: &Layout,
         have: &Bitfield,
         reader: &Reader,
         at: u64,
-        comes: impl Fn(u32) -> bool,
+        comes: impl Fn(u32) -> Result<(), &'static str>,
         answer: Given,
     ) -> Option<Job> {
         // Whoever went elsewhere in its file, or went away, waits for nothing.
@@ -112,8 +115,8 @@ impl Readers {
         if have.get(piece) {
             return Some(Job::Give { piece, begin, length, answer });
         }
-        if !comes(piece) {
-            let _ = answer.send(Err(io::Error::other(NOT_WANTED)));
+        if let Err(why) = comes(piece) {
+            let _ = answer.send(Err(io::Error::other(why)));
             return None;
         }
         self.waiting.push(Waiting { piece, begin, length, answer });
@@ -308,10 +311,10 @@ mod tests {
 
         // A piece that is here is read to its end, or to the file's, and no further.
         let (answer, _given) = ask();
-        assert_eq!(job(readers.read(&layout, &have, &reader, 1200, |_| true, answer)), Some((1, 200, 800)));
+        assert_eq!(job(readers.read(&layout, &have, &reader, 1200, |_| Ok(()), answer)), Some((1, 200, 800)));
         // One that is not here is waited for, and read when it is.
         let (answer, mut given) = ask();
-        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| true, answer)), None);
+        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| Ok(()), answer)), None);
         assert!(given.try_recv().is_err());
         assert!(readers.saved(1).is_empty());
         assert_eq!(readers.saved(2).into_iter().map(|give| job(Some(give))).collect::<Vec<_>>(), [Some((2, 100, 400))]);
@@ -319,10 +322,10 @@ mod tests {
         // One that is not here and will not come, its file being wanted no more, is not
         // waited for; and whoever waits when that is said is told, and waits no more.
         let (answer, mut given) = ask();
-        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| false, answer)), None);
+        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| Err(NOT_WANTED), answer)), None);
         assert_eq!(given.try_recv().unwrap().unwrap_err().to_string(), NOT_WANTED);
         let (answer, mut given) = ask();
-        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| true, answer)), None);
+        assert_eq!(job(readers.read(&layout, &have, &reader, 2100, |_| Ok(()), answer)), None);
         readers.chosen(|piece| piece == 2);
         assert!(given.try_recv().is_err() && readers.waiting.len() == 1);
         readers.chosen(|piece| piece != 2);
@@ -330,7 +333,7 @@ mod tests {
         assert!(readers.waiting.is_empty());
         // At the end of the file there is nothing, and that is the answer.
         let (answer, mut given) = ask();
-        assert_eq!(job(readers.read(&layout, &have, &reader, 2500, |_| true, answer)), None);
+        assert_eq!(job(readers.read(&layout, &have, &reader, 2500, |_| Ok(()), answer)), None);
         assert_eq!(given.try_recv().unwrap().unwrap(), []);
         // Of a long piece, so much at once and no more.
         let long = Layout::end_to_end(1 << 20, [3 << 20]).unwrap();
@@ -338,7 +341,7 @@ mod tests {
         all.set(1, true);
         let (reader, _) = readers.open(&long, 0).unwrap();
         let (answer, _given) = ask();
-        assert_eq!(job(readers.read(&long, &all, &reader, (1 << 20) + 5, |_| true, answer)), Some((1, 5, AT_ONCE)));
+        assert_eq!(job(readers.read(&long, &all, &reader, (1 << 20) + 5, |_| Ok(()), answer)), Some((1, 5, AT_ONCE)));
     }
 
     #[test]
@@ -360,11 +363,11 @@ mod tests {
         assert_eq!(readers.pressing(&layout, &have), Some(&[599, 2, 600, 601, 602][..]));
         // One that waited and went away waits no more, and presses for nothing.
         let (answer, given) = oneshot::channel();
-        assert!(readers.read(&layout, &have, &second, 597_400, |_| true, answer).is_none());
+        assert!(readers.read(&layout, &have, &second, 597_400, |_| Ok(()), answer).is_none());
         drop((second, given));
         assert_eq!(readers.pressing(&layout, &have), Some(&[2][..]));
         let (answer, _given) = oneshot::channel();
-        assert!(readers.read(&layout, &have, &first, 2000, |_| true, answer).is_none());
+        assert!(readers.read(&layout, &have, &first, 2000, |_| Ok(()), answer).is_none());
         assert_eq!(readers.waiting.len(), 1);
         // And no more than so many read at once.
         let many: Vec<_> = (1..MOST_READERS).map(|_| readers.open(&layout, 0).unwrap()).collect();

@@ -3487,7 +3487,17 @@ async fn a_torrent_that_has_to_do_with_nobody_is_looked_at_all_the_same() {
     let leech = leeching.add(alone()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!((leech.stats().have, seed.stats().peers, seed.stats().uploaded), (0, 0, 0));
-    assert!(swarms.lock().unwrap().told.is_empty());
+    assert_eq!((seed.stats().known, swarms.lock().unwrap().told.len()), (0, 0));
+    // Whoever reads a file of one that has none of it is told that no more comes,
+    // and is not left waiting; of one that has it, it is read.
+    leech.stop().await;
+    let leech = leeching.add(Add { quiet: true, ..alone() }).await.unwrap();
+    let mut nothing = leech.stream(0).await.unwrap();
+    let unread = timeout(LONG, nothing.read(&mut [0; 16])).await.expect("in a minute").unwrap_err();
+    assert!(unread.to_string().contains("no more of it comes"), "{unread}");
+    let (mut all, mut read) = (seed.stream(1).await.unwrap(), Vec::new());
+    timeout(LONG, all.read_to_end(&mut read)).await.expect("in a minute").unwrap();
+    assert!(read == files[1].1);
     assert!(seed.announce().await.unwrap_err().contains("nobody"));
     assert!(seed.add_trackers(vec![vec![tracker]]).await.unwrap_err().contains("nobody"));
     // Its files are read again, and taken to another folder, as any torrent's are.
@@ -3508,7 +3518,9 @@ async fn a_torrent_that_has_to_do_with_nobody_is_looked_at_all_the_same() {
     leech.stop().await;
     let mut leech = leeching.add(alone()).await.unwrap();
     whole(&mut leech).await;
-    until(&mut seed, |stats| stats.uploaded == 290_000).await;
+    // And its tracker has heard of it, when it has answered.
+    let answered = |stats: &Stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. });
+    until(&mut seed, |stats| stats.uploaded == 290_000 && answered(stats)).await;
     assert!(!swarms.lock().unwrap().told.is_empty());
     for dir in [dir, leech_dir] {
         fs::remove_dir_all(dir).unwrap();

@@ -315,9 +315,10 @@ with `Start::Check`.
 
 **A torrent can be here and have to do with nobody.** Added so (`Add::quiet`), no
 tracker is asked or told of it, nobody of the DHT or near, and no web server; no peer
-is gone to, and one that comes is not answered. All else is as of any torrent: how it
-stands and how each of its files does is said, its files are read again, taken to
-another folder, chosen among and read from. It is what a client's stopped torrent is,
+is gone to, and one that comes is not answered, nor told that the torrent is here. All
+else is as of any torrent: how it stands and how each of its files does is said, its
+files are read again, taken to another folder, chosen among and read from, as much of
+them as is here: whoever reads on is told that no more comes, and does not wait. It is what a client's stopped torrent is,
 that is looked at still; to go on it is stopped and added without this, by its
 journal, which is at once. Its trackers are not its own meanwhile: none are listed,
 and nothing is done with them but to say so.

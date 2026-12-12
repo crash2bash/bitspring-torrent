@@ -1253,7 +1253,11 @@ impl Client {
             }
             torrents.insert(swarm, events.clone());
         }
-        self.shared.named().insert(mse::named(&swarm), swarm);
+        // One that has to do with nobody is not known by the name one that comes
+        // hidden asks for it by: it is not here, to whoever asks.
+        if !quiet {
+            self.shared.named().insert(mse::named(&swarm), swarm);
+        }
         // What it is, from the file it was added by or from what peers gave another time;
         // and with that, its disk.
         let off = Arc::new(AtomicBool::new(false));
@@ -2396,7 +2400,7 @@ impl Running {
     }
 
     fn in_the_dht(&self) -> bool {
-        self.shared.dht.is_some() && !self.kept_close()
+        self.shared.dht.is_some() && !self.kept_close() && !self.quiet
     }
 
     /// Has local discovery do for this torrent what it may: say that it is here once it
@@ -2468,6 +2472,7 @@ impl Running {
         let addr = normalised(addr);
         if self.passed_over(addr)
             || self.kept_close()
+            || self.quiet
             || self.no_use_going(addr)
             || self.came_forward.len() >= MOST_FORWARD
         {
@@ -2942,8 +2947,14 @@ impl Running {
                 let _ = answer.send(opened);
             }
             Ask::Read { reader, at, answer } => {
-                let picker = whole.torrent.picker();
-                let comes = |piece| picker.priority(piece) > SKIP;
+                let (picker, quiet) = (whole.torrent.picker(), self.quiet);
+                // What is not here comes if it is wanted, to one that has to do
+                // with somebody: whoever reads is not left waiting for what will not.
+                let comes = |piece| match picker.priority(piece) > SKIP {
+                    _ if quiet => Err(crate::stream::NOT_COMING),
+                    true => Ok(()),
+                    false => Err(crate::stream::NOT_WANTED),
+                };
                 let job = self.readers.read(&whole.info.layout, whole.torrent.have(), &reader, at, comes, answer);
                 if let Some(job) = job {
                     whole.ask(job);
@@ -2965,6 +2976,10 @@ impl Running {
 
     /// Peers were heard of: from a tracker or the user, or, as `hearsay`, from a peer.
     fn found(&mut self, peers: Vec<SocketAddr>, hearsay: bool) {
+        // One that has to do with nobody keeps nobody to go to, whoever tells of them.
+        if self.quiet {
+            return;
+        }
         for addr in peers {
             let addr = normalised(addr);
             // Ourselves, as every tracker that lists us tells of us: passed over.
@@ -3463,6 +3478,11 @@ impl Running {
     /// A peer and we have shaken hands, or it has and we are about to.
     fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
         let addr = normalised(addr);
+        // One that has to do with nobody says nothing to one that comes, not who it
+        // is either: it is let go as it would be were the torrent not here.
+        if self.quiet {
+            return;
+        }
         if theirs.peer_id == self.shared.peer_id {
             if we_went {
                 // Ourselves, by an address somebody gave us: not one to go to again,
