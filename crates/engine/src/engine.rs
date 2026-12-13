@@ -3321,7 +3321,9 @@ mod tests {
         engine.shutdown().await;
         drop(engine);
 
-        // The disk is there, and the file and the folder are not on it.
+        // The disk is there, with something else on it, and the file and the folder
+        // are not on it.
+        std::fs::write(disk.join("notes.txt"), b"not the torrents'").unwrap();
         std::fs::rename(disk.join("film.mkv"), elsewhere.join("film.mkv")).unwrap();
         std::fs::rename(&pack, elsewhere.join("Pack")).unwrap();
         let engine = Engine::start_with(paths(), alone).await.unwrap();

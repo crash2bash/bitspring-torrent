@@ -882,7 +882,7 @@
 <svelte:window {onkeydown} {onpaste} {oncontextmenu} />
 
 {#snippet stateMark(x: TorrentSummary)}
-  <span class="state {tone(x.state, x.away)}" title={x.away ? t("state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
+  <span class="state {tone(x.state, x.away)}" title={x.away ? t(x.files_gone ? "state.gone" : "state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
 {/snippet}
 
 <div
@@ -1098,7 +1098,7 @@
             {#if x.error}
               <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
               <!-- Of a disk that is away, in the person's words: it is waited for. -->
-              <span class="problem" class:waits={x.away} title={x.away ? t("away.waits") : x.error}>{x.away ? t("state.away") : x.error}</span>
+              <span class="problem" class:waits={x.away} title={x.away ? t(x.files_gone ? "away.gone" : "away.waits") : x.error}>{x.away ? t(x.files_gone ? "state.gone" : "state.away") : x.error}</span>
             {:else if x.holdup && x.upload_speed === 0}
               <!-- Why nothing is coming, where speeds of nothing would be. -->
               <span class="problem waits" title={t(`holdup.${x.holdup.why}`)}>{t(`holdup.${x.holdup.why}`)}</span>

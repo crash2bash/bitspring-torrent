@@ -1879,18 +1879,23 @@ pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
 }
 
 /// Of a torrent whose files are not where they are kept: whether the folder they were
-/// in is there, so that they were moved or deleted, and no disk is away. A torrent of
-/// one file (`one`) had it in `folder`; one of a folder of files had that folder in the
-/// one above it. Of one not known to be either, a disk that is away is what is said, as
-/// it was before this was looked at. One in a storage ([`torrent_drive::mount`]) is
-/// there while the storage is.
+/// in is there, with something in it, so that they were moved or deleted and no disk is
+/// away. A torrent of one file (`one`) had it in `folder`; one of a folder of files had
+/// that folder in the one above it. A folder with nothing in it is no sign: one by the
+/// name of a disk may be left where it was mounted, and a storage
+/// ([`torrent_drive::mount`]) whose card is out has nothing in it. Of a torrent not known
+/// to be either, and of what cannot be looked at, a disk that is away is what is said,
+/// as it was before this was looked at.
 pub(crate) fn kept_in_there(folder: &Path, one: Option<bool>) -> bool {
     let within = match one {
         Some(true) => Some(folder),
         Some(false) => folder.parent(),
         None => None,
     };
-    within.is_some_and(|within| torrent_drive::in_storage(within) || fs::metadata(within).is_ok_and(|is| is.is_dir()))
+    within.is_some_and(|within| match torrent_drive::anything_in_storage(within) {
+        Some(there) => there.unwrap_or(false),
+        None => fs::read_dir(within).is_ok_and(|mut in_it| in_it.next().is_some()),
+    })
 }
 
 /// Does something to the end, whether or not whoever asked waits for it.
@@ -2550,6 +2555,12 @@ mod tests {
         assert!(something_there(&full, None) && something_there(&full, Some(&full.join("a"))));
         assert!(!something_there(&empty, None) && !something_there(&dir.join("gone"), None));
         assert!(!something_there(&full, Some(&full.join("b"))) && !something_there(&full, Some(&full.join("a/b"))));
+        // Files gone from a folder that is there with something in it, of one file or of a
+        // folder of them; not from one with nothing in it, as where a disk was, nor from
+        // one that is not there, nor of a torrent not known to be either.
+        assert!(kept_in_there(&full, Some(true)) && kept_in_there(&full.join("named"), Some(false)));
+        assert!(!kept_in_there(&empty, Some(true)) && !kept_in_there(&empty.join("named"), Some(false)));
+        assert!(!kept_in_there(&dir.join("gone"), Some(true)) && !kept_in_there(&full, None));
         // What is kept in a folder that is not reached by name is not looked for by
         // name: whoever opens the files there says what is there, when it is asked.
         struct Says(Option<bool>);
@@ -2578,12 +2589,16 @@ mod tests {
         assert!(!something_there(&downloads, None));
         mount(Some(true));
         assert!(something_there(&downloads, None) && something_there(&downloads, Some(&downloads.join("a"))));
+        assert!(kept_in_there(&downloads, Some(true)) && kept_in_there(&downloads.join("named"), Some(false)));
         assert!(!something_there(&downloads, Some(&downloads.join("b"))));
         // With the card out, nothing is there; and what cannot be said is not that.
         mount(Some(false));
         assert!(!something_there(&downloads, None) && !something_there(&downloads, Some(&downloads.join("a"))));
+        // Nor are its files taken for gone from it, nor of one that cannot be looked at.
+        assert!(!kept_in_there(&downloads, Some(true)) && !kept_in_there(&downloads.join("named"), Some(false)));
         mount(None);
         assert!(something_there(&downloads, None) && something_there(&downloads, Some(&downloads.join("a"))));
+        assert!(!kept_in_there(&downloads, Some(true)));
         assert!(torrent_drive::unmount(&known_as).unwrap() && !something_there(&downloads, None));
         // A folder that may be gone into and not listed is not one with nothing in it.
         #[cfg(unix)]
