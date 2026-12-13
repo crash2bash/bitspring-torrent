@@ -165,12 +165,17 @@ public final class AppModel {
     public func refresh() async {
         do {
             let snap: Snapshot = try await backend.call("snapshot")
-            snapshot = snap
+            // Set only when it differs: every view that reads it is drawn again when it is set,
+            // even to the same.
+            if snap != snapshot { snapshot = snap }
             // A category or a tag that is no more narrows nothing.
             if let c = category, !renaming.contains(c), !snap.categories.contains(where: { $0.name == c }) { category = nil }
             if let t = tag, !snap.torrents.contains(where: { $0.tags.contains(t) }) { tag = nil }
-            history.append(SpeedSample(down: snap.session.downloadSpeed, up: snap.session.uploadSpeed))
-            if history.count > 60 { history.removeFirst(history.count - 60) }
+            var last = history
+            last.append(SpeedSample(down: snap.session.downloadSpeed, up: snap.session.uploadSpeed))
+            if last.count > 60 { last.removeFirst(last.count - 60) }
+            // A minute of nothing stays the same minute: the graph is not drawn again for it.
+            if last != history { history = last }
             // The first torrent, when nothing is picked yet, so the inspector is never empty
             // while there is something to show.
             if focus == nil || !snap.torrents.contains(where: { $0.id == focus }) {
@@ -206,7 +211,7 @@ public final class AppModel {
         }
         struct A: Encodable { let id: String }
         if let d: TorrentDetails = try? await backend.call("details", A(id: id)), d.summary.id == focus {
-            details = d
+            if d != details { details = d }
             showChoice(id)
         }
     }

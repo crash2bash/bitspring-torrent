@@ -115,15 +115,15 @@ private struct Instrument: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .lastTextBaseline) {
                     let big = bigFigure
+                    // No rolling digits, as in the session bar: a speed animated at every
+                    // change kept a third of a core busy drawing.
                     HStack(alignment: .lastTextBaseline, spacing: 5) {
                         Text(big.number)
                             .font(Look.font(.figuresBold, 50))
-                            .contentTransition(.numericText())
                         Text(big.unit)
                             .font(Look.font(.figures, 18))
                             .foregroundStyle(Look.mist)
                     }
-                    .animation(.smooth(duration: 0.4), value: big.number)
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 2) {
                         if t.state == .downloading, t.etaSecs != nil {

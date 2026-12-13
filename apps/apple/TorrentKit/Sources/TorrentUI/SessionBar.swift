@@ -47,14 +47,15 @@ struct SessionBar: View {
         let s = model.strings
         let parts = Format.speedParts(value, s)
         return VStack(alignment: .leading, spacing: 0) {
+            // The figures change as they are, with no rolling digits: a speed changes nearly
+            // every second, and each change animated was drawn again and again on the processor,
+            // about a third of a core for as long as the window is in sight.
             HStack(alignment: .lastTextBaseline, spacing: 3) {
                 Text("\(arrow) \(value > 0 ? parts.number : "0")")
                     .font(Look.font(.figuresBold, 17))
-                    .contentTransition(.numericText())
                 Text(parts.unit).font(Look.font(.figures, 12.5)).foregroundStyle(Look.mist)
             }
             .foregroundStyle(color)
-            .animation(.smooth(duration: 0.4), value: parts.number)
             Text(limit.map { s.t("mac.of", ["limit": Format.rate(UInt64($0), s)]) } ?? s.t("limit.none"))
                 .font(Look.font(.regular, 12))
                 .foregroundStyle(Look.mistDim)
