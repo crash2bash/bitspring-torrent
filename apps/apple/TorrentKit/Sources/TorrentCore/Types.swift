@@ -106,11 +106,21 @@ public struct TorrentSummary: Codable, Sendable, Hashable, Identifiable {
     /// It stands still because nothing of its files is where they are kept (a disk that is
     /// away); it is as it was by itself when they are back.
     public var away: Bool? = nil
+    /// Of one that is away: the folder its files were in is there, without them. They were
+    /// moved or deleted, and no disk is away.
+    public var filesGone: Bool? = nil
     /// The one reason nothing is coming in, when nothing is and it is downloading.
     public var holdup: Holdup? = nil
 
-    /// Its disk is away.
+    /// Its disk is away, or its files are gone from a disk that is there (`isGone`):
+    /// either way it waits for them.
     public var isAway: Bool { state == .error && away == true }
+
+    /// Its files are gone from where they were, and the disk they were on is there.
+    public var isGone: Bool { isAway && filesGone == true }
+
+    /// The words for why it waits, and the longer ones for pointing at it.
+    public var awayKey: (words: String, hint: String) { isGone ? ("state.gone", "away.gone") : ("state.away", "away.waits") }
 
     /// 0...1 of what is chosen for download.
     public var fraction: Double { totalBytes > 0 ? min(1, Double(progressBytes) / Double(totalBytes)) : 0 }

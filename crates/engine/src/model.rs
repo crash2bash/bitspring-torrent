@@ -179,6 +179,10 @@ pub struct TorrentSummary {
     /// are kept, having had something of them: a disk that is away. It is not stopped
     /// for that, has what it had, and is as it was by itself when they are there again.
     pub away: bool,
+    /// Of one that is `away`: the folder its files were in is there, without them. They
+    /// were moved or deleted, and no disk is away; it goes on all the same when they are
+    /// back.
+    pub files_gone: bool,
     /// Bytes downloaded and verified, of the files chosen for download.
     pub progress_bytes: u64,
     /// Size of what is chosen for download. Counted in whole pieces, so with only some files

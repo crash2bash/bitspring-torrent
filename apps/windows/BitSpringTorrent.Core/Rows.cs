@@ -122,7 +122,7 @@ public sealed class TorrentRow(string id) : Observable
         Away = t.IsAway;
         // Of a disk that is away, in the person's words: it is waited for. And why nothing
         // is coming, where speeds of nothing would be.
-        Problem = t.IsAway ? s.T("state.away")
+        Problem = t.IsAway ? s.T(t.AwayKeys.Words)
             : t.State == TorrentState.Error ? t.Error ?? s.T("state.error")
             : t.Holdup is { } holdup && t.UploadSpeed == 0 ? s.T("holdup." + holdup.Why)
             : "";

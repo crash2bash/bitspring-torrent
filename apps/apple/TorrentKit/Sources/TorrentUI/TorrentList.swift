@@ -108,7 +108,7 @@ private struct Row: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            StateGlyph(state: t.state, away: t.isAway)
+            StateGlyph(state: t.state, away: t.isAway, gone: t.isGone)
                 .frame(width: 18)
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Text(t.name)
@@ -130,7 +130,8 @@ private struct Row: View {
             figure(Format.percent(t.progressBytes, t.totalBytes)).frame(width: Columns.done, alignment: .trailing)
             if t.isAway {
                 // A disk that is away is waited for: nothing is wrong that is to be put right.
-                note(s.t("state.away"), Look.mist, help: s.t("away.waits"))
+                // Files gone from a disk that is there are waited for too, said as they are.
+                note(s.t(t.awayKey.words), Look.mist, help: s.t(t.awayKey.hint))
             } else if t.state == .error {
                 note(t.error ?? s.t("state.error"), Look.alarm, help: t.error ?? "")
             } else if let holdup = t.holdup, t.uploadSpeed == 0 {
@@ -190,6 +191,8 @@ struct StateGlyph: View {
     let state: TorrentState
     /// Its disk is away: it is waited for, and nothing is wrong that is to be put right.
     var away = false
+    /// Its files are gone from a disk that is there: waited for as well.
+    var gone = false
 
     var body: some View {
         Image(systemName: symbol)
@@ -198,6 +201,7 @@ struct StateGlyph: View {
     }
 
     private var symbol: String {
+        if gone { return "questionmark.folder" }
         if away { return "externaldrive.badge.xmark" }
         return switch state {
         case .downloading: "arrow.down"

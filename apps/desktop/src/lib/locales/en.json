@@ -318,6 +318,8 @@
   "state.moving": "Moving files",
   "state.away": "Disk not connected",
   "away.waits": "The files are not where they were kept: the disk is probably disconnected. The torrent carries on by itself when they are back.",
+  "state.gone": "Files not found",
+  "away.gone": "The folder is there, but the torrent's files are not in it: they were moved or deleted. The torrent carries on by itself when they are back, or move it to where they are now.",
   "holdup.no_peers": "No peers",
   "holdup.nobody_has_it": "No peer has the missing pieces",
   "holdup.all_choking": "Peers are not sending yet",

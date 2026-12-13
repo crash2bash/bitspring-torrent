@@ -203,6 +203,9 @@ export interface TorrentSummary {
   /** It stands still because nothing of its files is where they are kept (a disk that
    * is away); it is as it was by itself when they are back. */
   away?: boolean;
+  /** Of one that is away: the folder its files were in is there, without them. They were
+   * moved or deleted, and no disk is away. */
+  files_gone?: boolean;
   progress_bytes: number;
   total_bytes: number;
   /** Bytes given to others since the torrent was added, over every run. */

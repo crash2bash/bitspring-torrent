@@ -120,6 +120,9 @@ public sealed record TorrentSummary
     /// <summary>It stands still because nothing of its files is where they are kept (a disk
     /// that is away); it is as it was by itself when they are back.</summary>
     public bool Away { get; init; }
+    /// <summary>Of one that is away: the folder its files were in is there, without them.
+    /// They were moved or deleted, and no disk is away.</summary>
+    public bool FilesGone { get; init; }
     /// <summary>The one reason nothing is coming in, when nothing is and it is
     /// downloading.</summary>
     public Holdup? Holdup { get; init; }
@@ -127,6 +130,15 @@ public sealed record TorrentSummary
     /// <summary>Its disk is away.</summary>
     [JsonIgnore]
     public bool IsAway => State == TorrentState.Error && Away;
+
+    /// <summary>Its files are gone from where they were, and the disk they were on is
+    /// there.</summary>
+    [JsonIgnore]
+    public bool IsGone => IsAway && FilesGone;
+
+    /// <summary>The words for why it waits, and the longer ones for pointing at it.</summary>
+    [JsonIgnore]
+    public (string Words, string Hint) AwayKeys => IsGone ? ("state.gone", "away.gone") : ("state.away", "away.waits");
 
     /// <summary>0..1 of what is chosen for download.</summary>
     [JsonIgnore]

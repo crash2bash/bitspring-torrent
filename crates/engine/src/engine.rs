@@ -2584,6 +2584,7 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         state,
         error: t.error().or_else(|| stats.error.clone()),
         away: state == TorrentState::Error && t.away(),
+        files_gone: state == TorrentState::Error && t.files_gone(),
         progress_bytes: total_bytes - left,
         total_bytes,
         uploaded_bytes: stats.uploaded,
@@ -3271,6 +3272,7 @@ mod tests {
             engine.keep_order().await;
             let row = engine.snapshot().torrents.into_iter().next().unwrap();
             assert_eq!((row.state, row.away, row.progress_bytes), (TorrentState::Error, true, 300_000), "{:?}", row.error);
+            assert!(!row.files_gone);
             assert!(!engine.torrent(&made.id).unwrap().paused() && !disk.exists());
         }
         // It is back: the torrent seeds, which is when it is seen to have seeded enough.
@@ -3279,6 +3281,59 @@ mod tests {
         until("it to have seeded enough", || first(&engine) == Some((TorrentState::Completed, false))).await;
         let row = engine.snapshot().torrents.into_iter().next().unwrap();
         assert!(row.seeded_enough && row.error.is_none() && row.progress_bytes == 300_000, "{row:?}");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files taken from a disk that is there, a torrent's one file and a torrent's
+    /// folder: each waits for them as for a disk that is away, and is said to have its
+    /// files gone, not its disk. With the disk away as well, it is the disk that is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_gone_from_a_disk_that_is_there_are_not_said_to_be_on_a_disk_that_is_away() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-gone", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, disk, elsewhere) = (dir.join("state"), dir.join("disk"), dir.join("elsewhere"));
+        let pack = disk.join("Pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(disk.join("film.mkv"), vec![5; 300_000]).unwrap();
+        std::fs::write(pack.join("a.bin"), vec![6; 200_000]).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let rows = |e: &Engine| -> Vec<_> {
+            e.snapshot().torrents.into_iter().map(|t| (t.state, t.away, t.files_gone)).collect()
+        };
+
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        for path in [disk.join("film.mkv"), pack.clone()] {
+            let new = NewTorrent { path: path.to_string_lossy().into_owned(), seed: true, ..Default::default() };
+            engine.create_torrent(new).await.unwrap();
+        }
+        let seeding = (TorrentState::Seeding, false, false);
+        until("the files they were made of to be read", || rows(&engine) == [seeding, seeding]).await;
+        engine.shutdown().await;
+        drop(engine);
+
+        // The disk is there, and the file and the folder are not on it.
+        std::fs::rename(disk.join("film.mkv"), elsewhere.join("film.mkv")).unwrap();
+        std::fs::rename(&pack, elsewhere.join("Pack")).unwrap();
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        let gone = (TorrentState::Error, true, true);
+        until("both to stand still for their files", || rows(&engine) == [gone, gone]).await;
+        engine.keep_order().await;
+        assert_eq!(rows(&engine), [gone, gone]);
+        // And now the disk is away too.
+        std::fs::rename(&disk, dir.join("disk away")).unwrap();
+        engine.keep_order().await;
+        let away = (TorrentState::Error, true, false);
+        assert_eq!(rows(&engine), [away, away]);
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

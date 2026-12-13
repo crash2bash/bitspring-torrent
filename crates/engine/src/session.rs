@@ -221,6 +221,9 @@ pub(crate) struct Torrent {
     /// It stands still, and nothing of its files was where they are kept when that
     /// was last looked at ([`Session::come_back`]): a disk that is away.
     away: AtomicBool,
+    /// Of one that is away: the folder its files were in is there, without them. They
+    /// were moved or deleted, and no disk is away.
+    files_gone: AtomicBool,
     /// Its file, in the folder it is kept in, if it is a torrent of one file and not of
     /// a folder of them; and nothing here until it is known which it is.
     one_file: Mutex<Option<Option<PathBuf>>>,
@@ -280,6 +283,7 @@ impl Torrent {
             error: Mutex::default(),
             gone: AtomicBool::new(false),
             away: AtomicBool::new(false),
+            files_gone: AtomicBool::new(false),
             one_file: Mutex::default(),
             one_file_kept_as: Mutex::default(),
             sought: Mutex::default(),
@@ -319,6 +323,12 @@ impl Torrent {
         self.away.load(Ordering::Relaxed)
     }
 
+    /// Of one that is [`Torrent::away`]: the folder its files were in is there, and they
+    /// are not in it, so they were moved or deleted rather than on a disk that is away.
+    pub fn files_gone(&self) -> bool {
+        self.away() && self.files_gone.load(Ordering::Relaxed)
+    }
+
     /// How it stands: now, of one that is in the client; and of one that is not, or
     /// is being started or stopped at this moment, as it last stood, with nothing
     /// coming or going.
@@ -341,6 +351,12 @@ impl Torrent {
             false => "it is being started".to_owned(),
         });
         format!("the torrent is not to be had as it stands: {why}")
+    }
+
+    /// Whether it is a torrent of one file rather than of a folder of them, once that
+    /// is known: by whatever names its files are kept.
+    fn is_one_file(&self) -> Option<bool> {
+        self.one_file.lock().unwrap().as_ref().map(Option::is_some)
     }
 
     /// Its one file, where it is kept now, if that is what is looked for to tell
@@ -1212,28 +1228,31 @@ impl Session {
         let unknown = |torrent: &Torrent| torrent.one_file.lock().unwrap().is_none().then_some(torrent.hash);
         let places: Vec<_> = standing
             .iter()
-            .map(|(kept, torrent)| (kept.folder.clone(), torrent.mark(kept), unknown(torrent)))
+            .map(|(kept, torrent)| (kept.folder.clone(), torrent.mark(kept), unknown(torrent), torrent.is_one_file()))
             .collect();
         let described = self.state.join(KEPT);
         let looked = tokio::task::spawn_blocking(move || {
-            let look = |(folder, file, unknown): &(PathBuf, Option<PathBuf>, Option<InfoHash>)| {
+            let look = |(folder, file, unknown, one): &(PathBuf, Option<PathBuf>, Option<InfoHash>, Option<bool>)| {
                 let found = unknown.and_then(|hash| {
                     let named = torrent_drive::named(&described, hash);
                     torrent_drive::described(&described, hash).map(|info| one_file(&info, &named))
                 });
                 let file = file.clone().or_else(|| found.clone().flatten().map(|file| folder.join(file)));
-                (something_there(folder, file.as_deref()), found)
+                let there = something_there(folder, file.as_deref());
+                let one = one.or_else(|| found.as_ref().map(Option::is_some));
+                (there, !there && kept_in_there(folder, one), found)
             };
             places.iter().map(look).collect()
         });
-        let Ok::<Vec<(bool, Option<Option<PathBuf>>)>, _>(there) = looked.await else { return };
+        let Ok::<Vec<(bool, bool, Option<Option<PathBuf>>)>, _>(there) = looked.await else { return };
         // Each of them would write the whole list: it is written once, after them all.
         let mut many = None;
-        for ((kept, torrent), (there, found)) in standing.into_iter().zip(there) {
+        for ((kept, torrent), (there, gone, found)) in standing.into_iter().zip(there) {
             let folder = kept.folder.clone();
             if found.is_some() {
                 torrent.one_file.lock().unwrap().get_or_insert(found.flatten());
             }
+            torrent.files_gone.store(gone, Ordering::Relaxed);
             let was_away = torrent.away.swap(!there, Ordering::Relaxed);
             if was_away && there {
                 many.get_or_insert_with(|| self.many());
@@ -1455,6 +1474,11 @@ impl Session {
         if put.is_ok() || quiet || away {
             torrent.kept.lock().unwrap().paused = quiet;
         }
+        let gone = away && {
+            let (folder, one) = (torrent.kept().folder, torrent.is_one_file());
+            tokio::task::spawn_blocking(move || kept_in_there(&folder, one)).await.unwrap_or(false)
+        };
+        torrent.files_gone.store(gone, Ordering::Relaxed);
         torrent.away.store(away, Ordering::Relaxed);
         *torrent.error.lock().unwrap() = put.clone().err();
         put
@@ -1852,6 +1876,21 @@ pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
         Some(file) => fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true),
         None => fs::read_dir(folder).map_or_else(|error| !not_there(&error), |mut in_it| in_it.next().is_some()),
     }
+}
+
+/// Of a torrent whose files are not where they are kept: whether the folder they were
+/// in is there, so that they were moved or deleted, and no disk is away. A torrent of
+/// one file (`one`) had it in `folder`; one of a folder of files had that folder in the
+/// one above it. Of one not known to be either, a disk that is away is what is said, as
+/// it was before this was looked at. One in a storage ([`torrent_drive::mount`]) is
+/// there while the storage is.
+pub(crate) fn kept_in_there(folder: &Path, one: Option<bool>) -> bool {
+    let within = match one {
+        Some(true) => Some(folder),
+        Some(false) => folder.parent(),
+        None => None,
+    };
+    within.is_some_and(|within| torrent_drive::in_storage(within) || fs::metadata(within).is_ok_and(|is| is.is_dir()))
 }
 
 /// Does something to the end, whether or not whoever asked waits for it.
