@@ -1,0 +1,1 @@
+{"torrents":{"0":{"info_hash":"ff01542c569421e3e826415294f1e6fc532cdc18","trackers":["http://127.0.0.1:1/first","http://127.0.0.1:1/second","http://127.0.0.1:1/third"],"tracker_tiers":[0,0,1],"web_seeds":[],"output_folder":"{FILES}","only_files":null,"is_paused":true}}}

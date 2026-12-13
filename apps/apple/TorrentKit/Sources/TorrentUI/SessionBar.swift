@@ -68,12 +68,14 @@ struct SessionBar: View {
         let s = model.strings
         return HStack(spacing: 16) {
             HStack(spacing: 7) {
-                let open = session?.listenPort != nil && session?.providerNat != true
+                // With the one network everything goes by away, there is no port to come to.
+                let away = session?.networkAway == true
+                let open = session?.listenPort != nil && session?.providerNat != true && !away
                 Circle().fill(open ? Look.patina : Look.mistDim).frame(width: 7, height: 7)
                     .shadow(color: open ? Look.patina.opacity(0.7) : .clear, radius: 4)
-                Text(session?.listenPort.map { s.t("status.port", ["port": $0]) } ?? s.t("status.noPort"))
+                Text(away ? s.t("status.networkAway") : session?.listenPort.map { s.t("status.port", ["port": $0]) } ?? s.t("status.noPort"))
             }
-            .help(session?.providerNat == true ? s.t("status.providerNatHint") : "")
+            .help(session?.networkAway == true ? s.t("status.networkAwayHint") : session?.providerNat == true ? s.t("status.providerNatHint") : "")
             if dht, let nodes = session?.dhtNodes {
                 Text(s.plural("status.dht", nodes))
             }

@@ -58,6 +58,11 @@
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
+//!
+//! `bst own ...` runs one torrent on the driver of our own engine alone, with none of the
+//! app's layer over it: see `own.rs`.
+
+mod own;
 
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
@@ -86,6 +91,10 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+
+    if std::env::args().nth(1).as_deref() == Some("own") {
+        return own::run(std::env::args().skip(2)).await;
+    }
 
     let mut state = std::env::temp_dir().join("bst-state");
     let mut downloads = std::env::temp_dir().join("bst-downloads");
@@ -428,7 +437,7 @@ async fn main() -> anyhow::Result<()> {
         if announce_after.is_some_and(|secs| started.elapsed() >= Duration::from_secs(secs)) {
             announce_after = None;
             for t in &snap.torrents {
-                println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None)?, t.name);
+                println!("asked by hand: {} tracker(s) of {} will be asked", engine.announce(&t.id, None).await?, t.name);
             }
         }
         for notice in engine.take_notices() {
@@ -483,7 +492,7 @@ async fn main() -> anyhow::Result<()> {
             );
         }
         for t in &snap.torrents {
-            if show_trackers && let Ok(details) = engine.details(&t.id) {
+            if show_trackers && let Ok(details) = engine.details(&t.id).await {
                 // When each is asked next changes every second; that is printed, not waited for.
                 let still = |rows: &[TrackerEntry]| rows.iter().cloned().map(|r| TrackerEntry { next_in_secs: None, ..r }).collect::<Vec<_>>();
                 if trackers_told.get(&t.id).is_none_or(|was| still(was) != still(&details.trackers)) {
@@ -494,7 +503,7 @@ async fn main() -> anyhow::Result<()> {
                     trackers_told.insert(t.id.clone(), details.trackers);
                 }
             }
-            if show_web_seeds && let Ok(details) = engine.details(&t.id) {
+            if show_web_seeds && let Ok(details) = engine.details(&t.id).await {
                 // What each has given grows all the time; that is printed, not waited for.
                 let still = |rows: &[torrent_engine::WebSeedEntry]| rows.iter().cloned().map(|r| torrent_engine::WebSeedEntry { downloaded_bytes: 0, ..r }).collect::<Vec<_>>();
                 if web_seeds_told.get(&t.id).is_none_or(|was| still(was) != still(&details.web_seeds)) {
@@ -505,7 +514,7 @@ async fn main() -> anyhow::Result<()> {
                     web_seeds_told.insert(t.id.clone(), details.web_seeds);
                 }
             }
-            if show_map && let Ok(details) = engine.details(&t.id) {
+            if show_map && let Ok(details) = engine.details(&t.id).await {
                 let chosen = map_line(&t.pieces, &[], 1);
                 let whole = map_line(&details.pieces, &details.pieces_chosen, 5);
                 if maps_told.get(&t.id).is_none_or(|(a, b)| *a != chosen || *b != whole) {

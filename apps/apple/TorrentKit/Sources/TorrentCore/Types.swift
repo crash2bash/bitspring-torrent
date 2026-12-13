@@ -103,9 +103,26 @@ public struct TorrentSummary: Codable, Sendable, Hashable, Identifiable {
     public var inOrder: Bool
     public var check: CheckResult?
     public var moving: MoveView?
+    /// It stands still because nothing of its files is where they are kept (a disk that is
+    /// away); it is as it was by itself when they are back.
+    public var away: Bool? = nil
+    /// The one reason nothing is coming in, when nothing is and it is downloading.
+    public var holdup: Holdup? = nil
+
+    /// Its disk is away.
+    public var isAway: Bool { state == .error && away == true }
 
     /// 0...1 of what is chosen for download.
     public var fraction: Double { totalBytes > 0 ? min(1, Double(progressBytes) / Double(totalBytes)) : 0 }
+}
+
+/// Why nothing is coming to a torrent that is downloading. `why` is one of `no_peers`,
+/// `nobody_has_it`, `all_choking`, `peers_silent`, and has its words by `holdup.<why>`;
+/// one that is not known yet is no reason not to read the rest.
+public struct Holdup: Codable, Sendable, Hashable {
+    public var why: String
+    /// The pieces no peer has, or the peers that do not send or answer; 0 of nobody.
+    public var count: UInt32
 }
 
 public enum MediaKind: String, Codable, Sendable { case video, audio }
@@ -203,6 +220,9 @@ public struct SessionSummary: Codable, Sendable, Hashable {
     public var ownAddresses: [OwnAddress]
     public var peersPassedOver: UInt64
     public var providerNat: Bool
+    /// The one network everything goes by is away: nothing is sent, nobody can come.
+    /// (Nothing, from an engine that has no such rule.)
+    public var networkAway: Bool? = nil
 }
 
 public struct Category: Codable, Sendable, Hashable, Identifiable {
@@ -363,6 +383,8 @@ public struct Settings: Codable, Sendable, Hashable {
     public var seedInBackground: Bool
     public var peersPerTorrent: Int?
     public var proxy: String?
+    /// Everything goes by this network and no other (a VPN's, by the system's name for it).
+    public var network: String? = nil
     public var videoPlayer: String?
 
     // Optionals are written as null, not left out: the engine reads a missing one as its
@@ -393,6 +415,7 @@ public struct Settings: Codable, Sendable, Hashable {
         try c.encode(seedInBackground, forKey: .seedInBackground)
         try c.encode(peersPerTorrent, forKey: .peersPerTorrent)
         try c.encode(proxy, forKey: .proxy)
+        try c.encode(network, forKey: .network)
         try c.encode(videoPlayer, forKey: .videoPlayer)
     }
 }

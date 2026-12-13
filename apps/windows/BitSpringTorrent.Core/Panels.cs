@@ -95,9 +95,10 @@ public sealed class InspectorPanel : Observable
         Size = Format.Size(t.TotalBytes, s);
         Files = d != null ? s.Plural("add.files", d.Files.Count) : "";
         Private = d?.Private ?? false;
-        Tone = Tones.Of(t.State);
+        Tone = t.IsAway ? Tone.Idle : Tones.Of(t.State);
         Running = t.State.IsRunning();
-        StateWords = t.State == TorrentState.Downloading && t.InOrder ? s.T("mac.inOrder")
+        StateWords = t.IsAway ? s.T("state.away")
+            : t.State == TorrentState.Downloading && t.InOrder ? s.T("mac.inOrder")
             : t.State == TorrentState.Moving && t.Moving is { } m ? s.T("move.running", ("percent", Format.Percent(m.MovedBytes, m.TotalBytes)), ("moved", Format.Size(m.MovedBytes, s)), ("total", Format.Size(m.TotalBytes, s)))
             : s.T("state." + StateKey(t.State));
         Peers = Running ? s.T("mac.peersOf", ("connected", t.PeersConnected), ("seen", Math.Max(t.PeersSeen, t.PeersConnected))) : "";
@@ -116,7 +117,13 @@ public sealed class InspectorPanel : Observable
 
         PlayFile = d?.PlayFile;
         CanWatch = d is { PlayFile: { } pf } && d.Files.FirstOrDefault(f => f.Index == pf)?.Kind == MediaKind.Video;
-        if (t.State == TorrentState.Error && t.Error != null)
+        if (t.IsAway)
+        {
+            // A disk that is away is waited for: nothing is wrong that is to be put right.
+            Promise = s.T("away.waits");
+            PromiseAlarm = false;
+        }
+        else if (t.State == TorrentState.Error && t.Error != null)
         {
             Promise = t.Error;
             PromiseAlarm = true;
@@ -124,9 +131,13 @@ public sealed class InspectorPanel : Observable
         else
         {
             PromiseAlarm = false;
-            Promise = t.InOrder && t.State is TorrentState.Downloading or TorrentState.Paused && d is { PlayFile: { } file } && Ahead(d, file) is > 0.005 and var ahead
+            // Why nothing is coming, if nothing is: after how much of a film is there, which
+            // is then all there is of it for now.
+            var holdup = t.Holdup is { } held ? s.T("holdup." + held.Why) : "";
+            var there = t.InOrder && t.State is TorrentState.Downloading or TorrentState.Paused && d is { PlayFile: { } file } && Ahead(d, file) is > 0.005 and var ahead
                 ? s.T("mac.ahead", ("percent", $"{(int)(ahead * 100)} %"))
                 : "";
+            Promise = there.Length > 0 && holdup.Length > 0 ? $"{there}. {holdup}" : there + holdup;
         }
 
         FilesCount = d != null ? d.Files.Count.ToString() : "";
@@ -255,8 +266,9 @@ public sealed class SessionPanel : Observable
         (Up, UpUnit) = Parts(x.UploadSpeed, s);
         DownOf = x.DownloadLimit is { } dl ? s.T("mac.of", ("limit", Format.Rate(dl, s))) : s.T("limit.none");
         UpOf = x.UploadLimit is { } ul ? s.T("mac.of", ("limit", Format.Rate(ul, s))) : s.T("limit.none");
-        Port = x.ListenPort is { } p ? s.T("status.port", ("port", p)) : s.T("status.noPort");
-        PortOpen = x.ListenPort != null && !x.ProviderNat;
+        // With the one network everything goes by away, there is no port to come to.
+        Port = x.NetworkAway ? s.T("status.networkAway") : x.ListenPort is { } p ? s.T("status.port", ("port", p)) : s.T("status.noPort");
+        PortOpen = x.ListenPort != null && !x.ProviderNat && !x.NetworkAway;
         Dht = x.DhtNodes is { } n ? s.Plural("status.dht", n) : "";
         Peers = s.Plural("status.peers", (int)x.PeersConnected);
         Second = x.AltLimits;

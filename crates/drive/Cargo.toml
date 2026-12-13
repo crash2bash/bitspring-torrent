@@ -1,0 +1,45 @@
+[package]
+name = "torrent-drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What drives BitSpring Torrent's own BitTorrent: the sockets, the files and the clock that torrent-core has none of"
+publish = false
+
+[dependencies]
+torrent-core = { path = "../core" }
+# The sockets and the clock. Files are read and written on a thread of their own, with no
+# runtime between them and the disk.
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "macros"] }
+thiserror = "2"
+# A port that every client on a machine binds at once, for local discovery: what the
+# standard library's sockets have no way to ask for. (tokio is built on it already.)
+socket2 = { version = "0.6", features = ["all"] }
+# Trackers over HTTPS. Who a server is believed to be is the system's own affair: its
+# store of authorities and its rules, not a list carried along and grown stale.
+tokio-rustls = "0.26"
+rustls-platform-verifier = "0.7"
+
+# A file is opened under a folder that is open, by the name it has there and not by a
+# way to it that may by then lead elsewhere: what the standard library has no way to
+# ask for. (It is built already, for what the others here are built on.)
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+# The number the system knows a network by, for a socket that is to be held to it: what
+# neither the standard library nor the two above have. (It is built already.)
+libc = "0.2"
+
+# The networks of the machine and their addresses, for the same on Windows, where a
+# socket is held to a network by an address of it. (It is built already.)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
+[dev-dependencies]
+# A key and a certificate made anew for each run of the test of trackers over TLS.
+aws-lc-rs = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

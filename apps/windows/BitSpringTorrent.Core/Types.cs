@@ -69,6 +69,18 @@ public sealed record CheckResult
     public List<string> LostNames { get; init; } = [];
 }
 
+/// <summary>Why nothing is coming to a torrent that is downloading. <c>Why</c> is one of
+/// <c>no_peers</c>, <c>nobody_has_it</c>, <c>all_choking</c>, <c>peers_silent</c>, and has
+/// its words by <c>holdup.&lt;why&gt;</c>; one that is not known yet is no reason not to read
+/// the rest.</summary>
+public sealed record Holdup
+{
+    public string Why { get; init; } = "";
+    /// <summary>The pieces no peer has, or the peers that do not send or answer; 0 of
+    /// nobody.</summary>
+    public uint Count { get; init; }
+}
+
 /// <summary>One row of the list.</summary>
 public sealed record TorrentSummary
 {
@@ -105,6 +117,16 @@ public sealed record TorrentSummary
     public bool InOrder { get; init; }
     public CheckResult? Check { get; init; }
     public MoveView? Moving { get; init; }
+    /// <summary>It stands still because nothing of its files is where they are kept (a disk
+    /// that is away); it is as it was by itself when they are back.</summary>
+    public bool Away { get; init; }
+    /// <summary>The one reason nothing is coming in, when nothing is and it is
+    /// downloading.</summary>
+    public Holdup? Holdup { get; init; }
+
+    /// <summary>Its disk is away.</summary>
+    [JsonIgnore]
+    public bool IsAway => State == TorrentState.Error && Away;
 
     /// <summary>0..1 of what is chosen for download.</summary>
     [JsonIgnore]
@@ -236,6 +258,9 @@ public sealed record SessionSummary
     public List<OwnAddress> OwnAddresses { get; init; } = [];
     public ulong PeersPassedOver { get; init; }
     public bool ProviderNat { get; init; }
+    /// <summary>The one network everything goes by is away: nothing is sent, nobody can
+    /// come.</summary>
+    public bool NetworkAway { get; init; }
 }
 
 public sealed record Category
@@ -366,6 +391,9 @@ public sealed record Settings
     public bool SeedInBackground { get; init; }
     public int? PeersPerTorrent { get; init; }
     public string? Proxy { get; init; }
+    /// <summary>Everything goes by this network and no other (a VPN's, by the system's
+    /// name for it).</summary>
+    public string? Network { get; init; }
     public string? VideoPlayer { get; init; }
 }
 

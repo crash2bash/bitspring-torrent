@@ -82,6 +82,10 @@ pub struct Settings {
     pub peers_per_torrent: Option<usize>,
     /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
     pub proxy: Option<String>,
+    /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
+    /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,
+    /// nobody can come and nothing is asked of the web; torrents go on when it is back.
+    pub network: Option<String>,
     /// The program a video is played in while it downloads (it is started with the stream's
     /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
     /// this; starting the player is the app's business.
@@ -115,6 +119,7 @@ impl Default for Settings {
             seed_in_background: false,
             peers_per_torrent: None,
             proxy: None,
+            network: None,
             video_player: None,
         }
     }
@@ -172,11 +177,6 @@ impl Settings {
         true
     }
 
-    /// What of a torrent's tiers of trackers is asked.
-    pub(crate) fn tracker_tiers(&self) -> librqbit::TrackerTiers {
-        librqbit::TrackerTiers { every_tracker: self.announce_every_tracker, every_tier: self.announce_every_tier }
-    }
-
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
     pub fn speed_limits(&self) -> [Option<u32>; 2] {
         if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
@@ -191,8 +191,16 @@ impl Settings {
             || self.dht != new.dht
             || self.local_discovery != new.local_discovery
             || self.local_trackers != new.local_trackers
+            || self.announce_every_tracker != new.announce_every_tracker
+            || self.announce_every_tier != new.announce_every_tier
             || self.peers_per_torrent != new.peers_per_torrent
             || self.proxy != new.proxy
+            || self.network() != new.network()
+    }
+
+    /// The one network everything goes by, if one is named.
+    pub fn network(&self) -> Option<&str> {
+        self.network.as_deref().map(str::trim).filter(|name| !name.is_empty())
     }
 }
 
@@ -218,7 +226,9 @@ mod tests {
         // As qBittorrent asks them: every tier, one tracker of each.
         let s: Settings = serde_json::from_str(r#"{"download_folder": "/d", "local_trackers": true}"#).unwrap();
         assert!(s.local_trackers && s.announce_every_tier && !s.announce_every_tracker);
-        assert_eq!(s.tracker_tiers(), librqbit::TrackerTiers::default());
+        // Which is what the engine underneath does unless told otherwise.
+        let tiers = torrent_drive::Tiers { every_tracker: s.announce_every_tracker, every_tier: s.announce_every_tier };
+        assert_eq!(tiers, torrent_drive::Tiers::default());
     }
 
     #[test]

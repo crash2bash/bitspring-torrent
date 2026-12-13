@@ -732,7 +732,7 @@
   async function ready(id: string, file: number): Promise<boolean> {
     const d = details?.summary.id === id ? details : await api.details(id);
     // Only files chosen for download are offered; leaving one out means "do not fetch this".
-    if (!d.files[file]?.included) return false;
+    if (!d.files.find((f) => f.index === file)?.included) return false;
     // Whatever the queue says: somebody is waiting to watch.
     await api.startNow([id]);
     return true;
@@ -882,7 +882,7 @@
 <svelte:window {onkeydown} {onpaste} {oncontextmenu} />
 
 {#snippet stateMark(x: TorrentSummary)}
-  <span class="state {tone(x.state)}" title={t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
+  <span class="state {tone(x.state, x.away)}" title={x.away ? t("state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
 {/snippet}
 
 <div
@@ -1093,13 +1093,18 @@
               {/if}
             </span>
             <span class="size figures">{size(x.total_bytes)}</span>
-            <span class="map"><PieceMap pieces={x.pieces} fraction={x.total_bytes > 0 ? x.progress_bytes / x.total_bytes : 0} tone={tone(x.state)} label={t("map.label", { percent: percent(x.progress_bytes, x.total_bytes) })} /></span>
+            <span class="map"><PieceMap pieces={x.pieces} fraction={x.total_bytes > 0 ? x.progress_bytes / x.total_bytes : 0} tone={tone(x.state, x.away)} label={t("map.label", { percent: percent(x.progress_bytes, x.total_bytes) })} /></span>
             <span class="pct figures">{percent(x.progress_bytes, x.total_bytes)}</span>
             {#if x.error}
               <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
-              <span class="problem" title={x.error}>{x.error}</span>
+              <!-- Of a disk that is away, in the person's words: it is waited for. -->
+              <span class="problem" class:waits={x.away} title={x.away ? t("away.waits") : x.error}>{x.away ? t("state.away") : x.error}</span>
+            {:else if x.holdup && x.upload_speed === 0}
+              <!-- Why nothing is coming, where speeds of nothing would be. -->
+              <span class="problem waits" title={t(`holdup.${x.holdup.why}`)}>{t(`holdup.${x.holdup.why}`)}</span>
             {:else}
-              <span class="down figures">{speed(x.download_speed)}</span>
+              <!-- One that gives while nothing comes keeps its speeds, and says why by the one that is nothing. -->
+              <span class="down figures" title={x.holdup ? t(`holdup.${x.holdup.why}`) : undefined}>{speed(x.download_speed)}</span>
               <span class="up figures">{speed(x.upload_speed)}</span>
               <span class="eta figures">{eta(x.eta_secs)}</span>
               <span class="peers figures">{x.peers_connected || ""}</span>
@@ -1110,7 +1115,7 @@
                 {#if x.download_speed > 0}<span class="down">↓ {speed(x.download_speed)}</span>{/if}
                 {#if x.upload_speed > 0 && x.download_speed === 0}<span class="up">↑ {speed(x.upload_speed)}</span>{/if}
                 {#if x.eta_secs != null}<span>{eta(x.eta_secs)}</span>{/if}
-                {#if x.download_speed === 0 && x.upload_speed === 0}<span>{t(`state.${x.state}`)}</span>{/if}
+                {#if x.download_speed === 0 && x.upload_speed === 0 && !x.error && !x.holdup}<span>{t(`state.${x.state}`)}</span>{/if}
               </span>
             </span>
           </div>
@@ -1188,6 +1193,7 @@
       <!-- Where the world sees us: the first address of the internet known (IPv4 if any). -->
       {@const outside = snap.session.own_addresses.find((a) => !a.inner)}
       {#if outside}<span class="wide-only own" title={ownTitle(snap.session)}>{t("status.ip", { ip: outside.ip })}</span>{/if}
+      {#if snap.session.network_away}<span class="nat" title={t("status.networkAwayHint")}>{t("status.networkAway")}</span>{/if}
       {#if snap.session.provider_nat}<span class="wide-only nat" title={t("status.providerNatHint")}><span class="long">{t("status.providerNat")}</span><span class="short" aria-hidden="true">NAT</span></span>{/if}
     {/if}
   </footer>
@@ -1708,6 +1714,10 @@
     white-space: nowrap;
     color: var(--alarm);
     font-size: var(--t-sm);
+  }
+  /* Nothing is wrong that the person has to put right: it waits. */
+  .problem.waits {
+    color: color-mix(in srgb, var(--porcelain) 62%, var(--slate-800));
   }
   .size,
   .pct,

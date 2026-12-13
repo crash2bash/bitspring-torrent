@@ -79,7 +79,7 @@ async fn a_torrent_from_magnet_link_to_removal() {
     until("the subtitles to arrive", || engine.snapshot().torrents[0].state == TorrentState::Seeding).await;
     let on_disk = elsewhere.join("Sintel").join("Sintel.ru.srt");
     assert!(on_disk.metadata().unwrap().len() > 1000);
-    let details = engine.details(SINTEL_ID).unwrap();
+    let details = engine.details(SINTEL_ID).await.unwrap();
     assert_eq!(details.files.iter().filter(|f| f.included).map(|f| f.index).collect::<Vec<_>>(), vec![subtitles]);
     assert!(details.files[subtitles].progress_bytes == details.files[subtitles].length);
     assert!(!details.trackers.is_empty());
@@ -88,14 +88,23 @@ async fn a_torrent_from_magnet_link_to_removal() {
     // Asking for more: the torrent goes back to downloading.
     let poster = details.files.iter().find(|f| f.path == "poster.jpg").unwrap().index;
     engine.set_files(SINTEL_ID, vec![subtitles, poster]).await.unwrap();
-    until("the poster to arrive", || {
-        let d = engine.details(SINTEL_ID).unwrap();
-        d.files[poster].progress_bytes == d.files[poster].length
-    })
-    .await;
+    let arrived = async {
+        loop {
+            let d = engine.details(SINTEL_ID).await.unwrap();
+            if d.files[poster].progress_bytes == d.files[poster].length {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(120), arrived).await.expect("waited too long for the poster to arrive");
 
-    // A stream of a file nobody asked to download: the address answers, and reading the film's
-    // first bytes makes the engine fetch them.
+    // A file nobody asked to download is not read: the apps offer to play only those chosen,
+    // leaving one out meaning "do not fetch this".
+    assert!(engine.open_stream(SINTEL_ID, film).await.is_err(), "a file that is not chosen is not read");
+    // Chosen, it is: the address answers, and reading the film's first bytes makes the engine
+    // fetch them before the rest.
+    engine.set_files(SINTEL_ID, vec![subtitles, poster, film]).await.unwrap();
     let url = engine.stream_url(SINTEL_ID, film).unwrap().unwrap();
     assert!(url.starts_with("http://127.0.0.1:") && url.ends_with("/Sintel.mp4"), "{url}");
     let (mut stream, len) = engine.open_stream(SINTEL_ID, film).await.unwrap();
@@ -111,11 +120,11 @@ async fn a_torrent_from_magnet_link_to_removal() {
     // How it is to be treated: a limit of its own, a priority, a file to fetch before the rest.
     engine.set_torrent_limits(SINTEL_ID, Some(256 * 1024), None).unwrap();
     engine.set_priority(SINTEL_ID, Priority::High).unwrap();
-    engine.set_file_priority(SINTEL_ID, &[film], Priority::High).unwrap();
-    assert!(engine.set_file_priority(SINTEL_ID, &[999], Priority::High).is_err(), "no such file");
+    engine.set_file_priority(SINTEL_ID, &[film], Priority::High).await.unwrap();
+    assert!(engine.set_file_priority(SINTEL_ID, &[999], Priority::High).await.is_err(), "no such file");
     let row = engine.snapshot().torrents.into_iter().next().unwrap();
     assert_eq!((row.priority, row.download_limit, row.upload_limit), (Priority::High, Some(256 * 1024), None));
-    assert_eq!(engine.details(SINTEL_ID).unwrap().files[film].priority, Priority::High);
+    assert_eq!(engine.details(SINTEL_ID).await.unwrap().files[film].priority, Priority::High);
 
     // Stopping and starting.
     engine.pause(SINTEL_ID).await.unwrap();
@@ -131,7 +140,7 @@ async fn a_torrent_from_magnet_link_to_removal() {
     assert_eq!(row.output_folder, elsewhere.join("Sintel").to_string_lossy());
     // And treats it as it was told to.
     assert_eq!((row.priority, row.download_limit), (Priority::High, Some(256 * 1024)));
-    assert_eq!(engine.details(SINTEL_ID).unwrap().files[film].priority, Priority::High);
+    assert_eq!(engine.details(SINTEL_ID).await.unwrap().files[film].priority, Priority::High);
 
     // With one download at a time and nothing ahead of it, it runs; it waits when there
     // is no place at all... which no setting says, so: one place, and it has it.
@@ -151,6 +160,6 @@ async fn a_torrent_from_magnet_link_to_removal() {
     engine.remove(SINTEL_ID, true).await.unwrap();
     assert!(engine.snapshot().torrents.is_empty());
     assert!(!on_disk.exists(), "the files went with it");
-    assert!(engine.details(SINTEL_ID).is_err());
+    assert!(engine.details(SINTEL_ID).await.is_err());
     engine.shutdown().await;
 }

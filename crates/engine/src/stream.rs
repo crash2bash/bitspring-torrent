@@ -7,7 +7,7 @@
 //! at start, so a web page open in a browser on the same machine cannot guess its way to a
 //! file (it knows neither the port nor the key).
 
-use std::{io::SeekFrom, net::SocketAddr, str::FromStr};
+use std::{io::SeekFrom, net::SocketAddr, sync::Arc};
 
 use anyhow::Context;
 use axum::{
@@ -18,14 +18,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use librqbit::{
-    api::{Api, TorrentIdOrHash},
-    dht::Id20,
-};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use torrent_core::ids;
 
-use crate::settings::random_u64;
+use crate::{session::Session, settings::random_u64};
 
 pub(crate) struct StreamServer {
     addr: SocketAddr,
@@ -47,18 +44,18 @@ impl Drop for StreamServer {
 
 #[derive(Clone)]
 struct Shared {
-    api: Api,
+    session: Arc<Session>,
     key: String,
 }
 
-pub(crate) async fn serve(api: Api) -> anyhow::Result<StreamServer> {
+pub(crate) async fn serve(session: Arc<Session>) -> anyhow::Result<StreamServer> {
     let key = format!("{:016x}{:016x}", random_u64(), random_u64());
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.context("binding the stream endpoint")?;
     let addr = listener.local_addr()?;
     let app = Router::new()
         .route("/{key}/{id}/{file}", get(stream_file))
         .route("/{key}/{id}/{file}/{name}", get(stream_file))
-        .with_state(Shared { api, key: key.clone() });
+        .with_state(Shared { session, key: key.clone() });
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("stream endpoint stopped: {e}");
@@ -74,20 +71,26 @@ async fn stream_file(State(s): State<Shared>, Path(parts): Path<Vec<String>>, he
     if *key != s.key {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let (Ok(hash), Ok(file)) = (Id20::from_str(id), file.parse::<usize>()) else {
+    let hash = (id.len() == 40).then(|| ids::from_hex::<20>(id)).flatten();
+    let (Some(torrent), Ok(file)) = (hash.and_then(|hash| s.session.get(&hash)), file.parse::<usize>()) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let id = TorrentIdOrHash::Hash(hash);
-
-    let mut stream = match s.api.api_stream(id, file).await {
-        Ok(stream) => stream,
-        Err(e) => return (StatusCode::NOT_FOUND, format!("{e:#}")).into_response(),
+    let opened = torrent
+        .asked(async |h| {
+            let name = h.info().await.ok().and_then(|info| info.files.get(file)?.path.last().cloned());
+            h.stream(file).await.map(|stream| (stream, name))
+        })
+        .await;
+    let (mut stream, name) = match opened {
+        Some(Ok(opened)) => opened,
+        Some(Err(why)) => return (StatusCode::NOT_FOUND, why).into_response(),
+        None => return (StatusCode::NOT_FOUND, "the torrent is not to be had as it stands").into_response(),
     };
     let len = stream.len();
 
     let mut out = HeaderMap::new();
     out.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-    if let Ok(mime) = s.api.torrent_file_mime_type(id, file) {
+    if let Some(mime) = name.as_deref().and_then(mime_of) {
         out.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     }
 
@@ -134,6 +137,37 @@ fn parse_range(header: &str, len: u64) -> Option<(u64, u64)> {
     (first <= last).then_some((first, last))
 }
 
+/// What a player is told a file is, by its name: of what is played, and of what goes
+/// with it.
+fn mime_of(name: &str) -> Option<&'static str> {
+    let (_, extension) = name.rsplit_once('.')?;
+    Some(match extension.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "avi" => "video/x-msvideo",
+        "mov" => "video/quicktime",
+        "ts" | "m2ts" => "video/mp2t",
+        "mpg" | "mpeg" => "video/mpeg",
+        "wmv" => "video/x-ms-wmv",
+        "flv" => "video/x-flv",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" | "m4b" => "audio/mp4",
+        "aac" => "audio/aac",
+        "flac" => "audio/flac",
+        "ogg" | "oga" => "audio/ogg",
+        "opus" => "audio/opus",
+        "wav" => "audio/wav",
+        "srt" => "application/x-subrip",
+        "vtt" => "text/vtt",
+        "jpg" | "jpeg" => "image/jpeg",
+        "png" => "image/png",
+        "txt" | "nfo" => "text/plain",
+        _ => return None,
+    })
+}
+
 /// A file name as one path segment of a URL.
 fn encode_segment(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -163,6 +197,14 @@ mod tests {
         assert_eq!(parse_range("bytes=0-1,5-9", 1000), None);
         assert_eq!(parse_range("items=0-1", 1000), None);
         assert_eq!(parse_range("bytes=0-", 0), None);
+    }
+
+    #[test]
+    fn what_players_are_told_a_file_is() {
+        assert_eq!(mime_of("Film.MKV"), Some("video/x-matroska"));
+        assert_eq!(mime_of("song.flac"), Some("audio/flac"));
+        assert_eq!(mime_of("README"), None);
+        assert_eq!(mime_of("archive.rar"), None);
     }
 
     #[test]

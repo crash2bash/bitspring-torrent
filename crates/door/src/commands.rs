@@ -93,7 +93,7 @@ pub fn run(
         "snapshot" => answer(e.snapshot()),
         "details" => {
             let Id { id } = args(command, a)?;
-            answer(e.details(&id).map_err(text)?)
+            answer(rt.block_on(e.details(&id)).map_err(text)?)
         }
         "preview" => {
             #[derive(Deserialize)]
@@ -199,7 +199,7 @@ pub fn run(
                 files,
                 priority,
             } = args(command, a)?;
-            answer(e.set_file_priority(&id, &files, priority).map_err(text)?)
+            answer(rt.block_on(e.set_file_priority(&id, &files, priority)).map_err(text)?)
         }
         "recheck" => {
             // One that cannot be checked (it is being checked already) does not keep the
@@ -286,7 +286,7 @@ pub fn run(
             let A { ids, tracker } = args(command, a)?;
             let mut asked = 0;
             for id in ids {
-                asked += e.announce(&id, tracker.as_deref()).map_err(text)?;
+                asked += rt.block_on(e.announce(&id, tracker.as_deref())).map_err(text)?;
             }
             answer(asked)
         }
