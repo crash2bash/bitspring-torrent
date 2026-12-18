@@ -557,6 +557,10 @@ export interface Settings {
   /** Names of files that are not fetched unless asked for: as they are, or with * and ?. */
   skipped_names: string[];
   proxy: string | null;
+  /** How trackers are asked, where that is not as everything else is: a proxy of their own,
+      written as `proxy` is, or "direct". Feeds and .torrent files fetched by a link go the
+      same way. From the next start. */
+  proxy_trackers: string | null;
   /** Everything goes by this network and no other (a VPN's, by the system's name for
       it); null for whichever the system sends by. */
   network?: string | null;
