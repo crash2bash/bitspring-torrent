@@ -116,10 +116,13 @@ impl Capacity {
     }
 }
 
-/// A torrent that wants to download.
+/// A torrent that wants to download, or one that has everything and wants to seed.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InLine {
     pub priority: Priority,
+    /// Of one that seeds: how many thousandths of its size it has given. Nothing, of
+    /// one that downloads.
+    pub given: u64,
     /// The order torrents were added in.
     pub order: usize,
     pub running: bool,
@@ -127,15 +130,17 @@ pub(crate) struct InLine {
     pub out_of_turn: bool,
 }
 
-/// Which of the torrents in line download now (`true`), when `places` may at once. Higher
+/// Which of the torrents in line run now (`true`), when `places` may at once. Higher
 /// priority goes first and takes the place of a lower one that is running; among equals
-/// one that is running keeps its place, and after that the older goes first.
+/// one that is running keeps its place, after that the one that has given the least of
+/// itself goes first (of those that seed: the swarm has had least of it), and after that
+/// the older.
 pub(crate) fn line_up(places: Option<usize>, line: &[InLine]) -> Vec<bool> {
     let Some(places) = places else {
         return vec![true; line.len()];
     };
     let mut turn: Vec<usize> = (0..line.len()).filter(|&i| !line[i].out_of_turn).collect();
-    turn.sort_by_key(|&i| (std::cmp::Reverse(line[i].priority), !line[i].running, line[i].order));
+    turn.sort_by_key(|&i| (std::cmp::Reverse(line[i].priority), !line[i].running, line[i].given, line[i].order));
     let mut runs: Vec<bool> = line.iter().map(|l| l.out_of_turn).collect();
     for &i in turn.iter().take(places) {
         runs[i] = true;
@@ -218,7 +223,7 @@ mod tests {
     }
 
     fn in_line(priority: Priority, order: usize, running: bool) -> InLine {
-        InLine { priority, order, running, out_of_turn: false }
+        InLine { priority, given: 0, order, running, out_of_turn: false }
     }
 
     #[test]
@@ -237,5 +242,10 @@ mod tests {
         assert_eq!(line_up(Some(0), &[in_line(High, 0, true), past]), [false, true]);
         // And it takes nobody's place.
         assert_eq!(line_up(Some(1), &[past, in_line(Normal, 0, false), in_line(Normal, 1, false)]), [true, true, false]);
+        // Of those that seed, the one that has given the least of itself goes first,
+        // whichever is older: but not in the place of one that is seeding.
+        let seed = |given, order, running| InLine { given, ..in_line(Normal, order, running) };
+        assert_eq!(line_up(Some(1), &[seed(2000, 0, false), seed(300, 1, false)]), [false, true]);
+        assert_eq!(line_up(Some(1), &[seed(2000, 0, true), seed(300, 1, false)]), [true, false]);
     }
 }

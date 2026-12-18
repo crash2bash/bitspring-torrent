@@ -14,6 +14,9 @@
 //! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
 //! `--check` are for the torrent that follows them. `--in-order` downloads it from each
 //! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--active-seeds N` is how many torrents that have everything seed at once, the rest
+//! waiting their turn, and `--active-all N` how many run at once, downloading and seeding
+//! together (0 for no such limit; saved).
 //! `--alt-limit` and `--alt-up-limit` are the second set of speed limits; `--alt on` and
 //! `--alt off` switch to it and back by hand; `--alt-at 23:00-07:00` has the clock switch to
 //! it for that stretch of every day (several can be given; `--alt-at off` stops following
@@ -136,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut seed_ratio, mut seed_minutes) = (None, None);
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
+    let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -178,6 +182,8 @@ async fn main() -> anyhow::Result<()> {
                     _ => anyhow::bail!("--encryption needs preferred, required or off"),
                 });
             }
+            "--active-seeds" => active_seeds = Some(args.next().context("--active-seeds needs a number")?.parse().context("--active-seeds needs a number")?),
+            "--active-all" => active_all = Some(args.next().context("--active-all needs a number")?.parse().context("--active-all needs a number")?),
             "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
             "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
             "--trackers" => show_trackers = true,
@@ -296,13 +302,19 @@ async fn main() -> anyhow::Result<()> {
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
     }
-    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() {
+    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() || active_seeds.is_some() || active_all.is_some() {
         let mut settings = engine.settings();
         if let Some(file) = ip_filter {
             settings.ip_filter = file;
         }
         if let Some(hiding) = encryption {
             settings.encryption = hiding;
+        }
+        if let Some(n) = active_seeds {
+            settings.active_uploads = Some(n).filter(|&n| n > 0);
+        }
+        if let Some(n) = active_all {
+            settings.active_torrents = Some(n).filter(|&n| n > 0);
         }
         if let Some(most) = connections {
             settings.connections = Some(most).filter(|&most| most > 0);

@@ -14,7 +14,8 @@ pub enum TorrentState {
     Downloading,
     /// Has everything it was asked to download and is giving it to others.
     Seeding,
-    /// Waiting for its turn: only so many download at once, and others go first.
+    /// Waiting for its turn: only so many download at once, or seed at once, and others
+    /// go first.
     Queued,
     /// Stopped by the user before it had everything.
     Paused,

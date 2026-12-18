@@ -87,6 +87,13 @@ pub struct Settings {
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
+    /// How many torrents that have everything seed at once, the rest waiting their turn
+    /// as those that download do; `None` for all of them. Of those waiting, the one
+    /// that has given the least of itself goes first.
+    pub active_uploads: Option<usize>,
+    /// How many torrents run at once, downloading and seeding together; `None` for no
+    /// such limit. Those that download come first: what is left is for those that seed.
+    pub active_torrents: Option<usize>,
     /// A torrent that has everything stops seeding when it has given this many times its
     /// size, or has seeded for this many minutes, whichever comes first; `None` for no
     /// such limit. A torrent can have limits of its own, or none, in place of these.
@@ -155,6 +162,8 @@ impl Default for Settings {
             watch: Vec::new(),
             recent_folders: Vec::new(),
             active_downloads: None,
+            active_uploads: None,
+            active_torrents: None,
             seed_ratio: None,
             seed_minutes: None,
             seed_in_background: false,
@@ -221,6 +230,17 @@ impl Settings {
         self.recent_folders.insert(0, folder.to_owned());
         self.recent_folders.truncate(RECENT_FOLDERS);
         true
+    }
+
+    /// How many torrents may download at once, and how many may seed with so many
+    /// (`downloading`) taking a place by downloading; `None` for as many as there are.
+    pub(crate) fn places(&self, downloading: usize) -> [Option<usize>; 2] {
+        let fewer = |a: Option<usize>, b: Option<usize>| match (a, b) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let left = self.active_torrents.map(|all| all.saturating_sub(downloading));
+        [fewer(self.active_downloads, self.active_torrents), fewer(self.active_uploads, left)]
     }
 
     /// The speed limits that hold now, down and up: the usual set's, or the second's.

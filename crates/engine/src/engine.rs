@@ -1256,16 +1256,18 @@ impl Engine {
         self.not_moving(id)?;
         let stats = t.stats();
         let broken = broken(&t, &stats);
-        let queued = self.settings().active_downloads.is_some();
+        // Whether only so many may do at once what it is to do: download, or seed.
+        let [downloads, seeds] = self.settings().places(0).map(|places| places.is_some());
+        let queued = if stats.finished { seeds } else { downloads };
         if !t.paused() && !broken {
             // Running; "now" still means the queue is not to stop it.
-            if now && queued && !stats.finished {
+            if now && queued {
                 self.book.change(id, |c| c.out_of_turn = true);
             }
             return Ok(());
         }
-        // Nothing to download: the queue has no say.
-        if broken || stats.finished {
+        // Nothing to download, and as many seed as would: the queue has no say.
+        if broken || (stats.finished && !queued) {
             // Asked to seed with its limit reached: it seeds until it is stopped by hand,
             // and is not stopped again at the next look.
             if stats.finished {
@@ -1276,6 +1278,14 @@ impl Engine {
                 }
             }
             return self.session.resume(&t).await.map_err(|why| anyhow!(why));
+        }
+        // To seed past what it was to give, as above: asked for, it seeds when its
+        // turn comes, and is not stopped again at the next look.
+        if stats.finished {
+            let (uploaded, seeded_secs) = self.counted(id);
+            if seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&self.book.get(id))) {
+                self.book.change(id, |c| c.seed_on = true);
+            }
         }
         self.book.change(id, |c| {
             if queued && (now || c.waiting) {
@@ -1981,10 +1991,15 @@ impl Engine {
 
     /// The queue. Torrents that want to download are those with something left to fetch
     /// that no person has stopped; of them, as many run as the settings say, by priority.
+    /// Where the settings say how many may seed at once, or how many may run at all,
+    /// those that have everything and that no person has stopped are a line of their
+    /// own, for the places those that download leave.
     async fn line_up(&self) {
-        let places = self.settings().active_downloads;
+        let settings = self.settings();
+        let seeds_wait = settings.places(0)[1].is_some();
         let mut line = Vec::new();
         let mut seats = Vec::new();
+        let (mut seeds, mut seed_seats) = (Vec::new(), Vec::new());
         for t in self.all() {
             // Nothing more is started by the queue on the way out, nor is its place
             // in the line another.
@@ -2016,6 +2031,18 @@ impl Engine {
             if broken && t.away() {
                 continue;
             }
+            if stats.finished && !broken && seeds_wait {
+                // Stopped by a person, or having seeded enough: not in the line at all.
+                if stopped && !care.waiting {
+                    continue;
+                }
+                let (uploaded, _) = self.counted(&id);
+                let given = uploaded.saturating_mul(1000) / stats.wanted.max(1);
+                let (priority, out_of_turn) = (care.priority, care.out_of_turn);
+                seeds.push(InLine { priority, given, order: t.order, running: !stopped, out_of_turn });
+                seed_seats.push((t, id, stopped));
+                continue;
+            }
             if stats.finished || broken {
                 // Nothing left to wait for. One the queue had stopped goes on to seed.
                 if care.waiting || care.out_of_turn {
@@ -2033,10 +2060,16 @@ impl Engine {
             if stopped && !care.waiting {
                 continue;
             }
-            line.push(InLine { priority: care.priority, order: t.order, running: !stopped, out_of_turn: care.out_of_turn });
+            let (priority, out_of_turn) = (care.priority, care.out_of_turn);
+            line.push(InLine { priority, given: 0, order: t.order, running: !stopped, out_of_turn });
             seats.push((t, id, stopped));
         }
-        for ((t, id, stopped), runs) in seats.into_iter().zip(shares::line_up(places, &line)) {
+        let downloads = shares::line_up(settings.places(0)[0], &line);
+        // What is started past the queue takes no place of those that seed either.
+        let downloading = downloads.iter().zip(&line).filter(|(runs, in_line)| **runs && !in_line.out_of_turn).count();
+        let seeding = shares::line_up(settings.places(downloading)[1], &seeds);
+        let turns = seats.into_iter().zip(downloads).chain(seed_seats.into_iter().zip(seeding));
+        for ((t, id, stopped), runs) in turns {
             // Nothing more is started or stopped by the queue on the way out.
             if self.stopped.load(Ordering::Relaxed) {
                 return;
@@ -2341,7 +2374,8 @@ impl Engine {
         let care = self.book.get(&s.id);
         // Held by the queue. (One held while its files were being checked is there too:
         // its files are read when its turn comes.)
-        if s.state == TorrentState::Paused && care.waiting {
+        // So is one that has everything and waits its turn to seed.
+        if matches!(s.state, TorrentState::Paused | TorrentState::Completed) && care.waiting {
             s.state = TorrentState::Queued;
         }
         // Its files are being moved, whatever it was doing before.
@@ -3381,6 +3415,68 @@ mod tests {
         let engine = Engine::start_with(paths(), alone).await.unwrap();
         assert_eq!((kept_out(&engine), engine.settings().encryption), (1, Hiding::Required));
         assert!(!engine.restart_pending());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only so many seed at once, where the settings say: the rest wait their turn,
+    /// the next takes the place of one that is stopped, and one started twice over
+    /// seeds past the queue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_those_that_have_everything_only_so_many_seed_at_once_and_the_rest_wait_their_turn() {
+        use TorrentState::{Completed, Queued, Seeding};
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-seeds-wait", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, files) = (dir.join("state"), dir.join("files"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine =
+            Engine::start_with(Paths { state: state.clone(), default_downloads: dir.join("downloads") }, alone)
+                .await
+                .unwrap();
+        let states = |e: &Engine| e.snapshot().torrents.into_iter().map(|t| t.state).collect::<Vec<_>>();
+        let mut ids = Vec::new();
+        for (n, name) in ["a.bin", "b.bin", "c.bin"].into_iter().enumerate() {
+            std::fs::write(files.join(name), vec![n as u8 + 1; 100_000]).unwrap();
+            let path = files.join(name).to_string_lossy().into_owned();
+            let new = NewTorrent { path, seed: true, ..Default::default() };
+            ids.push(engine.create_torrent(new).await.unwrap().id);
+        }
+        until("the files they were made of to be read", || states(&engine) == [Seeding; 3]).await;
+
+        // One at a time: the oldest goes on, where none has given anything.
+        let mut settings = engine.settings();
+        settings.active_uploads = Some(1);
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding, Queued, Queued]);
+        // Stopped by hand, it is out of the line, and its place is the next one's.
+        engine.pause(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Completed, Seeding, Queued]);
+        // Started again, it waits its turn; asked for twice, it is wanted now.
+        engine.resume(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Queued, Seeding, Queued]);
+        engine.resume(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Seeding, Seeding, Queued]);
+        // No more than one of all runs: what downloads would come first, and nothing does.
+        let mut settings = engine.settings();
+        (settings.active_uploads, settings.active_torrents) = (None, Some(1));
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding, Seeding, Queued]);
+        // And with no say about it, all of them seed.
+        let mut settings = engine.settings();
+        settings.active_torrents = None;
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding; 3]);
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
