@@ -203,6 +203,9 @@ export interface TorrentSummary {
   /** It stands still because nothing of its files is where they are kept (a disk that
    * is away); it is as it was by itself when they are back. */
   away?: boolean;
+  /** Of one that is away: the folder its files were in is there, without them. They were
+   * moved or deleted, and no disk is away. */
+  files_gone?: boolean;
   progress_bytes: number;
   total_bytes: number;
   /** Bytes given to others since the torrent was added, over every run. */
@@ -234,6 +237,9 @@ export interface TorrentSummary {
   pieces: number[];
   /** Downloaded from each file's start to its end; otherwise the rarest pieces come first. */
   in_order: boolean;
+  /** With everything here, it shows it to its peers a piece at a time ("super seeding"),
+   * so that what goes up goes to pieces the others have not. */
+  super_seed?: boolean;
   /** What the last check of its files came to since the app started; null if there was none. */
   check: CheckResult | null;
   /** How far the move of its files has got, while its state is `moving`. */
@@ -323,6 +329,9 @@ export interface TrackerEntry {
   /** How many peers it knows of with the whole torrent, and without. */
   seeders: number | null;
   leechers: number | null;
+  /** How many times the torrent was fetched whole, by its count: known of one that was asked
+   *  how the swarm stands, and said. */
+  downloaded: number | null;
   /** When it last answered or failed to, seconds since 1970. */
   last_at: number | null;
   /** In how many seconds it is asked again. */
@@ -380,6 +389,19 @@ export interface SessionSummary {
   provider_nat: boolean;
   /** The one network everything goes by is away: nothing is sent, nobody can come. */
   network_away?: boolean;
+  /** How many ranges of addresses are kept out: the list's of the settings and those
+      named by hand, those that touch being one. */
+  kept_out?: number;
+  /** The list of the settings could not be read, or names no address: why. */
+  ip_filter_failed?: string | null;
+  /** Lines of the list that were not understood. */
+  ip_filter_lines_unread?: number;
+}
+
+/** Whether a torrent has all that was chosen of it, and so something to show a piece at
+    a time. */
+export function hasEverything(t: TorrentSummary): boolean {
+  return t.total_bytes > 0 && t.progress_bytes >= t.total_bytes && t.state !== "checking" && t.state !== "moving" && t.state !== "error";
 }
 
 /** One of the addresses we are seen at, and what says so. */
@@ -450,6 +472,21 @@ export interface Schedule {
   spans: Span[];
 }
 
+/** What a torrent that hardly moves is: one that downloads with less than so many bytes a
+    second coming, or has everything with less than so many going, for so many seconds on end. */
+export interface Slow {
+  download: number;
+  upload: number;
+  secs: number;
+}
+
+/** Whether what goes between peers and us is hidden: with whoever will, with everybody or
+    nobody, or not at all. */
+export type Hiding = "preferred" | "required" | "off";
+
+/** What becomes of a torrent that has seeded enough. */
+export type SeededThen = "stop" | "remove" | "remove_with_files" | "super_seed";
+
 export interface Settings {
   download_folder: string;
   listen_port: number;
@@ -481,17 +518,60 @@ export interface Settings {
   recent_folders: string[];
   /** How many torrents download at once, the rest waiting their turn; null for all. */
   active_downloads: number | null;
+  /** How many that have everything seed at once; null for all of them. */
+  active_uploads: number | null;
+  /** How many run at once, downloading and seeding together; null for no such limit. */
+  active_torrents: number | null;
+  /** All a file will be long is set aside on its disk from the first. From the next start. */
+  preallocate: boolean;
+  /** A file that is not all here yet goes by its name with ".!bst" after it, and by its own
+      when the last of it is written. From the next start. */
+  mark_unfinished: boolean;
+  /** One that runs and hardly moves takes no place in the line; null for every running
+      one taking its place. */
+  slow: Slow | null;
   /** A torrent that has everything stops seeding at this many times its size given, or
       after this many minutes of seeding; null for no such limit. */
   seed_ratio: number | null;
   seed_minutes: number | null;
+  /** One that has given nothing to anybody for so many minutes has seeded enough too. */
+  seed_idle_minutes: number | null;
+  /** What becomes of one that has seeded enough. */
+  seeded_then: SeededThen;
   /** On a phone: seeding goes on while the app is not on screen, as downloading does. */
   seed_in_background: boolean;
   peers_per_torrent: number | null;
+  /** Peers of all the torrents together; null for the engine's own number. From the next start. */
+  connections: number | null;
+  /** To how many peers of one torrent pieces are given at once. From the next start. */
+  upload_slots: number | null;
+  /** To how many peers of all the torrents together pieces are given at once; null for no
+      such limit. From the next start. */
+  upload_slots_all: number | null;
+  /** The class what goes between peers and us is marked with (DSCP, 0 to 63); null for no
+      mark. From the next start. Windows marks nothing without a policy of its own. */
+  dscp: number | null;
+  /** Trackers every torrent added from now on is given besides its own: an address each,
+      and an empty one before the next tier. */
+  trackers_for_new: string[];
+  /** Names of files that are not fetched unless asked for: as they are, or with * and ?. */
+  skipped_names: string[];
   proxy: string | null;
+  /** How trackers are asked, where that is not as everything else is: a proxy of their own,
+      written as `proxy` is, or "direct". Feeds and .torrent files fetched by a link go the
+      same way. From the next start. */
+  proxy_trackers: string | null;
   /** Everything goes by this network and no other (a VPN's, by the system's name for
       it); null for whichever the system sends by. */
   network?: string | null;
+  /** Whether what goes between peers and us is hidden. From the next start. */
+  encryption: Hiding;
+  /** The engine does not say what client it is. From the next start. */
+  anonymous: boolean;
+  /** A file of addresses to have nothing to do with, kept by somebody else; null for none. */
+  ip_filter: string | null;
+  /** Addresses kept out by hand. Changed with `ban` and `unban`, not saved with the settings. */
+  banned: string[];
   /** The program videos are watched in; null for BitSpring Video wherever it is installed. */
   video_player: string | null;
 }
@@ -550,6 +630,8 @@ export interface Api {
   announce(ids: string[], tracker?: string): Promise<number>;
   /** Whether torrents are downloaded from each file's start to its end. */
   setInOrder(ids: string[], inOrder: boolean): Promise<void>;
+  /** Whether torrents that have everything show it to their peers a piece at a time. */
+  setSuperSeed(ids: string[], on: boolean): Promise<void>;
   /** What the engine did unasked since this was last asked; each thing is told once. */
   takeNotices(): Promise<Notice[]>;
   feeds(): Promise<FeedsView>;
@@ -614,8 +696,16 @@ export interface Api {
   /** Starts the video player on this file. Rejects when there is no player to start. */
   play(id: string, file: number): Promise<void>;
   getSettings(): Promise<SettingsView>;
-  /** Resolves to whether some of the changes wait for a restart. */
-  updateSettings(settings: Settings): Promise<boolean>;
+  /** Saves the settings named, the rest staying as the engine has them. Resolves to
+      whether some of what was changed since the start waits for a restart. */
+  updateSettings(settings: Partial<Settings>): Promise<boolean>;
+  /** Keeps addresses out by hand from now: an address, a range or a network each. */
+  ban(addresses: string[]): Promise<void>;
+  /** Lets addresses kept out by hand in again. */
+  unban(addresses: string[]): Promise<void>;
+  /** Reads the list of addresses to keep out again from its file, for one that was
+      replaced by a newer. What it came to is in the next snapshot. */
+  readIpFilterAgain(): Promise<void>;
   systemLocales(): Promise<string[]>;
   /** How a speed is written in the interface's language, for where the backend shows one. */
   speedWording(wording: SpeedWording): Promise<void>;
@@ -646,6 +736,7 @@ const real: Api = {
   removeWebSeeds: (id, webSeeds) => invoke("remove_web_seeds", { id, webSeeds }),
   announce: (ids, tracker) => invoke("announce", { ids, tracker: tracker ?? null }),
   setInOrder: (ids, inOrder) => invoke("set_in_order", { ids, inOrder }),
+  setSuperSeed: (ids, on) => invoke("set_super_seed", { ids, on }),
   setSeeding: (ids, rule) => invoke("set_seeding", { ids, rule }),
   setSpeedLimits: (download, upload) => invoke("set_speed_limits", { download, upload }),
   setAltLimits: (second) => invoke("set_alt_limits", { second }),
@@ -681,6 +772,9 @@ const real: Api = {
   play: (id, file) => invoke("play", { id, file }),
   getSettings: () => invoke("get_settings"),
   updateSettings: (settings) => invoke("update_settings", { settings }),
+  ban: (addresses) => invoke("ban", { addresses }),
+  unban: (addresses) => invoke("unban", { addresses }),
+  readIpFilterAgain: () => invoke("read_ip_filter_again"),
   systemLocales: () => invoke("system_locales"),
   speedWording: (wording) => invoke("speed_wording", { wording }),
 };

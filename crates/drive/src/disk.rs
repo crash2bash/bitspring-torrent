@@ -266,7 +266,11 @@ fn room_at(folder: &Path) -> Option<(u64, u64)> {
         let said = rustix::fs::statvfs(folder).ok()?;
         Some((said.f_bavail.saturating_mul(said.f_frsize), said.f_frsize))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::room(folder)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = folder;
         None
@@ -291,7 +295,18 @@ fn on_disk(path: &Path, unit: u64) -> u64 {
             taken => is.len().min(taken),
         }
     };
-    #[cfg(not(unix))]
+    // The same of a file on Windows, which is asked of it open: one that will not
+    // open takes what it is long.
+    #[cfg(windows)]
+    let taken = {
+        const AMONG_THE_NAMES: u64 = 4096;
+        match File::open(path).ok().and_then(|file| crate::windows::taken(&file)) {
+            Some((0, _)) if is.len() <= AMONG_THE_NAMES => is.len(),
+            Some((taken, _)) => is.len().min(taken),
+            None => is.len(),
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let taken = is.len();
     taken.div_ceil(unit.max(1)).saturating_mul(unit.max(1))
 }
@@ -340,7 +355,11 @@ fn renamed(old: &Path, new: &Path) -> io::Result<()> {
             done => Ok(done?),
         }
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    {
+        crate::windows::renamed(old, new)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (old, new);
         Err(io::ErrorKind::Unsupported.into())
@@ -368,7 +387,16 @@ fn something_from(file: &File, at: u64) -> Result<Option<u64>, Unsaid> {
         Err(rustix::io::Errno::NXIO) => Ok(None),
         _ => Err(Unsaid),
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    match crate::windows::something_from(file, at) {
+        Some(Some(there)) => {
+            let mut left = file;
+            left.seek(SeekFrom::Start(there)).map(|_| Some(there)).map_err(|_| Unsaid)
+        }
+        Some(None) => Ok(None),
+        None => Err(Unsaid),
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (file, at);
         Err(Unsaid)
@@ -382,7 +410,11 @@ fn has_what_is_empty(file: &File) -> bool {
         let taken = |is: &fs::Metadata| std::os::unix::fs::MetadataExt::blocks(is).saturating_mul(512);
         file.metadata().is_ok_and(|is| taken(&is) < is.len())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::taken(file).is_some_and(|(taken, long)| taken < long)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         false
@@ -501,6 +533,7 @@ fn anew_of(from: File, new: &Path, written: &AtomicU64, off: &AtomicBool) -> io:
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut into = options.open(new)?;
+    thin(&into);
     let like = |into: &File| match cfg!(unix) {
         true => into.set_permissions(from.metadata()?.permissions()),
         false => Ok(()),
@@ -578,6 +611,80 @@ fn name_to_go_by(part: &String) -> bool {
         part.chars().all(in_a_name) && !part.ends_with(['.', ' ']) && !metainfo::is_device(part)
     };
     safe_part(part) && one_name && (!cfg!(windows) || to_windows())
+}
+
+/// What a file that is not all here yet has after its name, where that is asked for
+/// ([`Disk::open_marking`]): so that whoever looks in the folder sees which files are
+/// whole, and nothing takes half a file for the file. It is a name the file goes by
+/// ([`Names`]), written down with the others, and whatever looks for a torrent's files
+/// finds it by that.
+pub const UNFINISHED: &str = ".!bst";
+
+/// The longest a name may be for most disks to keep a file by it, in bytes.
+const LONGEST_NAME: usize = 255;
+
+/// Whether a file goes by the name of one that is not all here yet.
+fn marked(way: &[String]) -> bool {
+    way.last().is_some_and(|name| name.len() > UNFINISHED.len() && name.ends_with(UNFINISHED))
+}
+
+/// The way to a file with that after its name: none, where no file could be by it.
+fn with_mark(way: &[String]) -> Option<Vec<String>> {
+    let (name, before) = way.split_last()?;
+    let name = format!("{name}{UNFINISHED}");
+    let fits = name.len() <= LONGEST_NAME && name_to_go_by(&name);
+    fits.then(|| before.iter().cloned().chain([name]).collect())
+}
+
+/// And without it.
+fn without_mark(way: &[String]) -> Vec<String> {
+    let mut way = way.to_vec();
+    if let Some(name) = way.last_mut().filter(|name| name.len() > UNFINISHED.len() && name.ends_with(UNFINISHED)) {
+        name.truncate(name.len() - UNFINISHED.len());
+    }
+    way
+}
+
+/// A file goes by this from now on: which is nothing written down of it, where it is
+/// its own name.
+fn goes_by(names: &mut Names, file: usize, way: Vec<String>, own: &[String]) {
+    match way == own {
+        true => drop(names.remove(&file)),
+        false => drop(names.insert(file, way)),
+    }
+}
+
+/// Whether anything is by a name: a file, or whatever else.
+fn is_there(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// A file as it is by another name in the folder it is in.
+fn beside(path: &Path, way: &[String]) -> Option<PathBuf> {
+    Some(path.with_file_name(way.last()?))
+}
+
+/// Gives a file another name in the folder it is in, and never that of something
+/// that is there ([`renamed`]). Where the disk cannot be asked for the two as one
+/// thing it is looked first and renamed after: it is the torrent's own file under a
+/// name of the torrent's making, and writing all of it anew for the sake of a name
+/// would be worse than the moment between the two.
+fn given_the_name(old: &Path, new: &Path) -> io::Result<()> {
+    match renamed(old, new) {
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => match is_there(new) {
+            true => Err(io::ErrorKind::AlreadyExists.into()),
+            false => fs::rename(old, new),
+        },
+        done => done,
+    }
+}
+
+/// Writes the names down that files go by, or that none goes by another than its own.
+fn names_kept(journal: &Path, names: &Names) -> io::Result<()> {
+    match names.is_empty() {
+        true => gone_from(&names_path(journal)),
+        false => names_to(&names_path(journal), names, None),
+    }
 }
 
 /// Where they are written down, beside the journal.
@@ -994,9 +1101,80 @@ fn mark(path: &Path) -> io::Result<Mark> {
     let is = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     let which = (std::os::unix::fs::MetadataExt::dev(&is), std::os::unix::fs::MetadataExt::ino(&is));
-    #[cfg(not(unix))]
+    // (A disk that has no number for a file has none each time it is asked.)
+    #[cfg(windows)]
+    let which = crate::windows::which_at(path)?.unwrap_or((0, 0));
+    #[cfg(not(any(unix, windows)))]
     let which = (0, 0);
     Ok((is.len(), is.modified().ok(), which))
+}
+
+/// Has the disk keep what is not written of a file as nothing, where a disk does
+/// not unless it is asked (Windows): or a file written at its end first is filled
+/// with zeros up to there before the write comes back, however long that is. A disk
+/// that cannot is written to as it can be.
+fn thin(file: &File) {
+    #[cfg(windows)]
+    let _ = crate::windows::sparse(file);
+    #[cfg(not(windows))]
+    let _ = file;
+}
+
+/// Has the disk set aside all a file will be long, in one place where it can, and
+/// makes the file that long: a file that grows as its pieces come, in whatever order
+/// they do, is in as many places on a disk that turns as there were pieces, and
+/// there may be no room for the last of it when it comes. A disk that cannot set
+/// room aside has the file made as long as it will be all the same; one that has
+/// no room says so now. Nothing, of a file that is as long already.
+///
+/// On Windows the file is made as long, and not as one whose unwritten parts are
+/// nothing: the system keeps the room for it, and fills with zeros all that comes
+/// before what is written far into it, when that is written.
+fn set_aside(file: &File, length: u64) -> io::Result<()> {
+    let is = file.metadata()?.len();
+    if is >= length {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(to) = libc::off_t::try_from(length) else { return file.set_len(length) };
+        // SAFETY: a call that takes numbers, on a file that is open here.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, to) } == 0 {
+            return Ok(());
+        }
+        let why = io::Error::last_os_error();
+        if why.raw_os_error() == Some(libc::ENOSPC) {
+            return Err(why);
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(more) = libc::off_t::try_from(length - is) else { return file.set_len(length) };
+        let mut asked = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: more,
+            fst_bytesalloc: 0,
+        };
+        // In one place if there is one, and in as many as it takes if not.
+        // SAFETY: the system is given what it asks for and writes only in it.
+        let mut done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut asked) };
+        if done == -1 {
+            asked.fst_flags = libc::F_ALLOCATEALL;
+            // SAFETY: as above.
+            done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut asked) };
+        }
+        if done == -1 {
+            let why = io::Error::last_os_error();
+            if why.raw_os_error() == Some(libc::ENOSPC) {
+                return Err(why);
+            }
+        }
+    }
+    file.set_len(length)
 }
 
 /// How often it is said how far the reading of a torrent's files has come.
@@ -1104,6 +1282,15 @@ struct Files {
     open: HashMap<usize, File>,
     /// Of each file, whether it has been open since the disk was.
     was_open: Vec<bool>,
+    /// Of each file, whether its disk has been asked to keep what is not written of
+    /// it as nothing ([`thin`]): once, before the first that is written to it, and
+    /// not of a file that is only read, which is as whoever has it left it.
+    #[cfg(windows)]
+    thinned: Vec<bool>,
+    /// All a file will be long is set aside for it before the first of it is written
+    /// ([`set_aside`]), and of each file, whether that was done since the disk was open.
+    whole: bool,
+    set_aside: Vec<bool>,
     /// Files written to since they were last made safe.
     dirty: BTreeSet<usize>,
     /// Of each file, whether it is not wanted.
@@ -1112,6 +1299,14 @@ struct Files {
     parts: PathBuf,
     /// What is kept there: of which piece, in which file.
     parted: BTreeSet<(u32, usize)>,
+    /// The pieces that are here, and of each file, how many of its pieces are not:
+    /// as it was when the disk was opened ([`Files::settle`]) and what was written
+    /// since ([`Files::came`]).
+    had: Bitfield,
+    missing: Vec<u32>,
+    /// Files that are all here since, and go by the name of one that is not, still
+    /// ([`UNFINISHED`]): to be given their own ([`Files::finish`]).
+    done: BTreeSet<usize>,
 }
 
 impl Files {
@@ -1149,15 +1344,27 @@ impl Files {
             names: names(&parts.with_extension("names"))?,
             open: HashMap::new(),
             was_open: Vec::new(),
+            #[cfg(windows)]
+            thinned: Vec::new(),
+            whole: false,
+            set_aside: Vec::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
             parts: parts.to_owned(),
             parted: BTreeSet::new(),
+            had: Bitfield::new(0),
+            missing: Vec::new(),
+            done: BTreeSet::new(),
         };
         files.paths = Files::places(dir, info, folder, &files.names)?;
         reached_as_one(dir, &files.paths)?;
         files.apart = files.said_apart(apart);
         files.was_open = vec![false; files.paths.len()];
+        files.set_aside = vec![false; files.paths.len()];
+        #[cfg(windows)]
+        {
+            files.thinned = vec![false; files.paths.len()];
+        }
         // What was kept apart before: each by its name, if it is as long as it should
         // be. Anything else in the folder is nothing of ours to read.
         // No such folder is nothing kept. One that cannot be read is not that: taken
@@ -1197,6 +1404,11 @@ impl Files {
         self.names = names;
         self.open.clear();
         self.was_open = vec![false; self.paths.len()];
+        self.set_aside = vec![false; self.paths.len()];
+        #[cfg(windows)]
+        {
+            self.thinned = vec![false; self.paths.len()];
+        }
         Ok(())
     }
 
@@ -1300,6 +1512,160 @@ impl Files {
             false => names_to(&names_path(journal), &now, None)?,
         }
         gone_from(&found_path(journal))
+    }
+
+    /// Goes by the names the files are there by, of those that are not there by the
+    /// name written down and are by the other of the two a file may have: its own, and
+    /// that of one that is not all here yet ([`UNFINISHED`]). A file is given the one
+    /// and then it is written down, or the other way about, and a run may end between
+    /// the two: so one written down as not all here is looked for by its own. With
+    /// `either`, one by its own is looked for by the other as well, which is for when
+    /// the files are read anyway: files left by a torrent that was taken away are
+    /// found so, when it is added again.
+    fn as_they_are(&mut self, info: &Info, either: bool) -> io::Result<()> {
+        // Whoever opens the files of a storage gives none another name.
+        if self.bound.is_some() {
+            return Ok(());
+        }
+        let mut names = self.names.clone();
+        for (index, path) in self.paths.iter().enumerate() {
+            let (Some(path), Some(file)) = (path, info.files.get(index)) else { continue };
+            // A file the torrent itself names so is by its own name, whatever that is.
+            if marked(&file.path) {
+                continue;
+            }
+            let way = names.get(&index).unwrap_or(&file.path);
+            let other = match marked(way) {
+                true => Some(without_mark(way)),
+                false if either => with_mark(way),
+                false => None,
+            };
+            let Some(other) = other.filter(|_| !is_there(path)) else { continue };
+            if beside(path, &other).is_some_and(|other| is_there(&other)) {
+                goes_by(&mut names, index, other, &file.path);
+            }
+        }
+        if names != self.names {
+            self.go_by(info, names)?;
+        }
+        Ok(())
+    }
+
+    /// Counts what is not here of each file, and with `mark` has every file that is
+    /// not all here go by a name that says so ([`UNFINISHED`]); without, and of those
+    /// that are all here, by the name it would have had. Those that are there are
+    /// given the name, and those that are not are made by it when they are. One that
+    /// will not take it, as when something is by that name already, stays as it is.
+    ///
+    /// That a file is to go by the name is written down before it is given it, and
+    /// that it goes by its own, after: whatever happens between, it is written down
+    /// as not all here and looked for by both ([`Files::as_they_are`]).
+    fn settle(&mut self, info: &Info, journal: &Path, have: &Bitfield, mark: bool) -> io::Result<()> {
+        self.had = have.clone();
+        let not_here = |file: usize| self.layout.pieces_of(file).filter(|piece| !have.get(*piece)).count() as u32;
+        self.missing = (0..self.paths.len()).map(not_here).collect();
+        self.done.clear();
+        if self.bound.is_some() {
+            return Ok(());
+        }
+        let mut written = names(journal)?;
+        let mut names = self.names.clone();
+        let (mut to_mark, mut to_clear) = (Vec::new(), Vec::new());
+        for (index, path) in self.paths.iter().enumerate() {
+            let (Some(path), Some(file)) = (path, info.files.get(index)) else { continue };
+            if marked(&file.path) {
+                continue;
+            }
+            let way = names.get(&index).unwrap_or(&file.path);
+            match (marked(way), mark && self.missing[index] > 0) {
+                (true, false) => to_clear.push((index, path.clone(), without_mark(way))),
+                (false, true) => to_mark.extend(with_mark(way).map(|with| (index, path.clone(), with, way.clone()))),
+                _ => {}
+            }
+        }
+        if !to_mark.is_empty() {
+            for (index, _, with, _) in &to_mark {
+                names.insert(*index, with.clone());
+            }
+            names_kept(journal, &names)?;
+            written = names.clone();
+        }
+        for (index, old, with, was) in to_mark {
+            let taken = !is_there(&old) || beside(&old, &with).is_some_and(|new| given_the_name(&old, &new).is_ok());
+            if !taken {
+                goes_by(&mut names, index, was, &info.files[index].path);
+            }
+        }
+        for (index, old, plain) in to_clear {
+            if !is_there(&old) || beside(&old, &plain).is_some_and(|new| given_the_name(&old, &new).is_ok()) {
+                goes_by(&mut names, index, plain, &info.files[index].path);
+            }
+        }
+        if names != written {
+            names_kept(journal, &names)?;
+        }
+        if names != self.names {
+            self.go_by(info, names)?;
+        }
+        Ok(())
+    }
+
+    /// A piece was written that was not here: and the files that are all here by
+    /// it are to be given their own names, if they go by another.
+    fn came(&mut self, piece: u32) {
+        if piece >= self.had.len() || self.had.get(piece) {
+            return;
+        }
+        self.had.set(piece, true);
+        let mut last = None;
+        for slice in self.layout.slices(piece, 0, self.layout.piece_len(piece)).filter(|slice| slice.length > 0) {
+            if last.replace(slice.file) == Some(slice.file) {
+                continue;
+            }
+            let Some(missing) = self.missing.get_mut(slice.file) else { continue };
+            *missing = missing.saturating_sub(1);
+            if *missing == 0 && self.names.get(&slice.file).is_some_and(|way| marked(way)) {
+                self.done.insert(slice.file);
+            }
+        }
+    }
+
+    /// Gives the files that are all here their own names, of those that went by the
+    /// name of one that is not ([`UNFINISHED`]), and writes down that they go by them:
+    /// asked when the pieces that made them whole are written down, and not before,
+    /// so that a file by its own name is one the journal has all of. One that will
+    /// not be renamed, as a file somebody else has open on Windows will not, is tried
+    /// again the next time.
+    fn finish(&mut self, info: &Info, journal: &Path) -> io::Result<()> {
+        if self.done.is_empty() {
+            return Ok(());
+        }
+        let mut names = self.names.clone();
+        let mut places = Vec::new();
+        for index in std::mem::take(&mut self.done) {
+            let (Some(Some(old)), Some(file)) = (self.paths.get(index), info.files.get(index)) else { continue };
+            let Some(way) = names.get(&index).filter(|way| marked(way)) else { continue };
+            let plain = without_mark(way);
+            let Some(new) = beside(old, &plain) else { continue };
+            // Not through a file that is open by the name it is to lose.
+            self.open.remove(&index);
+            if is_there(old) && given_the_name(old, &new).is_err() {
+                self.done.insert(index);
+                continue;
+            }
+            goes_by(&mut names, index, plain, &file.path);
+            places.push((index, new));
+        }
+        if places.is_empty() {
+            return Ok(());
+        }
+        // The files are where they are said to be from here on, whether or not that
+        // can be written down: if it cannot, the next to open them finds them so.
+        for (index, new) in places {
+            self.paths[index] = Some(new);
+        }
+        self.names = names;
+        names_kept(journal, &self.names)
     }
 
     /// Of each file whether it is kept apart, from what was said: one nothing was said
@@ -1419,6 +1785,29 @@ impl Files {
                 *was_open = true;
             }
             self.open.insert(index, file);
+        }
+        // All it will be long is set aside for it before the first of it is written,
+        // where that is wanted: once for each time it is opened to be written to,
+        // which is nothing for one that is as long already.
+        if create
+            && self.whole
+            && let Some(done) = self.set_aside.get_mut(index).filter(|done| !**done)
+            && let Some(file) = self.open.get(&index)
+        {
+            set_aside(file, self.layout.files()[index].length)?;
+            *done = true;
+        }
+        // It is to be written to, wherever in it: which is not to be the writing
+        // of all that comes before. (Not of one that is set aside whole: its disk
+        // is to keep all of it for it.)
+        #[cfg(windows)]
+        if create
+            && !self.whole
+            && let Some(thinned) = self.thinned.get_mut(index).filter(|thinned| !**thinned)
+            && let Some(file) = self.open.get(&index)
+        {
+            thin(file);
+            *thinned = true;
         }
         Ok(self.open.get(&index))
     }
@@ -2471,9 +2860,9 @@ struct Journal {
     file: Option<File>,
     path: PathBuf,
     /// How long it is, as it was left; and which file it is, by what the disk it is
-    /// on knows it by.
+    /// on knows it by, if that disk knows a file by anything.
     length: u64,
-    which: (u64, u64),
+    which: Option<(u64, u64)>,
     salt: u32,
     pending: Vec<u32>,
 }
@@ -2481,17 +2870,23 @@ struct Journal {
 /// Which file one is, by what stays the same of it whatever it is called and
 /// whatever is put where it was: its number on the disk it is on. Where there is no
 /// such thing to be asked, a journal is not closed while its disk rests
-/// ([`Worker::rest`]), and is never to be known again.
-fn which(is: &fs::Metadata) -> (u64, u64) {
+/// ([`Worker::rest`]), and is never to be known again. With it, by how many names
+/// the file is there.
+fn which(file: &File) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (is.dev(), is.ino())
+        let is = file.metadata().ok()?;
+        Some(((is.dev(), is.ino()), is.nlink()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = is;
-        (0, 0)
+        crate::windows::which(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
     }
 }
 
@@ -2550,21 +2945,18 @@ impl Journal {
     /// if it is that very file still, and as long ([`Journal::write_down`]). So
     /// only where a file can be known again ([`which`]).
     fn as_left(path: &Path, id: &[u8; 20], have: &Bitfield) -> Option<Journal> {
-        if !cfg!(unix) {
-            return None;
-        }
         // To be added to, as it will be: one that cannot be is written anew, as one
         // by more names than this is, which is somebody's copy of it as well.
         let mut options = OpenOptions::new();
         options.read(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        // (The link itself is opened, on Windows, and is then seen to be no file.)
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
         let mut file = options.open(path).ok()?;
-        let is = file.metadata().ok().filter(|is| is.is_file())?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&is) != 1 {
-            return None;
-        }
+        file.metadata().ok().filter(|is| is.is_file())?;
+        let (which, 1) = which(&file)? else { return None };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let (salt, entries) = (Journal::salt(id), bytes.get(HEADER..)?);
@@ -2580,7 +2972,7 @@ impl Journal {
             }
             said.set(piece, true);
         }
-        let (length, which) = (bytes.len() as u64, which(&is));
+        let (length, which) = (bytes.len() as u64, Some(which));
         Some(Journal { file: None, path: path.to_owned(), length, which, salt, pending: Vec::new() })
     }
 
@@ -2605,7 +2997,7 @@ impl Journal {
         drop(file);
         fs::rename(&fresh, path)?;
         let file = OpenOptions::new().append(true).open(path)?;
-        let (which, length) = (which(&file.metadata()?), bytes.len() as u64);
+        let (which, length) = (which(&file).map(|(which, _)| which), bytes.len() as u64);
         Ok(Journal { file: Some(file), path: path.to_owned(), length, which, salt, pending: Vec::new() })
     }
 
@@ -2630,7 +3022,8 @@ impl Journal {
                 }
                 let file = OpenOptions::new().append(true).open(&self.path)?;
                 let is = file.metadata()?;
-                if !is.is_file() || is.len() != self.length || which(&is) != self.which {
+                let which = which(&file).map(|(which, _)| which);
+                if !is.is_file() || is.len() != self.length || which.is_none() || which != self.which {
                     return Err(other());
                 }
                 closed.insert(file)
@@ -3063,6 +3456,7 @@ impl Disk {
     /// This reads the disk, and with [`Start::Check`] all of it: not for a thread that
     /// has anything else to do. That reading is given up when `off` says so, with
     /// nothing found out and nothing written down of it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         dir: &Path,
@@ -3076,7 +3470,35 @@ impl Disk {
         report: impl Fn(Done) + Send + 'static,
         behind: Arc<Behind>,
     ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
+        Disk::open_marking(dir, journal, info, id, start, folder, apart, off, report, behind, false, false)
+    }
+
+    /// [`Disk::open`]; with `whole`, all a file will be long is set aside on its disk
+    /// when the first of it is written, and it is that long from then
+    /// ([`set_aside`]). Without, a file is as long as what was written of it, and
+    /// takes what was.
+    ///
+    /// With `mark`, a file that is not all here goes by a name that says so
+    /// ([`UNFINISHED`]), from when the disk is opened until the last of it is written
+    /// down, and by its own from then. Without, every file goes by its own, and one
+    /// that went by the other is given its own when the disk is opened.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_marking(
+        dir: &Path,
+        journal: &Path,
+        info: Arc<Info>,
+        id: [u8; 20],
+        start: Start,
+        folder: Folder,
+        apart: &[bool],
+        off: &AtomicBool,
+        report: impl Fn(Done) + Send + 'static,
+        behind: Arc<Behind>,
+        whole: bool,
+        mark: bool,
+    ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart, folder)?;
+        files.whole = whole;
         let pieces = info.piece_count();
         // Names its files were found by, and not read since: they are read by those,
         // and are the torrent's from when what was written down of them is seen to be
@@ -3105,6 +3527,9 @@ impl Disk {
                 Some((by, folder))
             }
         };
+        // Each by the name it is there by, of the two a file may have: its own, and
+        // that of a file that is not all here yet.
+        files.as_they_are(&info, start != Start::Journal)?;
         // Pieces written down as here, and not one of the torrent's files there:
         // they are somewhere else, as on a disk that is not there now, or were taken
         // away. Which of the two is not for this to say, and what was written down is
@@ -3150,6 +3575,8 @@ impl Disk {
             }
         };
         files.keep_only(&have);
+        // Those that are not all here go by a name that says so, where that is asked.
+        files.settle(&info, journal, &have, mark)?;
         // What was kept apart of a file that is wanted now goes where it belongs.
         files.choose(apart)?;
         let beside = journal.parent().map(Path::to_owned);
@@ -3297,6 +3724,7 @@ impl Worker {
                 self.behind.0.done(self.behind.1, length_of(&blocks));
                 written?;
                 self.journal.pending.push(piece);
+                self.files.came(piece);
                 Ok(None)
             }
             Job::Keep { piece, but } => {
@@ -3457,20 +3885,22 @@ impl Worker {
     /// made so by their names, when the time comes.
     fn rest(&mut self) {
         self.files.open.clear();
-        // The journal only where it is known again for the file it was: elsewhere
-        // it stays open, which costs nothing that is short there.
-        if cfg!(unix) {
+        // The journal only where it is known again for the file it was: on a disk
+        // that has no way to say so it stays open.
+        if self.journal.which.is_some() {
             self.journal.file = None;
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         self.flushed = Instant::now();
-        if self.journal.pending.is_empty() {
-            return Ok(());
+        if !self.journal.pending.is_empty() {
+            self.files.sync()?;
+            self.journal.write_down()?;
         }
-        self.files.sync()?;
-        self.journal.write_down()
+        // And the files that are all here by what was written down go by their own
+        // names from now.
+        self.files.finish(&self.info, &self.journal.path)
     }
 }
 
@@ -3898,6 +4328,129 @@ mod tests {
     }
 
     #[test]
+    fn a_file_set_aside_whole_is_as_long_as_it_will_be_from_the_first_of_it_that_is_written() {
+        let dir = scratch("whole");
+        let (info, all) = three_files();
+        for whole in [false, true] {
+            let files_in = dir.join(if whole { "whole" } else { "as it comes" });
+            let parts = dir.join(format!("state/{whole}.parts"));
+            let mut files = Files::new(&files_in, &info, &parts, &[false; 3], Folder::Named).unwrap();
+            files.whole = whole;
+            // The first piece is the ten bytes of the first file and six of the
+            // second, which is twenty long; the third is not written to.
+            files.write(0, &all[..16]).unwrap();
+            let length = |name: &str| fs::metadata(files_in.join("three").join(name)).unwrap().len();
+            assert_eq!((length("a"), length("b")), (10, if whole { 20 } else { 6 }));
+            assert!(!files_in.join("three/c").exists());
+            // What was written is what is read, whatever was set aside after it.
+            let mut read = vec![0; 16];
+            files.read(0, 0, &mut read).unwrap();
+            assert_eq!(read, &all[..16]);
+        }
+        // And the disk has kept the room, where it says what a file takes of it.
+        let path = dir.join("set aside");
+        let file = File::create(&path).unwrap();
+        set_aside(&file, 1 << 20).unwrap();
+        set_aside(&file, 1 << 10).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 1 << 20);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(std::os::unix::fs::MetadataExt::blocks(&file.metadata().unwrap()) * 512 >= 1 << 20);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_is_not_all_here_goes_by_a_name_that_says_so_and_by_its_own_when_it_is() {
+        let dir = scratch("unfinished");
+        let (info, all) = three_files();
+        let info = Arc::new(info);
+        let (said, hears) = mpsc::channel();
+        let (files_in, journal) = (dir.join("files"), dir.join("state/unfinished.journal"));
+        let off = AtomicBool::new(false);
+        let open = |start: Start, mark: bool| {
+            let said = said.clone();
+            let report = move |done| drop(said.send(done));
+            let (apart, behind, info) = ([false; 3], Behind::new(), info.clone());
+            let (to, journal) = (&files_in, &journal);
+            Disk::open_marking(to, journal, info, ID, start, Folder::Named, &apart, &off, report, behind, false, mark)
+                .unwrap()
+        };
+        let rested = |disk: &Disk| {
+            let began = Instant::now();
+            while !disk.rests() {
+                assert!(began.elapsed() < Duration::from_secs(30), "a disk that is asked nothing and does not rest");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let written = |disk: &Disk, piece: u32| {
+            let bytes = &all[piece as usize * 16..(piece as usize * 16 + 16).min(all.len())];
+            disk.ask(Job::Check { piece, blocks: vec![Held { frame: bytes.to_vec(), at: 0 }] });
+            match hears.recv_timeout(Duration::from_secs(30)) {
+                Ok(Done::Checked { piece: checked, result: Checked::Good { .. } }) => assert_eq!(checked, piece),
+                _ => panic!("nothing of a piece that was to be hashed"),
+            }
+            disk.ask(Job::Save { piece });
+            rested(disk);
+        };
+        // Which of the three are there, by their own names and by the other.
+        let there = || {
+            let by = |name: &str| files_in.join("three").join(name).exists();
+            let both = |name: &str| (by(name), by(&format!("{name}{UNFINISHED}")));
+            [both("a"), both("b"), both("c")]
+        };
+        let marked_are = || names(&journal).unwrap().into_keys().collect::<Vec<_>>();
+
+        // Nothing of it is here: every file is to go by the other name, and none is made.
+        let (disk, have, _) = open(Start::Journal, true);
+        assert!(have.none());
+        assert_eq!((there(), marked_are()), ([(false, false); 3], vec![0, 1, 2]));
+        // The first piece is all the first file wanted, and the beginning of the second:
+        // the one goes by its own name once that is written down, the other does not.
+        written(&disk, 0);
+        assert_eq!((there(), marked_are()), ([(true, false), (false, true), (false, false)], vec![1, 2]));
+        disk.close().unwrap();
+
+        // A run that ended between a file being given its own name and that being
+        // written down: it is found by its own, has what it had, and not being all
+        // here is given the other again.
+        let three = files_in.join("three");
+        fs::rename(three.join(format!("b{UNFINISHED}")), three.join("b")).unwrap();
+        let (disk, have, _) = open(Start::Journal, true);
+        assert_eq!(have.ones().collect::<Vec<_>>(), [0]);
+        assert_eq!((there(), marked_are()), ([(true, false), (false, true), (false, false)], vec![1, 2]));
+        disk.close().unwrap();
+        // Not asked for any more, each goes by its own; and asked for again, not.
+        let (disk, have, _) = open(Start::Journal, false);
+        assert_eq!(have.ones().collect::<Vec<_>>(), [0]);
+        assert_eq!((there(), marked_are()), ([(true, false), (true, false), (false, false)], vec![]));
+        assert!(!names_path(&journal).exists());
+        disk.close().unwrap();
+        let (disk, _, _) = open(Start::Journal, true);
+        assert_eq!((there(), marked_are()), ([(true, false), (false, true), (false, false)], vec![1, 2]));
+        // Something is by the name a file is to have: it is not written over, the
+        // file stays by the name it has, and is given its own when that is free.
+        fs::write(three.join("c"), b"somebody's").unwrap();
+        written(&disk, 2);
+        assert_eq!(there(), [(true, false), (false, true), (true, true)]);
+        assert_eq!(fs::read(three.join("c")).unwrap(), b"somebody's");
+        fs::remove_file(three.join("c")).unwrap();
+        written(&disk, 1);
+        assert_eq!((there(), marked_are()), ([(true, false); 3], vec![]));
+        assert!(!names_path(&journal).exists());
+        assert!(fs::read(three.join("b")).unwrap() == all[10..30] && fs::read(three.join("c")).unwrap() == all[30..]);
+        disk.close().unwrap();
+
+        // Files a torrent left when it was taken away, by the names they had, are its
+        // files when it is added again and they are read: asked for or not.
+        fs::remove_dir_all(dir.join("state")).unwrap();
+        fs::rename(three.join("b"), three.join(format!("b{UNFINISHED}"))).unwrap();
+        let (disk, have, _) = open(Start::Check, false);
+        assert!(have.all());
+        assert_eq!((there(), marked_are()), ([(true, false); 3], vec![]));
+        disk.close().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_disk_that_is_asked_nothing_rests_and_does_what_it_is_asked_after() {
         let dir = scratch("rest");
         let (info, all) = three_files();
@@ -3955,10 +4508,10 @@ mod tests {
         // Closed as it rests, it is closed; and what it had is here the next time,
         // with the journal as it was left: that very file, where one can be known.
         disk.close().unwrap();
-        let was = which(&fs::metadata(&journal).unwrap());
+        let was = which(&File::open(&journal).unwrap()).unwrap();
         let (disk, have, _) = open(said.clone()).unwrap();
         assert_eq!(have.ones().collect::<Vec<_>>(), [0, 1]);
-        assert!(cfg!(not(unix)) || which(&fs::metadata(&journal).unwrap()) == was);
+        assert_eq!(which(&File::open(&journal).unwrap()).unwrap(), was);
         // A journal that is not as it was left when the disk rested is not added
         // to: the disk says so, and does no more.
         fs::write(&journal, b"something else in its place").unwrap();
@@ -4837,7 +5390,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_journal_that_says_just_what_is_here_is_taken_up_as_it_was_left() {
         let dir = scratch("as-left");
@@ -4888,8 +5440,14 @@ mod tests {
         fs::set_permissions(&path, may).unwrap();
         // Nor what a name in its place leads to; nor is there one where there is none.
         fs::write(&path, &good).unwrap();
+        // (Where a link is not for everybody to make, it is looked at where one was.)
         let link = dir.join("b.journal");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&path, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&path, &link).is_ok();
+        assert!(cfg!(windows) || linked);
+        assert!(!linked || Journal::read(&link, &ID, 100).ones().eq([5, 6]));
         assert!(Journal::as_left(&link, &ID, &having(100, &[5, 6])).is_none());
         assert!(Journal::as_left(&dir.join("none.journal"), &ID, &having(100, &[])).is_none());
         fs::remove_dir_all(dir).unwrap();

@@ -14,7 +14,8 @@ pub enum TorrentState {
     Downloading,
     /// Has everything it was asked to download and is giving it to others.
     Seeding,
-    /// Waiting for its turn: only so many download at once, and others go first.
+    /// Waiting for its turn: only so many download at once, or seed at once, and others
+    /// go first.
     Queued,
     /// Stopped by the user before it had everything.
     Paused,
@@ -179,6 +180,10 @@ pub struct TorrentSummary {
     /// are kept, having had something of them: a disk that is away. It is not stopped
     /// for that, has what it had, and is as it was by itself when they are there again.
     pub away: bool,
+    /// Of one that is `away`: the folder its files were in is there, without them. They
+    /// were moved or deleted, and no disk is away; it goes on all the same when they are
+    /// back.
+    pub files_gone: bool,
     /// Bytes downloaded and verified, of the files chosen for download.
     pub progress_bytes: u64,
     /// Size of what is chosen for download. Counted in whole pieces, so with only some files
@@ -225,6 +230,10 @@ pub struct TorrentSummary {
     /// it is all there. Otherwise the pieces the fewest peers have come first, which is
     /// what gets a torrent few are sharing finished, and what a swarm lives by.
     pub in_order: bool,
+    /// With everything here, it shows it to its peers a piece at a time and does not say
+    /// it has it all ("super seeding"): for whoever gives something first, so that what
+    /// goes up goes to pieces the others have not. See [`crate::Engine::set_super_seed`].
+    pub super_seed: bool,
     /// What the last check of its files came to, in this run of the engine; `None` if
     /// they have not been checked in it.
     pub check: Option<CheckResult>,
@@ -361,9 +370,14 @@ pub struct TrackerEntry {
     pub message: Option<String>,
     /// How many peers its last answer had.
     pub peers: Option<u32>,
-    /// How many peers it knows of with the whole torrent, and without.
+    /// How many peers it knows of with the whole torrent, and without: as it said with
+    /// its last answer, or, of one that says nothing of it there, as it said when it
+    /// was asked how the swarm stands.
     pub seeders: Option<u32>,
     pub leechers: Option<u32>,
+    /// How many times the torrent was fetched whole, by its count: known of one that
+    /// was asked how the swarm stands and said (a "scrape").
+    pub downloaded: Option<u32>,
     /// When it last answered or failed to, in seconds since 1970.
     pub last_at: Option<u64>,
     /// In how many seconds it is asked again; 0: any moment now.
@@ -463,6 +477,15 @@ pub struct SessionSummary {
     /// The one network everything goes by (the `network` of the settings) is away:
     /// nothing is sent, nobody can come, and torrents go on when it is back.
     pub network_away: bool,
+    /// How many ranges of addresses are kept out: by the list of the settings
+    /// (`ip_filter`) and by hand (`banned`), those that touch being one.
+    pub kept_out: usize,
+    /// The list of the settings could not be read, or nothing in it is an address: why.
+    /// Nobody is kept out by it.
+    pub ip_filter_failed: Option<String>,
+    /// Lines of the list that were not read: neither a range of addresses nor a line
+    /// that says nothing.
+    pub ip_filter_lines_unread: usize,
 }
 
 /// One of the addresses we are seen at, and what says so.

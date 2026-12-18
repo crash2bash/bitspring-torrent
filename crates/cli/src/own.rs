@@ -8,7 +8,8 @@
 //!     bst own [the same] [--encryption off|preferred|required] [--no-lsd] [--nearby-web-seeds] ...
 //!     bst own [the same] [--no-port-forwarding] [--no-utp] [--down KIB] [--up KIB] [--local-trackers] ...
 //!     bst own [the same] [--every-tracker] [--one-tier] [--no-ipv6] ...
-//!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy-file FILE] ...
+//!     bst own [the same] [--files 0,2] [--proxy socks5://[NAME:PASSWORD@]HOST:PORT | --proxy http://... | --proxy-file FILE] ...
+//!     bst own [the same] [--tracker-proxy socks5://... | --tracker-proxy http://... | --tracker-proxy direct] ...
 //!     bst own make [--out FILE] [--piece KIB] [--tracker URL]... [--tier] [--web-seed URL]...
 //!                  [--private] [--source WORD] [--comment TEXT] [--hidden] [--v2 | --hybrid] FILE-OR-FOLDER
 //!
@@ -55,6 +56,10 @@
 //! `--down` and `--up` say how fast it may come and go at the most, in KiB a second:
 //! nothing, or 0, is as fast as it will.
 //!
+//! `--tracker-proxy` has trackers asked another way than peers are gone to: through
+//! a proxy of their own, written as `--proxy` is, or with `direct` from here though
+//! `--proxy` is set. For where trackers cannot be reached from here and peers can.
+//!
 //! `--proxy` names a proxy (SOCKS5) that everything gone to is gone to through: peers,
 //! trackers over HTTP, web seeds. `socks5h://` has the proxy look names up, so that
 //! nobody here is asked whose they are; a web seed is then asked by an address only,
@@ -96,7 +101,7 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, By, Client, Config, DhtConfig, Encryption, Failure, ForwardConfig, LsdConfig, Making, Proxy, ROUTERS, Start,
-    Stats, TrackerState, Transport, Wanted,
+    Stats, TrackerState, TrackersBy, Transport, Wanted,
 };
 
 fn why(holdup: Holdup) -> String {
@@ -293,13 +298,20 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             "--every-tracker" => config.tracker_tiers.every_tracker = true,
             "--one-tier" => config.tracker_tiers.every_tier = false,
             "--proxy" | "--proxy-file" => {
-                let mut said = args.next().with_context(|| format!("{arg} needs a proxy, as socks5://host:port"))?;
+                let mut said = args.next().with_context(|| format!("{arg} needs a proxy, as socks5://host:port or http://host:port"))?;
                 if arg == "--proxy-file" {
                     let read = std::fs::read_to_string(&said).with_context(|| format!("reading {said}"))?;
                     said = read.lines().next().unwrap_or_default().to_owned();
                 }
                 let proxy = Proxy::parse(&said).map_err(|error| anyhow::anyhow!("{arg}: {error}"))?;
                 config.proxy = Some(proxy);
+            }
+            "--tracker-proxy" => {
+                let said = args.next().context("--tracker-proxy needs a proxy, as socks5://host:port or http://host:port, or direct")?;
+                config.trackers_by = match said.as_str() {
+                    "direct" => TrackersBy::Directly,
+                    proxy => TrackersBy::Proxy(Proxy::parse(proxy).map_err(|error| anyhow::anyhow!("{arg}: {error}"))?),
+                };
             }
             "--router" => routers.push(args.next().context("--router needs a node to begin from, as host:port")?),
             "--this-machine" => config.torrent.trust.this_machine = true,
@@ -355,7 +367,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             routers = ROUTERS.map(str::to_owned).to_vec();
         }
         let one_per_address = !config.torrent.trust.this_machine;
-        config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, read_only: false });
+        config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, ..DhtConfig::default() });
     }
     let (asked, over_ipv6) = (config.lsd.is_some(), config.listen6.is_some());
     let client = Client::start(config).await.context("opening the port peers come to")?;

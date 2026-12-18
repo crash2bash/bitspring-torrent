@@ -35,7 +35,8 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, Client, Config, DhtConfig, Encryption, Failure, Folder, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order,
-    OwnAddress, Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    OwnAddress, Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, TrackersBy, Transport, Wanted,
+    WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -222,6 +223,18 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 let request = String::from_utf8(request).unwrap();
                 let line = request.lines().next().unwrap();
                 assert!(request.contains("\r\nUser-Agent: BitSpring/"), "{request}");
+                // Asked how a swarm stands: those it knows of, none of them counted
+                // as having it all, and fetched whole nine times.
+                if let Some(query) = line.strip_prefix("GET /scrape?passkey=1&info_hash=") {
+                    let swarm = unpercent(query.strip_suffix(" HTTP/1.1").unwrap());
+                    let there = swarms.lock().unwrap().peers.get(&swarm).map_or(0, Vec::len) as u32;
+                    let counts = [("complete", 0), ("downloaded", 9), ("incomplete", there)];
+                    let counts = Item::dict(counts.map(|(what, count)| (what, Item::from(count))));
+                    let body = Item::dict([("files", Item::dict([(swarm, counts)]))]).encode();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream.write_all(&[head.as_bytes(), &body].concat()).await.unwrap();
+                    return;
+                }
                 let query = line.strip_prefix("GET /announce?passkey=1&").unwrap().strip_suffix(" HTTP/1.1").unwrap();
                 let asked: HashMap<&str, &str> = query.split('&').map(|pair| pair.split_once('=').unwrap()).collect();
                 let SocketAddr::V4(from) = from else { panic!("not over IPv4") };
@@ -274,6 +287,13 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 reply.extend([0, 0, 0, 0]);
                 reply.extend(&packet[12..16]);
                 reply.extend(CONNECTION.to_be_bytes());
+            } else if length == 36 {
+                // Asked how a swarm stands: as the one over HTTP says it.
+                assert_eq!((&packet[..8], &packet[8..12]), (&CONNECTION.to_be_bytes()[..], &[0, 0, 0, 2][..]));
+                let there = kept.lock().unwrap().peers.get(&packet[16..36]).map_or(0, Vec::len) as u32;
+                reply.extend([0, 0, 0, 2]);
+                reply.extend(&packet[12..16]);
+                reply.extend([[0; 4], 9u32.to_be_bytes(), there.to_be_bytes()].concat());
             } else {
                 assert_eq!(length, 98);
                 assert_eq!(packet[..8], CONNECTION.to_be_bytes());
@@ -1361,7 +1381,7 @@ async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
     // Four nodes, all on this machine: the first is the one the others begin from, and
     // keeps what it comes to know in a file. Nothing outside is asked.
     let on_this_machine =
-        |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, read_only: false };
+        |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, ..DhtConfig::default() };
     let kept = seed_dir.join("state").join("dht.nodes");
     let seeding = client_with(Some(on_this_machine(Vec::new(), Some(kept.clone())))).await;
     assert_eq!((seeding.dht_nodes(), client().await.dht_nodes()), (Some(0), None));
@@ -1688,6 +1708,65 @@ async fn one_that_would_not_hide_is_gone_to_in_the_open_from_the_first_by_the_ne
     one.stop().await;
     other.stop().await;
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// The DHT over IPv6 is another than the one over IPv4 (BEP 32), with a node of its
+/// own at the socket peers come to over IPv6: a torrent with no tracker is found
+/// through it by one that knows of no node over IPv4 at all, and is had from the
+/// address of IPv6 that it was told of there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_with_no_tracker_is_found_through_the_dht_there_is_over_ipv6() {
+    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("this machine has no IPv6 to come to itself by: not tried");
+        return;
+    }
+    let (seed_dir, leech_dir) = (scratch("dht6-seed"), scratch("dht6-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_001, 15))];
+    let torrent = make(&seed_dir.join("files"), "found-newer", &files, 32 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    // Each at a port that is free over both kinds of address, with a node of each DHT.
+    let with_nodes = async |routers: Vec<String>| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        let dht = Some(DhtConfig { routers, one_per_address: false, ..DhtConfig::default() });
+        for _ in 0..20 {
+            let listen6 = Some(Ipv6Addr::LOCALHOST);
+            let config = Config { listen, listen6, torrent: torrent.clone(), dht: dht.clone(), ..Config::default() };
+            let client = started(config).await;
+            if client.ipv6() && client.utp() {
+                return client;
+            }
+            client.close().await;
+        }
+        panic!("no port over IPv6, this machine having it")
+    };
+    // Four nodes on this machine, the first the one the others begin from: and they
+    // are told of it over IPv6 alone, so that over IPv4 nobody knows anybody.
+    let seeding = with_nodes(Vec::new()).await;
+    let router = vec![format!("[::1]:{}", seeding.port())];
+    let bystanders = [with_nodes(router.clone()).await, with_nodes(router.clone()).await];
+    let leeching = with_nodes(router).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    until(&mut seed, |stats| stats.dht.is_some_and(|(_, told)| told > 0)).await;
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let mut leech = leeching.add(Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"))).await.unwrap();
+    // Slowly, so that whoever it comes from is still there to be looked at.
+    leech.set_limits(SpeedLimits::of(64 * 1024, 0));
+    until(&mut leech, |stats| stats.downloaded > 0).await;
+    // It came from where the node over IPv6 said it is.
+    let from: Vec<SocketAddr> = leech.peers().await.unwrap().iter().map(|peer| peer.addr).collect();
+    assert!(!from.is_empty() && from.iter().all(SocketAddr::is_ipv6), "{from:?}");
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/found-newer"), &leech_dir.join("files/found-newer"), &files);
+    drop((bystanders, leeching, seeding));
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2481,6 +2560,236 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     let neither =
         Config { listen: "127.0.0.1:0".parse().unwrap(), proxy, transport: Transport::Utp, ..Config::default() };
     assert_eq!(Client::start(neither).await.err().map(|error| error.kind()), Some(std::io::ErrorKind::InvalidInput));
+    for dir in [seed_dir, leech_dir, out_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// With one turn to be uploaded to for all its torrents together, a client gives of
+/// one of two that are wanted and not of the other, and of the other once nobody
+/// wants the first any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_torrents_wanted_one_is_given_of_at_a_time_where_there_is_one_turn_for_them_all() {
+    let dir = scratch("one-turn");
+    let torrents: Vec<Vec<u8>> = (0..2u64)
+        .map(|n| {
+            let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(1024 * 1024, 90 + n))];
+            make(&dir.join("seed").join("files"), &format!("turn-{n}"), &files, 16 * 1024, &[])
+        })
+        .collect();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    let seeding = started(Config { listen, torrent, upload_slots_in_all: Some(1), ..Config::default() }).await;
+    let leeching = client().await;
+    let (mut seeds, mut leeches) = (Vec::new(), Vec::new());
+    for torrent in &torrents {
+        let mut seed = seeding.add(adding(torrent, &dir.join("seed"), Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        seeds.push(seed);
+    }
+    for torrent in &torrents {
+        let leech = leeching.add(adding(torrent, &dir.join("leech"), Start::Journal)).await.unwrap();
+        // Slowly, so that the one is long in coming and the other is seen to wait.
+        leech.set_limits(SpeedLimits::of(128 * 1024, 0));
+        leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+        leeches.push(leech);
+    }
+    let coming = |leeches: &[Handle]| leeches.iter().map(|leech| leech.stats().downloaded).collect::<Vec<_>>();
+    let begun = async {
+        while coming(&leeches).iter().all(|downloaded| *downloaded == 0) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(LONG, begun).await.expect("in a minute");
+    // For as long as the one is wanted, nothing of the other comes.
+    for _ in 0..25 {
+        let coming = coming(&leeches);
+        assert!(coming.contains(&0), "{coming:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for leech in &mut leeches {
+        leech.set_limits(SpeedLimits::default());
+    }
+    for leech in &mut leeches {
+        whole(leech).await;
+    }
+    for handle in seeds.into_iter().chain(leeches) {
+        handle.stop().await;
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracker_that_answered_is_asked_how_the_swarm_stands_and_what_it_says_is_kept_beside_it() {
+    let dir = scratch("counted");
+    let (over_http, _swarms) = http_tracker().await;
+    let (over_udp, _others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(50_000, 71))];
+    let tiers = [&over_http, &over_udp].map(std::slice::from_ref);
+    let torrent = make(&dir.join("files"), "counted", &files, 16 * 1024, &tiers);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    // Each knows of the one that told it of itself, and says what it says of how
+    // often the torrent was fetched: over HTTP where its address says, over UDP as
+    // one more thing asked under the number it gave.
+    let said = Some(torrent_core::tracker::Scrape { seeders: 0, leechers: 1, downloaded: 9 });
+    let stats = until(&mut seed, |stats| stats.trackers.iter().all(|tracker| tracker.scraped == said)).await;
+    assert_eq!(stats.trackers.len(), 2);
+    assert!(stats.trackers.iter().all(|tracker| matches!(tracker.state, TrackerState::Answered { .. })));
+    seed.stop().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Trackers may be asked another way than peers are gone to: through a proxy of
+/// their own while peers are gone to from here, or from here while peers are gone
+/// to through a proxy. Each goes the way that is its own and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trackers_are_asked_through_a_proxy_of_their_own_or_from_here_whatever_peers_are_gone_to_through() {
+    let (seed_dir, one_dir, other_dir) = (scratch("apart-seed"), scratch("apart-one"), scratch("apart-other"));
+    let (over_http, swarms) = http_tracker().await;
+    let (over_udp, others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(300_001, 67))];
+    let tiers = [&over_http, &over_udp].map(std::slice::from_ref);
+    let torrent = make(&seed_dir.join("files"), "apart", &files, 32 * 1024, &tiers);
+    // The one that has it tells no tracker: it is gone to because it is said where it is.
+    let seeding = client().await;
+    let alone = Add { trackers: Vec::new(), ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(alone).await.unwrap();
+    whole(&mut seed).await;
+    let where_it_is: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+    let tracker_at = over_http.strip_prefix("http://").unwrap().split('/').next().unwrap().to_owned();
+    let (port, asked) = socks_proxy(None).await;
+    let proxy = || Proxy::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+    let going = async |proxy: Option<Proxy>, trackers_by: TrackersBy| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, proxy, trackers_by, ..Config::default() }).await
+    };
+    let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
+
+    // Trackers through a proxy, peers from here: the proxy is asked to go to the
+    // tracker and to nobody else, and the tracker over UDP is not asked at all.
+    let leeching = going(None, TrackersBy::Proxy(proxy())).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &one_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    let stats = until(&mut leech, |stats| answered(&stats.trackers[0]) && failed(&stats.trackers[1])).await;
+    let why = TrackerState::Failed(Failure::NotAsked, "a tracker over UDP is not asked through a proxy".to_owned());
+    assert_eq!(stats.trackers[1].state, why);
+    let went: Vec<String> = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(!went.is_empty() && went.iter().all(|to| *to == tracker_at), "{went:?}");
+    assert!(others.lock().unwrap().told.is_empty());
+    leech.stop().await;
+    same(&seed_dir.join("files/apart"), &one_dir.join("files/apart"), &files);
+    leeching.close().await;
+
+    // Peers through a proxy, trackers from here: the proxy is asked to go to the peer
+    // and to nobody else, and both trackers are asked, the one over UDP as well.
+    asked.lock().unwrap().clear();
+    let leeching = going(Some(proxy()), TrackersBy::Directly).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &other_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
+    let went: Vec<String> = asked.lock().unwrap().clone();
+    assert!(!went.is_empty() && went.iter().all(|to| *to == where_it_is.to_string()), "{went:?}");
+    assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port()));
+    assert!(others.lock().unwrap().told.iter().any(|told| told.port == leeching.port()));
+    leech.stop().await;
+    same(&seed_dir.join("files/apart"), &other_dir.join("files/apart"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, one_dir, other_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// A proxy of the web on this machine that takes whoever asks it to `CONNECT` to
+/// where they ask, if they come with this name and password where it wants one.
+/// Where it was asked to go is kept, as it was asked.
+async fn web_proxy(login: Option<&'static str>) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut from, _) = listener.accept().await.unwrap();
+            let asked = kept.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(from.read_u8().await.ok()?);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let mut lines = head.split("\r\n");
+                let mut first = lines.next().unwrap().split(' ');
+                assert_eq!(first.next(), Some("CONNECT"), "asked for something other than to be taken somewhere");
+                let to = first.next().unwrap().to_owned();
+                let let_in = lines.find_map(|line| line.strip_prefix("Proxy-Authorization: Basic "));
+                if login.is_some() && let_in != login {
+                    from.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n")
+                        .await
+                        .ok()?;
+                    return None;
+                }
+                asked.lock().unwrap().push(to.clone());
+                let Ok(mut there) = TcpStream::connect(&to).await else {
+                    from.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n").await.ok()?;
+                    return None;
+                };
+                from.write_all(b"HTTP/1.1 200 Connection established\r\nVia: 1.1 here\r\n\r\n").await.ok()?;
+                let _ = tokio::io::copy_bidirectional(&mut from, &mut there).await;
+                Some(())
+            });
+        }
+    });
+    (port, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn through_a_proxy_of_the_web_a_peer_and_a_tracker_are_gone_to_and_not_by_one_it_will_not_let_in() {
+    let (seed_dir, leech_dir, out_dir) =
+        (scratch("web-proxy-seed"), scratch("web-proxy-leech"), scratch("web-proxy-out"));
+    let (over_http, swarms) = http_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(300_001, 67))];
+    let torrent = make(&seed_dir.join("files"), "by the web", &files, 32 * 1024, &[std::slice::from_ref(&over_http)]);
+    let seeding = client().await;
+    let alone = Add { trackers: Vec::new(), ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(alone).await.unwrap();
+    whole(&mut seed).await;
+    let where_it_is: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+
+    // "name:p@ss:word", in the letters it is said in.
+    let (port, asked) = web_proxy(Some("bmFtZTpwQHNzOndvcmQ=")).await;
+    let leeching = client_through(&format!("http://name:p%40ss%3Aword@127.0.0.1:{port}"), false).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &leech_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| matches!(stats.trackers[0].state, TrackerState::Answered { .. })).await;
+    let tracker_at = over_http.strip_prefix("http://").unwrap().split('/').next().unwrap().to_owned();
+    let went: Vec<String> = asked.lock().unwrap().clone();
+    assert!(went.contains(&where_it_is.to_string()) && went.contains(&tracker_at), "{went:?}");
+    assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port() && told.event == "started"));
+    leech.stop().await;
+    same(&seed_dir.join("files/by the web"), &leech_dir.join("files/by the web"), &files);
+
+    // One that has not the password goes nowhere: not round the proxy either.
+    let so_far = asked.lock().unwrap().len();
+    let shut_out = client_through(&format!("http://name:another@127.0.0.1:{port}"), false).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &out_dir, Start::Journal) };
+    let mut outside = shut_out.add(from).await.unwrap();
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
+    let stats = until(&mut outside, |stats| failed(&stats.trackers[0])).await;
+    let TrackerState::Failed(how, why) = &stats.trackers[0].state else { unreachable!() };
+    assert!(*how == Failure::Unreached && why.contains("would not let us in"), "{how:?}: {why}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let stats = outside.stats();
+    assert_eq!((stats.have, stats.peers, stats.downloaded), (0, 0, 0));
+    assert_eq!(asked.lock().unwrap().len(), so_far);
+    outside.stop().await;
+    seed.stop().await;
     for dir in [seed_dir, leech_dir, out_dir] {
         fs::remove_dir_all(dir).unwrap();
     }
@@ -4409,6 +4718,243 @@ async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is
     }
     drop((ours, seeding, linked, plain));
     for dir in dirs {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// Whoever has the client keeps addresses out (`Client::keep_out`): one at such an
+/// address is not gone to though the torrent is told of it, is not heard when it
+/// comes, and is parted from if it is a peer already; let in again, it is a peer as
+/// any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_kept_out_is_gone_to_or_heard_and_one_that_is_a_peer_is_parted_from() {
+    use torrent_core::kept_out::{self, KeptOut};
+    let (seed_dir, leech_dir) = (scratch("out-seed"), scratch("out-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 5))];
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    let leeching = client().await;
+    let this_machine = || KeptOut::of(kept_out::range("127.0.0.0/8"));
+    let (at_seed, at_leech) = (SocketAddr::from(([127, 0, 0, 1], seeding.port())), ([127, 0, 0, 1], leeching.port()));
+    leeching.keep_out(this_machine());
+    assert_eq!(leeching.kept_out().ranges(), 1);
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    // Each is told of the other: the one goes nowhere, and does not hear the other come.
+    leech.add_peers(vec![at_seed]);
+    seed.add_peers(vec![at_leech.into()]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((leech.stats().downloaded, leech.stats().peers, leech.stats().have), (0, 0, 0));
+
+    // Let in, the same one is gone to; and kept out again while it gives, it is parted
+    // from within the second, and nothing more comes of it.
+    leech.set_limits(SpeedLimits::of(256 * 1024, 0));
+    leeching.keep_out(KeptOut::default());
+    leech.add_peers(vec![at_seed]);
+    until(&mut leech, |stats| stats.downloaded > 0 && stats.peers == 1).await;
+    leeching.keep_out(this_machine());
+    let parted = until(&mut leech, |stats| stats.peers == 0).await;
+    assert!(!parted.finished);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let later = leech.stats();
+    assert_eq!((later.have, later.peers, later.finished), (leech.stats().have, 0, false));
+    seed.add_peers(vec![at_leech.into()]);
+    leech.add_peers(vec![at_seed]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(leech.stats().peers, 0);
+
+    leeching.keep_out(KeptOut::default());
+    leech.set_limits(SpeedLimits::default());
+    leech.add_peers(vec![at_seed]);
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/stuff"), &leech_dir.join("files/stuff"), &files);
+    let _ = fs::remove_dir_all(seed_dir);
+    let _ = fs::remove_dir_all(leech_dir);
+}
+
+/// With a most to the peers of all the torrents together, a torrent that finds every
+/// place taken goes to nobody; and one that has more peers than it, and one to spare,
+/// makes room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_places_among_the_peers_of_all_the_torrents_are_evened_out_between_those_that_want_them() {
+    let dirs: Vec<PathBuf> = (0..3).map(|n| scratch(&format!("places-seed-{n}"))).collect();
+    let leech_dir = scratch("places-leech");
+    let first: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(4 * 1024 * 1024, 11))];
+    let second: Vec<(&[&str], Vec<u8>)> = vec![(&["two.bin"], bytes(1024 * 1024, 12))];
+    let mut seeds = Vec::new();
+    let (mut one, mut two) = (Vec::new(), Vec::new());
+    for dir in &dirs {
+        one = make(&dir.join("files"), "first", &first, 64 * 1024, &[]);
+        two = make(&dir.join("other").join("files"), "second", &second, 64 * 1024, &[]);
+        let seeding = client().await;
+        let mut seed = seeding.add(adding(&one, dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        let mut other = seeding.add(adding(&two, &dir.join("other"), Start::Check)).await.unwrap();
+        whole(&mut other).await;
+        seeds.push((seeding, seed, other));
+    }
+    let at: Vec<SocketAddr> = seeds.iter().map(|(client, ..)| ([127, 0, 0, 1], client.port()).into()).collect();
+
+    let trust = Trust { this_machine: true };
+    let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let leeching = started(Config { listen, torrent, most_peers_in_all: Some(3), ..Config::default() }).await;
+    // The first has every place there is, and is slow about what it fetches.
+    let mut leech = leeching.add(adding(&one, &leech_dir, Start::Journal)).await.unwrap();
+    leech.set_limits(SpeedLimits::of(64 * 1024, 0));
+    leech.add_peers(at.clone());
+    until(&mut leech, |stats| stats.peers == 3).await;
+    // The second is told of two, and has a place of the first's: one, with which the
+    // first has one more than it and none to spare.
+    let mut other = leeching.add(adding(&two, &leech_dir.join("other"), Start::Journal)).await.unwrap();
+    other.set_limits(SpeedLimits::of(64 * 1024, 0));
+    other.add_peers(at[..2].to_vec());
+    until(&mut other, |stats| stats.peers == 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!((leech.stats().peers, other.stats().peers), (2, 1));
+    assert!(!leech.stats().finished && !other.stats().finished);
+
+    other.set_limits(SpeedLimits::default());
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut other).await;
+    whole(&mut leech).await;
+    leech.stop().await;
+    other.stop().await;
+    for (_, seed, other) in seeds {
+        seed.stop().await;
+        other.stop().await;
+    }
+    same(&dirs[0].join("files/first"), &leech_dir.join("files/first"), &first);
+    same(&dirs[0].join("other/files/second"), &leech_dir.join("other/files/second"), &second);
+    for dir in dirs.into_iter().chain([leech_dir]) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
+
+/// A client that does not say what it is: a peer knows it by no client's mark and is
+/// not told what it is called, and a tracker is not told what asks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_say_what_it_is_is_known_to_a_peer_and_a_tracker_by_no_name() {
+    let (seed_dir, leech_dir) = (scratch("nameless-seed"), scratch("nameless-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 21))];
+    // A tracker that keeps what it was asked, as it was asked.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tracker = format!("http://127.0.0.1:{}/announce", listener.local_addr().unwrap().port());
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = vec![0; 4096];
+            let length = stream.read(&mut request).await.unwrap_or(0);
+            kept.lock().unwrap().push(String::from_utf8_lossy(&request[..length]).into_owned());
+            let body = b"d8:intervali1800e5:peers0:e";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.as_bytes(), body].concat()).await;
+        }
+    });
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[&[tracker]]);
+    let trust = Trust { this_machine: true };
+    let config = || Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        torrent: torrent_core::torrent::Config { trust, ..Default::default() },
+        local_trackers: true,
+        ..Config::default()
+    };
+    let seeding = started(config()).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = started(Config { nameless: true, ..config() }).await;
+    assert!(leeching.peer_id().client().is_none() && leeching.peer_id().0.iter().all(u8::is_ascii_alphanumeric));
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    leech.set_limits(SpeedLimits::of(512 * 1024, 0));
+    leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+    until(&mut leech, |stats| stats.downloaded > 0).await;
+    // Each as the other sees it: the one by its name, the other by none.
+    let theirs = seed.peers().await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!((theirs[0].client.as_deref(), theirs[0].id), (None, leeching.peer_id()));
+    let ours = leech.peers().await.unwrap();
+    assert!(ours[0].client.as_deref().is_some_and(|called| called.starts_with("BitSpring")), "{:?}", ours[0].client);
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    let asked = asked.lock().unwrap().clone();
+    let (named, unnamed): (Vec<&String>, Vec<&String>) =
+        asked.iter().partition(|request| request.contains("User-Agent:"));
+    assert!(!named.is_empty() && !unnamed.is_empty(), "{asked:?}");
+    // (Asked how the swarm stands, neither says who it is at all.)
+    let says_who = |request: &&&String| request.contains("peer_id=");
+    assert!(named.iter().filter(says_who).all(|request| request.contains("peer_id=-BS")), "{named:?}");
+    assert!(unnamed.iter().all(|request| !request.contains("peer_id=-BS") && !request.contains("BitSpring")));
+    let _ = fs::remove_dir_all(seed_dir);
+    let _ = fs::remove_dir_all(leech_dir);
+}
+
+/// One that has everything and shows it a piece at a time (BEP 16): a peer takes it
+/// for one that is getting the torrent itself, and gets all of it all the same; and
+/// told that this is over, a peer is told of everything at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_shown_a_piece_at_a_time_comes_whole_and_its_giver_is_taken_for_no_seed() {
+    let (seed_dir, dirs) = (scratch("piecewise-seed"), [scratch("piecewise-a"), scratch("piecewise-b")]);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 31))];
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[]);
+    let seeding = client().await;
+    let adding_it = Add { super_seed: true, ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(adding_it).await.unwrap();
+    whole(&mut seed).await;
+    let at_seed: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+
+    // The second sets all its file will be long aside from the first of it that comes.
+    let torrent_config = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    let setting_aside = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        torrent: torrent_config,
+        preallocate: true,
+        ..Config::default()
+    };
+    let (first, second) = (client().await, started(setting_aside).await);
+    let mut one = first.add(adding(&torrent, &dirs[0], Start::Journal)).await.unwrap();
+    one.set_limits(SpeedLimits::of(256 * 1024, 0));
+    one.add_peers(vec![at_seed]);
+    until(&mut one, |stats| stats.have >= 3).await;
+    // It has some pieces, of one that by its word has no more than it was shown.
+    let giver = one.peers().await.unwrap().into_iter().find(|peer| peer.addr == at_seed).unwrap().view.unwrap();
+    assert!(!giver.seed && !giver.upload_only && giver.has < 32, "{giver:?}");
+    one.set_limits(SpeedLimits::default());
+    whole(&mut one).await;
+
+    // Over: the next that comes, slow as it is, knows at once that all of it is there.
+    let mut two = second.add(adding(&torrent, &dirs[1], Start::Journal)).await.unwrap();
+    two.set_limits(SpeedLimits::of(128 * 1024, 0));
+    one.stop().await;
+    two.add_peers(vec![at_seed]);
+    until(&mut two, |stats| stats.have >= 1).await;
+    assert_eq!(std::fs::metadata(dirs[1].join("files/stuff/one.bin")).unwrap().len(), 2 * 1024 * 1024);
+    seed.set_super_seed(false).await.unwrap();
+    let wait = async {
+        loop {
+            let peers = two.peers().await.unwrap();
+            if peers.iter().any(|peer| peer.addr == at_seed && peer.view.as_ref().is_some_and(|view| view.has == 32)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(LONG, wait).await.expect("in a minute");
+    assert!(!two.stats().finished);
+    two.set_limits(SpeedLimits::default());
+    whole(&mut two).await;
+    two.stop().await;
+    seed.stop().await;
+    for dir in &dirs {
+        same(&seed_dir.join("files/stuff"), &dir.join("files/stuff"), &files);
+    }
+    for dir in dirs.into_iter().chain([seed_dir]) {
         let _ = fs::remove_dir_all(dir);
     }
 }

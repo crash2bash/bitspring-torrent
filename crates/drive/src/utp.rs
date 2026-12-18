@@ -42,11 +42,12 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use torrent_core::{
     dht::krpc::LONGEST_PACKET,
+    kept_out::KeptOut,
     time::Time,
     utp::{self, Connection, Kind, Packet, State, Why},
 };
@@ -327,11 +328,26 @@ impl Socket {
     /// With `speaks`, those who come by uTP are answered and handed to `came` once they
     /// are known to be where they say, and connections can be asked for; without, what
     /// is uTP is let lie.
+    #[cfg(test)]
     pub(crate) fn start(
         udp: Arc<Udp>,
         speaks: bool,
         others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
         came: mpsc::Sender<(Stream, SocketAddr)>,
+    ) -> Socket {
+        Socket::start_keeping_out(udp, speaks, others, came, None)
+    }
+
+    /// [`Socket::start`], with those to whom uTP is not spoken at all, as they are
+    /// from one moment to the next: what comes from one of them as uTP is let lie,
+    /// unanswered, as it is where uTP is not spoken. What is not uTP is the others'
+    /// still, whoever sent it.
+    pub(crate) fn start_keeping_out(
+        udp: Arc<Udp>,
+        speaks: bool,
+        others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+        came: mpsc::Sender<(Stream, SocketAddr)>,
+        kept_out: Option<watch::Receiver<Arc<KeptOut>>>,
     ) -> Socket {
         let (prods, prodded) = mpsc::unbounded_channel();
         let mux = Mux {
@@ -345,6 +361,7 @@ impl Socket {
             came,
             others,
             speaks,
+            kept_out,
             began: Instant::now(),
             datagram: Vec::with_capacity(utp::DATAGRAM),
             refused: (Time::START, 0),
@@ -394,6 +411,8 @@ struct Mux {
     came: mpsc::Sender<(Stream, SocketAddr)>,
     others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     speaks: bool,
+    /// Those to whom it is not spoken.
+    kept_out: Option<watch::Receiver<Arc<KeptOut>>>,
     began: Instant,
     datagram: Vec<u8>,
     /// Since when packets for nobody are counted, and how many were answered since.
@@ -479,6 +498,12 @@ impl Mux {
     /// not again until whatever else there is has been seen to, since it is this task
     /// that reads what comes too. What it did not take is as one lost on the way.
     async fn send(&mut self, to: SocketAddr) -> bool {
+        // Nothing goes to one that is kept out: not what was still to arrive of a
+        // connection that was let go, said again until it does, and not that there
+        // is none. It is as lost on the way.
+        if self.out(to) {
+            return true;
+        }
         // A socket of the newer kind of address goes to an older one by its newer name.
         let to = match to {
             SocketAddr::V4(older) if self.newer => SocketAddr::new(older.ip().to_ipv6_mapped().into(), older.port()),
@@ -496,6 +521,11 @@ impl Mux {
         }
     }
 
+    /// Whether uTP is not spoken to whoever is there.
+    fn out(&self, there: SocketAddr) -> bool {
+        self.kept_out.as_ref().is_some_and(|out| out.borrow().has(there.ip()))
+    }
+
     async fn packet(&mut self, bytes: &[u8], from: SocketAddr) {
         let Some(packet) = Packet::read(bytes) else {
             if let Some(others) = &self.others
@@ -505,7 +535,7 @@ impl Mux {
             }
             return;
         };
-        if !self.speaks {
+        if !self.speaks || self.out(from) {
             return;
         }
         let now = self.now();
@@ -645,6 +675,7 @@ impl Mux {
     /// Nobody has this connection any more. What was written to it and has not got
     /// there is given a while to; then the other end is told, and it is forgotten.
     async fn dropped(&mut self, key: Key, shared: &Arc<Shared>) {
+        let out = self.out(key.0);
         let Some(conn) = self.conns.get_mut(&key).filter(|conn| Arc::ptr_eq(&conn.shared, shared)) else { return };
         let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
         let waits = {
@@ -655,7 +686,8 @@ impl Mux {
             }
             waits
         };
-        if waits {
+        // What one that is kept out has not had, it is not to have: nothing is waited for.
+        if waits && !out {
             conn.left = Some(now + LEFT_TO_ARRIVE);
             self.flush(key).await;
         } else {

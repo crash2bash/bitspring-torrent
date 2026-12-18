@@ -6,7 +6,7 @@
 //! or of peers is taken as far as a number and no further, a token or a transaction's
 //! name as far as a length.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use crate::bencode::{self, Item, Limits, Node};
 
@@ -63,7 +63,9 @@ pub enum Query {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reply {
     pub id: NodeId,
-    pub nodes: Vec<(NodeId, SocketAddrV4)>,
+    /// Nodes of either kind of address, as they were said: those over IPv4 as
+    /// `nodes`, those over IPv6 as `nodes6` (BEP 32).
+    pub nodes: Vec<(NodeId, SocketAddr)>,
     pub values: Vec<SocketAddr>,
     pub token: Option<Vec<u8>>,
 }
@@ -150,9 +152,19 @@ pub fn decode(bytes: &[u8]) -> Result<Packet<'_>, Error> {
             let (nodes, _) = answer.bytes("nodes").unwrap_or_default().as_chunks::<26>();
             for node in nodes.iter().take(MOST_NODES) {
                 let (id, at) = node.split_at(20);
-                let addr =
-                    SocketAddrV4::new(Ipv4Addr::new(at[0], at[1], at[2], at[3]), u16::from_be_bytes([at[4], at[5]]));
+                let ip = Ipv4Addr::new(at[0], at[1], at[2], at[3]);
+                let addr = SocketAddr::new(ip.into(), u16::from_be_bytes([at[4], at[5]]));
                 reply.nodes.push((NodeId::try_from(id).unwrap_or_default(), addr));
+            }
+            let (nodes6, _) = answer.bytes("nodes6").unwrap_or_default().as_chunks::<38>();
+            for node in nodes6.iter().take(MOST_NODES) {
+                let (id, at) = node.split_at(20);
+                let ip = <[u8; 16]>::try_from(&at[..16]).unwrap_or_default();
+                let addr = SocketAddr::new(IpAddr::from(ip), u16::from_be_bytes([at[16], at[17]]));
+                // One of the older kind written as one of the newer is none of these.
+                if crate::wire::normalised(addr).is_ipv6() {
+                    reply.nodes.push((NodeId::try_from(id).unwrap_or_default(), addr));
+                }
             }
             for value in answer.get("values").and_then(Node::as_list).unwrap_or_default().iter().take(MOST_VALUES) {
                 match value.as_bytes() {
@@ -221,14 +233,31 @@ pub fn question(transaction: &[u8], id: &NodeId, query: &Query, read_only: bool)
 /// for an answer to one that asked who is near: the nodes are said then, were there none.
 pub fn answer(transaction: &[u8], reply: &Reply, to: SocketAddr, looked: bool) -> Vec<u8> {
     let mut answer = Item::dict([("id", Item::from(&reply.id[..]))]);
-    if looked || !reply.nodes.is_empty() {
-        let mut nodes = Vec::with_capacity(reply.nodes.len() * 26);
-        for (id, addr) in &reply.nodes {
-            nodes.extend_from_slice(id);
-            nodes.extend_from_slice(&addr.ip().octets());
-            nodes.extend_from_slice(&addr.port().to_be_bytes());
-        }
+    // Each kind under its own name; and with none to say, to one that asked who is
+    // near, none of the kind it asked over.
+    let (mut nodes, mut nodes6) = (Vec::new(), Vec::new());
+    for (id, addr) in &reply.nodes {
+        let of_its_kind = match addr.ip() {
+            IpAddr::V4(ip) => {
+                nodes.extend_from_slice(id);
+                nodes.extend_from_slice(&ip.octets());
+                &mut nodes
+            }
+            IpAddr::V6(ip) => {
+                nodes6.extend_from_slice(id);
+                nodes6.extend_from_slice(&ip.octets());
+                &mut nodes6
+            }
+        };
+        of_its_kind.extend_from_slice(&addr.port().to_be_bytes());
+    }
+    let newer = crate::wire::normalised(to).is_ipv6();
+    let none = looked && nodes.is_empty() && nodes6.is_empty();
+    if !nodes.is_empty() || (none && !newer) {
         answer.insert("nodes", nodes);
+    }
+    if !nodes6.is_empty() || (none && newer) {
+        answer.insert("nodes6", nodes6);
     }
     if !reply.values.is_empty() {
         answer.insert("values", Item::list(reply.values.iter().map(|addr| Item::from(compact(addr)))));
@@ -263,9 +292,41 @@ fn compact(addr: &SocketAddr) -> Vec<u8> {
     if v4.is_empty() { v6 } else { v4 }
 }
 
+/// A packet of ours, without what says what we are: for a node that keeps that to
+/// itself. That is said right before the last thing a packet says, which is what kind
+/// of packet it is, a letter long: so it is taken out of where it is, and the packet is
+/// as one that never had it.
+pub fn unnamed(mut packet: Vec<u8>) -> Vec<u8> {
+    const KIND: usize = b"1:y1:qe".len();
+    let named = [b"1:v", VERSION.len().to_string().as_bytes(), b":", VERSION].concat();
+    if let Some(from) = packet.len().checked_sub(named.len() + KIND)
+        && packet[from..from + named.len()] == named[..]
+        && packet[from + named.len()..].starts_with(b"1:y1:")
+    {
+        packet.drain(from..from + named.len());
+    }
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packet_without_what_we_are_is_the_same_packet_with_that_not_in_it() {
+        let asked = question(b"ab", &US, &Query::Ping, true);
+        let said = answer(b"ab", &Reply { id: US, ..Reply::default() }, "1.2.3.4:5".parse().unwrap(), false);
+        let refused = error(b"ab", PROTOCOL, "no");
+        for packet in [asked, said, refused] {
+            let read = decode(&packet).unwrap();
+            let without = unnamed(packet.clone());
+            assert_eq!(without.len() + b"1:v4:".len() + VERSION.len(), packet.len());
+            assert!(!without.windows(2).any(|two| two == b"BS"));
+            let again = decode(&without).unwrap();
+            assert_eq!((&again.transaction, &again.body), (&read.transaction, &read.body));
+            assert_eq!(unnamed(without.clone()), without);
+        }
+    }
 
     const US: NodeId = *b"abcdefghij0123456789";
     const THEM: NodeId = *b"mnopqrstuvwxyz123456";

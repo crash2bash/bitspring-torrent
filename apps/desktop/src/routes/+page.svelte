@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
-  import { api, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type SessionSummary, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
+  import { api, hasEverything, inTauri, message, type Category, type Feed, type FeedItem, type FeedsView, type Priority, type SessionSummary, type Snapshot, type Source, type TorrentDetails, type TorrentSummary } from "$lib/api";
   import { eta, percent, rate, size, speed, speedWording } from "$lib/format";
   import { i18n, plural, t } from "$lib/i18n.svelte";
   import { switchTime } from "$lib/schedule";
@@ -668,6 +668,10 @@
       {
         items: [
           { label: t("order.inOrder"), toggle: true, checked: these.every((y) => y.in_order), onpick: () => void run(() => api.setInOrder(ids, !these.every((y) => y.in_order))) },
+          // Only one that has everything has it to show a piece at a time.
+          ...(these.every(hasEverything)
+            ? [{ label: t("menu.superSeed"), toggle: true, checked: these.every((y) => y.super_seed), onpick: () => void run(() => api.setSuperSeed(ids, !these.every((y) => y.super_seed))) }]
+            : []),
           // One that is being checked is not asked to start over.
           { label: t("check.do"), icon: "scan", disabled: these.every((y) => y.state === "checking"), onpick: () => void run(() => api.recheck(ids.filter((id) => these.find((y) => y.id === id)?.state !== "checking"))) },
           // Trackers are asked while a torrent runs.
@@ -882,7 +886,7 @@
 <svelte:window {onkeydown} {onpaste} {oncontextmenu} />
 
 {#snippet stateMark(x: TorrentSummary)}
-  <span class="state {tone(x.state, x.away)}" title={x.away ? t("state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
+  <span class="state {tone(x.state, x.away)}" title={x.away ? t(x.files_gone ? "state.gone" : "state.away") : t(`state.${x.state}`)}><Icon name={STATE_ICON[x.state]} size={16} /></span>
 {/snippet}
 
 <div
@@ -1098,7 +1102,7 @@
             {#if x.error}
               <!-- What went wrong, where the speeds would be: a stopped torrent has none. -->
               <!-- Of a disk that is away, in the person's words: it is waited for. -->
-              <span class="problem" class:waits={x.away} title={x.away ? t("away.waits") : x.error}>{x.away ? t("state.away") : x.error}</span>
+              <span class="problem" class:waits={x.away} title={x.away ? t(x.files_gone ? "away.gone" : "away.waits") : x.error}>{x.away ? t(x.files_gone ? "state.gone" : "state.away") : x.error}</span>
             {:else if x.holdup && x.upload_speed === 0}
               <!-- Why nothing is coming, where speeds of nothing would be. -->
               <span class="problem waits" title={t(`holdup.${x.holdup.why}`)}>{t(`holdup.${x.holdup.why}`)}</span>

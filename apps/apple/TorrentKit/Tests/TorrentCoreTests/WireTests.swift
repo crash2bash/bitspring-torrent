@@ -44,7 +44,12 @@ import Testing
     #expect(ru.t("state.away") == "Диск не подключён" && ru.has("away.waits"))
     #expect(ru.has("status.networkAway") && ru.has("status.networkAwayHint") && ru.has("settings.network") && ru.has("settings.networkHint"))
     let away = try row(state: "error", #","away":true,"holdup":null"#)
-    #expect(away.isAway && away.holdup == nil)
+    #expect(away.isAway && away.holdup == nil && !away.isGone && away.awayKey.words == "state.away")
+    // Files gone from a disk that is there are waited for as well, and said as they are.
+    let gone = try row(state: "error", #","away":true,"files_gone":true"#)
+    #expect(gone.isAway && gone.isGone && gone.awayKey == ("state.gone", "away.gone"))
+    #expect(ru.t("state.gone") == "Файлы не найдены" && ru.has("away.gone") && en.has("away.gone"))
+    #expect(try !row(state: "paused", #","away":true,"files_gone":true"#).isGone)
     #expect(try !row(state: "paused", #","away":true"#).isAway)
     let before = try row(state: "error", "")
     #expect(!before.isAway && before.holdup == nil)

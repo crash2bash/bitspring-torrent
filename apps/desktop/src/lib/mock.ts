@@ -111,6 +111,16 @@ const files = (name: string, total: number): FileEntry[] => name === HUGE ? many
   { index: 4, path: `Extras/Soundtrack.flac`, length: Math.round(total * 0.01), progress_bytes: 0, included: true, priority: "normal", kind: "audio" },
 ];
 
+/** Whether a file is one of those not fetched unasked, by its name: the settings' names,
+    with * for any letters and ? for any one, a capital letter the same as a small one. */
+function skipped(path: string): boolean {
+  const name = path.split("/").pop() ?? path;
+  return settings.skipped_names.some((pattern) => {
+    const like = pattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return like !== "" && new RegExp(`^${like}$`, "i").test(name);
+  });
+}
+
 /** A discography: albums in folders of their own, one in two discs, with what goes with
     the tracks. Enough files that a flat list of them is no use. */
 function discography(): FileEntry[] {
@@ -271,12 +281,30 @@ let settings: Settings = {
   watch: [{ folder: "/Users/me/Downloads/Torrents", category: "Films" }],
   recent_folders: ["/Volumes/Big/Music", "/Users/me/Movies", "/Volumes/Big/Films/Seen it twice and would again"],
   active_downloads: 2,
+  active_uploads: null,
+  active_torrents: null,
+  preallocate: false,
+  mark_unfinished: false,
+  slow: null,
   seed_ratio: 6,
   seed_minutes: null,
+  seed_idle_minutes: null,
+  seeded_then: "stop",
   seed_in_background: false,
   peers_per_torrent: null,
+  connections: null,
+  upload_slots: null,
+  upload_slots_all: null,
+  dscp: null,
+  trackers_for_new: [],
+  skipped_names: [],
   proxy: null,
+  proxy_trackers: null,
   network: null,
+  encryption: "preferred",
+  anonymous: false,
+  ip_filter: null,
+  banned: ["203.0.113.0/24"],
   video_player: null,
 };
 
@@ -327,12 +355,12 @@ function trackersOf(id: string): MockTracker[] {
     const ago = (secs: number) => Math.round(now / 1000) - secs;
     // A tier of two addresses of one tracker (the second in reserve), and three tiers of one.
     list = [
-      { url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, current: true, status: "working", message: null, peers: 200, seeders: 298, leechers: 107, last_at: ago(412), next_at: now + 3291_000 },
-      { url: "udp://open.tracker.cl:1337/announce", tier: 0, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(1395), next_at: now + 405_000 },
-      { url: "https://tracker.example.org/announce?passkey=4f2a", tier: 1, status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, last_at: ago(31), next_at: now + 49_000 },
-      { url: "udp://explodie.org:6969/announce", tier: 2, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(95), next_at: now + 2005_000 },
-      { url: "wss://tracker.btorrent.xyz/", tier: 3, status: "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
-      { url: "http://192.168.1.1/announce", tier: 4, status: "refused", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+      { url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, current: true, status: "working", message: null, peers: 200, seeders: 298, leechers: 107, downloaded: 4812, last_at: ago(412), next_at: now + 3291_000 },
+      { url: "udp://open.tracker.cl:1337/announce", tier: 0, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, downloaded: null, last_at: ago(1395), next_at: now + 405_000 },
+      { url: "https://tracker.example.org/announce?passkey=4f2a", tier: 1, status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, downloaded: null, last_at: ago(31), next_at: now + 49_000 },
+      { url: "udp://explodie.org:6969/announce", tier: 2, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, downloaded: 1377, last_at: ago(95), next_at: now + 2005_000 },
+      { url: "wss://tracker.btorrent.xyz/", tier: 3, status: "unsupported", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: 0 },
+      { url: "http://192.168.1.1/announce", tier: 4, status: "refused", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: 0 },
     ];
     trackerLists.set(id, list);
   }
@@ -494,6 +522,10 @@ export const mock: Api = {
         ],
         peers_passed_over: 2,
         provider_nat: true,
+        // A list that is there is one of a quarter of a million lines, three of them odd.
+        kept_out: settings.banned.length + (settings.ip_filter ? 231_847 : 0),
+        ip_filter_failed: settings.ip_filter?.includes("missing") ? `reading ${settings.ip_filter}: No such file or directory (os error 2)` : null,
+        ip_filter_lines_unread: settings.ip_filter && !settings.ip_filter.includes("missing") ? 3 : 0,
       },
     };
   },
@@ -533,7 +565,7 @@ export const mock: Api = {
       return { id: "c".repeat(40), name, total_bytes: all.reduce((a, f) => a + f.length, 0), files: all, output_folder: `${settings.download_folder}/${name}`, play_file: null, existing_files: [] };
     }
     const name = "Spring (2019) Blender Open Movie";
-    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
+    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: !skipped(f.path) })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
   },
   async existingFiles(_id, folder) {
     return folder ? [] : [1, 2];
@@ -628,7 +660,7 @@ export const mock: Api = {
       }
       if (list.some((r) => r.url === line)) continue;
       const known = /^(https?|udp):/.test(line);
-      list.push({ url: line, tier, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: Date.now() + 1500 });
+      list.push({ url: line, tier, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: Date.now() + 1500 });
       added++;
       inTier++;
     }
@@ -839,6 +871,9 @@ export const mock: Api = {
   async setInOrder(ids, inOrder) {
     for (const t of ids.map(find)) t.in_order = inOrder;
   },
+  async setSuperSeed(ids, on) {
+    for (const t of ids.map(find)) t.super_seed = on;
+  },
   async setSpeedLimits(download, upload) {
     settings = settings.alt_limits ? { ...settings, alt_download_limit: download, alt_upload_limit: upload } : { ...settings, download_limit: download, upload_limit: upload };
     shareOut();
@@ -877,14 +912,27 @@ export const mock: Api = {
   async getSettings() {
     return { settings: structuredClone(settings), restart_pending: false };
   },
-  async updateSettings(s) {
-    const restart = s.listen_port !== settings.listen_port || s.dht !== settings.dht || s.utp !== settings.utp || s.upnp !== settings.upnp;
+  async updateSettings(given) {
+    // As the engine takes them: what is said is as it is said, the rest stays.
+    const s = { ...settings, ...structuredClone(given) };
+    const restart = (["listen_port", "dht", "utp", "upnp", "connections", "upload_slots", "upload_slots_all", "dscp", "preallocate", "mark_unfinished", "encryption", "anonymous", "proxy", "proxy_trackers"] as const).some((k) => s[k] !== settings[k]);
     // Which set holds is not saved with the rest; a schedule that is new is followed at once.
     const follow = s.alt_schedule.on && JSON.stringify(s.alt_schedule) !== JSON.stringify(settings.alt_schedule);
-    settings = { ...structuredClone(s), alt_limits: follow ? holds(s.alt_schedule, minuteOfWeekNow()) : settings.alt_limits, recent_folders: settings.recent_folders };
+    // Nor are the folders saved into of late, or those kept out by hand.
+    settings = { ...s, alt_limits: follow ? holds(s.alt_schedule, minuteOfWeekNow()) : settings.alt_limits, recent_folders: settings.recent_folders, banned: settings.banned };
     shareOut();
     return restart;
   },
+  async ban(addresses) {
+    const said = addresses.map((a) => a.trim()).filter(Boolean);
+    const odd = said.find((a) => !/^[0-9a-f.:]+(\/\d+|\s*-\s*[0-9a-f.:]+)?$/i.test(a));
+    if (odd) throw `not an address, a range of them or a network: ${odd}`;
+    settings = { ...settings, banned: [...settings.banned, ...said.filter((a) => !settings.banned.includes(a))] };
+  },
+  async unban(addresses) {
+    settings = { ...settings, banned: settings.banned.filter((a) => !addresses.includes(a)) };
+  },
+  async readIpFilterAgain() {},
   async systemLocales() {
     return [...navigator.languages];
   },

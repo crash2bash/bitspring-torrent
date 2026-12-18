@@ -50,7 +50,7 @@ use torrent_core::{
 use crate::{
     announce::unguessable,
     limit::{Through, Wait},
-    net::Net,
+    net::{Net, mark},
     proxy::through,
     utp,
 };
@@ -94,6 +94,8 @@ pub(crate) struct Going {
     pub proxy: Option<Arc<Proxy>>,
     /// By this network: any, or the one everything goes by.
     pub net: Net,
+    /// What is sent over TCP is marked with this class ([`crate::net::mark`]).
+    pub dscp: Option<u8>,
 }
 
 /// How long TCP is given to get there before uTP is tried beside it.
@@ -183,6 +185,15 @@ writes_to_either!(WriteHalf);
 /// Gets to a peer, by what it may be gone to by: over TCP, and over uTP if TCP does not
 /// get there or has not in a moment. Whichever gets there is the connection.
 async fn reach(addr: SocketAddr, going: &Going) -> io::Result<Stream> {
+    let stream = gone(addr, going).await?;
+    // Over uTP it is the one socket everything goes by that is marked.
+    if let Stream::Tcp(over_tcp) = &stream {
+        mark(over_tcp, going.dscp);
+    }
+    Ok(stream)
+}
+
+async fn gone(addr: SocketAddr, going: &Going) -> io::Result<Stream> {
     if let Some(proxy) = &going.proxy {
         // Over TCP, there being no other way through it: nowhere, where TCP is not
         // to be gone over.
@@ -914,19 +925,19 @@ mod tests {
         let ours = Arc::new(crate::net::Udp::of(UdpSocket::bind("127.0.0.1:0").await.unwrap()));
         let (came, _nobody) = mpsc::channel(1);
         let asking = utp::Socket::start(ours, true, None, came);
-        let both = Going { tcp: true, utp: Some(asking.dialer()), proxy: None, net: Net::default() };
+        let both = Going { tcp: true, utp: Some(asking.dialer()), proxy: None, net: Net::default(), dscp: None };
         let reached = timeout(HANDSHAKE_WITHIN, reach(there, &both)).await.unwrap().unwrap();
         assert!(matches!(reached, Stream::Utp(_)));
         // With TCP alone to go by, there is no getting there, and it is said why.
-        let tcp = Going { tcp: true, utp: None, proxy: None, net: Net::default() };
+        let tcp = Going { tcp: true, utp: None, proxy: None, net: Net::default(), dscp: None };
         assert_eq!(reach(there, &tcp).await.err().map(|error| error.kind()), Some(io::ErrorKind::ConnectionRefused));
         // Once somebody listens over TCP there, that is the way; and over uTP still,
         // for one that has nothing else.
         let listener = TcpListener::bind(there).await.unwrap();
         assert!(matches!(reach(there, &both).await.unwrap(), Stream::Tcp(_)));
-        let utp = Going { tcp: false, utp: Some(asking.dialer()), proxy: None, net: Net::default() };
+        let utp = Going { tcp: false, utp: Some(asking.dialer()), proxy: None, net: Net::default(), dscp: None };
         assert!(matches!(reach(there, &utp).await.unwrap(), Stream::Utp(_)));
-        let neither = Going { tcp: false, utp: None, proxy: None, net: Net::default() };
+        let neither = Going { tcp: false, utp: None, proxy: None, net: Net::default(), dscp: None };
         assert_eq!(reach(there, &neither).await.err().map(|error| error.kind()), Some(io::ErrorKind::Unsupported));
         // One that is there and says nothing a peer would say was reached, and one
         // nobody is at was not: which is what whoever went is told of each.
@@ -959,7 +970,7 @@ mod tests {
     #[tokio::test]
     async fn one_gone_to_is_asked_to_hide_first_or_after_and_what_came_of_asking_is_said() {
         let ours = Handshake { reserved: Reserved([0; 8]), info_hash: [7; 20], peer_id: PeerId([1; 20]) };
-        let tcp = Going { tcp: true, utp: None, proxy: None, net: Net::default() };
+        let tcp = Going { tcp: true, utp: None, proxy: None, net: Net::default(), dscp: None };
         // Whoever is gone to takes what comes as it is set up to, hidden or in the
         // open or either; and the one that goes will have either, in the order said.
         for (takes, open_first, came_of_asking, hidden) in [

@@ -19,23 +19,25 @@ use tokio::{
 use torrent_core::{
     bitfield::Bitfield,
     ids::{self, InfoHash},
+    kept_out::KeptOut,
     magnet,
     metainfo::{Info, Limits, Metainfo},
 };
 use torrent_drive::{
-    Config, DhtConfig, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers,
+    Config, DhtConfig, Encryption, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers, TrackersBy,
     Tracker, TrackerState, Transport, WebSeedState,
 };
 
 use crate::{
     care::{Book, Care, Priority, SeedRule, seeded_enough},
+    kept_out::{self, Listed},
     media,
     model::*,
     rss::{self, Feeds, Matcher},
     schedule::{self, Followed},
     session::{New, Session, Torrent, Want},
     takeover,
-    settings::Settings,
+    settings::{Hiding, SeededThen, Settings},
     shares::{self, Capacity, Claim, InLine},
     stream::{self, StreamServer},
 };
@@ -123,6 +125,8 @@ struct Resolved {
     web_seeds: Vec<String>,
     /// Peers the link names: the download starts with them.
     peers: Vec<SocketAddr>,
+    /// Its peers are its trackers' affair: it is given no trackers but its own.
+    private: bool,
 }
 
 /// How far the making of a torrent has got, and whether it is to go on.
@@ -141,6 +145,18 @@ struct Count {
     seeded_ms: u64,
     /// The session's own count of bytes given when it was last looked at.
     seen: u64,
+    /// For how long on end it has run and hardly moved, by now ([`Settings::slow`]):
+    /// of this run of the engine, and nothing once it moves or stands still.
+    slow_ms: u64,
+    /// For how long on end it has seeded with nothing going from it to anybody, by
+    /// now ([`Settings::seed_idle_minutes`]): of this run of the engine as well.
+    idle_ms: u64,
+}
+
+impl Count {
+    fn of(care: &Care) -> Count {
+        Count { uploaded: care.uploaded, seeded_ms: care.seeded_secs * 1000, seen: 0, slow_ms: 0, idle_ms: 0 }
+    }
 }
 
 impl Count {
@@ -215,6 +231,8 @@ pub struct Engine {
     moving: Mutex<HashSet<String>>,
     /// What was done unasked and not yet told of.
     notices: Mutex<Vec<Notice>>,
+    /// What the list of those to keep out came to when it was last read.
+    listed: Mutex<Listed>,
     /// Feeds of torrents and the rules that download from them, kept in `rss.json`.
     feeds: Mutex<Feeds>,
     feeds_file: PathBuf,
@@ -249,14 +267,32 @@ impl Engine {
     /// Starts the session and picks up the torrents of the last run where they were left.
     /// Call it inside a Tokio runtime.
     pub async fn start(paths: Paths) -> anyhow::Result<Arc<Self>> {
-        Self::start_with(paths, |_| {}).await
+        Self::start_as(paths, None::<fn(&mut Settings)>, |_| {}).await
+    }
+
+    /// [`Engine::start`], with the settings as they were left and then as `settle` has
+    /// them, which is kept: for what is to hold before the first torrent of the list
+    /// has to do with anybody, as who is kept out is. Those kept out by hand are
+    /// `settle`'s to say here; one that is no address keeps nobody out.
+    pub async fn start_having(paths: Paths, settle: impl FnOnce(&mut Settings)) -> anyhow::Result<Arc<Self>> {
+        Self::start_as(paths, Some(settle), |_| {}).await
     }
 
     /// [`Engine::start`], with the client set up as the settings say and then as `tune`
     /// says: for trying things out where everything is on one machine.
+    #[cfg(test)]
     async fn start_with(paths: Paths, tune: impl Fn(&mut Config)) -> anyhow::Result<Arc<Self>> {
-        let config = |settings: &Settings, port| {
+        Self::start_as(paths, None::<fn(&mut Settings)>, tune).await
+    }
+
+    async fn start_as(
+        paths: Paths,
+        settle: Option<impl FnOnce(&mut Settings)>,
+        tune: impl Fn(&mut Config),
+    ) -> anyhow::Result<Arc<Self>> {
+        let config = |settings: &Settings, port, kept_out: &Arc<KeptOut>| {
             let mut config = client_config(settings, &paths.state, port)?;
+            config.kept_out = kept_out.clone();
             tune(&mut config);
             anyhow::Ok(config)
         };
@@ -281,6 +317,15 @@ impl Engine {
         }
         let settings_file = paths.state.join("settings.json");
         let mut settings = Settings::load(&settings_file, &paths.default_downloads);
+        if let Some(settle) = settle {
+            // Kept if it changed anything: a file that could not be read, or says
+            // what a later engine understands, is not written over for nothing.
+            let were = settings.clone();
+            settle(&mut settings);
+            if settings != were {
+                settings.save(&settings_file)?;
+            }
+        }
         // The set of speed limits the clock says holds now is the one to start with.
         let mut clock = Followed::default();
         let by_the_clock = settings.alt_schedule.on.then(|| settings.alt_schedule.holds(schedule::now().0)).and_then(|says| clock.look(says, false));
@@ -290,14 +335,21 @@ impl Engine {
             settings.save(&settings_file)?;
         }
 
+        // Those kept out are known before the first peer is met: by a list, which is
+        // read now, and by hand.
+        let listed = Listed::read(kept_out::file_of(settings.ip_filter.as_ref()));
+        if let Some(why) = &listed.failed {
+            tracing::warn!("the list of addresses to keep out: {why}");
+        }
+        let kept_out = Arc::new(listed.with(&settings.banned));
         let list = paths.state.join(LIST);
-        let session = match Session::start(config(&settings, settings.listen_port)?, list.clone()).await {
+        let session = match Session::start(config(&settings, settings.listen_port, &kept_out)?, list.clone()).await {
             Ok(s) => s,
             // Most often the port is taken (a second copy, another client). Any free port is
             // better than no session; the status bar shows the one we got.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 tracing::warn!("starting on port {}: {e}; trying any free port", settings.listen_port);
-                Session::start(config(&settings, 0)?, list).await.context("starting the BitTorrent session")?
+                Session::start(config(&settings, 0, &kept_out)?, list).await.context("starting the BitTorrent session")?
             }
             Err(e) => return Err(e).context("starting the BitTorrent session"),
         };
@@ -346,6 +398,7 @@ impl Engine {
             moving: Mutex::default(),
             making: Mutex::default(),
             notices: Mutex::default(),
+            listed: Mutex::new(listed),
             feeds: Mutex::new(Feeds::load(&paths.state.join("rss.json"))),
             feeds_file: paths.state.join("rss.json"),
             checking_feeds: Mutex::default(),
@@ -851,6 +904,7 @@ impl Engine {
             now - u64::from(second) + u64::from(minutes) * 60
         });
         let feeds_unread = self.feeds.lock().unwrap().feeds.iter().flat_map(|f| &f.items).filter(|i| !i.read).count();
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         let own_addresses: Vec<OwnAddress> = client
             .own_addresses()
             .into_iter()
@@ -890,6 +944,9 @@ impl Engine {
                 peers_passed_over: client.peers_passed_over(),
                 provider_nat: client.router_hides_its_address() || own_addresses.iter().any(|a| a.router && a.inner),
                 network_away: client.only_by_there() == Some(false),
+                kept_out: client.kept_out().ranges(),
+                ip_filter_failed: listed.failed.clone(),
+                ip_filter_lines_unread: listed.lines_unread,
             },
         }
     }
@@ -988,13 +1045,14 @@ impl Engine {
     pub async fn preview(&self, source: AddSource) -> anyhow::Result<Preview> {
         let r = self.resolve(source).await?;
         let folder = self.settings().download_folder.join(&r.subfolder);
+        let skipped = skipped(&self.settings().skipped_names, &r.files);
         Ok(Preview {
             existing_files: existing(&folder, &r.files),
             id: r.id.clone(),
             name: r.name.clone(),
             total_bytes: r.files.iter().map(|f| f.length).sum(),
             play_file: media::pick_playable_file(&r.files),
-            files: r.files.clone(),
+            files: r.files.iter().map(|f| FileEntry { included: !skipped.contains(&f.index), ..f.clone() }).collect(),
             output_folder: folder.to_string_lossy().into_owned(),
         })
     }
@@ -1042,7 +1100,11 @@ impl Engine {
                 folder.display()
             );
         }
-        let wanted = match options.only_files {
+        // With nothing said of which files are wanted, all but those that are not
+        // fetched unless asked for, by their names.
+        let skipped = skipped(&self.settings().skipped_names, &r.files);
+        let unsaid = (!skipped.is_empty()).then(|| r.files.iter().map(|f| f.index).filter(|f| !skipped.contains(f)).collect());
+        let wanted = match options.only_files.or(unsaid) {
             None => Want::All,
             Some(only) => {
                 if let Some(f) = only.iter().find(|&&f| f >= r.file_count) {
@@ -1055,7 +1117,7 @@ impl Engine {
             torrent: r.torrent_file.clone(),
             hash: r.hash,
             name: Some(r.name.clone()),
-            trackers: r.trackers.clone(),
+            trackers: with_those_for_new(&r.trackers, &self.settings().trackers_for_new, r.private),
             web_seeds: r.web_seeds.clone(),
             folder,
             paused: options.paused,
@@ -1239,16 +1301,18 @@ impl Engine {
         self.not_moving(id)?;
         let stats = t.stats();
         let broken = broken(&t, &stats);
-        let queued = self.settings().active_downloads.is_some();
+        // Whether only so many may do at once what it is to do: download, or seed.
+        let [downloads, seeds] = self.settings().lines();
+        let queued = if stats.finished { seeds } else { downloads };
         if !t.paused() && !broken {
             // Running; "now" still means the queue is not to stop it.
-            if now && queued && !stats.finished {
+            if now && queued {
                 self.book.change(id, |c| c.out_of_turn = true);
             }
             return Ok(());
         }
-        // Nothing to download: the queue has no say.
-        if broken || stats.finished {
+        // Nothing to download, and as many seed as would: the queue has no say.
+        if broken || (stats.finished && !queued) {
             // Asked to seed with its limit reached: it seeds until it is stopped by hand,
             // and is not stopped again at the next look.
             if stats.finished {
@@ -1259,6 +1323,14 @@ impl Engine {
                 }
             }
             return self.session.resume(&t).await.map_err(|why| anyhow!(why));
+        }
+        // To seed past what it was to give, as above: asked for, it seeds when its
+        // turn comes, and is not stopped again at the next look.
+        if stats.finished {
+            let (uploaded, seeded_secs) = self.counted(id);
+            if seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&self.book.get(id))) {
+                self.book.change(id, |c| c.seed_on = true);
+            }
         }
         self.book.change(id, |c| {
             if queued && (now || c.waiting) {
@@ -1499,6 +1571,24 @@ impl Engine {
             c.seed_on = false;
         });
         self.disorder.notify_one();
+        Ok(())
+    }
+
+    /// Whether a torrent that has everything shows it to its peers a piece at a time
+    /// (see [`TorrentSummary::super_seed`]). Begun for one that is seeding, it is
+    /// started over, so that the peers it has, who know it has everything, come to it
+    /// anew; over, its peers are told of everything at once. Kept from run to run.
+    pub async fn set_super_seed(&self, id: &str, on: bool) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.not_moving(id)?;
+        if t.super_seed() == on {
+            return Ok(());
+        }
+        self.session.set_super_seed(&t, on).await;
+        if on && !t.paused() && t.stats().finished {
+            self.session.pause(&t).await;
+            self.session.resume(&t).await.map_err(|why| anyhow!(why))?;
+        }
         Ok(())
     }
 
@@ -1891,6 +1981,7 @@ impl Engine {
     /// writes the counts down now and then (`now`: at once).
     fn count(&self, now: bool) {
         let torrents = self.all();
+        let slow = self.settings.read().unwrap().slow;
         let mut counts = self.counts.lock().unwrap();
         let round = counts.looked.elapsed();
         counts.looked = Instant::now();
@@ -1898,17 +1989,25 @@ impl Engine {
         for t in &torrents {
             let id = t.id();
             let (stats, running) = (t.stats(), !t.paused());
-            let count = counts.of.entry(id).or_insert_with_key(|id| {
-                let care = self.book.get(id);
-                Count { uploaded: care.uploaded, seeded_ms: care.seeded_secs * 1000, seen: 0 }
-            });
+            let count = counts.of.entry(id).or_insert_with_key(|id| Count::of(&self.book.get(id)));
             // The session's count starts over with every start of the torrent.
             let given = if running { stats.uploaded } else { 0 };
+            let had_given = count.uploaded;
             count.give(given);
             // Not one that stands still, as for its disk being away: it seeds nothing.
-            if running && stats.finished && !broken(t, &stats) {
+            let moves = running && !broken(t, &stats);
+            if moves && stats.finished {
                 count.seeded_ms += round_ms;
             }
+            let seeds_for_nobody = moves && stats.finished && count.uploaded == had_given;
+            count.idle_ms = if seeds_for_nobody { count.idle_ms + round_ms } else { 0 };
+            // Hardly moving: what it is there for, which is to fetch or else to give,
+            // goes on at less than the settings call moving.
+            let hardly = slow.is_some_and(|slow| match stats.finished {
+                true => stats.up_rate < f64::from(slow.upload),
+                false => stats.down_rate < f64::from(slow.download),
+            });
+            count.slow_ms = if moves && hardly { count.slow_ms + round_ms } else { 0 };
         }
         if now || counts.saved.elapsed() >= COUNT_SAVED_EVERY {
             counts.saved = Instant::now();
@@ -1937,9 +2036,16 @@ impl Engine {
     }
 
     /// Stops the torrents that have seeded enough: given so many times their size, or
-    /// seeded for so long, by their own limits or the settings'. One a person started
-    /// with its limit reached is theirs to stop.
+    /// seeded for so long, by their own limits or the settings'; or, of those that go
+    /// by the settings, seeded for so long with nothing going to anybody. One a person
+    /// started with its limit reached is theirs to stop. Where the settings have
+    /// something else become of one that has seeded enough, that is done in place of
+    /// stopping it ([`Settings::seeded_then`]).
     async fn stop_seeding(&self) {
+        let (idle_minutes, then) = {
+            let settings = self.settings.read().unwrap();
+            (settings.seed_idle_minutes.filter(|minutes| *minutes > 0), settings.seeded_then)
+        };
         for t in self.all() {
             // Nothing more is stopped by the queue on the way out.
             if self.stopped.load(Ordering::Relaxed) {
@@ -1954,20 +2060,58 @@ impl Engine {
             let id = t.id();
             let care = self.book.get(&id);
             let (uploaded, seeded_secs) = self.counted(&id);
-            if care.seed_on || !seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&care)) {
+            let idle_ms = self.counts.lock().unwrap().of.get(&id).map_or(0, |count| count.idle_ms);
+            let wanted_by_nobody = care.seeding == SeedRule::Common
+                && idle_minutes.is_some_and(|minutes| idle_ms >= u64::from(minutes) * 60_000);
+            let enough =
+                wanted_by_nobody || seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&care));
+            if care.seed_on || !enough {
                 continue;
             }
-            self.session.pause(&t).await;
-            tracing::info!("{id} has seeded enough ({uploaded} bytes given, {seeded_secs} s) and is stopped");
+            let said = format!("{id} has seeded enough ({uploaded} bytes given, {seeded_secs} s)");
+            match then {
+                SeededThen::Stop => {
+                    self.session.pause(&t).await;
+                    tracing::info!("{said} and is stopped");
+                }
+                // Once: it goes on so, and has seeded enough at every look from now.
+                SeededThen::SuperSeed if t.super_seed() => {}
+                SeededThen::SuperSeed => match self.set_super_seed(&id, true).await {
+                    Ok(()) => tracing::info!("{said} and shows what it has a piece at a time from now"),
+                    Err(why) => tracing::warn!("{said} and could not be made to show a piece at a time: {why:#}"),
+                },
+                SeededThen::Remove | SeededThen::RemoveWithFiles => {
+                    let with_files = then == SeededThen::RemoveWithFiles;
+                    match self.remove(&id, with_files).await {
+                        Ok(()) if with_files => tracing::info!("{said} and is gone from the list, its files with it"),
+                        Ok(()) => tracing::info!("{said} and is gone from the list"),
+                        Err(why) => tracing::warn!("{said} and could not be taken off the list: {why:#}"),
+                    }
+                }
+            }
         }
     }
 
     /// The queue. Torrents that want to download are those with something left to fetch
     /// that no person has stopped; of them, as many run as the settings say, by priority.
+    /// Where the settings say how many may seed at once, or how many may run at all,
+    /// those that have everything and that no person has stopped are a line of their
+    /// own, for the places those that download leave.
     async fn line_up(&self) {
-        let places = self.settings().active_downloads;
+        let settings = self.settings();
+        let seeds_wait = settings.lines()[1];
+        // Those that have run and hardly moved for as long as the settings say.
+        let slow: HashSet<String> = match settings.slow {
+            Some(slow) => {
+                let long = |count: &Count| count.slow_ms >= u64::from(slow.secs) * 1000;
+                let counts = self.counts.lock().unwrap();
+                counts.of.iter().filter(|(_, count)| long(count)).map(|(id, _)| id.clone()).collect()
+            }
+            None => HashSet::new(),
+        };
         let mut line = Vec::new();
         let mut seats = Vec::new();
+        let (mut seeds, mut seed_seats) = (Vec::new(), Vec::new());
         for t in self.all() {
             // Nothing more is started by the queue on the way out, nor is its place
             // in the line another.
@@ -1999,6 +2143,19 @@ impl Engine {
             if broken && t.away() {
                 continue;
             }
+            if stats.finished && !broken && seeds_wait {
+                // Stopped by a person, or having seeded enough: not in the line at all.
+                if stopped && !care.waiting {
+                    continue;
+                }
+                let (uploaded, _) = self.counted(&id);
+                let given = uploaded.saturating_mul(1000) / stats.wanted.max(1);
+                let (priority, out_of_turn) = (care.priority, care.out_of_turn);
+                let slow = !stopped && slow.contains(&id);
+                seeds.push(InLine { priority, given, order: t.order, running: !stopped, out_of_turn, slow });
+                seed_seats.push((t, id, stopped));
+                continue;
+            }
             if stats.finished || broken {
                 // Nothing left to wait for. One the queue had stopped goes on to seed.
                 if care.waiting || care.out_of_turn {
@@ -2016,10 +2173,18 @@ impl Engine {
             if stopped && !care.waiting {
                 continue;
             }
-            line.push(InLine { priority: care.priority, order: t.order, running: !stopped, out_of_turn: care.out_of_turn });
+            let (priority, out_of_turn) = (care.priority, care.out_of_turn);
+            let slow = !stopped && slow.contains(&id);
+            line.push(InLine { priority, given: 0, order: t.order, running: !stopped, out_of_turn, slow });
             seats.push((t, id, stopped));
         }
-        for ((t, id, stopped), runs) in seats.into_iter().zip(shares::line_up(places, &line)) {
+        let downloads = shares::line_up(settings.active_downloads, settings.active_torrents, &line);
+        // What is started past the queue takes no place of those that seed either.
+        let downloading = downloads.iter().zip(&line).filter(|(runs, in_line)| **runs && !in_line.out_of_turn).count();
+        let left = settings.active_torrents.map(|all| all.saturating_sub(downloading));
+        let seeding = shares::line_up(settings.active_uploads, left, &seeds);
+        let turns = seats.into_iter().zip(downloads).chain(seed_seats.into_iter().zip(seeding));
+        for ((t, id, stopped), runs) in turns {
             // Nothing more is started or stopped by the queue on the way out.
             if self.stopped.load(Ordering::Relaxed) {
                 return;
@@ -2148,6 +2313,13 @@ impl Engine {
         // By the names the details give them by, which are those they have now.
         let named: HashMap<usize, PathBuf> = self.session.named(&t).into_iter().collect();
         let files = info.files.iter().enumerate().filter(|(_, f)| !f.padding);
+        // A file is where it is by the name it has on the disk, which is another than
+        // it is shown by while it is not all here ([`path_now`]).
+        if let Some((index, _)) = files.clone().find(|(index, f)| path_now(&named, *index, &f.path) == path)
+            && let Some(way) = named.get(&index)
+        {
+            return Ok(folder.join(way));
+        }
         place_in(&folder, files.map(|(index, f)| path_now(&named, index, &f.path)), path)
             .with_context(|| format!("no such file or folder in the torrent: {path}"))
     }
@@ -2173,6 +2345,80 @@ impl Engine {
         self.update_held_settings(&held, new)
     }
 
+    /// [`Engine::update_settings`], with the settings as whoever shows them has them:
+    /// what is said there is as it is said, and a setting that is not said at all stays
+    /// as it is. An app that was made before a setting was does not know of it, and
+    /// is not to put it back as it was at first by saving the ones it does know.
+    pub fn update_settings_given(&self, given: serde_json::Value) -> anyhow::Result<bool> {
+        let (held, now) = self.settings_to_change();
+        let (serde_json::Value::Object(mut all), serde_json::Value::Object(given)) = (serde_json::to_value(&now)?, given)
+        else {
+            bail!("settings are names and what each is set to");
+        };
+        all.extend(given);
+        let new = serde_json::from_value(serde_json::Value::Object(all)).context("the settings as they were given")?;
+        self.update_held_settings(&held, new)
+    }
+
+    /// Keeps these addresses out from now, each an address, a range (`1.2.3.4-1.2.3.9`)
+    /// or a network (`1.2.3.0/24`): nobody there is connected to, nobody that comes from
+    /// there is answered, and whoever of them is a peer of some torrent is parted from.
+    /// Kept with the settings.
+    pub fn ban(&self, addresses: &[String]) -> anyhow::Result<()> {
+        let (held, mut settings) = self.settings_to_change();
+        for said in addresses.iter().map(|said| said.trim()) {
+            let range = torrent_core::kept_out::range(said).with_context(|| format!("not an address, a range of them or a network: {said}"))?;
+            if !settings.banned.iter().any(|kept| torrent_core::kept_out::range(kept) == Some(range)) {
+                settings.banned.push(said.to_owned());
+            }
+        }
+        // Nothing is written for nothing said, or for what was said before.
+        if settings.banned == self.settings().banned {
+            return Ok(());
+        }
+        self.apply_settings(&held, settings).map(drop)
+    }
+
+    /// Lets in again what was kept out by hand: each as it is written among those kept
+    /// out, or as anything that names the same addresses.
+    pub fn unban(&self, addresses: &[String]) -> anyhow::Result<()> {
+        let (held, mut settings) = self.settings_to_change();
+        let let_in: Vec<_> = addresses.iter().map(|said| (said.trim(), torrent_core::kept_out::range(said))).collect();
+        settings.banned.retain(|kept| {
+            let range = torrent_core::kept_out::range(kept);
+            !let_in.iter().any(|(said, of)| *said == kept.trim() || (of.is_some() && *of == range))
+        });
+        if settings.banned == self.settings().banned {
+            return Ok(());
+        }
+        self.apply_settings(&held, settings).map(drop)
+    }
+
+    /// Reads the list of addresses to keep out again, as it is in its file now: for one
+    /// that was replaced by a newer. What it came to is in the snapshot.
+    pub fn read_ip_filter_again(&self) {
+        let (_held, settings) = self.settings_to_change();
+        self.keep_out(&settings, true);
+    }
+
+    /// Has the client keep out those the settings say: the list read again if it is
+    /// another file's by now, or if that is asked for.
+    fn keep_out(&self, settings: &Settings, again: bool) {
+        let file = kept_out::file_of(settings.ip_filter.as_ref());
+        let listed = || self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read with nobody kept waiting who would know what it came to the last time:
+        // one change of the settings at a time is all that reads it.
+        if again || !listed().is_of(file) {
+            let read = Listed::read(file);
+            if let Some(why) = &read.failed {
+                tracing::warn!("the list of addresses to keep out: {why}");
+            }
+            *listed() = read;
+        }
+        let out = listed().with(&settings.banned);
+        self.session.client().keep_out(out);
+    }
+
     /// [`Engine::update_settings`], by one who holds the settings already.
     fn update_held_settings(&self, held: &ChangingSettings, mut new: Settings) -> anyhow::Result<bool> {
         new.alt_schedule.check()?;
@@ -2191,6 +2437,8 @@ impl Engine {
             new.categories = now.categories.clone();
             // Nor the folders saved into of late, which are kept as torrents are added.
             new.recent_folders = now.recent_folders.clone();
+            // Nor those kept out by hand, who are named where they are seen.
+            new.banned = now.banned.clone();
             new.alt_limits = now.alt_limits;
             if new.alt_schedule.on && new.alt_schedule != now.alt_schedule {
                 let says = new.alt_schedule.holds(schedule::now().0);
@@ -2214,6 +2462,13 @@ impl Engine {
         let [down, up] = new.speed_limits();
         self.session.client().set_limits(SpeedLimits::of(down.unwrap_or(0), up.unwrap_or(0)));
         let restart = self.started_with.needs_restart(&new);
+        let out_as_they_were = {
+            let now = self.settings.read().unwrap();
+            now.ip_filter == new.ip_filter && now.banned == new.banned
+        };
+        if !out_as_they_were {
+            self.keep_out(&new, false);
+        }
         *self.settings.write().unwrap() = new;
         self.share_out();
         self.disorder.notify_one();
@@ -2248,7 +2503,8 @@ impl Engine {
         let care = self.book.get(&s.id);
         // Held by the queue. (One held while its files were being checked is there too:
         // its files are read when its turn comes.)
-        if s.state == TorrentState::Paused && care.waiting {
+        // So is one that has everything and waits its turn to seed.
+        if matches!(s.state, TorrentState::Paused | TorrentState::Completed) && care.waiting {
             s.state = TorrentState::Queued;
         }
         // Its files are being moved, whatever it was doing before.
@@ -2393,6 +2649,60 @@ fn wanted_files(wanted: &Want, files: usize) -> Vec<bool> {
     }
 }
 
+/// Whether a file's name is one a pattern stands for: `*` for any letters or none, `?`
+/// for any one, everything else for itself, a capital letter as a small one.
+fn named_so(pattern: &str, name: &str) -> bool {
+    let lower = |text: &str| text.chars().flat_map(char::to_lowercase).collect::<Vec<char>>();
+    let (pattern, name) = (lower(pattern.trim()), lower(name));
+    // Where the last `*` was, and how much of the name it had taken: gone back to
+    // and given one letter more when what comes after it does not fit.
+    let (mut p, mut n, mut star) = (0, 0, None);
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == name[n] => (p, n) = (p + 1, n + 1),
+            _ => match star {
+                Some((at, taken)) => (p, n, star) = (at + 1, taken + 1, Some((at, taken + 1))),
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The files, by index, that are not fetched unless asked for: those whose own names
+/// (and not the folders they are in) one of the patterns stands for.
+fn skipped(patterns: &[String], files: &[FileEntry]) -> Vec<usize> {
+    let patterns: Vec<&str> = patterns.iter().map(|pattern| pattern.trim()).filter(|pattern| !pattern.is_empty()).collect();
+    let name = |file: &FileEntry| file.path.rsplit('/').next().unwrap_or_default().to_owned();
+    files.iter().filter(|file| patterns.iter().any(|pattern| named_so(pattern, &name(file)))).map(|file| file.index).collect()
+}
+
+/// A torrent's trackers with those every new torrent is given
+/// ([`Settings::trackers_for_new`]) after them, in tiers of their own: but for one
+/// it has already, and all of them for a private torrent.
+fn with_those_for_new(own: &[Vec<String>], for_new: &[String], private: bool) -> Vec<Vec<String>> {
+    let mut trackers = own.to_vec();
+    if private {
+        return trackers;
+    }
+    let mut tier: Vec<String> = Vec::new();
+    // (Cut at line ends by hand: an entry with nothing in it is an empty line too.)
+    for line in for_new.iter().flat_map(|typed| typed.split('\n')).map(str::trim).chain([""]) {
+        if line.is_empty() {
+            if !tier.is_empty() {
+                trackers.push(std::mem::take(&mut tier));
+            }
+        } else if address(line).is_ok() && !trackers.iter().flatten().chain(&tier).any(|has| has == line) {
+            tier.push(line.to_owned());
+        }
+    }
+    trackers
+}
+
 /// Of `files`, those `chosen`: a choice that names a file past the last names none.
 fn chosen_files(files: usize, chosen: impl IntoIterator<Item = usize>) -> Vec<bool> {
     let mut each = vec![false; files];
@@ -2440,6 +2750,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
     // A proxy that cannot be gone through is not gone around: what it was set to hide
     // would be told to everybody.
     let proxy = proxy.map(|p| Proxy::parse(p).map_err(|e| anyhow!("the proxy in the settings: {e}"))).transpose()?;
+    let trackers_by = trackers_by(s)?;
     let mut config = Config {
         listen: (Ipv4Addr::UNSPECIFIED, port).into(),
         dht: s.dht.then(|| DhtConfig {
@@ -2455,13 +2766,28 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
         forward: s.upnp.then(ForwardConfig::default),
         transport: if s.utp { Transport::Both } else { Transport::Tcp },
         limits: SpeedLimits::of(down.unwrap_or(0), up.unwrap_or(0)),
+        encryption: match s.encryption {
+            Hiding::Preferred => Encryption::Preferred,
+            Hiding::Required => Encryption::Required,
+            Hiding::Off => Encryption::Off,
+        },
+        nameless: s.anonymous,
+        preallocate: s.preallocate,
+        mark_unfinished: s.mark_unfinished,
         proxy,
+        trackers_by,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
     };
     if let Some(peers) = s.peers_per_torrent {
         config.most_peers = peers.max(1);
     }
+    config.most_peers_in_all = Some(s.connections.unwrap_or(crate::settings::CONNECTIONS).max(1));
+    if let Some(slots) = s.upload_slots {
+        config.torrent.upload_slots = slots.max(1);
+    }
+    config.upload_slots_in_all = s.upload_slots_all.map(|slots| slots.max(1));
+    config.dscp = s.dscp.map(|class| class.min(63));
     Ok(config)
 }
 
@@ -2490,10 +2816,27 @@ impl reqwest::dns::Resolve for WhileThere {
     }
 }
 
-/// What feeds and the addresses of .torrent files are asked through: the proxy of the
-/// settings, if there is one, and by `network` and no other, if one is given.
+/// How trackers are asked, as the settings have it ([`Settings::proxy_trackers`]): as
+/// everything else is, with nothing said; from here; or through a proxy of their own.
+fn trackers_by(s: &Settings) -> anyhow::Result<TrackersBy> {
+    Ok(match s.proxy_trackers.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        None => TrackersBy::AsPeers,
+        Some(direct) if direct.eq_ignore_ascii_case("direct") => TrackersBy::Directly,
+        // One that cannot be gone through is not gone around, as of the other.
+        Some(p) => TrackersBy::Proxy(Proxy::parse(p).map_err(|e| anyhow!("the proxy for trackers in the settings: {e}"))?),
+    })
+}
+
+/// What feeds and the addresses of .torrent files are asked through: the proxy
+/// trackers are asked through, which is that of the settings unless another is said
+/// for them, and by `network` and no other, if one is given.
 fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    let mut client = reqwest::Client::builder().user_agent(CLIENT_NAME);
+    let mut client = reqwest::Client::builder();
+    // Nor is a feed, or wherever a torrent's file is, told what asks it by one that
+    // keeps to itself what it is.
+    if !s.anonymous {
+        client = client.user_agent(CLIENT_NAME);
+    }
     if let Some(name) = network {
         // A name is asked after only while that network is there, looked at each time
         // one is: the first, and whichever an answer sends us on to.
@@ -2533,8 +2876,16 @@ fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Cl
             client = client.local_address(ours.context(NETWORK_AWAY)?);
         }
     }
-    if let Some(proxy) = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-        client = client.proxy(reqwest::Proxy::all(proxy).context("the proxy in the settings")?);
+    let of_all = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let proxy = match trackers_by(s)? {
+        TrackersBy::AsPeers => of_all.map(|p| Proxy::parse(p).map_err(|e| anyhow!("the proxy in the settings: {e}"))).transpose()?,
+        TrackersBy::Directly => None,
+        TrackersBy::Proxy(theirs) => Some(theirs),
+    };
+    if let Some(proxy) = proxy {
+        // As this client reads it: `httph` is the engine's own word, and a proxy of
+        // the web is given names by whoever asks it anything.
+        client = client.proxy(reqwest::Proxy::all(proxy.address()).context("the proxy in the settings")?);
     }
     client.build().context("making the web client")
 }
@@ -2584,6 +2935,7 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         state,
         error: t.error().or_else(|| stats.error.clone()),
         away: state == TorrentState::Error && t.away(),
+        files_gone: state == TorrentState::Error && t.files_gone(),
         progress_bytes: total_bytes - left,
         total_bytes,
         uploaded_bytes: stats.uploaded,
@@ -2605,6 +2957,7 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         upload_share: None,
         pieces: Vec::new(),
         in_order: false,
+        super_seed: t.super_seed(),
         check: None,
         moving: None,
         holdup: holdup_of(state, stats),
@@ -2665,6 +3018,7 @@ fn resolved(
         trackers,
         web_seeds,
         peers,
+        private: info.private,
     }
 }
 
@@ -2692,7 +3046,10 @@ fn existing(folder: &Path, files: &[FileEntry]) -> Vec<usize> {
         Some(said) => said.map_or(true, |is| is.is_some()),
         None => path.exists(),
     };
-    files.iter().filter(|f| there(&folder.join(&f.path))).map(|f| f.index).collect()
+    // By its own name, or by the one a file that is not all here goes by: such a file
+    // is the torrent's as much, left by it when it was last here.
+    let unfinished = |f: &FileEntry| folder.join(format!("{}{}", f.path, torrent_drive::UNFINISHED));
+    files.iter().filter(|f| there(&folder.join(&f.path)) || there(&unfinished(f))).map(|f| f.index).collect()
 }
 
 /// The addresses in what a person typed or pasted: one to a line, blank lines between
@@ -2802,6 +3159,7 @@ fn tracker_rows(kept: &[Vec<String>], asked: &[Tracker], paused: bool) -> Vec<Tr
                 peers: None,
                 seeders: None,
                 leechers: None,
+                downloaded: None,
                 last_at: None,
                 next_in_secs: None,
             },
@@ -2832,15 +3190,16 @@ fn tracker_entry(tracker: &Tracker, paused: bool) -> TrackerEntry {
         }
         TrackerState::Failed(_, why) => (TrackerStatus::Failed, Some(why.clone()), None),
     };
-    let now = Instant::now();
+    let (now, counted) = (Instant::now(), tracker.scraped);
     TrackerEntry {
         url: tracker.url.clone(),
         tier: tracker.tier as u32,
         status,
         message,
         peers: answer.map(|(peers, ..)| peers),
-        seeders: answer.and_then(|(_, seeders, _)| seeders),
-        leechers: answer.and_then(|(.., leechers)| leechers),
+        seeders: answer.and_then(|(_, seeders, _)| seeders.or(counted.map(|counted| counted.seeders))),
+        leechers: answer.and_then(|(.., leechers)| leechers.or(counted.map(|counted| counted.leechers))),
+        downloaded: answer.and(counted).map(|counted| counted.downloaded),
         last_at: None,
         // Rounded up: "in 0 s" is for a tracker that is due.
         next_in_secs: tracker.next.filter(|_| !paused).map(|at| {
@@ -2855,10 +3214,18 @@ fn tracker_entry(tracker: &Tracker, paused: bool) -> TrackerEntry {
 /// folders) or a folder of them.
 /// The path of a file of a torrent as it is now, with `/` between folders: by the name
 /// whoever has it gave it, if they did, and else by its own.
+///
+/// A file that is not all here may go by its name with something after it
+/// ([`torrent_drive::UNFINISHED`]): that is where it is on the disk, and not what it is
+/// called. It is shown by the name it will have, and found where it is ([`Engine::place_of`]).
 fn path_now(named: &HashMap<usize, PathBuf>, index: usize, own: &[String]) -> String {
-    match named.get(&index) {
-        Some(way) => way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"),
-        None => own.join("/"),
+    let Some(way) = named.get(&index) else { return own.join("/") };
+    let now = way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/");
+    let marked = |name: &str| name.len() > torrent_drive::UNFINISHED.len() && name.ends_with(torrent_drive::UNFINISHED);
+    let its_own = own.last().is_some_and(|name| marked(name));
+    match now.rsplit('/').next().filter(|name| marked(name) && !its_own) {
+        Some(_) => now[..now.len() - torrent_drive::UNFINISHED.len()].to_owned(),
+        None => now,
     }
 }
 
@@ -3003,7 +3370,7 @@ mod tests {
 
     #[test]
     fn what_is_given_adds_up_over_starts() {
-        let mut count = Count { uploaded: 100, seeded_ms: 0, seen: 0 };
+        let mut count = Count { uploaded: 100, seeded_ms: 0, seen: 0, slow_ms: 0, idle_ms: 0 };
         count.give(10);
         count.give(25);
         assert_eq!(count.uploaded, 125);
@@ -3221,6 +3588,173 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Those kept out are kept out from the start, by a list and by hand; and a setting
+    /// that an app does not say, not knowing of it, stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn those_kept_out_are_so_from_the_start_and_a_setting_that_is_not_said_stays_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-kept-out", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, list) = (dir.join("state"), dir.join("list.dat"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&list, "001.002.003.000 - 001.002.003.255 , 000 , Somebody\nwhat is this\n").unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        (settings.ip_filter, settings.banned) = (Some(list.clone()), vec!["10.0.0.0/8".into()]);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        let kept_out = |engine: &Engine| engine.snapshot().session.kept_out;
+        let session = engine.snapshot().session;
+        assert_eq!((session.kept_out, session.ip_filter_lines_unread, session.ip_filter_failed), (2, 1, None));
+
+        // By hand, at once: and not twice over for being written another way.
+        engine.ban(&["2001:db8::/32".into(), " 10.0.0.0-10.255.255.255 ".into()]).unwrap();
+        assert_eq!((engine.settings().banned.len(), kept_out(&engine)), (2, 3));
+        assert!(engine.ban(&["nobody".into()]).is_err() && engine.settings().banned.len() == 2);
+
+        // An app that knows of the speed limits and no more saves them: the list stays
+        // the list. Nor are those kept out by hand changed with the other settings.
+        let given = serde_json::json!({ "download_limit": 1000, "banned": [], "encryption": "required" });
+        assert!(engine.update_settings_given(given).unwrap(), "what is hidden is so from the next start");
+        let now = engine.settings();
+        assert_eq!((now.download_limit, now.ip_filter.as_ref(), now.banned.len()), (Some(1000), Some(&list), 2));
+        assert_eq!((now.encryption, kept_out(&engine)), (Hiding::Required, 3));
+        assert!(engine.update_settings_given(serde_json::json!([])).is_err());
+
+        // The list replaced by another is read when that is asked for.
+        std::fs::write(&list, "1.2.3.4\n5.6.7.8\n").unwrap();
+        assert_eq!(kept_out(&engine), 3);
+        engine.read_ip_filter_again();
+        assert_eq!(kept_out(&engine), 4);
+        engine.unban(&["10.0.0.0 - 10.255.255.255".into()]).unwrap();
+        assert_eq!((engine.settings().banned, kept_out(&engine)), (vec!["2001:db8::/32".to_owned()], 3));
+        // One that is gone keeps nobody out, and says so; none is none.
+        std::fs::remove_file(&list).unwrap();
+        engine.read_ip_filter_again();
+        assert!(engine.snapshot().session.ip_filter_failed.is_some() && kept_out(&engine) == 1);
+        engine.update_settings_given(serde_json::json!({ "ip_filter": null })).unwrap();
+        assert!(engine.snapshot().session.ip_filter_failed.is_none() && kept_out(&engine) == 1);
+        engine.shutdown().await;
+        drop(engine);
+
+        // And at the next start whoever was kept out by hand is so still.
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        assert_eq!((kept_out(&engine), engine.settings().encryption), (1, Hiding::Required));
+        assert!(!engine.restart_pending());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only so many seed at once, where the settings say: the rest wait their turn,
+    /// the next takes the place of one that is stopped, and one started twice over
+    /// seeds past the queue.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_those_that_have_everything_only_so_many_seed_at_once_and_the_rest_wait_their_turn() {
+        use TorrentState::{Completed, Queued, Seeding};
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-seeds-wait", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, files) = (dir.join("state"), dir.join("files"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&files).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine =
+            Engine::start_with(Paths { state: state.clone(), default_downloads: dir.join("downloads") }, alone)
+                .await
+                .unwrap();
+        let states = |e: &Engine| e.snapshot().torrents.into_iter().map(|t| t.state).collect::<Vec<_>>();
+        let mut ids = Vec::new();
+        for (n, name) in ["a.bin", "b.bin", "c.bin"].into_iter().enumerate() {
+            std::fs::write(files.join(name), vec![n as u8 + 1; 100_000]).unwrap();
+            let path = files.join(name).to_string_lossy().into_owned();
+            let new = NewTorrent { path, seed: true, ..Default::default() };
+            ids.push(engine.create_torrent(new).await.unwrap().id);
+        }
+        until("the files they were made of to be read", || states(&engine) == [Seeding; 3]).await;
+
+        // One at a time: the oldest goes on, where none has given anything.
+        let mut settings = engine.settings();
+        settings.active_uploads = Some(1);
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding, Queued, Queued]);
+        // Stopped by hand, it is out of the line, and its place is the next one's.
+        engine.pause(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Completed, Seeding, Queued]);
+        // Started again, it waits its turn; asked for twice, it is wanted now.
+        engine.resume(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Queued, Seeding, Queued]);
+        engine.resume(&ids[0]).await.unwrap();
+        assert_eq!(states(&engine), [Seeding, Seeding, Queued]);
+        // One that shows what it has a piece at a time is started over for it, keeps
+        // its place, and is so still when the list is read again.
+        engine.set_super_seed(&ids[1], true).await.unwrap();
+        until("it to seed again", || states(&engine) == [Seeding, Seeding, Queued]).await;
+        let shows = |e: &Engine| e.snapshot().torrents.into_iter().map(|t| t.super_seed).collect::<Vec<_>>();
+        assert_eq!(shows(&engine), [false, true, false]);
+        assert!(engine.torrent(&ids[1]).unwrap().kept().super_seed);
+        engine.set_super_seed(&ids[1], false).await.unwrap();
+        assert_eq!((shows(&engine), states(&engine)), (vec![false; 3], vec![Seeding, Seeding, Queued]));
+        // No more than one of all runs: what downloads would come first, and nothing does.
+        let mut settings = engine.settings();
+        (settings.active_uploads, settings.active_torrents) = (None, Some(1));
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding, Seeding, Queued]);
+        // And with no say about it, all of them seed.
+        let mut settings = engine.settings();
+        settings.active_torrents = None;
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding; 3]);
+        // One at a time again, and two wait. But one that runs and gives hardly
+        // anything takes no place, where the settings have it so: the next goes on
+        // in its stead, and the one after.
+        engine.pause(&ids[0]).await.unwrap();
+        engine.resume(&ids[0]).await.unwrap();
+        let mut settings = engine.settings();
+        settings.active_uploads = Some(1);
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine).iter().filter(|state| **state == Seeding).count(), 1);
+        let mut settings = engine.settings();
+        settings.slow = Some(crate::Slow { secs: 0, ..Default::default() });
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding; 3]);
+        // Nothing goes from any of them to anybody. After as long of that as the
+        // settings say one has seeded enough, and what they say becomes of it: it
+        // shows what it has a piece at a time, or is gone from the list, with its
+        // files where they were.
+        let mut settings = engine.settings();
+        (settings.seed_idle_minutes, settings.seeded_then) = (Some(1), SeededThen::SuperSeed);
+        engine.update_settings(settings).unwrap();
+        engine.stop_seeding().await;
+        assert_eq!(shows(&engine), [false; 3]);
+        engine.counts.lock().unwrap().of.get_mut(&ids[2]).unwrap().idle_ms = 60_000;
+        engine.stop_seeding().await;
+        until("the last to show a piece at a time", || shows(&engine) == [false, false, true]).await;
+        let mut settings = engine.settings();
+        settings.seeded_then = SeededThen::Remove;
+        engine.update_settings(settings).unwrap();
+        engine.counts.lock().unwrap().of.get_mut(&ids[2]).unwrap().idle_ms = 60_000;
+        engine.stop_seeding().await;
+        until("the last to be gone from the list", || states(&engine).len() == 2).await;
+        assert!(files.join("c.bin").exists() && engine.torrent(&ids[2]).is_err());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Waits until it is so, for a while.
     async fn until(what: &str, done: impl Fn() -> bool) {
         for _ in 0..600 {
@@ -3271,6 +3805,7 @@ mod tests {
             engine.keep_order().await;
             let row = engine.snapshot().torrents.into_iter().next().unwrap();
             assert_eq!((row.state, row.away, row.progress_bytes), (TorrentState::Error, true, 300_000), "{:?}", row.error);
+            assert!(!row.files_gone);
             assert!(!engine.torrent(&made.id).unwrap().paused() && !disk.exists());
         }
         // It is back: the torrent seeds, which is when it is seen to have seeded enough.
@@ -3279,6 +3814,61 @@ mod tests {
         until("it to have seeded enough", || first(&engine) == Some((TorrentState::Completed, false))).await;
         let row = engine.snapshot().torrents.into_iter().next().unwrap();
         assert!(row.seeded_enough && row.error.is_none() && row.progress_bytes == 300_000, "{row:?}");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files taken from a disk that is there, a torrent's one file and a torrent's
+    /// folder: each waits for them as for a disk that is away, and is said to have its
+    /// files gone, not its disk. With the disk away as well, it is the disk that is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_gone_from_a_disk_that_is_there_are_not_said_to_be_on_a_disk_that_is_away() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-gone", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, disk, elsewhere) = (dir.join("state"), dir.join("disk"), dir.join("elsewhere"));
+        let pack = disk.join("Pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(disk.join("film.mkv"), vec![5; 300_000]).unwrap();
+        std::fs::write(pack.join("a.bin"), vec![6; 200_000]).unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let rows = |e: &Engine| -> Vec<_> {
+            e.snapshot().torrents.into_iter().map(|t| (t.state, t.away, t.files_gone)).collect()
+        };
+
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        for path in [disk.join("film.mkv"), pack.clone()] {
+            let new = NewTorrent { path: path.to_string_lossy().into_owned(), seed: true, ..Default::default() };
+            engine.create_torrent(new).await.unwrap();
+        }
+        let seeding = (TorrentState::Seeding, false, false);
+        until("the files they were made of to be read", || rows(&engine) == [seeding, seeding]).await;
+        engine.shutdown().await;
+        drop(engine);
+
+        // The disk is there, with something else on it, and the file and the folder
+        // are not on it.
+        std::fs::write(disk.join("notes.txt"), b"not the torrents'").unwrap();
+        std::fs::rename(disk.join("film.mkv"), elsewhere.join("film.mkv")).unwrap();
+        std::fs::rename(&pack, elsewhere.join("Pack")).unwrap();
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        let gone = (TorrentState::Error, true, true);
+        until("both to stand still for their files", || rows(&engine) == [gone, gone]).await;
+        engine.keep_order().await;
+        assert_eq!(rows(&engine), [gone, gone]);
+        // And now the disk is away too.
+        std::fs::rename(&disk, dir.join("disk away")).unwrap();
+        engine.keep_order().await;
+        let away = (TorrentState::Error, true, false);
+        assert_eq!(rows(&engine), [away, away]);
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3309,6 +3899,153 @@ mod tests {
         assert_eq!(serde_json::to_value(nobody).unwrap(), serde_json::json!({"why": "no_peers", "count": 0}));
         engine.pause(&added.id).await.unwrap();
         assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Trackers are asked as everything else is with nothing said of them; from here,
+    /// or through a proxy of their own, where that is said: and feeds with them.
+    #[test]
+    fn trackers_are_asked_as_the_settings_say_apart_from_the_rest() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-proxies", std::process::id()));
+        let mut settings = Settings::load(&dir.join("settings.json"), &dir.join("downloads"));
+        let config = |settings: &Settings| client_config(settings, &dir, 0).map(|config| (config.proxy, config.trackers_by));
+        let proxy = |said: &str| Proxy::parse(said).unwrap();
+        assert_eq!(config(&settings).unwrap(), (None, TrackersBy::AsPeers));
+        // Trackers alone through a proxy, and everything else from here.
+        settings.proxy_trackers = Some(" socks5h://name:word@127.0.0.1:9050 ".to_owned());
+        let theirs = TrackersBy::Proxy(proxy("socks5h://name:word@127.0.0.1:9050"));
+        assert_eq!(config(&settings).unwrap(), (None, theirs.clone()));
+        assert!(web_client(&settings, None).is_ok());
+        // A proxy for the rest, and theirs still their own; or none for them at all.
+        settings.proxy = Some("http://127.0.0.1:8080".to_owned());
+        assert_eq!(config(&settings).unwrap(), (Some(proxy("http://127.0.0.1:8080")), theirs));
+        settings.proxy_trackers = Some("Direct".to_owned());
+        assert_eq!(config(&settings).unwrap(), (Some(proxy("http://127.0.0.1:8080")), TrackersBy::Directly));
+        settings.proxy_trackers = Some("  ".to_owned());
+        assert_eq!(config(&settings).unwrap().1, TrackersBy::AsPeers);
+        // One that cannot be gone through is said, and not gone around.
+        settings.proxy_trackers = Some("ftp://127.0.0.1:21".to_owned());
+        let why = config(&settings).unwrap_err().to_string();
+        assert!(why.contains("the proxy for trackers in the settings"), "{why}");
+        assert!(web_client(&settings, None).is_err() && settings.needs_restart(&Settings { proxy_trackers: None, ..settings.clone() }));
+    }
+
+    /// Where that is asked for, a file that is not all here goes by a name that says
+    /// so: it is shown by its own all the same, and found where it is. Files a torrent
+    /// left by that name are its files when it is added again, and go by their own
+    /// once they are read and are all here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_is_not_all_here_is_shown_by_its_own_name_and_found_by_the_one_it_has() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-unfinished", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let film: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        std::fs::write(source.join("film.mkv"), &film).unwrap();
+        std::fs::write(source.join("notes.txt"), vec![7; 100]).unwrap();
+        let torrent = torrent_drive::make(&source, torrent_drive::Making::default(), |_, _| true).unwrap().0;
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.mark_unfinished = true;
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let until = async |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() {
+                assert!(began.elapsed() < Duration::from_secs(30), "waited too long");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let unfinished = |path: &Path| path.to_string_lossy().ends_with(torrent_drive::UNFINISHED);
+        let place = |id: &str| engine.place_of(id, "film.mkv").unwrap();
+
+        // Nothing of it is here: its files are to go by the other name, and are shown
+        // by their own, as what they are.
+        let added = engine.add(AddSource::File(torrent.clone()), AddOptions::default()).await.unwrap();
+        until(&|| unfinished(&place(&added.id))).await;
+        let details = engine.details(&added.id).await.unwrap();
+        let shown: Vec<_> = details.files.iter().map(|f| (f.path.as_str(), f.kind.is_some())).collect();
+        assert_eq!(shown, [("film.mkv", true), ("notes.txt", false)]);
+        let left = place(&added.id);
+        assert!(!left.exists() && left.parent() == engine.place_of(&added.id, "notes.txt").unwrap().parent());
+        engine.remove(&added.id, false).await.unwrap();
+
+        // What it left by that name is there for it when it is added again; and read,
+        // and all here, goes by its own.
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, &film).unwrap();
+        std::fs::write(left.with_file_name("notes.txt"), vec![7; 100]).unwrap();
+        let again = engine.preview(AddSource::File(torrent)).await.unwrap();
+        assert_eq!(again.existing_files.len(), 2);
+        let over = AddOptions { over_existing: true, ..Default::default() };
+        let added = engine.add(AddSource::Previewed(again.id), over).await.unwrap();
+        let own = left.with_file_name("film.mkv");
+        until(&|| own.exists() && !left.exists()).await;
+        until(&|| place(&added.id) == own).await;
+        assert!(std::fs::read(&own).unwrap() == film);
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torrent that is added is given the trackers every new one is given, after
+    /// its own, and is added without the files that are not fetched unless asked
+    /// for; a private one is given no trackers, and whoever names the files has them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_torrent_is_given_the_trackers_all_are_and_not_the_files_nobody_asked_for() {
+        assert!(named_so("*.lnk", "Film.LNK") && named_so("thumbs.db", "Thumbs.db") && named_so("*", ""));
+        assert!(named_so("s??ple*.m*v", "Sample-720.mkv") && named_so("*a*b", "xaxbab") && named_so("a**", "a"));
+        assert!(!named_so("*.lnk", "film.lnk.mkv") && !named_so("?", "") && !named_so("a*b", "ab c") && !named_so("", "a"));
+        let ours = vec![vec!["http://own.example/announce".to_owned()]];
+        let typed = ["udp://one.example:1/announce\nnot an address\nhttp://own.example/announce\n\nudp://two.example:2/announce".to_owned()];
+        let (one, two) = ("udp://one.example:1/announce".to_owned(), "udp://two.example:2/announce".to_owned());
+        assert_eq!(with_those_for_new(&ours, &typed, false), [ours[0].clone(), vec![one.clone()], vec![two.clone()]]);
+        assert_eq!(with_those_for_new(&ours, &typed, true), ours);
+
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-for-new", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(source.join("Extras")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(source.join("film.mkv"), vec![9; 100_000]).unwrap();
+        std::fs::write(source.join("Visit Us.URL"), vec![7; 100]).unwrap();
+        std::fs::write(source.join("Extras/Thumbs.db"), vec![5; 100]).unwrap();
+        // (One whose peers are its trackers' affair has a tracker, or it is no torrent.)
+        let make = |private: bool| {
+            let trackers = if private { ours.clone() } else { Vec::new() };
+            torrent_drive::make(&source, torrent_drive::Making { private, trackers, ..Default::default() }, |_, _| true).unwrap().0
+        };
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.trackers_for_new = vec![format!("{one}\n\n{two}")];
+        settings.skipped_names = vec!["*.url".to_owned(), " thumbs.db ".to_owned()];
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let chosen = |files: &[FileEntry]| files.iter().filter(|f| f.included).map(|f| f.path.clone()).collect::<Vec<_>>();
+        // As it is shown before it is added, and as it is added with nothing said.
+        let shown = engine.preview(AddSource::File(make(false))).await.unwrap();
+        assert_eq!(chosen(&shown.files), ["film.mkv"]);
+        let paused = || AddOptions { paused: true, ..Default::default() };
+        let added = engine.add(AddSource::Previewed(shown.id), paused()).await.unwrap();
+        let details = engine.details(&added.id).await.unwrap();
+        assert_eq!(chosen(&details.files), ["film.mkv"]);
+        assert_eq!(details.trackers.iter().map(|t| (t.url.clone(), t.tier)).collect::<Vec<_>>(), [(one, 0), (two, 1)]);
+        engine.remove(&added.id, false).await.unwrap();
+        // A private one keeps to its own trackers, of which it has one; and whoever
+        // names the files that are wanted has them, whatever they are called.
+        let all = AddOptions { only_files: Some(vec![0, 1, 2]), ..paused() };
+        let added = engine.add(AddSource::File(make(true)), all).await.unwrap();
+        let details = engine.details(&added.id).await.unwrap();
+        assert_eq!((chosen(&details.files).len(), details.trackers.len(), details.private), (3, 1, true));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -106,14 +106,33 @@ public struct TorrentSummary: Codable, Sendable, Hashable, Identifiable {
     /// It stands still because nothing of its files is where they are kept (a disk that is
     /// away); it is as it was by itself when they are back.
     public var away: Bool? = nil
+    /// Of one that is away: the folder its files were in is there, without them. They were
+    /// moved or deleted, and no disk is away.
+    public var filesGone: Bool? = nil
     /// The one reason nothing is coming in, when nothing is and it is downloading.
     public var holdup: Holdup? = nil
+    /// With everything here, it shows it to its peers a piece at a time ("super seeding"), so
+    /// that what goes up goes to pieces the others have not.
+    public var superSeed: Bool? = nil
 
-    /// Its disk is away.
+    /// Its disk is away, or its files are gone from a disk that is there (`isGone`):
+    /// either way it waits for them.
     public var isAway: Bool { state == .error && away == true }
+
+    /// Its files are gone from where they were, and the disk they were on is there.
+    public var isGone: Bool { isAway && filesGone == true }
+
+    /// The words for why it waits, and the longer ones for pointing at it.
+    public var awayKey: (words: String, hint: String) { isGone ? ("state.gone", "away.gone") : ("state.away", "away.waits") }
 
     /// 0...1 of what is chosen for download.
     public var fraction: Double { totalBytes > 0 ? min(1, Double(progressBytes) / Double(totalBytes)) : 0 }
+
+    /// All that was chosen of it is here, and known to be: it has something to show a piece
+    /// at a time.
+    public var hasEverything: Bool {
+        totalBytes > 0 && progressBytes >= totalBytes && state != .checking && state != .moving && state != .error
+    }
 }
 
 /// Why nothing is coming to a torrent that is downloading. `why` is one of `no_peers`,
@@ -161,6 +180,9 @@ public struct TrackerEntry: Codable, Sendable, Hashable, Identifiable {
     public var peers: UInt32?
     public var seeders: UInt32?
     public var leechers: UInt32?
+    /// How many times the torrent was fetched whole, by the tracker's count: known of one
+    /// that was asked how the swarm stands, and said.
+    public var downloaded: UInt32? = nil
     public var lastAt: UInt64?
     public var nextInSecs: UInt64?
     public var id: String { url }
@@ -223,6 +245,13 @@ public struct SessionSummary: Codable, Sendable, Hashable {
     /// The one network everything goes by is away: nothing is sent, nobody can come.
     /// (Nothing, from an engine that has no such rule.)
     public var networkAway: Bool? = nil
+    /// How many ranges of addresses are kept out: the list's of the settings and those named
+    /// by hand, those that touch being one.
+    public var keptOut: Int? = nil
+    /// The list of the settings could not be read, or names no address: why.
+    public var ipFilterFailed: String? = nil
+    /// Lines of the list that were not understood.
+    public var ipFilterLinesUnread: Int? = nil
 }
 
 public struct Category: Codable, Sendable, Hashable, Identifiable {
@@ -356,8 +385,23 @@ public struct WatchFolder: Codable, Sendable, Hashable {
     }
 }
 
-/// The settings, every field the engine has (settings.rs), so that saving them changes only
-/// what was changed.
+/// What a torrent that hardly moves is: one that downloads with less than so many bytes a
+/// second coming, or has everything with less than so many going, for so many seconds on end.
+public struct Slow: Codable, Sendable, Hashable {
+    public var download: UInt32
+    public var upload: UInt32
+    public var secs: UInt32
+
+    /// As the engine has it unless told otherwise: under 2 KiB/s for a minute.
+    public init(download: UInt32 = 2 * 1024, upload: UInt32 = 2 * 1024, secs: UInt32 = 60) {
+        self.download = download
+        self.upload = upload
+        self.secs = secs
+    }
+}
+
+/// The settings, every field the engine has (settings.rs). A change of them says to the
+/// engine only what it changed (``Settings/changed(from:)``).
 public struct Settings: Codable, Sendable, Hashable {
     public var downloadFolder: String
     public var listenPort: UInt16
@@ -378,13 +422,58 @@ public struct Settings: Codable, Sendable, Hashable {
     public var watch: [WatchFolder]
     public var recentFolders: [String]
     public var activeDownloads: Int?
+    /// How many that have everything seed at once; nil for all of them.
+    public var activeUploads: Int? = nil
+    /// How many run at once, downloading and seeding together; nil for no such limit.
+    public var activeTorrents: Int? = nil
+    /// All a file will be long is set aside on its disk from the first. From the next start.
+    public var preallocate: Bool = false
+    /// A file that is not all here yet goes by its name with ".!bst" after it, and by its
+    /// own when the last of it is written. From the next start.
+    public var markUnfinished: Bool = false
+    /// One that runs and hardly moves takes no place in the line; nil for every running one
+    /// taking its place.
+    public var slow: Slow? = nil
     public var seedRatio: Float?
     public var seedMinutes: UInt32?
+    /// One that has given nothing to anybody for so many minutes has seeded enough too.
+    public var seedIdleMinutes: UInt32? = nil
+    /// What becomes of one that has seeded enough: `stop`, `remove`, `remove_with_files` or
+    /// `super_seed`.
+    public var seededThen: String = "stop"
     public var seedInBackground: Bool
     public var peersPerTorrent: Int?
+    /// Peers of all the torrents together; nil for the engine's own number. From the next start.
+    public var connections: Int? = nil
+    /// To how many peers of one torrent pieces are given at once. From the next start.
+    public var uploadSlots: Int? = nil
+    /// To how many peers of all the torrents together pieces are given at once; nil for no
+    /// such limit. From the next start.
+    public var uploadSlotsAll: Int? = nil
+    /// The class what goes between peers and us is marked with (DSCP, 0 to 63); nil for no
+    /// mark. From the next start.
+    public var dscp: Int? = nil
+    /// Trackers every torrent added from now on is given besides its own: an address each,
+    /// and an empty one before the next tier.
+    public var trackersForNew: [String] = []
+    /// Names of files that are not fetched unless asked for: as they are, or with * and ?.
+    public var skippedNames: [String] = []
     public var proxy: String?
+    /// How trackers are asked, where that is not as everything else is: a proxy of their
+    /// own, written as `proxy` is, or "direct". Feeds and .torrent files fetched by a link
+    /// go the same way. From the next start.
+    public var proxyTrackers: String? = nil
     /// Everything goes by this network and no other (a VPN's, by the system's name for it).
     public var network: String? = nil
+    /// Whether what goes between peers and us is hidden: `preferred`, `required` or `off`.
+    /// From the next start.
+    public var encryption: String = "preferred"
+    /// The engine does not say what client it is. From the next start.
+    public var anonymous: Bool = false
+    /// A file of addresses to have nothing to do with, kept by somebody else.
+    public var ipFilter: String? = nil
+    /// Addresses kept out by hand. Changed with "ban" and "unban", not with the other settings.
+    public var banned: [String] = []
     public var videoPlayer: String?
 
     // Optionals are written as null, not left out: the engine reads a missing one as its
@@ -410,13 +499,41 @@ public struct Settings: Codable, Sendable, Hashable {
         try c.encode(watch, forKey: .watch)
         try c.encode(recentFolders, forKey: .recentFolders)
         try c.encode(activeDownloads, forKey: .activeDownloads)
+        try c.encode(activeUploads, forKey: .activeUploads)
+        try c.encode(activeTorrents, forKey: .activeTorrents)
+        try c.encode(preallocate, forKey: .preallocate)
+        try c.encode(markUnfinished, forKey: .markUnfinished)
+        try c.encode(slow, forKey: .slow)
         try c.encode(seedRatio, forKey: .seedRatio)
         try c.encode(seedMinutes, forKey: .seedMinutes)
+        try c.encode(seedIdleMinutes, forKey: .seedIdleMinutes)
+        try c.encode(seededThen, forKey: .seededThen)
         try c.encode(seedInBackground, forKey: .seedInBackground)
         try c.encode(peersPerTorrent, forKey: .peersPerTorrent)
+        try c.encode(connections, forKey: .connections)
+        try c.encode(uploadSlots, forKey: .uploadSlots)
+        try c.encode(uploadSlotsAll, forKey: .uploadSlotsAll)
+        try c.encode(dscp, forKey: .dscp)
+        try c.encode(trackersForNew, forKey: .trackersForNew)
+        try c.encode(skippedNames, forKey: .skippedNames)
         try c.encode(proxy, forKey: .proxy)
+        try c.encode(proxyTrackers, forKey: .proxyTrackers)
         try c.encode(network, forKey: .network)
+        try c.encode(encryption, forKey: .encryption)
+        try c.encode(anonymous, forKey: .anonymous)
+        try c.encode(ipFilter, forKey: .ipFilter)
+        try c.encode(banned, forKey: .banned)
         try c.encode(videoPlayer, forKey: .videoPlayer)
+    }
+
+    /// What is different in these from `before`, by the engine's names for the settings and
+    /// as JSON: all that needs saying of a change, the rest staying as the engine has it.
+    public func changed(from before: Settings) throws -> [String: Any] {
+        func named(_ settings: Settings) throws -> [String: Any] {
+            try JSONSerialization.jsonObject(with: Wire.encoder().encode(settings)) as? [String: Any] ?? [:]
+        }
+        let (was, now) = (try named(before), try named(self))
+        return now.filter { name, value in !((was[name] as? NSObject)?.isEqual(value) ?? false) }
     }
 }
 

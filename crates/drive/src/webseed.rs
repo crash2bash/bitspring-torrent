@@ -83,6 +83,8 @@ pub(crate) struct Seed {
     pub proxy: Option<Arc<Proxy>>,
     /// By this network: any, or the one everything goes by.
     pub net: Net,
+    /// It is not told what client asks it ([`crate::Config::nameless`]).
+    pub nameless: bool,
 }
 
 /// The blocks asked for and not begun on.
@@ -334,7 +336,8 @@ async fn fetch<E, W: Fn(FromPeer) -> E>(
         if seed.secret && !parsed.secure {
             return Err("it would be asked where anybody between can read".to_owned());
         }
-        let request = webseed::request(&parsed, first, last, AGENT);
+        let agent = if seed.nameless { "" } else { AGENT };
+        let request = webseed::request(&parsed, first, last, agent);
         let mut kept = server.take().filter(|server| {
             server.secure == parsed.secure
                 && server.port == parsed.port

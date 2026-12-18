@@ -115,11 +115,17 @@ public sealed record TorrentSummary
     [JsonConverter(typeof(BytesAsNumbers))]
     public byte[] Pieces { get; init; } = [];
     public bool InOrder { get; init; }
+    /// <summary>With everything here, it shows it to its peers a piece at a time ("super
+    /// seeding"), so that what goes up goes to pieces the others have not.</summary>
+    public bool SuperSeed { get; init; }
     public CheckResult? Check { get; init; }
     public MoveView? Moving { get; init; }
     /// <summary>It stands still because nothing of its files is where they are kept (a disk
     /// that is away); it is as it was by itself when they are back.</summary>
     public bool Away { get; init; }
+    /// <summary>Of one that is away: the folder its files were in is there, without them.
+    /// They were moved or deleted, and no disk is away.</summary>
+    public bool FilesGone { get; init; }
     /// <summary>The one reason nothing is coming in, when nothing is and it is
     /// downloading.</summary>
     public Holdup? Holdup { get; init; }
@@ -128,9 +134,24 @@ public sealed record TorrentSummary
     [JsonIgnore]
     public bool IsAway => State == TorrentState.Error && Away;
 
+    /// <summary>Its files are gone from where they were, and the disk they were on is
+    /// there.</summary>
+    [JsonIgnore]
+    public bool IsGone => IsAway && FilesGone;
+
+    /// <summary>The words for why it waits, and the longer ones for pointing at it.</summary>
+    [JsonIgnore]
+    public (string Words, string Hint) AwayKeys => IsGone ? ("state.gone", "away.gone") : ("state.away", "away.waits");
+
     /// <summary>0..1 of what is chosen for download.</summary>
     [JsonIgnore]
     public double Fraction => TotalBytes > 0 ? Math.Min(1, (double)ProgressBytes / TotalBytes) : 0;
+
+    /// <summary>All that was chosen of it is here, and known to be: it has something to
+    /// show a piece at a time.</summary>
+    [JsonIgnore]
+    public bool HasEverything =>
+        TotalBytes > 0 && ProgressBytes >= TotalBytes && State is not (TorrentState.Checking or TorrentState.Moving or TorrentState.Error);
 }
 
 [JsonConverter(typeof(JsonStringEnumConverter<MediaKind>))]
@@ -186,6 +207,9 @@ public sealed record TrackerEntry
     public uint? Peers { get; init; }
     public uint? Seeders { get; init; }
     public uint? Leechers { get; init; }
+    /// <summary>How many times the torrent was fetched whole, by the tracker's count: known of
+    /// one that was asked how the swarm stands, and said.</summary>
+    public uint? Downloaded { get; init; }
     public ulong? LastAt { get; init; }
     public ulong? NextInSecs { get; init; }
 }
@@ -261,6 +285,13 @@ public sealed record SessionSummary
     /// <summary>The one network everything goes by is away: nothing is sent, nobody can
     /// come.</summary>
     public bool NetworkAway { get; init; }
+    /// <summary>How many ranges of addresses are kept out: the list's of the settings and
+    /// those named by hand, those that touch being one.</summary>
+    public int KeptOut { get; init; }
+    /// <summary>The list of the settings could not be read, or names no address: why.</summary>
+    public string? IpFilterFailed { get; init; }
+    /// <summary>Lines of the list that were not understood.</summary>
+    public int IpFilterLinesUnread { get; init; }
 }
 
 public sealed record Category
@@ -363,6 +394,16 @@ public sealed record WatchFolder
     public string? Category { get; init; }
 }
 
+/// <summary>What a torrent that hardly moves is: one that downloads with less than so many
+/// bytes a second coming, or has everything with less than so many going, for so many
+/// seconds on end.</summary>
+public sealed record Slow
+{
+    public uint Download { get; init; } = 2 * 1024;
+    public uint Upload { get; init; } = 2 * 1024;
+    public uint Secs { get; init; } = 60;
+}
+
 /// <summary>The settings, every field the engine has (settings.rs), so that saving them
 /// changes only what was changed. Optionals are written as null.</summary>
 public sealed record Settings
@@ -386,14 +427,64 @@ public sealed record Settings
     public List<WatchFolder> Watch { get; init; } = [];
     public List<string> RecentFolders { get; init; } = [];
     public int? ActiveDownloads { get; init; }
+    /// <summary>How many that have everything seed at once; null for all of them.</summary>
+    public int? ActiveUploads { get; init; }
+    /// <summary>How many run at once, downloading and seeding together; null for no such limit.</summary>
+    public int? ActiveTorrents { get; init; }
+    /// <summary>All a file will be long is set aside on its disk from the first. From the
+    /// next start.</summary>
+    public bool Preallocate { get; init; }
+    /// <summary>A file that is not all here yet goes by its name with ".!bst" after it, and
+    /// by its own when the last of it is written. From the next start.</summary>
+    public bool MarkUnfinished { get; init; }
+    /// <summary>One that runs and hardly moves takes no place in the line; null for every
+    /// running one taking its place.</summary>
+    public Slow? Slow { get; init; }
     public float? SeedRatio { get; init; }
     public uint? SeedMinutes { get; init; }
+    /// <summary>One that has given nothing to anybody for so many minutes has seeded enough.</summary>
+    public uint? SeedIdleMinutes { get; init; }
+    /// <summary>What becomes of one that has seeded enough: <c>stop</c>, <c>remove</c>,
+    /// <c>remove_with_files</c> or <c>super_seed</c>.</summary>
+    public string SeededThen { get; init; } = "stop";
     public bool SeedInBackground { get; init; }
     public int? PeersPerTorrent { get; init; }
+    /// <summary>Peers of all the torrents together; null for the engine's own number. From
+    /// the next start.</summary>
+    public int? Connections { get; init; }
+    /// <summary>To how many peers of one torrent pieces are given at once. From the next start.</summary>
+    public int? UploadSlots { get; init; }
+    /// <summary>To how many peers of all the torrents together pieces are given at once;
+    /// null for no such limit. From the next start.</summary>
+    public int? UploadSlotsAll { get; init; }
+    /// <summary>The class what goes between peers and us is marked with (DSCP, 0 to 63);
+    /// null for no mark. From the next start. Windows marks nothing without a policy of
+    /// its own.</summary>
+    public int? Dscp { get; init; }
+    /// <summary>Trackers every torrent added from now on is given besides its own: an
+    /// address each, and an empty one before the next tier.</summary>
+    public List<string> TrackersForNew { get; init; } = [];
+    /// <summary>Names of files that are not fetched unless asked for: as they are, or
+    /// with * and ? in them.</summary>
+    public List<string> SkippedNames { get; init; } = [];
     public string? Proxy { get; init; }
+    /// <summary>How trackers are asked, where that is not as everything else is: a proxy of
+    /// their own, written as <see cref="Proxy"/> is, or <c>direct</c>. Feeds and .torrent
+    /// files fetched by a link go the same way. From the next start.</summary>
+    public string? ProxyTrackers { get; init; }
     /// <summary>Everything goes by this network and no other (a VPN's, by the system's
     /// name for it).</summary>
     public string? Network { get; init; }
+    /// <summary>Whether what goes between peers and us is hidden: <c>preferred</c>,
+    /// <c>required</c> or <c>off</c>. From the next start.</summary>
+    public string Encryption { get; init; } = "preferred";
+    /// <summary>The engine does not say what client it is. From the next start.</summary>
+    public bool Anonymous { get; init; }
+    /// <summary>A file of addresses to have nothing to do with, kept by somebody else.</summary>
+    public string? IpFilter { get; init; }
+    /// <summary>Addresses kept out by hand. Changed with "ban" and "unban", not with the
+    /// other settings.</summary>
+    public List<string> Banned { get; init; } = [];
     public string? VideoPlayer { get; init; }
 }
 

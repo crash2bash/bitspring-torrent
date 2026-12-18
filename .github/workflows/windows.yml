@@ -46,6 +46,26 @@ jobs:
           path: target/release/bitspring_torrent.dll
           retention-days: 3
 
+  # The engine's own tests, on the disk and the sockets Windows has: what the Core's tests
+  # below ask of it through the door is a little of what it does. Looked at, and not yet
+  # required to pass.
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: tests-${{ runner.os }}-
+      - name: The engine's tests
+        run: cargo test -p torrent-core -p torrent-drive -p torrent-engine -p torrent-door --no-fail-fast
+
   app:
     needs: engine
     runs-on: windows-latest
@@ -114,6 +134,7 @@ jobs:
       # The same app compiled ahead of time and trimmed, into a folder of its own: what it
       # saves in size, memory and start decides whether it ships so. Not yet required to pass.
       - name: Native AOT
+        id: aot
         continue-on-error: true
         shell: pwsh
         run: |
@@ -126,6 +147,15 @@ jobs:
           # What the folder is made of: the largest files, and the language folders.
           Get-ChildItem aot -Recurse -File | Sort-Object Length -Descending | Select-Object -First 25 @{n="MB";e={[math]::Round($_.Length/1MB,1)}}, @{n="File";e={$_.FullName.Substring((Resolve-Path aot).Path.Length+1)}} | Format-Table -AutoSize | Out-String -Width 200
           Get-ChildItem aot -Directory | ForEach-Object { $m = Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum; "{0,-24} {1,4} files {2,8:N1} MB" -f $_.Name, $m.Count, ($m.Sum/1MB) } | Out-String -Width 200
+
+      # What ships: the Native AOT folder, ready to unpack and start (BitSpringTorrent.exe),
+      # carrying its own runtimes and the engine's DLL.
+      - uses: actions/upload-artifact@v4
+        if: steps.aot.outcome == 'success'
+        with:
+          name: BitSpring Torrent win-x64
+          path: aot
+          retention-days: 30
 
       - name: Measurements
         if: always()

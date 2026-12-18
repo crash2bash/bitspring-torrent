@@ -201,7 +201,10 @@ pub fn parts(layout: &Layout, start: u64, length: u64) -> Vec<Part> {
 /// The connection is kept for the next asking.
 pub fn request(url: &HttpUrl<'_>, first: u64, last: u64, agent: &str) -> Vec<u8> {
     let mut request = format!("GET {} HTTP/1.1\r\nHost: {}\r\n", url.path, url.host_line());
-    request.push_str(&format!("User-Agent: {agent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\n"));
+    if !agent.is_empty() {
+        request.push_str(&format!("User-Agent: {agent}\r\n"));
+    }
+    request.push_str("Accept: */*\r\nAccept-Encoding: identity\r\n");
     request.push_str(&format!("Range: bytes={first}-{last}\r\nConnection: keep-alive\r\n\r\n"));
     request.into_bytes()
 }

@@ -16,6 +16,57 @@ use crate::{
 /// How many folders torrents were saved into of late are kept to be offered again.
 const RECENT_FOLDERS: usize = 10;
 
+/// Whether what goes between peers and us is hidden from whoever carries it (a provider
+/// that slows BitTorrent down knows it by what is said in the open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hiding {
+    /// Hidden with every peer that will have it so, and in the open with one that will not.
+    #[default]
+    Preferred,
+    /// Hidden or not at all: a peer that will not hide is no peer of ours.
+    Required,
+    /// In the open with everybody.
+    Off,
+}
+
+/// What becomes of a torrent that has seeded enough ([`Settings::seeded_then`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeededThen {
+    /// It is stopped, and stays in the list with its files.
+    #[default]
+    Stop,
+    /// It is taken off the list; its files stay where they are.
+    Remove,
+    /// It is taken off the list and its files off the disk.
+    RemoveWithFiles,
+    /// It goes on, showing what it has a piece at a time ([`crate::Engine::set_super_seed`]):
+    /// from now it gives only what the swarm has least of.
+    SuperSeed,
+}
+
+/// How many peers all the torrents have together, unless the settings say
+/// ([`Settings::connections`]).
+pub const CONNECTIONS: usize = 500;
+
+/// What a torrent that hardly moves is ([`Settings::slow`]): one that downloads with
+/// less than so many bytes a second coming, or has everything with less than so many
+/// going, for so many seconds on end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Slow {
+    pub download: u32,
+    pub upload: u32,
+    pub secs: u32,
+}
+
+impl Default for Slow {
+    fn default() -> Self {
+        Slow { download: 2 * 1024, upload: 2 * 1024, secs: 60 }
+    }
+}
+
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,23 +120,119 @@ pub struct Settings {
     /// How many torrents download at once, the rest waiting their turn; `None` for all of
     /// them. Torrents that only seed are not counted.
     pub active_downloads: Option<usize>,
+    /// How many torrents that have everything seed at once, the rest waiting their turn
+    /// as those that download do; `None` for all of them. Of those waiting, the one
+    /// that has given the least of itself goes first.
+    pub active_uploads: Option<usize>,
+    /// How many torrents run at once, downloading and seeding together; `None` for no
+    /// such limit. Those that download come first: what is left is for those that seed.
+    pub active_torrents: Option<usize>,
+    /// All a file will be long is set aside on its disk when the first of it is
+    /// written: on a disk that turns the file is then in one place and not in as many
+    /// as its pieces came in, and there is known to be room for all of it. Off (the
+    /// default), a file takes what was written of it. On Windows, writing far into a
+    /// file set aside so waits for the system to fill all before it with zeros.
+    pub preallocate: bool,
+    /// A file that is not all here yet goes by its name with `.!bst` after it, and by
+    /// its own when the last of it is written: so the folder shows which files are
+    /// whole, and nothing takes half a film for the film. Off (the default), every
+    /// file goes by its own name from the first. What the engine says of a torrent's
+    /// files is by their own names either way. Turned off, the files that went by the
+    /// other name are given their own the next time their torrents are opened.
+    pub mark_unfinished: bool,
+    /// One that runs and hardly moves takes no place among those that download at
+    /// once or seed at once, and the next in line goes in its stead: with a few dead
+    /// torrents at the head of the line the rest would wait for ever. It still is one
+    /// of those that run at all (`active_torrents`). `None` (the default) for every
+    /// running torrent taking its place, however it moves.
+    pub slow: Option<Slow>,
     /// A torrent that has everything stops seeding when it has given this many times its
     /// size, or has seeded for this many minutes, whichever comes first; `None` for no
     /// such limit. A torrent can have limits of its own, or none, in place of these.
     pub seed_ratio: Option<f32>,
     pub seed_minutes: Option<u32>,
+    /// A torrent that has everything, and no rule of its own for how long it seeds, has
+    /// also seeded enough when nothing has gone from it to anybody for this many
+    /// minutes on end: nobody wants it. Counted while the engine runs, from when the
+    /// torrent last gave anything or was started. `None` for no such limit.
+    pub seed_idle_minutes: Option<u32>,
+    /// What becomes of one that has seeded enough.
+    pub seeded_then: SeededThen,
     /// On a phone: the app keeps seeding when it is not on screen, as it keeps
     /// downloading. Off (the default), what only seeds waits for the app to be opened:
     /// a phone's battery and its data are not spent on others unasked.
     pub seed_in_background: bool,
     /// Connected peers per torrent; `None` for the engine's own limit.
     pub peers_per_torrent: Option<usize>,
-    /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
+    /// Connected peers of all the torrents together; `None` for the engine's own limit
+    /// ([`CONNECTIONS`]). A router at home keeps count of every connection through
+    /// it, and gives up at some thousands: with many torrents it is this, and not what
+    /// each may have, that keeps the rest of the house on the network. The places are
+    /// evened out between the torrents that want them.
+    pub connections: Option<usize>,
+    /// To how many peers of one torrent pieces are given at once; `None` for the
+    /// engine's own number. More of them, and each gets less of what goes up.
+    pub upload_slots: Option<usize>,
+    /// To how many peers of all the torrents together pieces are given at once;
+    /// `None` for no such limit, each torrent going by its own. With one, the turns
+    /// are shared out evenly among the torrents somebody wants something of, none
+    /// having more than `upload_slots`; and where there are fewer turns than such
+    /// torrents, they have one each turn about, a minute at a time.
+    pub upload_slots_all: Option<usize>,
+    /// The class all that goes between us and peers is marked with (DSCP, 0 to 63),
+    /// for a router that is told to let such a class wait behind calls and games: 8
+    /// (CS1) is what is meant to wait behind everything. `None` for no mark. A
+    /// system may take the asking and mark nothing: Windows does, without a policy
+    /// of its own.
+    pub dscp: Option<u8>,
+    /// Everything that is gone to, through this proxy: `socks5://[user:password@]host:port`,
+    /// or `http://…` for a proxy of the web that is asked to `CONNECT`. With `socks5h://`
+    /// or `httph://` it is the proxy that looks names up, and nobody here is asked.
     pub proxy: Option<String>,
+    /// How trackers are asked, where that is not as everything else is: a proxy of
+    /// their own, written as [`Settings::proxy`] is, or `direct` for from here though
+    /// there is a proxy for the rest. Unset, they are asked through that one, if
+    /// there is one. Feeds and the addresses of .torrent files, which are as often as
+    /// not a tracker's own pages, are asked the way trackers are. For where trackers
+    /// cannot be reached from here and peers can: peers are then gone to from here,
+    /// as fast as that is. Through a proxy no tracker over UDP is asked.
+    pub proxy_trackers: Option<String>,
     /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
     /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,
     /// nobody can come and nothing is asked of the web; torrents go on when it is back.
     pub network: Option<String>,
+    /// What goes between peers and us is hidden: with whoever will, with everybody or
+    /// nobody, or not at all.
+    pub encryption: Hiding,
+    /// The engine does not say what client it is: not to peers, by its name among
+    /// them and where the two greet each other, and not to the trackers and web
+    /// servers it asks. A tracker that lets in only the clients it knows by name will
+    /// not let it in.
+    pub anonymous: bool,
+    /// A list of addresses to have nothing to do with, kept by somebody else (a
+    /// "blocklist"): a file of ranges of addresses, as PeerGuardian wrote them (`.p2p`),
+    /// as eMule did (`.dat`), or a range, an address or a network to a line. Nobody at
+    /// such an address is connected to, and nobody that comes from one is answered. It
+    /// is read at the start and when another file is named
+    /// ([`crate::Engine::read_ip_filter_again`] for one that was replaced).
+    pub ip_filter: Option<PathBuf>,
+    /// Addresses kept out by hand, each an address, a range (`1.2.3.4-1.2.3.9`) or a
+    /// network (`1.2.3.0/24`). Changed with the engine's own calls for them
+    /// ([`crate::Engine::ban`], [`crate::Engine::unban`]), not with the other settings.
+    pub banned: Vec<String>,
+    /// Trackers every torrent added from now on is given besides its own, as they
+    /// are typed for one torrent: an address to a line, an empty line before the
+    /// next tier. They go after the torrent's own tiers. A private torrent is given
+    /// none: its peers are its trackers' affair and nobody else's. A line that is
+    /// no address is passed over.
+    pub trackers_for_new: Vec<String>,
+    /// Files that are not fetched unless they are asked for, by their names: each a
+    /// name as it is (`Thumbs.db`), or with `*` for any letters and `?` for any one
+    /// (`*.lnk`, `*.url`), a capital letter being the same as a small one. A torrent
+    /// is shown with such files not chosen ([`crate::Engine::preview`]), and one
+    /// added with nothing said of which files are wanted is added without them.
+    /// Whoever names the files that are wanted has them, whatever they are called.
+    pub skipped_names: Vec<String>,
     /// The program a video is played in while it downloads (it is started with the stream's
     /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
     /// this; starting the player is the app's business.
@@ -114,12 +261,30 @@ impl Default for Settings {
             watch: Vec::new(),
             recent_folders: Vec::new(),
             active_downloads: None,
+            preallocate: false,
+            mark_unfinished: false,
+            slow: None,
+            active_uploads: None,
+            active_torrents: None,
             seed_ratio: None,
             seed_minutes: None,
+            seed_idle_minutes: None,
+            seeded_then: SeededThen::Stop,
             seed_in_background: false,
             peers_per_torrent: None,
+            connections: None,
+            upload_slots: None,
+            upload_slots_all: None,
+            dscp: None,
+            trackers_for_new: Vec::new(),
+            skipped_names: Vec::new(),
             proxy: None,
+            proxy_trackers: None,
             network: None,
+            encryption: Hiding::default(),
+            anonymous: false,
+            ip_filter: None,
+            banned: Vec::new(),
             video_player: None,
         }
     }
@@ -177,6 +342,12 @@ impl Settings {
         true
     }
 
+    /// Whether those that download wait their turn, and whether those that have
+    /// everything do: there is a most of them at once, or of all that run.
+    pub(crate) fn lines(&self) -> [bool; 2] {
+        [self.active_downloads, self.active_uploads].map(|most| most.or(self.active_torrents).is_some())
+    }
+
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
     pub fn speed_limits(&self) -> [Option<u32>; 2] {
         if self.alt_limits { [self.alt_download_limit, self.alt_upload_limit] } else { [self.download_limit, self.upload_limit] }
@@ -194,8 +365,17 @@ impl Settings {
             || self.announce_every_tracker != new.announce_every_tracker
             || self.announce_every_tier != new.announce_every_tier
             || self.peers_per_torrent != new.peers_per_torrent
+            || self.connections != new.connections
+            || self.upload_slots != new.upload_slots
+            || self.upload_slots_all != new.upload_slots_all
+            || self.dscp != new.dscp
             || self.proxy != new.proxy
+            || self.proxy_trackers != new.proxy_trackers
             || self.network() != new.network()
+            || self.preallocate != new.preallocate
+            || self.mark_unfinished != new.mark_unfinished
+            || self.encryption != new.encryption
+            || self.anonymous != new.anonymous
     }
 
     /// The one network everything goes by, if one is named.

@@ -400,7 +400,9 @@ public sealed class AddFlow : Observable
         var options = new AddOptions
         {
             Folder = Folder,
-            OnlyFiles = chosen.Count == p.Files.Count ? null : chosen,
+            // With nothing said of the files the engine leaves out those nobody asks for by
+            // their names (the settings' list); such a one ticked here is said by name.
+            OnlyFiles = chosen.Count == p.Files.Count && p.Files.All(f => f.Included) ? null : chosen,
             Paused = !StartNow && !watch,
             OverExisting = OverExisting,
             InOrder = InOrder || watch,

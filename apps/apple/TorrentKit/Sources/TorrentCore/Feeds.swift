@@ -13,7 +13,7 @@ extension AppModel {
     // MARK: Asking
 
     public func loadFeeds() async {
-        if let view: FeedsView = try? await backend.call("feeds") {
+        if let view: FeedsView = try? await backend.call("feeds"), view != feeds {
             feeds = view
         }
     }

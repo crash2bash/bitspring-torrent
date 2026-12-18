@@ -10,6 +10,7 @@ mod before;
 mod care;
 mod engine;
 pub mod incoming;
+mod kept_out;
 pub mod may_open;
 pub mod media;
 pub mod model;
@@ -35,4 +36,4 @@ pub mod storage {
 pub use engine::{Engine, Paths};
 pub use model::*;
 pub use schedule::{Schedule, Span};
-pub use settings::Settings;
+pub use settings::{Hiding, SeededThen, Settings, Slow};

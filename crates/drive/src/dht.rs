@@ -1,6 +1,10 @@
 //! The node of the DHT a client has: the UDP socket at the port peers come to, and one
 //! task that owns a `torrent_core::dht::Dht` and is the only one to touch it.
 //!
+//! Where the client has a socket over IPv6 as well there are two nodes in that task,
+//! one of each DHT (BEP 32): they know nothing of one another, a torrent is looked for
+//! in both, and what both found is the torrent's.
+//!
 //! The socket is shared with uTP (`crate::utp`), whose task reads it and hands on
 //! here whatever is not uTP's. The task gives the node the packets that come and the
 //! time, sends the packets the node says to send, and hands the peers it finds to the
@@ -12,8 +16,9 @@
 //! begun from them, it need not ask the routers everybody asks.
 
 use std::{
+    collections::HashMap,
     fs, io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -57,11 +62,14 @@ pub struct DhtConfig {
     pub one_per_address: bool,
     /// Ask, and answer nothing.
     pub read_only: bool,
+    /// What client the node is of is not said in what it sends: so of a client that
+    /// does not say what it is ([`crate::Config::nameless`]), whatever is said here.
+    pub nameless: bool,
 }
 
 impl Default for DhtConfig {
     fn default() -> DhtConfig {
-        DhtConfig { routers: Vec::new(), state: None, one_per_address: true, read_only: false }
+        DhtConfig { routers: Vec::new(), state: None, one_per_address: true, read_only: false, nameless: false }
     }
 }
 
@@ -126,18 +134,40 @@ fn kept(path: &Path) -> Option<(NodeId, Vec<SocketAddr>)> {
     let at = |node: &[u8; 6]| {
         SocketAddr::from(([node[0], node[1], node[2], node[3]], u16::from_be_bytes([node[4], node[5]])))
     };
-    Some((id, nodes.iter().take(MOST_SAVED).map(at).collect()))
+    // Those of the DHT over IPv6, of which as many again.
+    let (nodes6, _) = document.root.bytes("nodes6").unwrap_or_default().as_chunks::<18>();
+    let at6 = |node: &[u8; 18]| {
+        let ip = <[u8; 16]>::try_from(&node[..16]).unwrap_or_default();
+        SocketAddr::new(IpAddr::from(ip), u16::from_be_bytes([node[16], node[17]]))
+    };
+    let older = nodes.iter().take(MOST_SAVED).map(at);
+    Some((id, older.chain(nodes6.iter().take(MOST_SAVED).map(at6)).collect()))
 }
 
 /// Writes down who is known, whole or not at all.
-fn keep(path: &Path, id: &NodeId, nodes: &[(NodeId, SocketAddrV4)]) -> io::Result<()> {
+fn keep(path: &Path, id: &NodeId, nodes: &[(NodeId, SocketAddr)]) -> io::Result<()> {
     use std::io::Write;
-    let mut compact = Vec::with_capacity(nodes.len().min(MOST_SAVED) * 6);
-    for (_, addr) in nodes.iter().take(MOST_SAVED) {
-        compact.extend_from_slice(&addr.ip().octets());
-        compact.extend_from_slice(&addr.port().to_be_bytes());
+    // So many of each kind, each kind under its own name.
+    let (mut compact, mut compact6) = (Vec::new(), Vec::new());
+    for (_, addr) in nodes {
+        let of_its_kind = match addr.ip() {
+            IpAddr::V4(ip) if compact.len() < MOST_SAVED * 6 => {
+                compact.extend_from_slice(&ip.octets());
+                &mut compact
+            }
+            IpAddr::V6(ip) if compact6.len() < MOST_SAVED * 18 => {
+                compact6.extend_from_slice(&ip.octets());
+                &mut compact6
+            }
+            _ => continue,
+        };
+        of_its_kind.extend_from_slice(&addr.port().to_be_bytes());
     }
-    let bytes = Item::dict([("id", Item::from(&id[..])), ("nodes", Item::from(compact))]).encode();
+    let mut kept = Item::dict([("id", Item::from(&id[..])), ("nodes", Item::from(compact))]);
+    if !compact6.is_empty() {
+        kept.insert("nodes6", compact6);
+    }
+    let bytes = kept.encode();
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -166,9 +196,13 @@ pub(crate) struct Node {
 }
 
 /// Starts a node that speaks by `socket` and is given what comes to it in `packets`.
-/// `found` is given what it finds out, for the torrent it is of.
+/// `found` is given what it finds out, for the torrent it is of. With a socket over
+/// IPv6 as well (`socket6`) there is a node of that DHT beside it, which is given
+/// what comes to that socket in the same `packets`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn start(
     socket: Arc<Udp>,
+    socket6: Option<Arc<Udp>>,
     net: Net,
     packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
@@ -193,6 +227,7 @@ pub(crate) async fn start(
     // The names of the routers are looked up meanwhile: it may take long, or never end.
     let routers = config.routers.clone();
     let to_node = commands.clone();
+    let both = socket6.is_some();
     tokio::spawn(async move {
         // Until some are found, and seldomer each time: begun with no network, there is
         // one later. And no longer than there is a node to tell.
@@ -201,7 +236,11 @@ pub(crate) async fn start(
             let mut addrs = Vec::new();
             for router in &routers {
                 if let Ok(Ok(found)) = tokio::time::timeout(LOOKED_UP_WITHIN, net.names(router.clone())).await {
-                    addrs.extend(found.into_iter().filter(SocketAddr::is_ipv4).take(2));
+                    // Two of each kind, where there is a node of each.
+                    let (older, newer): (Vec<SocketAddr>, Vec<SocketAddr>) =
+                        found.into_iter().partition(SocketAddr::is_ipv4);
+                    addrs.extend(older.into_iter().take(2));
+                    addrs.extend(newer.into_iter().filter(|_| both).take(2));
                 }
             }
             if !addrs.is_empty() {
@@ -214,13 +253,40 @@ pub(crate) async fn start(
             }
         }
     });
-    let task = tokio::spawn(run(socket, packets, config, (trust, beat), made, coming, (known_out, id_out), found));
+    let sockets = (socket, socket6);
+    let task = tokio::spawn(run(sockets, packets, config, (trust, beat), made, coming, (known_out, id_out), found));
     Ok(Node { commands, known, id, task })
+}
+
+/// One of the two DHTs as the task has it: its node, the socket it speaks by, and the
+/// searches that wait for it to know somebody.
+struct Side {
+    dht: Dht,
+    socket: Arc<Udp>,
+    waiting: Vec<([u8; 20], Option<u16>)>,
+}
+
+impl Side {
+    /// Begins looking for a torrent, or has it wait until there is somebody to ask or
+    /// fewer are looked for at once. Says whether it is looked for or waits.
+    fn search(&mut self, swarm: [u8; 20], port: Option<u16>, now: Time) -> bool {
+        let dht = &mut self.dht;
+        let begun = dht.has_whom_to_ask() && (dht.search(swarm, port, now) || dht.is_searching(&swarm));
+        if let Some(known) = self.waiting.iter_mut().find(|(known, _)| *known == swarm) {
+            // What was last said of it is what holds.
+            known.1 = port;
+        } else if !begun && self.waiting.len() < MOST_WAITING {
+            self.waiting.push((swarm, port));
+        } else if !begun {
+            return false;
+        }
+        true
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run(
-    socket: Arc<Udp>,
+    (socket, socket6): (Arc<Udp>, Option<Arc<Udp>>),
     mut packets: mpsc::Receiver<(Vec<u8>, SocketAddr)>,
     config: DhtConfig,
     (trust, beat): (Trust, Beat),
@@ -231,20 +297,31 @@ async fn run(
 ) {
     let began = Instant::now();
     let now = || Time::from_micros(began.elapsed().as_micros() as u64);
-    let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
-    let mut dht = Dht::new(id, secret, core, now());
+    let (one_per_address, read_only, nameless) = (config.one_per_address, config.read_only, config.nameless);
+    let side = |socket: Arc<Udp>, newer: bool| {
+        let core = dht::Config { trust, one_per_address, read_only, nameless, newer };
+        Side { dht: Dht::new(id, secret, core, now()), socket, waiting: Vec::new() }
+    };
+    // The one over IPv4 first, and the one over IPv6 where there is a socket for it:
+    // by the same number, until the first is seen from outside and goes by another.
+    let mut sides = vec![side(socket, false)];
+    sides.extend(socket6.map(|socket| side(socket, true)));
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {
-        dht.add_node(node, now());
+        // (Each takes those of its own kind of address and no others.)
+        sides.iter_mut().for_each(|side| side.dht.add_node(node, now()));
     }
 
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut waiting: Vec<([u8; 20], Option<u16>)> = Vec::new();
+    // What each of the two found out of a torrent the last time it was looked for:
+    // how many were asked and told is said of both together.
+    let mut searched: HashMap<[u8; 20], [Option<(usize, usize)>; 2]> = HashMap::new();
     let mut saved = Instant::now();
-    let save = async |dht: &Dht| {
+    let save = async |sides: &[Side]| {
         if let Some(path) = config.state.clone() {
-            let (id, nodes) = (*dht.id(), dht.nodes());
+            let id = *sides[0].dht.id();
+            let nodes: Vec<(NodeId, SocketAddr)> = sides.iter().flat_map(|side| side.dht.nodes()).collect();
             // Not to lose what was known for a moment of knowing nobody.
             if !nodes.is_empty() {
                 let _ = tokio::task::spawn_blocking(move || keep(&path, &id, &nodes)).await;
@@ -254,66 +331,89 @@ async fn run(
     loop {
         tokio::select! {
             received = packets.recv() => match received {
-                Some((packet, from)) => dht.packet(from, &packet, now()),
+                // Each hears what is of its own kind of address, and lets the rest lie.
+                Some((packet, from)) => sides.iter_mut().for_each(|side| side.dht.packet(from, &packet, now())),
                 // Nobody reads the socket any more: there is no node without it.
                 None => break,
             },
             _ = tick.tick() => {
                 // What it does for the sake of what it knows alone can wait, where
                 // what can wait is done together: for a while from each beat.
-                dht.rest(!beat.is_on(Instant::now(), KEPT_UP_FOR));
-                dht.tick(now());
-                // Those that waited for somebody to ask, or for fewer searches at once: each
-                // waits on until it is being looked for.
-                if dht.has_whom_to_ask() {
-                    waiting.retain(|(swarm, port)| !dht.search(*swarm, *port, now()) && !dht.is_searching(swarm));
+                let resting = !beat.is_on(Instant::now(), KEPT_UP_FOR);
+                for Side { dht, waiting, .. } in &mut sides {
+                    dht.rest(resting);
+                    dht.tick(now());
+                    // Those that waited for somebody to ask, or for fewer searches at once: each
+                    // waits on until it is being looked for.
+                    if dht.has_whom_to_ask() {
+                        waiting.retain(|(swarm, port)| !dht.search(*swarm, *port, now()) && !dht.is_searching(swarm));
+                    }
                 }
                 if saved.elapsed() >= SAVED_EVERY {
                     saved = Instant::now();
-                    save(&dht).await;
+                    save(&sides).await;
                 }
-                known.send_if_modified(|known| std::mem::replace(known, dht.len()) != dht.len());
+                let knows: usize = sides.iter().map(|side| side.dht.len()).sum();
+                known.send_if_modified(|known| std::mem::replace(known, knows) != knows);
             }
             command = coming.recv() => match command {
                 None | Some(Command::Stop) => break,
                 Some(Command::Search { swarm, port }) => {
-                    let begun = dht.has_whom_to_ask() && (dht.search(swarm, port, now()) || dht.is_searching(&swarm));
-                    if let Some(known) = waiting.iter_mut().find(|(known, _)| *known == swarm) {
-                        // What was last said of it is what holds.
-                        known.1 = port;
-                    } else if !begun && waiting.len() < MOST_WAITING {
-                        waiting.push((swarm, port));
-                    } else if !begun {
+                    // Looked for anew: what was found out the last time is no more.
+                    searched.remove(&swarm);
+                    let mut any = false;
+                    for side in &mut sides {
+                        any |= side.search(swarm, port, now());
+                    }
+                    if !any {
                         found(swarm, Found::Searched { asked: 0, told: 0 });
                     }
                 }
                 Some(Command::Forget(swarm)) => {
-                    waiting.retain(|(known, _)| *known != swarm);
-                    dht.give_up(&swarm);
+                    searched.remove(&swarm);
+                    for side in &mut sides {
+                        side.waiting.retain(|(known, _)| *known != swarm);
+                        side.dht.give_up(&swarm);
+                    }
                 }
-                Some(Command::Node(addr)) => dht.add_node(addr, now()),
-                Some(Command::Routers(routers)) => dht.bootstrap(routers, now()),
+                Some(Command::Node(addr)) => sides.iter_mut().for_each(|side| side.dht.add_node(addr, now())),
+                Some(Command::Routers(routers)) => {
+                    for side in &mut sides {
+                        side.dht.bootstrap(routers.iter().copied(), now());
+                    }
+                }
+                // Where we are seen over IPv4, which is the first one's to go by.
                 Some(Command::SeenAt(ip)) => {
-                    if dht.seen_at(ip, now()) {
-                        goes_by.send_replace(*dht.id());
+                    if sides[0].dht.seen_at(ip, now()) {
+                        goes_by.send_replace(*sides[0].dht.id());
                     }
                 }
             },
         }
-        while let Some(output) = dht.poll() {
-            match output {
-                // A socket takes a packet at once, or all but: it is waited on a moment
-                // and no longer. (Not tried and given up on: one just made says it is not
-                // ready until it has first been asked, and the first packet would be lost.)
-                Output::Send { to, packet } => {
-                    drop(tokio::time::timeout(SENT_WITHIN, socket.send_to(&packet, to)).await)
+        for (which, Side { dht, socket, .. }) in sides.iter_mut().enumerate() {
+            while let Some(output) = dht.poll() {
+                match output {
+                    // A socket takes a packet at once, or all but: it is waited on a moment
+                    // and no longer. (Not tried and given up on: one just made says it is not
+                    // ready until it has first been asked, and the first packet would be lost.)
+                    Output::Send { to, packet } => {
+                        drop(tokio::time::timeout(SENT_WITHIN, socket.send_to(&packet, to)).await)
+                    }
+                    Output::Peers { info_hash, peers } => found(info_hash, Found::Peers(peers)),
+                    // Each says when it is done: what is said on is of both together,
+                    // as far as both have come.
+                    Output::Searched { info_hash, asked, told } => {
+                        let both = searched.entry(info_hash).or_default();
+                        both[which] = Some((asked, told));
+                        let (asked, told) =
+                            both.iter().flatten().fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1));
+                        found(info_hash, Found::Searched { asked, told });
+                    }
                 }
-                Output::Peers { info_hash, peers } => found(info_hash, Found::Peers(peers)),
-                Output::Searched { info_hash, asked, told } => found(info_hash, Found::Searched { asked, told }),
             }
         }
     }
-    save(&dht).await;
+    save(&sides).await;
 }
 
 #[cfg(test)]
@@ -326,9 +426,12 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let path = dir.join("kept").join("dht.nodes");
         assert_eq!(kept(&path), None);
-        let nodes: Vec<(NodeId, SocketAddrV4)> = (0..400u16)
-            .map(|which| ([7; 20], SocketAddrV4::new([11, 0, (which >> 8) as u8, which as u8].into(), 6881 + which)))
+        let mut nodes: Vec<(NodeId, SocketAddr)> = (0..400u16)
+            .map(|which| ([7; 20], SocketAddr::from(([11, 0, (which >> 8) as u8, which as u8], 6881 + which))))
             .collect();
+        // And two of the DHT over IPv6, which are kept beside them.
+        let newer = |which: u16| SocketAddr::from(([0x2a00, 0x1450, 0x4001, which, 0, 0, 0, 1], 6881));
+        nodes.extend([([8; 20], newer(1)), ([8; 20], newer(2))]);
         // A file that happens to be beside it is nothing to this, and is left as it is.
         let beside = path.with_extension("new");
         fs::create_dir_all(beside.parent().unwrap()).unwrap();
@@ -338,8 +441,9 @@ mod tests {
         assert_eq!(fs::read(&beside).unwrap(), b"somebody's");
         assert_eq!(fs::read_dir(beside.parent().unwrap()).unwrap().count(), 2, "nothing is left lying about");
         let (id, was) = kept(&path).unwrap();
-        assert_eq!((id, was.len()), ([9; 20], MOST_SAVED));
+        assert_eq!((id, was.len()), ([9; 20], MOST_SAVED + 2));
         assert_eq!(was[299], SocketAddr::from(([11, 0, 1, 43], 6881 + 299)));
+        assert_eq!(was[300..], [newer(1), newer(2)]);
         // What is no such file is nothing: begun from nobody, by another number.
         for rubbish in [&b""[..], b"hello", b"d2:id3:abce", b"le"] {
             fs::write(&path, rubbish).unwrap();
@@ -366,7 +470,9 @@ mod tests {
         let (_packets, coming) = mpsc::channel(8);
         let config = DhtConfig { state: Some(state), ..DhtConfig::default() };
         let mut node =
-            start(socket, Net::default(), coming, config, Trust::default(), Beat::default(), |_, _| {}).await.unwrap();
+            start(socket, None, Net::default(), coming, config, Trust::default(), Beat::default(), |_, _| {})
+                .await
+                .unwrap();
         // The number that was kept, and not one made by chance meanwhile.
         assert_eq!(*node.id.borrow_and_update(), [9; 20]);
         // On this machine it is seen by nobody outside; at an address of the

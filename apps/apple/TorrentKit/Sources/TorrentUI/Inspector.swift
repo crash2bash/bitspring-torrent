@@ -115,15 +115,15 @@ private struct Instrument: View {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .lastTextBaseline) {
                     let big = bigFigure
+                    // No rolling digits, as in the session bar: a speed animated at every
+                    // change kept a third of a core busy drawing.
                     HStack(alignment: .lastTextBaseline, spacing: 5) {
                         Text(big.number)
                             .font(Look.font(.figuresBold, 50))
-                            .contentTransition(.numericText())
                         Text(big.unit)
                             .font(Look.font(.figures, 18))
                             .foregroundStyle(Look.mist)
                     }
-                    .animation(.smooth(duration: 0.4), value: big.number)
                     Spacer(minLength: 8)
                     VStack(alignment: .trailing, spacing: 2) {
                         if t.state == .downloading, t.etaSecs != nil {
@@ -199,7 +199,7 @@ private struct Instrument: View {
     }
 
     private var stateWords: String {
-        if t.isAway { return s.t("state.away") }
+        if t.isAway { return s.t(t.awayKey.words) }
         if t.state == .downloading && t.inOrder { return s.t("mac.inOrder") }
         if t.state == .moving, let m = t.moving {
             return s.t("move.running", ["percent": Format.percent(m.movedBytes, m.totalBytes), "moved": Format.size(m.movedBytes, s), "total": Format.size(m.totalBytes, s)])
@@ -226,7 +226,7 @@ private struct Instrument: View {
 
     /// The line under the display: how much of a film is there from its start, or what is wrong.
     private var promise: (text: String, color: Color)? {
-        if t.isAway { return (s.t("away.waits"), Look.mist) }
+        if t.isAway { return (s.t(t.awayKey.hint), Look.mist) }
         if t.state == .error, let e = t.error { return (e, Look.alarm) }
         // Why nothing is coming, if nothing is: after how much of a film is there, which
         // is then all there is of it for now.

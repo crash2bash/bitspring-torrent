@@ -37,10 +37,91 @@ What it cannot be believed about is looked at: an entry carries a check of itsel
 crash can leave a file longer than what was written to it; and a file that is gone or
 shorter than the journal has it loses the pieces past its end, and only those.
 
+**Or all a file will be long is set aside for it, where that is asked for.** With
+`Config::preallocate` a file is made as long as it will be when the first of it is
+written, and its disk is asked to keep the room: in one place if there is one
+(`fallocate`, `F_PREALLOCATE`), so that on a disk that turns the file is not in as many
+places as its pieces came in, and a disk with no room for all of it says so at once
+and not at the last piece. A disk that cannot set room aside has the file made as long
+all the same. On Windows such a file is not asked to be kept thin, which is the
+setting aside there; and so what is said below of zeros holds for it, as whoever asks
+for this is told. A file that is there already is left as it is.
+
+**A file that is not all here yet goes by a name that says so, where that is asked
+for.** With `Config::mark_unfinished` such a file is `film.mkv.!bst` (`UNFINISHED`)
+until the last of it is written, and `film.mkv` from then: whoever looks in the
+folder sees which files are whole, and nothing that goes by names takes half a film
+for the film. It is one of the names a file may go by, written down with those of
+files that were found by other names, so what takes the torrent's files away, takes
+them to another folder or looks whether they are there finds them by it, and
+`named` tells whoever shows them. When the disk is opened every file that is not all
+here is to go by the name, and those that are there are given it; one is given its
+own when the pieces that made it whole are written down in the journal, and not
+before, so a file by its own name is one the journal has all of. Nothing that is
+there is written over for a name: with something by the name a file is to have, it
+stays by the one it has and is tried again, as is a file that somebody else has open
+on Windows, which will not be renamed. A run may end between a file being renamed and
+that being written down: so one written down as not all here is looked for by its own
+name as well, when the disk is opened. Files left by a torrent that was taken away
+are found by that name when it is added again and its files are read. Turned off,
+files that went by the name are given their own the next time the torrent is opened.
+Not in a folder that is not reached by name, where no file is given another name;
+nor of a file whose name would then be too long for a disk to keep (255 bytes), or
+that the torrent itself names so.
+
+**What is not written of a file takes no room, on Windows as anywhere.** A torrent's
+file is written wherever a piece of it belongs, its end as likely first as its
+beginning, and first of all for a film that is watched while it comes. A disk of
+Windows keeps a file whole unless it is asked otherwise: written at its end, the file
+is filled with zeros up to there before the write comes back, which for many gigabytes
+is minutes with nothing else done and all the room the file will ever take, taken. So
+each file is asked to be kept as files are elsewhere before the first that is written
+to it (`windows.rs`), and one written anew on another disk likewise; a file that is
+only read is left as whoever has it left it. There too a disk says how much room it
+has before files are taken to it, a file is given another name on a disk that has no
+second names (FAT) and not written anew for it, what is empty of a file is neither
+read nor written when it is, and a journal is known again for the file it was, so
+that a torrent taken up again writes nothing to begin.
+
 **What a peer may do to us is bounded.** A message is refused by its length and kind
 before any of it is waited for, a peer that does not read what is written to it is
 dropped, no more than 64 strangers at a time may be saying who they are, and where a
 peer that sent wrong bytes came from is not connected to again.
+
+**Whoever has the client says who is kept out.** `Config::kept_out` and
+`Client::keep_out` take ranges of addresses (the core's `kept_out`, which reads the
+lists of them people keep, as PeerGuardian and eMule wrote them, and what is named by
+hand): nobody is gone to at such an address, whoever told of it and by whichever way,
+through a hole in a router included; one that comes from there is let go before it has
+said who it is; and when those kept out are others than they were, each torrent parts
+within a second from the peers it has there, holding nothing against them for it, so
+that one let in again is gone to as one never met. It is peers that are kept out: a
+tracker or a web server a torrent names is asked wherever it is, and the node of the
+DHT speaks with whoever speaks to it.
+
+**The peers of all the torrents together may have a most.** `Config::most_peers_in_all`
+is for the router, which keeps count of every connection through it whichever
+torrent's it is. With every place taken nobody new is gone to and one that comes is
+let go; a torrent that then finds no place for one more is made room for by one that
+has more peers than it and one to spare, which parts from the peer of its own that
+nothing comes from and nothing goes to, a peer a second: the places are evened out
+between the torrents that want them, and are nobody's for having been there first.
+
+**One that has everything can show it a piece at a time.** With `Add::super_seed`
+(BEP 16) a torrent all of which is here when it starts does not tell its peers so: each
+is told it has nothing, and is shown a piece or two that the fewest peers have and
+the fewest are being shown, and another when it says that one of those has come. It
+is given what it was shown and nothing else. So what goes up goes to the pieces the
+others have not, and all of it is out among them having been given little more than
+once: for whoever gives something first, on a line that is slow. When that is said
+to be over (`Handle::set_super_seed`), the peers are told of all the rest at once.
+
+**The client need not say what it is.** With `Config::nameless` its name among peers
+is letters and digits that are nobody's mark, peers are not told what it is called
+when the two greet each other, and a tracker or a web server asked over HTTP is not
+told what asks it. It is what the client says of itself that is kept back: who
+watches what a client does may know it by that, and a tracker that lets in only the
+clients it knows by name will not let this one in.
 
 **Who a tracker over HTTPS is, is the system's to say.** Its certificate is checked by
 the store of authorities and the rules of the system we run on, as a browser on it would,
@@ -53,6 +134,18 @@ such a tracker is one that does not answer, and the others are asked as ever.
 (BEP 11) wait in a list of their own, a thousand at most, and are gone to when a tracker's
 and the user's have been; one peer is heard twice a minute at most. A torrent marked
 private tells nobody of its peers and gives nobody its description.
+
+**There is a DHT over IPv6, and a node of it beside the one over IPv4.** The two are
+two networks that know nothing of one another (BEP 32): where peers come to the client
+over IPv6 there is a socket over UDP at that port, and a second node at it, in the
+task the first is in (`dht.rs`). Each hears what comes over its own kind of address,
+begins from the routers at such addresses, knows nodes at such addresses and tells of
+them under a name of their own (`nodes6`). A torrent is looked for in both, what both
+find is the torrent's, and how many were asked and told is said of both together.
+Those known are kept in the one file between runs, each kind under its name. One
+node to an address is, over IPv6, one to a network of somebody's (its first
+sixty-four bits). A machine with no way out over IPv6 has a node there that knows
+nobody and asks nobody, and costs nothing.
 
 **The DHT is one more way to hear of peers, and off unless asked for.** `Config::dht`
 is `None` until whoever makes the client says where to begin from (`ROUTERS` are the nodes
@@ -450,6 +543,36 @@ as ever, and a name is refused by its look alone, one that is local by it
 where we do not (`127.1`, `0x7f.0.0.1`); which keeps out what a torrent names in
 passing, and nobody who has a name of their own lead there.
 
+**The turns to be uploaded to can be for all the torrents together.** Each torrent
+uploads to so many peers at once (`torrent.upload_slots`), which with fifty torrents
+is two hundred, each given a trickle. With `Config::upload_slots_in_all` there are so
+many turns in all: every second each torrent says how many it has a use for (the
+peers that want something of it, and no more than it has by itself), and they are
+shared out evenly, what one has no use for going to the others, the same way each
+time so that nobody is taken from one torrent to be given to another for nothing
+(`shared_out`). The core is told its part as it goes (`Torrent::set_upload_slots`)
+and looks at once at who is uploaded to. Where there are fewer turns than torrents
+somebody wants something of, as many of them as there are turns have one each, and
+which they are moves on by one every minute.
+
+**What goes between us and peers can be marked for a router to sort.** With
+`Config::dscp`, what is sent to peers carries that class (DSCP: `net::mark`): over
+TCP whichever of the two came to the other, and on the socket uTP and the node of
+the DHT go by. A router that is told to can then let it wait behind calls and games,
+which a limit set by hand only guesses at. Trackers and web servers are asked
+unmarked. The system is asked and no more: Windows takes the asking and marks
+nothing without a policy of its own, and over IPv6 it is asked on Linux and macOS.
+
+**A tracker that answered is asked how the swarm stands.** Not every tracker says
+with its answer how many have the torrent and how many have not, and none says there
+how often it was fetched whole: so after a tracker has answered what it is told of us
+it is asked that and nothing else (`announce::scrape`; BEP 48 over HTTP, where its
+address says where, and one more thing asked under the number it gave over UDP),
+behind the asking itself, which does not wait for it, and no more often than every
+quarter of an hour. What it says is kept beside it (`Tracker::scraped`). It is asked
+the way it is told of us and no other: through the proxy, or not at all where that
+cannot be, and by no name where the client says none.
+
 **Trackers are given and taken away while a torrent runs.** `Handle::add_trackers`
 gives a torrent more of them, in tiers: the trackers of a tier are each other's
 stand-ins, and each tier given is asked by itself from then on, as those the torrent
@@ -557,9 +680,23 @@ is, how fast it gives and takes, how much it has given that was needed and been
 given, how many pieces it has, and what each of us wants of the other. Web servers
 asked as peers are not among them: `Stats::seeds` has those.
 
+**Trackers may be asked another way than peers are gone to.** `Config::trackers_by`
+(`--tracker-proxy`) is as peers, unless it says otherwise: through a proxy of their
+own, while peers and web seeds are gone to from here or through another; or from
+here, while those are gone to through a proxy. The first is for where trackers
+cannot be reached from here and peers can, who are then not slowed by what the
+trackers are asked through. Through a proxy, whichever it is, a tracker over UDP is
+not asked at all, and a tracker by a name is asked as the proxy has names looked up.
+A tracker that is asked through a proxy tells peers of the proxy's address and our
+port, and those it tells do not come to us: we go to them. Where either the
+trackers or the peers are gone to through a proxy, what they say of our address is
+not what the node of the DHT goes by.
+
 **Everything gone to is gone to through a proxy, where one is set.** `Config::proxy`
-(`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy
-(`torrent_core::socks` has what is said to it, `proxy.rs` the socket): peers,
+(`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy, or with `http://`
+one of the web that is asked to `CONNECT` and takes us where it is asked to, the name
+and the password said with what is asked (`httph://` for one that looks names up)
+(`torrent_core::socks` has what is said to either, `proxy.rs` the socket): peers,
 trackers over HTTP and HTTPS, and web seeds are gone to through it and no other
 way, with a name and a password where it wants them. `socks5h://` has the proxy
 look names up, so that nobody here is asked whose a tracker's name is; a web seed's
@@ -1030,7 +1167,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   opened again; telling one that would not from one that somebody between us
   kept from it, which nobody at either end can; and remembering it of TCP and of
   uTP apart, for where what is between us lets the one hide and not the other.
-- Of the DHT: nodes over IPv6 (BEP 32); whether the number another node goes by is
+- Of the DHT: telling one that asks over one kind of address of nodes of the other,
+  which it may ask for (`want`, BEP 32), each of our two nodes knowing its own kind
+  alone; a number for the node over IPv6 that is one of the address it is seen at
+  (BEP 42), which goes by the number the other began with; trying the one over IPv6
+  on a real network, which was done on this machine alone, at `::1`; whether the number another node goes by is
   one its address may go by (BEP 42), which is not looked at: such a one is known,
   asked and believed as any other; where nodes say they see us, which they say in
   every answer and is not listened to, the address being whatever the client is told
@@ -1096,8 +1237,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   it goes to itself, of whom its trackers tell it, and to no others); a web seed asked by its
   name through a proxy that looks names up, for whoever says the proxy is to be
   believed about where names lead; anything over UDP through it (what SOCKS5 calls UDP ASSOCIATE, which
-  few proxies have), and so trackers over UDP, uTP and the DHT through it; a proxy
-  spoken to over HTTP (`CONNECT`); one proxy for peers and another for trackers;
+  few proxies have), and so trackers over UDP, uTP and the DHT through it; one proxy
+  for peers and another for trackers;
   and trying it with a real one, which is somebody's to allow.
 - Of peers: which country each is in, and what part of what we asked of it has
   come; and of those that have gone, anything.
@@ -1126,8 +1267,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   is there and long enough from a time when it was wanted, the piece is believed
   until the torrent is checked.
 - Of IPv6: the router asked to let peers in over it, where it lets nothing in (PCP);
-  a tracker asked over one kind of address told of the other we have; the DHT
-  (BEP 32) and local discovery over it, of which more above; and a real network:
+  a tracker asked over one kind of address told of the other we have; local
+  discovery over it, of which more above; and a real network:
   it was tried on this machine alone, at `::1`; and an address of one wire alone
   (`fe80::`) to have peers come at, which wants the wire said with it.
 - Of a disk that is behind: pieces that

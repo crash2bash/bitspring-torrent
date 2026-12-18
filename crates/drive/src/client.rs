@@ -32,6 +32,7 @@ use tokio::{
 use torrent_core::{
     Bitfield, InfoHash, PeerId, choice, hash,
     ids::Sha256Digest,
+    kept_out::KeptOut,
     layers,
     layout::BLOCK,
     magnet::Magnet,
@@ -61,6 +62,19 @@ use crate::{
     utp, webseed,
 };
 
+/// How trackers are asked ([`Config::trackers_by`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TrackersBy {
+    /// As peers are gone to: through the proxy they are gone to through
+    /// ([`Config::proxy`]), or from here where there is none.
+    #[default]
+    AsPeers,
+    /// From here, whatever peers are gone to through.
+    Directly,
+    /// Through this proxy, whatever peers are gone to through.
+    Proxy(Proxy),
+}
+
 /// How a client is set up.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -74,6 +88,36 @@ pub struct Config {
     pub listen6: Option<Ipv6Addr>,
     /// The most peers one torrent is connected to.
     pub most_peers: usize,
+    /// The most peers all the torrents have together, if there is to be a most: a
+    /// router keeps count of every connection through it, and one at home gives up
+    /// at some thousands. With every place taken nobody new is gone to, and one that
+    /// comes is let go; and a torrent that found no place for one more is made room
+    /// for by one that has more peers than it has, a peer a second, the one of its
+    /// own that nothing comes from or goes to: so the places are nobody's for having
+    /// been there first. A web server asked as a peer takes no place.
+    pub most_peers_in_all: Option<usize>,
+    /// To how many peers all the torrents together upload at once, if there is to be
+    /// a most: each has its part of that and no more than it has a use for, nor than
+    /// a torrent has by itself (`torrent.upload_slots`). The turns are shared out
+    /// anew every second, evenly among the torrents that somebody wants something
+    /// of, what one has no use for going to the others; and where there are fewer
+    /// turns than such torrents, as many of them as there are turns have one each,
+    /// turn about, a minute at a time.
+    pub upload_slots_in_all: Option<usize>,
+    /// All a file will be long is set aside on its disk when the first of it is
+    /// written, and it is that long from then: in one place, where a disk that turns
+    /// would have it in as many as its pieces came in, and with room for the last of
+    /// it known to be there. Off (as a rule), a file is as long as what was written of
+    /// it and takes what was.
+    pub preallocate: bool,
+    /// A file that is not all here yet goes by a name that says so: its own, and
+    /// [`UNFINISHED`] after it. It is given its own when the last of it is written
+    /// down. So whoever looks in the folder sees which files are whole, and nothing
+    /// that goes by names takes half a file for the file. Off (as a rule), every
+    /// file goes by its own name from the first; turned off, those that went by the
+    /// other are given their own the next time the torrent is opened. Not in a
+    /// folder that is not reached by name, where no file is given another name.
+    pub mark_unfinished: bool,
     /// The most peers being reached at once, for one torrent.
     pub dials_at_once: usize,
     /// The most peers of one torrent that are at one address, whatever their ports and
@@ -117,17 +161,33 @@ pub struct Config {
     /// How fast, at the most, for all the torrents together: [`Client::set_limits`]
     /// changes it. Each torrent may have limits of its own besides ([`Add::limits`]).
     pub limits: SpeedLimits,
-    /// A proxy (SOCKS5) that everything we go to is gone to through: peers, trackers
-    /// over HTTP and HTTPS, web seeds. What cannot go through it is not gone to at
+    /// A proxy (SOCKS5, or one of the web that takes us where it is asked to with
+    /// `CONNECT`) that everything we go to is gone to through: peers, web seeds, and
+    /// trackers over HTTP and HTTPS unless they are asked another way
+    /// ([`Config::trackers_by`]). What cannot go through it is not gone to at
     /// all: nobody over uTP or through a hole in a router, and no tracker over UDP,
     /// each of which would be told where we are, which is what a proxy is set to
     /// keep. What comes to us comes as ever, and the DHT, local discovery and the
     /// router are asked as ever: whoever sets a proxy to be hidden turns those off.
     /// With [`Transport::Utp`] there would be nobody to go to, and the client is not
     /// started. A web seed is not asked by its name through a proxy that looks names
-    /// up (`socks5h`), only by an address: where the name leads, on the proxy's side,
+    /// up (`socks5h`, `httph`), only by an address: where the name leads, on the proxy's side,
     /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
+    /// How trackers are asked, where that is not as peers are gone to: straight from
+    /// here though peers are gone to through a proxy, or through a proxy of their own
+    /// though peers are gone to from here or through another. The second is for where
+    /// trackers cannot be reached from here and peers can, who are then not slowed
+    /// by what the trackers are asked through. Through a proxy, whichever it is, a
+    /// tracker over UDP is not asked at all.
+    pub trackers_by: TrackersBy,
+    /// The class all that goes between us and peers is marked with, if it is to be
+    /// (DSCP, from 0 to [`crate::net::MOST_DSCP`]): for a router that is told to let
+    /// such a class wait behind what cannot. Over TCP both ways, uTP, and what the
+    /// node of the DHT says, which goes by the socket uTP does; trackers and web
+    /// servers are asked unmarked. See [`crate::net::mark`] for where a system does
+    /// as it is asked.
+    pub dscp: Option<u8>,
     /// The one network everything goes by, if there is to be one: a network of this
     /// machine's by the name the system has for it (`utun4`, `wg0`, `Wi-Fi`), as a
     /// tunnel is that is to keep where we are from those we speak with. Every socket
@@ -150,6 +210,18 @@ pub struct Config {
     /// no time on the network, and on some disks no room. Not of a torrent that has
     /// to do with nobody ([`Add::quiet`]), nor of one that had files ([`Add::had`]).
     pub here_already: bool,
+    /// The client does not say what it is. Its name among peers is letters and
+    /// digits that are nobody's mark, where it is a client's mark and its version
+    /// and then such letters; peers are not told what it is called and which
+    /// version it is when the two greet each other; a tracker or a web server asked
+    /// over HTTP is not told what asks it; nor are the nodes of the DHT. What it does is what it does: who
+    /// watches how a client behaves may know it by that. And a tracker that lets in
+    /// only the clients it knows by name will not let this one in.
+    pub nameless: bool,
+    /// Those kept out from the first: nobody is gone to at such an address, and
+    /// nobody that comes from one is heard. Others are said while the client runs
+    /// ([`Client::keep_out`]).
+    pub kept_out: Arc<KeptOut>,
 }
 
 impl Default for Config {
@@ -158,6 +230,10 @@ impl Default for Config {
             listen: ([0, 0, 0, 0], 6881).into(),
             listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
+            most_peers_in_all: None,
+            upload_slots_in_all: None,
+            preallocate: false,
+            mark_unfinished: false,
             dials_at_once: 8,
             peers_from_one_address: 4,
             torrent: torrent_core::torrent::Config::default(),
@@ -172,8 +248,12 @@ impl Default for Config {
             transport: Transport::default(),
             limits: SpeedLimits::default(),
             proxy: None,
+            trackers_by: TrackersBy::AsPeers,
+            dscp: None,
             only_by: None,
             here_already: true,
+            kept_out: Arc::default(),
+            nameless: false,
         }
     }
 }
@@ -272,6 +352,14 @@ pub struct Add {
     /// files are to be read. Not of the reading that is asked for later
     /// ([`Handle::recheck`]), by one who says where the files are now.
     pub had: bool,
+    /// Of a torrent all of which is here, and nowhere else yet: peers are not told so,
+    /// and each is shown a piece or two that few have, and another when it says it
+    /// has one of those (BEP 16, "super seeding"). So what goes up goes to the pieces
+    /// the others have not, and all of it is out among them having been given little
+    /// more than once: for whoever gives something first, on a line that is slow.
+    /// Only of one that has everything when it begins; and until it is said to be
+    /// over ([`Handle::set_super_seed`]), which nothing here does by itself.
+    pub super_seed: bool,
 }
 
 /// Which files of a torrent are wanted.
@@ -308,6 +396,7 @@ impl Add {
             files: Wanted::All,
             quiet: false,
             had: false,
+            super_seed: false,
         }
     }
 
@@ -334,6 +423,7 @@ impl Add {
             files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
             quiet: false,
             had: false,
+            super_seed: false,
         }
     }
 }
@@ -479,6 +569,11 @@ pub(crate) enum Choice {
         order: Order,
         answer: oneshot::Sender<Result<(), String>>,
     },
+    /// [`Handle::set_super_seed`].
+    SuperSeed {
+        on: bool,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
     /// Which of its files that are of these lengths (in order) it has whole, and
     /// where: asked by another torrent of the client ([`Config::here_already`]).
     Whole {
@@ -514,6 +609,9 @@ struct Shared {
     lsd: Option<mpsc::Sender<lsd::Command>>,
     /// By what peers are gone to.
     going: Going,
+    /// The proxy trackers are asked through, if they are through one
+    /// ([`Config::trackers_by`]).
+    trackers_through: Option<Arc<Proxy>>,
     /// Where peers were gone to through holes, by any torrent: they all go by the one
     /// socket, and it is the place that is not to be sent to at every peer's word.
     holes: Mutex<Holes>,
@@ -542,6 +640,79 @@ struct Shared {
     no_later: watch::Sender<Option<Instant>>,
     /// The trackers of torrents that stopped and did not wait for them to hear it.
     parting: Mutex<Parting>,
+    /// Those kept out ([`Client::keep_out`]): nobody is gone to at such an address
+    /// and nobody taken from one, by any torrent.
+    kept_out: watch::Sender<Arc<KeptOut>>,
+    /// How many peers the torrents have, all together, with those they are going to
+    /// ([`Config::most_peers_in_all`]).
+    peers: Arc<AtomicUsize>,
+    /// Room made among them for a torrent with so many peers, and until when it is
+    /// kept for one with no more ([`Shared::a_place`]).
+    room_for: Mutex<Option<(usize, Instant)>>,
+    /// How many peers the torrent has that found no place for one more, with every
+    /// place taken, and has the fewest of those that did; [`NOBODY_WANTS`] when none
+    /// did, or when room was made for it.
+    wanting: AtomicUsize,
+    /// The turns to be uploaded to that the torrents have together
+    /// ([`Config::upload_slots_in_all`]), as they were last shared out.
+    turns: Mutex<Turns>,
+}
+
+/// How the turns to be uploaded to that all the torrents have together are shared
+/// out among them ([`Config::upload_slots_in_all`]).
+#[derive(Default)]
+struct Turns {
+    /// How many each torrent has a use for, and when it last said: one that has
+    /// stopped saying is one that has stopped.
+    wanted: HashMap<[u8; 20], (usize, Instant)>,
+    given: HashMap<[u8; 20], usize>,
+    shared_out: Option<Instant>,
+}
+
+/// The turns are shared out no more often than this: each torrent asks every second.
+const TURNS_SHARED_EVERY: Duration = Duration::from_millis(900);
+/// A torrent that has not said for so long how many turns it has a use for has none.
+const TURNS_WANTED_FOR: Duration = Duration::from_secs(4);
+/// Where there are fewer turns than torrents to take them, who has one changes this often.
+const TURN_ABOUT_EVERY: Duration = Duration::from_secs(60);
+
+/// Shares out so many turns to be uploaded to (`most`) among torrents that have a
+/// use for so many each. Evenly, the least wanting first, so that what one has no
+/// use for is the others'; of two that want as many the same one has the odd turn
+/// each time, and nobody is taken from one to be given to the other every second.
+/// With fewer turns than torrents, as many of them as there are turns have one each,
+/// and which they are moves on by one with every `round`.
+fn shared_out(most: usize, mut wanted: Vec<([u8; 20], usize)>, round: u64) -> HashMap<[u8; 20], usize> {
+    wanted.retain(|(_, wants)| *wants > 0);
+    if most < wanted.len() {
+        wanted.sort_unstable();
+        let from = (round % wanted.len() as u64) as usize;
+        return wanted.iter().cycle().skip(from).take(most).map(|(swarm, _)| (*swarm, 1)).collect();
+    }
+    wanted.sort_unstable_by_key(|(swarm, wants)| (*wants, *swarm));
+    let (mut left, torrents) = (most, wanted.len());
+    let mut given = HashMap::with_capacity(torrents);
+    for (at, (swarm, wants)) in wanted.into_iter().enumerate() {
+        let part = wants.min(left / (torrents - at));
+        given.insert(swarm, part);
+        left -= part;
+    }
+    given
+}
+
+/// [`Shared::wanting`], when no torrent is in want of a place.
+const NOBODY_WANTS: usize = usize::MAX;
+/// For how long room made among the peers of all the torrents is kept for the torrent
+/// it was made for: it looks for somebody to go to every second.
+const ROOM_KEPT: Duration = Duration::from_secs(3);
+
+/// A place among the peers of all the torrents, taken for as long as this is kept.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The tiers of torrents that stopped and did not wait for their trackers to hear
@@ -629,6 +800,72 @@ impl Shared {
     /// is its own.
     fn is_us(&self, addr: SocketAddr) -> bool {
         self.own().is_ours(addr, self.port, self.now())
+    }
+
+    /// Whether whoever has the client would have nothing to do with this address.
+    fn keeps_out(&self, ip: IpAddr) -> bool {
+        self.kept_out.borrow().has(ip)
+    }
+
+    /// Whether every place among the peers of all the torrents is taken.
+    fn full(&self) -> bool {
+        self.config.most_peers_in_all.is_some_and(|most| self.peers.load(Ordering::Relaxed) >= most)
+    }
+
+    /// A place for one more peer of a torrent that has so many (`has`, with those it
+    /// is going to), if there is one: taken before a peer is gone to, so that those
+    /// being gone to are counted with those that are here, and by one that came when
+    /// it has said who it is. Room that was made for a torrent with fewer is not
+    /// this one's to take while it is kept: or the one that made it would have it
+    /// back before the other looked, and its peers would come and go for nothing.
+    fn a_place(&self, has: usize) -> Option<Place> {
+        let mut room_for = self.room_for.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((theirs, until)) = *room_for {
+            match Instant::now() < until {
+                true if has > theirs => return None,
+                true => {}
+                false => *room_for = None,
+            }
+        }
+        let most = self.config.most_peers_in_all.unwrap_or(usize::MAX);
+        let one_more = |peers: usize| (peers < most).then_some(peers + 1);
+        self.peers.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more).ok()?;
+        // It is taken, by one it was kept for or by anybody when none was.
+        *room_for = None;
+        Some(Place(self.peers.clone()))
+    }
+
+    /// To how many peers a torrent that has a use for so many turns may upload at
+    /// once, of the turns all the torrents have together: nothing where they have
+    /// none together, and each goes by its own. It is asked every second by every
+    /// torrent that runs, which is how it is known what each has a use for; one
+    /// that has only now said has none until they are next shared out.
+    fn turns_for(&self, swarm: [u8; 20], wants: usize) -> Option<usize> {
+        let most = self.config.upload_slots_in_all?;
+        let now = Instant::now();
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.wanted.insert(swarm, (wants.min(self.config.torrent.upload_slots), now));
+        if turns.shared_out.is_none_or(|at| now.duration_since(at) >= TURNS_SHARED_EVERY) {
+            turns.wanted.retain(|_, (_, said)| now.duration_since(*said) < TURNS_WANTED_FOR);
+            let wanted = turns.wanted.iter().map(|(swarm, (wants, _))| (*swarm, *wants)).collect();
+            let round = self.began.elapsed().as_secs() / TURN_ABOUT_EVERY.as_secs();
+            turns.given = shared_out(most, wanted, round);
+            turns.shared_out = Some(now);
+        }
+        Some(turns.given.get(&swarm).copied().unwrap_or(0))
+    }
+
+    /// Room was made for a torrent with so many peers: it is kept for one with no
+    /// more than that for a little while, in which that torrent looks.
+    fn made_room_for(&self, has: usize) {
+        let mut room_for = self.room_for.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *room_for = Some((has, Instant::now() + ROOM_KEPT));
+    }
+
+    /// A torrent that has so many peers, with those it is going to, found no place
+    /// for one more: see [`Running::make_room`].
+    fn wants(&self, has: usize) {
+        self.wanting.fetch_min(has, Ordering::Relaxed);
     }
 
     fn torrents(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], mpsc::Sender<Event>>> {
@@ -768,7 +1005,8 @@ const FIRST_REDIAL: Duration = Duration::from_secs(60);
 /// so seldom that it is no use (`Dht::seen_at`).
 ///
 /// With everything gone to through a proxy it is the proxy that trackers and peers
-/// see, and the node speaks from here: their word is not taken at all then, which
+/// see, and the node speaks from here: their word is not taken at all then, nor
+/// where only the trackers or only the peers are gone to through one, which
 /// would make the node's number one of the proxy's address, and a mark set by
 /// whoever chose what to say, to be looked for among nodes where we are.
 fn for_the_node(believed: &[OwnAddress], through_a_proxy: bool) -> Option<Ipv4Addr> {
@@ -1149,6 +1387,10 @@ struct Open {
     /// It had files where they are kept ([`Add::had`]): it is not opened with none of
     /// them there.
     had: bool,
+    /// [`Config::preallocate`].
+    whole: bool,
+    /// [`Config::mark_unfinished`].
+    mark: bool,
     /// Files of it that are here already, as other torrents' files: put where its own
     /// go before its disk is opened, and read then ([`Config::here_already`]).
     like: Vec<Like>,
@@ -1321,7 +1563,8 @@ fn in_turn_with_what_is_here(
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, like } = with;
+    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, whole, mark, like } =
+        with;
     // Asked here, on the thread that opens it and at the moment it does: which is
     // after its turn has come to be read, if it waited for one, and not when it
     // was added.
@@ -1363,7 +1606,8 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
             _ => {}
         }
     }
-    let opened = Disk::open(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind)?;
+    let opened =
+        Disk::open_marking(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind, whole, mark)?;
     // Read, and written down as what it was found to be.
     if start != Start::Journal {
         let _ = std::fs::remove_file(&unread);
@@ -1407,7 +1651,14 @@ fn apart(info: &Info, chosen: &Wanted) -> Vec<bool> {
 }
 
 impl Client {
-    pub async fn start(config: Config) -> io::Result<Client> {
+    pub async fn start(mut config: Config) -> io::Result<Client> {
+        // One that does not say what it is, is called nothing where peers greet.
+        if config.nameless {
+            config.torrent.client.clear();
+            if let Some(dht) = &mut config.dht {
+                dht.nameless = true;
+            }
+        }
         // Nobody could be gone to at all: said now, and not found out of every peer.
         if config.proxy.is_some() && config.transport == Transport::Utp {
             let why = "peers are to be gone to over uTP alone, and through a proxy, which has no way over uTP";
@@ -1440,7 +1691,14 @@ impl Client {
             let byte = if at < 8 { random[at] } else { more[at - 8] };
             b"0123456789abcdefghijklmnopqrstuvwxyz"[(byte % 36) as usize]
         });
-        let peer_id = PeerId::ours(*b"BS", *b"0200", random);
+        let peer_id = match config.nameless {
+            false => PeerId::ours(*b"BS", *b"0200", random),
+            // Nobody's mark: letters and digits all through.
+            true => PeerId(std::array::from_fn(|at| match at {
+                0..12 => random[at],
+                _ => b"0123456789abcdefghijklmnopqrstuvwxyz"[(chance() % 36) as usize],
+            })),
+        };
         let torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>> = Arc::default();
         // The node of the DHT is at the same port, over UDP: a peer is told of the one
         // port, and a router that lets the one through lets the other. uTP goes by the
@@ -1454,12 +1712,12 @@ impl Client {
         let utp = wants_utp && has_udp;
         // Over IPv6 peers come to the same port, which is the one they are told of,
         // at sockets of its own that hear nothing else: so what comes over IPv4 is
-        // as it was. Over uTP likewise, where that is spoken, though the node of the
-        // DHT is not spoken with so. All of it or none of it: one told of the port
+        // as it was. Over uTP likewise, where that is spoken, and to the node of the
+        // DHT there is over IPv6, which is another. All of it or none of it: one told of the port
         // comes by whichever way it has. Where it cannot be had there is none.
         let ipv6 =
             if net.only() { over_ipv6(config.listen.ip(), config.listen6).is_some() } else { listener6.is_some() };
-        let has_udp6 = if net.only() { ipv6 && utp } else { udp6.is_some() };
+        let has_udp6 = if net.only() { ipv6 && (utp || config.dht.is_some()) } else { udp6.is_some() };
         let listener = Arc::new(Listener::of(listener));
         let listener6 = ipv6.then(|| Arc::new(Listener::of(listener6)));
         let udp_held = has_udp.then(|| Arc::new(udp.map_or_else(|| Udp::none(false), Udp::of)));
@@ -1476,21 +1734,35 @@ impl Client {
             };
             let (packets, coming) = mpsc::channel(1024);
             to_the_node = Some(packets);
-            node = Some(
-                dht::start(socket.clone(), net.clone(), coming, dht, config.torrent.trust, beat.clone(), found).await?,
-            );
+            let (trust, beat) = (config.torrent.trust, beat.clone());
+            let newer = udp6_held.clone();
+            node = Some(dht::start(socket.clone(), newer, net.clone(), coming, dht, trust, beat, found).await?);
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
-        let udp6 = udp6_held.clone().map(|socket| utp::Socket::start(socket, true, None, came_over_utp.clone()));
-        let udp = udp_held.clone().map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
+        // Those kept out are not answered over uTP either, from the first packet.
+        let kept_out = watch::Sender::new(config.kept_out.clone());
+        let out = || Some(kept_out.subscribe());
+        let udp6 = udp6_held.clone().map(|socket| {
+            utp::Socket::start_keeping_out(socket, utp, to_the_node.clone(), came_over_utp.clone(), out())
+        });
+        let udp = udp_held
+            .clone()
+            .map(|socket| utp::Socket::start_keeping_out(socket, utp, to_the_node, came_over_utp, out()));
         // Through a proxy nobody is gone to over uTP, there being no way through it
         // for that; nor then through a hole in its router, which is made over uTP.
         let proxy = config.proxy.clone().map(Arc::new);
+        // And trackers through the same, or as they are asked apart from peers.
+        let trackers_through = match &config.trackers_by {
+            TrackersBy::AsPeers => proxy.clone(),
+            TrackersBy::Directly => None,
+            TrackersBy::Proxy(theirs) => Some(Arc::new(theirs.clone())),
+        };
         let going = Going {
             tcp: config.transport != Transport::Utp,
             utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(|socket| socket.dialer().with(udp6.as_ref())),
             proxy,
             net: net.clone(),
+            dscp: config.dscp,
         };
         let (commands, node) = match node {
             Some(node) => (Some(node.commands), Some((node.known, node.id, node.task))),
@@ -1531,6 +1803,7 @@ impl Client {
             dht_answers,
             lsd: to_the_network,
             going,
+            trackers_through,
             holes: Mutex::default(),
             in_the_open: Mutex::default(),
             limits,
@@ -1541,6 +1814,11 @@ impl Client {
             reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
             no_later: watch::Sender::new(None),
             parting: Mutex::default(),
+            kept_out,
+            peers: Arc::default(),
+            room_for: Mutex::new(None),
+            wanting: AtomicUsize::new(NOBODY_WANTS),
+            turns: Mutex::default(),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -1554,7 +1832,9 @@ impl Client {
                     let Some(shared) = shared.upgrade() else { return };
                     let Some(dht) = shared.dht.as_ref().filter(|dht| !dht.is_closed()) else { return };
                     let believed = shared.own().believed(shared.now());
-                    if let Some(ip) = for_the_node(&believed, shared.config.proxy.is_some()) {
+                    // What a tracker and peers say together, and either through a proxy.
+                    let hidden = shared.going.proxy.is_some() || shared.trackers_through.is_some();
+                    if let Some(ip) = for_the_node(&believed, hidden) {
                         let _ = dht.try_send(Command::SeenAt(ip));
                     }
                 }
@@ -1632,11 +1912,17 @@ impl Client {
         let greeting = Greeting::default();
         let accepting = tokio::spawn({
             let shared = shared.clone();
+            let dscp = shared.config.dscp;
+            // What goes back to one that came is marked as what goes to one gone to.
+            let marked = move |(stream, addr): (tokio::net::TcpStream, SocketAddr)| {
+                crate::net::mark(&stream, dscp);
+                (Stream::Tcp(stream), addr)
+            };
             async move {
                 loop {
                     let came = tokio::select! {
-                        came = listener.accept() => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
-                        came = came_to(listener6.as_deref()) => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
+                        came = listener.accept() => came.map(marked),
+                        came = came_to(listener6.as_deref()) => came.map(marked),
                         // Those over uTP are known by now to be where they say.
                         Some((stream, addr)) = coming_over_utp.recv() => Ok((Stream::Utp(stream), addr)),
                     };
@@ -1645,6 +1931,10 @@ impl Client {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     };
+                    // One that is kept out is not heard so far as to say who it is.
+                    if shared.keeps_out(addr.ip()) {
+                        continue;
+                    }
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let Some(one) = greeting.one_more(addr.ip(), GREETINGS_FROM_ONE) else { continue };
                     let shared = shared.clone();
@@ -1789,6 +2079,20 @@ impl Client {
         self.shared.limits.set(limits);
     }
 
+    /// Those kept out, from now, in place of whoever was: nobody is gone to at such
+    /// an address and nobody that comes from one is heard, by any torrent, and each
+    /// torrent parts within a second from those of its peers that are at one. It is
+    /// peers that are kept out: a tracker or a web server a torrent names is asked
+    /// wherever it is, and the node of the DHT speaks with whoever speaks to it.
+    pub fn keep_out(&self, out: KeptOut) {
+        self.shared.kept_out.send_replace(Arc::new(out));
+    }
+
+    /// Those kept out.
+    pub fn kept_out(&self) -> Arc<KeptOut> {
+        self.shared.kept_out.borrow().clone()
+    }
+
     pub fn limits(&self) -> SpeedLimits {
         self.shared.limits.limits()
     }
@@ -1848,6 +2152,7 @@ impl Client {
             files,
             quiet,
             had,
+            super_seed,
         } = add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
@@ -1897,6 +2202,7 @@ impl Client {
         // and with that, its disk.
         let off = Arc::new(Off::default());
         let looks = self.shared.config.here_already && !quiet && !had;
+        let (preallocate, mark) = (self.shared.config.preallocate, self.shared.config.mark_unfinished);
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
@@ -1932,9 +2238,24 @@ impl Client {
                 let fresh = looks
                     && start == Start::Journal
                     && disk::nothing_yet(&dir, &journal, &info, &swarm, folder).unwrap_or(false);
-                let like = Vec::new();
-                let with =
-                    Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind, had, like };
+                let (like, whole) = (Vec::new(), preallocate);
+                let with = Open {
+                    swarm,
+                    dir,
+                    state,
+                    start,
+                    folder,
+                    chosen,
+                    events,
+                    disk: 0,
+                    off,
+                    heard,
+                    behind,
+                    had,
+                    whole,
+                    mark,
+                    like,
+                };
                 if fresh {
                     return Ok(Some((info, Opened::Fresh(with))));
                 }
@@ -1974,7 +2295,7 @@ impl Client {
         let what = match opened {
             Ok(Some((info, Opened::Now(disk, have, found)))) => {
                 check = found.map(Arc::new);
-                What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files)))
+                What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files, super_seed)))
             }
             // Its files are read from now, behind it: it is as one whose description
             // has just come, and goes on from there when they have been.
@@ -2023,12 +2344,13 @@ impl Client {
         let found = move |peers| drop(found.try_send(Event::Found(peers)));
         let config = &self.shared.config;
         let way = Way {
-            proxy: self.shared.going.proxy.clone(),
+            proxy: self.shared.trackers_through.clone(),
             net: self.shared.going.net.clone(),
             local: config.local_trackers,
             trust: config.torrent.trust,
             tiers: config.tracker_tiers,
             beat: self.shared.beat.clone(),
+            nameless: config.nameless,
             seen: Some(Arc::new({
                 let shared = self.shared.clone();
                 move |ip| shared.own().tracker(ip, shared.now())
@@ -2062,6 +2384,7 @@ impl Client {
             start,
             folder,
             had,
+            super_seed,
             swarm,
             only_v2,
             undescribed: None,
@@ -2074,6 +2397,7 @@ impl Client {
             queued: HashSet::new(),
             tried: HashMap::new(),
             banned: HashSet::new(),
+            kept_out: self.shared.kept_out.subscribe(),
             gone: VecDeque::new(),
             dialing: HashMap::new(),
             error: None,
@@ -2396,6 +2720,14 @@ impl Handle {
         self.asked(|answer| Choice::Order { order, answer }).await
     }
 
+    /// Whether peers are shown what is here a piece at a time ([`Add::super_seed`]).
+    /// Said to be over, the peers it has are told of everything at once. Said to
+    /// begin, it is so from the next time the torrent starts with everything here:
+    /// the peers it has now know what is here, and are not untold it.
+    pub async fn set_super_seed(&self, on: bool) -> Result<(), String> {
+        self.asked(|answer| Choice::SuperSeed { on, answer }).await
+    }
+
     async fn asked<T>(&self, ask: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Choice) -> Result<T, String> {
         let stopped = || "the torrent was stopped".to_owned();
         let (answer, answered) = oneshot::channel();
@@ -2485,6 +2817,8 @@ struct Conn {
     /// What it has said that the torrent is to hear, of one met while it was asked
     /// what the torrent is: until the torrent is here to hear it.
     heard: Option<Heard>,
+    /// Its place among the peers of all the torrents: a web server has none.
+    _place: Option<Place>,
 }
 
 /// What a peer said to one that could not tell what it meant, for the torrent to hear
@@ -2707,6 +3041,7 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
         let held = socket2::SockRef::from(socket);
         let _ = held.set_recv_buffer_size(UDP_HELD);
         let _ = held.set_send_buffer_size(UDP_HELD);
+        crate::net::mark(socket, config.dscp);
     };
     let mut udp = None;
     if listener.is_some() && (config.dht.is_some() || wants_utp) {
@@ -2732,7 +3067,8 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
             port = at.port();
         }
         let listener = TcpListener::from_std(socket.into())?;
-        if !utp {
+        // For uTP, or for the node of the DHT there is over IPv6, or for both.
+        if !(utp || config.dht.is_some()) {
             return Ok((listener, None));
         }
         let at = SocketAddr::new(ip.into(), port);
@@ -2796,6 +3132,8 @@ struct Dial {
     task: tokio::task::AbortHandle,
     /// On a stranger's word alone.
     stranger: bool,
+    /// Its place among the peers of all the torrents, which it has from now.
+    place: Place,
 }
 
 /// How many of the peers a torrent is added with by a name are looked up, how many of
@@ -2960,7 +3298,7 @@ struct Whole {
 }
 
 impl Whole {
-    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield, chosen: &Wanted) -> Whole {
+    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield, chosen: &Wanted, super_seed: bool) -> Whole {
         let layout = Arc::new(info.layout.clone());
         // A torrent marked private is its tracker's affair: its peers are not told of
         // one another, nor is anybody with only its hash told what it is.
@@ -2976,6 +3314,10 @@ impl Whole {
             holepunch: open && shared.going.utp.is_some(),
             dht: open && shared.dht.is_some(),
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
+            super_seed,
+            // Of the turns all the torrents have together it has none until it is
+            // given its part, the next second (`Shared::turns_for`).
+            upload_slots: shared.config.upload_slots_in_all.map_or(shared.config.torrent.upload_slots, |_| 0),
             ..shared.config.torrent.clone()
         };
         let missing = layout.size() - have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum::<u64>();
@@ -3111,6 +3453,8 @@ struct Running {
     folder: Folder,
     /// [`Add::had`].
     had: bool,
+    /// [`Add::super_seed`], as it was last said.
+    super_seed: bool,
     swarm: [u8; 20],
     /// It is known by the longer hash of the second version and no other.
     only_v2: bool,
@@ -3130,6 +3474,8 @@ struct Running {
     tried: HashMap<SocketAddr, Tried>,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
+    /// Those the client keeps out, looked at again when they are others.
+    kept_out: watch::Receiver<Arc<KeptOut>>,
     /// The last peers to have gone, where each was, and where it could be gone to.
     gone: VecDeque<(PeerKey, Whence, Option<SocketAddr>)>,
     /// Peers being gone to, each in the one way or through a hole in its router or
@@ -3244,6 +3590,90 @@ impl Running {
         self.quiet || self.error.is_some()
     }
 
+    /// Whether nobody at this address is this torrent's peer: one from there lied to
+    /// it, or whoever has the client keeps the address out.
+    fn shut(&self, ip: IpAddr) -> bool {
+        self.banned.contains(&ip) || self.shared.keeps_out(ip)
+    }
+
+    /// Parts from the peers that are kept out, when those kept out are others than
+    /// they were: a web server is no peer, and is where the torrent says it is.
+    fn part_from_those_kept_out(&mut self) {
+        if !self.kept_out.has_changed().unwrap_or(false) {
+            return;
+        }
+        let out = self.kept_out.borrow_and_update().clone();
+        // Nor is one of them gone to any further, that was being gone to.
+        self.dialing.retain(|(addr, _), dial| {
+            let theirs = out.has(addr.ip());
+            if theirs {
+                dial.task.abort();
+            }
+            !theirs
+        });
+        let theirs = |conn: &Conn| conn.seed.is_none() && out.has(conn.addr.ip());
+        let keys: Vec<PeerKey> = self.lines.iter().filter(|(_, conn)| theirs(conn)).map(|(key, _)| *key).collect();
+        for key in keys {
+            let listens = self.lines.get(&key).and_then(|conn| conn.listens);
+            self.part(key);
+            // It did nothing to be left alone for: let in again, it is gone to as
+            // one that was never here.
+            if let Some(listens) = listens {
+                self.tried.remove(&listens);
+            }
+        }
+    }
+
+    /// How many peers the torrent has: a web server asked as one is none.
+    fn peers_of_ours(&self) -> usize {
+        self.lines.values().filter(|conn| conn.seed.is_none()).count()
+    }
+
+    /// Makes room for a torrent that found no place for one more peer, with every
+    /// place among the peers of all the torrents taken, if this one has more peers
+    /// than that one and one to spare: it parts from the peer nothing comes from and
+    /// nothing goes to, or the one with the least of that, and of those the one it
+    /// has had longest, who had the most time to be of use. One peer for one want,
+    /// by one torrent: so the places are evened out a peer a second, and only while
+    /// somebody is in want of one.
+    fn make_room(&mut self) {
+        let wanting = self.shared.wanting.load(Ordering::Relaxed);
+        if wanting == NOBODY_WANTS {
+            return;
+        }
+        if !self.shared.full() {
+            // There is room: whoever wanted a place has one for the taking.
+            self.shared.wanting.store(NOBODY_WANTS, Ordering::Relaxed);
+            return;
+        }
+        if self.peers_of_ours() <= wanting.saturating_add(1) {
+            return;
+        }
+        let torrent = match &self.what {
+            What::Here(whole) => Some(&whole.torrent),
+            _ => None,
+        };
+        let passes = |key: PeerKey| match torrent.and_then(|torrent| torrent.peer(key)) {
+            Some(view) => (view.down_rate + view.up_rate, view.owed == 0),
+            None => (0.0, true),
+        };
+        let mut ours: Vec<PeerKey> =
+            self.lines.iter().filter(|(_, conn)| conn.seed.is_none()).map(|(key, _)| *key).collect();
+        ours.sort_by_key(|key| key.0);
+        // One that is owed nothing by it before one that is: what was asked of that
+        // one would be asked of another again.
+        let least = ours.into_iter().min_by(|a, b| {
+            let ((rate_a, idle_a), (rate_b, idle_b)) = (passes(*a), passes(*b));
+            idle_b.cmp(&idle_a).then(rate_a.total_cmp(&rate_b))
+        });
+        let Some(least) = least else { return };
+        let told = self.shared.wanting.compare_exchange(wanting, NOBODY_WANTS, Ordering::Relaxed, Ordering::Relaxed);
+        if told.is_ok() {
+            self.shared.made_room_for(wanting);
+            self.part(least);
+        }
+    }
+
     fn in_the_dht(&self) -> bool {
         self.shared.dht.is_some() && !self.kept_close() && !self.quiet
     }
@@ -3286,7 +3716,7 @@ impl Running {
         let wanting = !matches!(&self.what, What::Here(whole) if whole.torrent.is_finished());
         let resting = self.tried.get(&addr).is_some_and(|tried| tried.at.elapsed() < tried.rest(wanting));
         let connected = self.lines.values().any(|conn| conn.addr == addr);
-        let not_one = self.banned.contains(&addr.ip()) || self.shared.is_us(addr);
+        let not_one = self.shut(addr.ip()) || self.shared.is_us(addr);
         resting || connected || self.going_to(addr) || not_one
     }
 
@@ -3424,6 +3854,8 @@ impl Running {
                 }
                 _ = second.tick() => {
                     let now = self.now();
+                    self.part_from_those_kept_out();
+                    self.make_room();
                     self.held_to();
                     self.pressing();
                     match &mut self.what {
@@ -3435,6 +3867,10 @@ impl Running {
                             // was behind: no peer is gone or late for that.
                             if self.limits.disk.held_since_asked() {
                                 whole.torrent.not_read(now);
+                            }
+                            // Its part of the turns all the torrents have together.
+                            if let Some(turns) = self.shared.turns_for(self.swarm, whole.torrent.wanting_of_us()) {
+                                whole.torrent.set_upload_slots(turns, now);
                             }
                             whole.torrent.tick(now);
                         }
@@ -3597,7 +4033,7 @@ impl Running {
                 self.moving = None;
                 self.stand_still(why)
             }
-            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
+            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false, None),
             // One that was called off meanwhile is not taken up, though it got through.
             Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
                 (None, _) => {}
@@ -3612,7 +4048,7 @@ impl Running {
                     if let Some(other) = self.dialing.remove(&(addr, !punched)) {
                         other.task.abort();
                     }
-                    self.meet(stream, theirs, addr, true, dial.stranger);
+                    self.meet(stream, theirs, addr, true, dial.stranger, Some(dial.place));
                 }
                 (Some(dial), Err(unmet)) => {
                     self.leave_alone(addr, !unmet.reached, dial.stranger, false);
@@ -3702,6 +4138,17 @@ impl Running {
                 self.order = order;
                 if let Some(whole) = self.whole() {
                     whole.torrent.set_order(order);
+                }
+                let _ = answer.send(Ok(()));
+            }
+            Choice::SuperSeed { on, answer } => {
+                self.super_seed = on;
+                // Over: its peers are told of all the rest at once. Begun, it is so
+                // for the peers of the next time it has everything as it starts:
+                // those it has know what is here.
+                if !on && let Some(whole) = self.whole() {
+                    whole.torrent.show_everything(now);
+                    self.act();
                 }
                 let _ = answer.send(Ok(()));
             }
@@ -4082,6 +4529,8 @@ impl Running {
             heard: true,
             behind: self.limits.disk.clone(),
             had,
+            whole: self.shared.config.preallocate,
+            mark: self.shared.config.mark_unfinished,
             like: Vec::new(),
         }
     }
@@ -4288,7 +4737,7 @@ impl Running {
             self.check = Some(Arc::new(Check { asked: self.again, ..check }));
         }
         self.decoder = Decoder::for_pieces(info.piece_count());
-        let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen);
+        let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen, self.super_seed);
         whole.torrent.set_order(self.order);
         if whole.torrent.have().all() {
             // Found whole, and not made so by us. One that was made whole while it
@@ -4394,7 +4843,15 @@ impl Running {
     }
 
     /// A peer and we have shaken hands, or it has and we are about to.
-    fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
+    fn meet(
+        &mut self,
+        stream: Sock,
+        theirs: Handshake,
+        addr: SocketAddr,
+        we_went: bool,
+        stranger: bool,
+        place: Option<Place>,
+    ) {
         let addr = normalised(addr);
         // One that has to do with nobody says nothing to one that comes, not who it
         // is either: it is let go as it would be were the torrent not here.
@@ -4419,7 +4876,7 @@ impl Running {
             return;
         }
         let opening = matches!(self.what, What::Opening(..));
-        if opening || self.alone() || self.banned.contains(&addr.ip()) {
+        if opening || self.alone() || self.shut(addr.ip()) {
             return;
         }
         let already = self.lines.iter().find(|(_, conn)| conn.id == theirs.peer_id);
@@ -4442,6 +4899,13 @@ impl Running {
         {
             return;
         }
+        // Nor among the peers of all the torrents, for one that came: one gone to has
+        // had its place since it was. Then this torrent is in want of a place.
+        let has = self.peers_of_ours() + self.dialing.len();
+        let Some(place) = place.or_else(|| self.shared.a_place(has)) else {
+            self.shared.wants(has);
+            return;
+        };
         let key = PeerKey(self.next_key);
         self.next_key += 1;
         let mut greeting = Vec::new();
@@ -4470,7 +4934,8 @@ impl Running {
         // Met while it is asked what the torrent is, what it says is kept for the torrent.
         let asking = matches!(self.what, What::Asking(_));
         let heard = asking.then(|| Heard { hello, frames: Vec::new(), bytes: 0, told_nothing: false, asking: 0 });
-        let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id: theirs.peer_id, seed: None, heard };
+        let (id, _place) = (theirs.peer_id, Some(place));
+        let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id, seed: None, heard, _place };
         self.lines.insert(key, conn);
         let now = self.now();
         match &mut self.what {
@@ -4651,12 +5116,12 @@ impl Running {
             let key = PeerKey(self.next_key);
             self.next_key += 1;
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
-            let nearby = self.shared.config.nearby_web_seeds;
+            let (nearby, nameless) = (self.shared.config.nearby_web_seeds, self.shared.config.nameless);
             let (proxy, net) = (self.shared.going.proxy.clone(), self.shared.going.net.clone());
             let wrap = move |what| Event::Peer(key, what);
             let limits = self.limits.clone();
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy, net },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy, net, nameless },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,
@@ -4676,6 +5141,7 @@ impl Running {
                 id: PeerId(id),
                 seed: Some(at),
                 heard: None,
+                _place: None,
             };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
@@ -4767,6 +5233,18 @@ impl Running {
                     }
                 }
                 output @ (Output::Discard { .. } | Output::DiscardBlocks { .. }) => whole.let_go(output),
+                // Let go to be met anew: it did nothing to be left alone for, and is
+                // gone to again before anybody else.
+                Output::Close { peer, why: Why::ToBeMetAnew } => {
+                    let listens = self.lines.get(&peer).and_then(|conn| conn.listens);
+                    self.shut_out(peer, false, false);
+                    if let Some(listens) = listens {
+                        self.tried.remove(&listens);
+                        if self.queued.insert(listens) {
+                            self.came_forward.push_front(listens);
+                        }
+                    }
+                }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
@@ -4820,12 +5298,14 @@ impl Running {
             && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
+            // One that wants nothing goes to those it hears of only while half its
+            // places are empty: see below.
+            let places = if fetching { config.most_peers } else { config.most_peers.div_ceil(2) };
             let forward = self.came_forward.pop_front();
             // One that wants nothing goes to those it hears of all the same: one of them
             // may want what is here and be unable to come for it, being behind a router
             // that lets nobody in. But only while half its places are empty: the rest are
             // for those that come, who are known to want something of us.
-            let places = if fetching { config.most_peers } else { config.most_peers.div_ceil(2) };
             let further = forward.is_none() && self.lines.len() + self.dialing.len() < places;
             let vouched = if further { self.known.pop_front() } else { None };
             let heard = if further && vouched.is_none() { self.hearsay.pop_front() } else { None };
@@ -4836,7 +5316,7 @@ impl Running {
             let idle = !fetching
                 && self.tried.get(&addr).is_some_and(|tried| tried.idle && tried.at.elapsed() < tried.rest(false));
             if idle
-                || self.banned.contains(&addr.ip())
+                || self.shut(addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
             {
@@ -4862,6 +5342,19 @@ impl Running {
                 }
                 continue;
             }
+            // A place among the peers of all the torrents, from before it is gone to:
+            // one being gone to is a connection through the router as much as one that
+            // is here. With every place taken it is not gone to, and waits first where
+            // it waited; and this torrent, which has somebody it would go to now, is
+            // in want of a place. Those it is going to are as good as its peers here:
+            // or room would be made for the same want twice.
+            let has = self.peers_of_ours() + self.dialing.len();
+            let Some(a_place) = self.shared.a_place(has) else {
+                let among = usize::from(forward.is_none()) + usize::from(forward.or(vouched).is_none());
+                [&mut self.came_forward, &mut self.known, &mut self.hearsay][among].push_front(addr);
+                self.shared.wants(has);
+                break;
+            };
             self.queued.remove(&addr);
             let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
             let (going, open_first) = (self.shared.going.clone(), self.open_first(addr));
@@ -4870,7 +5363,7 @@ impl Running {
                 let _ = events.send(Event::Dialed { addr, punched: false, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
-            self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger });
+            self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger, place: a_place });
         }
         // Those put off wait where they waited, each among those it was heard of as.
         for (addr, among) in put_off {
@@ -4891,7 +5384,7 @@ impl Running {
         // It was tried a moment ago, which is why it is gone to this way: that is not
         // held against it. Being us, or shut out, or here, is.
         if self.alone()
-            || self.banned.contains(&addr.ip())
+            || self.shut(addr.ip())
             || self.passed_over_there(addr)
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)
@@ -4905,19 +5398,21 @@ impl Running {
         {
             return;
         }
+        // Nor with every place among the peers of all the torrents taken.
+        let Some(place) = self.shared.a_place(self.peers_of_ours() + self.dialing.len()) else { return };
         let holes = &self.shared.holes;
         if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
         }
         let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
         let open_first = self.open_first(addr);
-        let going = Going { tcp: false, utp: Some(utp), proxy: None, net: self.shared.going.net.clone() };
+        let going = Going { tcp: false, utp: Some(utp), proxy: None, net: self.shared.going.net.clone(), dscp: None };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, open_first, going).await;
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
         });
         let stranger = !self.vouched.contains(&addr);
-        self.dialing.insert((addr, true), Dial { task: task.abort_handle(), stranger });
+        self.dialing.insert((addr, true), Dial { task: task.abort_handle(), stranger, place });
     }
 
     /// Says how the torrent stands, to whoever watches and to the trackers.
@@ -5118,6 +5613,28 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_turns_all_the_torrents_have_together_are_shared_out_evenly_and_turn_about_when_too_few() {
+        let swarm = |n: u8| [n; 20];
+        let wanted = |wants: &[usize]| wants.iter().enumerate().map(|(n, wants)| (swarm(n as u8), *wants)).collect();
+        let given = |most: usize, wants: &[usize], round: u64| {
+            let given = super::shared_out(most, wanted(wants), round);
+            (0..wants.len()).map(|n| given.get(&swarm(n as u8)).copied().unwrap_or(0)).collect::<Vec<_>>()
+        };
+        // Evenly, what one has no use for going to the others, and no more in all.
+        assert_eq!(given(8, &[4, 4, 4], 0), [2, 3, 3]);
+        assert_eq!(given(8, &[1, 4, 4, 0], 0), [1, 3, 4, 0]);
+        assert_eq!(given(20, &[4, 2, 4], 0), [4, 2, 4]);
+        assert_eq!(given(3, &[4, 4, 4], 7), [1, 1, 1]);
+        // The same each time it is asked, whatever the round, while there is one for each.
+        assert_eq!(given(8, &[4, 4, 4], 5), given(8, &[4, 4, 4], 0));
+        // Fewer turns than torrents: one each to so many, and others the next round.
+        assert_eq!(given(2, &[4, 1, 4, 4], 0), [1, 1, 0, 0]);
+        assert_eq!(given(2, &[4, 1, 4, 4], 1), [0, 1, 1, 0]);
+        assert_eq!(given(2, &[4, 1, 4, 4], 3), [1, 0, 0, 1]);
+        assert_eq!(given(0, &[4, 1], 0), [0, 0]);
+    }
+
     use std::net::Ipv6Addr;
 
     use super::*;

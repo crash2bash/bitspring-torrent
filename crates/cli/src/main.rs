@@ -14,6 +14,11 @@
 //! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
 //! `--check` are for the torrent that follows them. `--in-order` downloads it from each
 //! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--super-seed on|off` is for one in the list that has everything: it shows its peers
+//! what it has a piece at a time, and does not say it has it all (saved).
+//! `--active-seeds N` is how many torrents that have everything seed at once, the rest
+//! waiting their turn, and `--active-all N` how many run at once, downloading and seeding
+//! together (0 for no such limit; saved).
 //! `--alt-limit` and `--alt-up-limit` are the second set of speed limits; `--alt on` and
 //! `--alt off` switch to it and back by hand; `--alt-at 23:00-07:00` has the clock switch to
 //! it for that stretch of every day (several can be given; `--alt-at off` stops following
@@ -55,6 +60,39 @@
 //! the torrent, for one being added or one in the list. `--map` prints each torrent's piece
 //! maps when they change: of what is chosen (the list's), and of the whole torrent (the
 //! details'), where `·` is what nobody asked for.
+//! `--ip-filter FILE` names a list of addresses to have nothing to do with (a blocklist, as
+//! PeerGuardian or eMule wrote them, or a range to a line), `--ip-filter off` none; `--ban
+//! ADDR` keeps an address, a range (`1.2.3.4-1.2.3.9`) or a network (`1.2.3.0/24`) out by
+//! hand and `--unban ADDR` lets it in again (all saved). How many ranges are kept out is
+//! printed at the start. `--encryption preferred|required|off` is whether what goes
+//! between peers and us is hidden (saved).
+//! `--anonymous on|off` is whether the engine keeps to itself what client it is (saved).
+//! `--seed-idle-minutes M` is for how long a torrent seeds with nothing going to anybody
+//! before it has seeded enough (0 for no such limit), and `--seeded-then
+//! stop|remove|remove-files|super-seed` what becomes of one that has seeded enough: it is
+//! stopped, taken off the list, taken off the list and its files off the disk, or goes on
+//! showing what it has a piece at a time (both saved).
+//! `--preallocate on|off` is whether all a file will be long is set aside on its disk when
+//! the first of it is written (saved).
+//! `--mark-unfinished on|off` is whether a file that is not all here yet goes by its name
+//! with `.!bst` after it, and by its own once the last of it is written (saved).
+//! `--slow-free on|off` is whether a torrent that runs and hardly moves (under 2 KiB/s
+//! for a minute) takes no place among those that download or seed at once (saved).
+//! All of these hold from before the first torrent of the list has to do with anybody.
+//! `--connections N` is how many peers all the torrents have together and `--upload-slots
+//! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
+//! number of either; saved). `--upload-slots-all N` is to how many peers of all the
+//! torrents together pieces are given at once (0 for no such limit; saved), and `--dscp
+//! N|off` the class all that goes between us and peers is marked with, 0 to 63 (saved).
+//! `--trackers-for-new URL[,URL…]|none` are trackers every torrent added from now on is
+//! given besides its own, each in a tier of its own (a private torrent is given none), and
+//! `--skip-names NAME[,NAME…]|none` the names of files that are not fetched unless asked
+//! for, with `*` and `?` in them for any letters and any one (`*.lnk,*.url,Thumbs.db`): both saved.
+//! `--proxy URL|none` is a proxy everything gone to is gone to through
+//! (`socks5://[name:password@]host:port`, or `http://…` for one of the web), and
+//! `--proxy-trackers URL|direct|same` how trackers, feeds and the addresses of .torrent
+//! files are asked where that is another way: through a proxy of their own, from here,
+//! or as the rest (both saved).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -67,7 +105,7 @@ mod own;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use torrent_engine::{AddOptions, AddSource, Engine, NewTorrent, Paths, Priority, Span, TorrentState, TrackerEntry, TrackerStatus};
+use torrent_engine::{AddOptions, AddSource, Engine, NewTorrent, Paths, Priority, SeededThen, Span, TorrentState, TrackerEntry, TrackerStatus};
 
 /// A torrent to add or to find in the list, with what was asked for it.
 struct Source {
@@ -75,6 +113,7 @@ struct Source {
     priority: Priority,
     own_limit: Option<u32>,
     in_order: bool,
+    super_seed: Option<bool>,
     check: bool,
     trackers: Vec<String>,
     move_to: Option<String>,
@@ -100,6 +139,7 @@ async fn main() -> anyhow::Result<()> {
     let mut downloads = std::env::temp_dir().join("bst-downloads");
     let mut sources: Vec<Source> = Vec::new();
     let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
+    let mut super_seed = None;
     let mut trackers: Vec<String> = Vec::new();
     let mut move_to: Option<String> = None;
     let mut take_found = false;
@@ -125,6 +165,17 @@ async fn main() -> anyhow::Result<()> {
     };
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
+    let (mut seed_idle_minutes, mut seeded_then) = (None, None);
+    let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
+    let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
+    let (mut upload_slots_all, mut dscp): (Option<usize>, Option<Option<u8>>) = (None, None);
+    let (mut trackers_for_new, mut skip_names): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
+    let (mut proxy, mut proxy_trackers): (Option<Option<String>>, Option<Option<String>>) = (None, None);
+    let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
+    let mut anonymous = None;
+    let mut slow_free = None;
+    let mut preallocate = None;
+    let mut mark_unfinished = None;
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -152,7 +203,65 @@ async fn main() -> anyhow::Result<()> {
             "--active" => active = Some(args.next().context("--active needs a number")?.parse::<usize>().context("--active needs a number")?),
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
+            "--seed-idle-minutes" => seed_idle_minutes = Some(args.next().context("--seed-idle-minutes needs a number")?.parse::<u32>().context("--seed-idle-minutes needs a number")?),
+            "--seeded-then" => {
+                seeded_then = Some(match args.next().as_deref() {
+                    Some("stop") => SeededThen::Stop,
+                    Some("remove") => SeededThen::Remove,
+                    Some("remove-files") => SeededThen::RemoveWithFiles,
+                    Some("super-seed") => SeededThen::SuperSeed,
+                    _ => anyhow::bail!("--seeded-then needs stop, remove, remove-files or super-seed"),
+                })
+            }
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
+            "--ip-filter" => {
+                let file = args.next().context("--ip-filter needs a file, or off")?;
+                ip_filter = Some(if file == "off" { None } else { Some(std::path::absolute(file)?) });
+            }
+            "--ban" => ban.push(args.next().context("--ban needs an address, a range or a network")?),
+            "--unban" => unban.push(args.next().context("--unban needs an address, a range or a network")?),
+            "--encryption" => {
+                encryption = Some(match args.next().as_deref() {
+                    Some("preferred") => torrent_engine::Hiding::Preferred,
+                    Some("required") => torrent_engine::Hiding::Required,
+                    Some("off") => torrent_engine::Hiding::Off,
+                    _ => anyhow::bail!("--encryption needs preferred, required or off"),
+                });
+            }
+            "--active-seeds" => active_seeds = Some(args.next().context("--active-seeds needs a number")?.parse().context("--active-seeds needs a number")?),
+            "--active-all" => active_all = Some(args.next().context("--active-all needs a number")?.parse().context("--active-all needs a number")?),
+            "--anonymous" => anonymous = Some(on_off(args.next(), "--anonymous")?),
+            "--preallocate" => preallocate = Some(on_off(args.next(), "--preallocate")?),
+            "--mark-unfinished" => mark_unfinished = Some(on_off(args.next(), "--mark-unfinished")?),
+            "--slow-free" => slow_free = Some(on_off(args.next(), "--slow-free")?),
+            "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
+            "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
+            "--upload-slots-all" => upload_slots_all = Some(args.next().context("--upload-slots-all needs a number")?.parse().context("--upload-slots-all needs a number")?),
+            "--dscp" => {
+                let said = args.next().context("--dscp needs a class from 0 to 63, or off")?;
+                dscp = Some(match said.as_str() {
+                    "off" => None,
+                    class => Some(class.parse().ok().filter(|class| *class <= 63).context("--dscp needs a class from 0 to 63, or off")?),
+                });
+            }
+            "--proxy" | "--proxy-trackers" => {
+                let said = args.next().with_context(|| format!("{a} needs a proxy, as socks5://host:port or http://host:port"))?;
+                // Whether it is one that can be gone through is said when the engine starts.
+                let said = (!matches!(said.as_str(), "none" | "same")).then_some(said);
+                match a.as_str() {
+                    "--proxy" => proxy = Some(said),
+                    _ => proxy_trackers = Some(said),
+                }
+            }
+            "--trackers-for-new" | "--skip-names" => {
+                let said = args.next().with_context(|| format!("{a} needs a list with commas between, or none"))?;
+                let list: Vec<String> = said.split(',').map(str::trim).filter(|one| !one.is_empty() && *one != "none").map(str::to_owned).collect();
+                match a.as_str() {
+                    // Each in a tier of its own: an empty line between them.
+                    "--trackers-for-new" => trackers_for_new = Some(list.into_iter().flat_map(|url| [url, String::new()]).collect()),
+                    _ => skip_names = Some(list),
+                }
+            }
             "--trackers" => show_trackers = true,
             "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
             "--every-tier" => every_tier = Some(on_off(args.next(), "--every-tier")?),
@@ -195,6 +304,7 @@ async fn main() -> anyhow::Result<()> {
                 files = Some(list.split(',').map(|n| n.trim().parse()).collect::<Result<_, _>>().context("--files needs numbers, as 0,2")?);
             }
             "--in-order" => in_order = true,
+            "--super-seed" => super_seed = Some(on_off(args.next(), "--super-seed")?),
             "--check" => check = true,
             "--priority" => {
                 priority = match args.next().as_deref() {
@@ -215,6 +325,7 @@ async fn main() -> anyhow::Result<()> {
                 priority: std::mem::take(&mut priority),
                 own_limit: own_limit.take(),
                 in_order: std::mem::take(&mut in_order),
+                super_seed: super_seed.take(),
                 check: std::mem::take(&mut check),
                 trackers: std::mem::take(&mut trackers),
                 move_to: move_to.take(),
@@ -227,7 +338,75 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let engine = Engine::start(Paths { state, default_downloads: downloads }).await?;
+    // What is to hold before the first torrent of the list has to do with anybody is
+    // set before the engine starts: who is kept out, and how the engine goes about.
+    for said in ban.iter().chain(&unban) {
+        torrent_core::kept_out::range(said).with_context(|| format!("not an address, a range of them or a network: {said}"))?;
+    }
+    let engine = Engine::start_having(Paths { state, default_downloads: downloads }, |settings| {
+        if let Some(file) = ip_filter {
+            settings.ip_filter = file;
+        }
+        if let Some(hiding) = encryption {
+            settings.encryption = hiding;
+        }
+        if let Some(minutes) = seed_idle_minutes {
+            settings.seed_idle_minutes = Some(minutes).filter(|&minutes| minutes > 0);
+        }
+        if let Some(then) = seeded_then {
+            settings.seeded_then = then;
+        }
+        if let Some(on) = preallocate {
+            settings.preallocate = on;
+        }
+        if let Some(on) = mark_unfinished {
+            settings.mark_unfinished = on;
+        }
+        if let Some(on) = slow_free {
+            settings.slow = on.then(|| settings.slow.unwrap_or_default());
+        }
+        if let Some(on) = anonymous {
+            settings.anonymous = on;
+        }
+        if let Some(n) = active_seeds {
+            settings.active_uploads = Some(n).filter(|&n| n > 0);
+        }
+        if let Some(n) = active_all {
+            settings.active_torrents = Some(n).filter(|&n| n > 0);
+        }
+        if let Some(most) = connections {
+            settings.connections = Some(most).filter(|&most| most > 0);
+        }
+        if let Some(slots) = upload_slots {
+            settings.upload_slots = Some(slots).filter(|&slots| slots > 0);
+        }
+        if let Some(slots) = upload_slots_all {
+            settings.upload_slots_all = Some(slots).filter(|&slots| slots > 0);
+        }
+        if let Some(class) = dscp {
+            settings.dscp = class;
+        }
+        if let Some(trackers) = trackers_for_new {
+            settings.trackers_for_new = trackers;
+        }
+        if let Some(proxy) = proxy {
+            settings.proxy = proxy;
+        }
+        if let Some(proxy) = proxy_trackers {
+            settings.proxy_trackers = proxy;
+        }
+        if let Some(names) = skip_names {
+            settings.skipped_names = names;
+        }
+        let range = torrent_core::kept_out::range;
+        settings.banned.retain(|kept| !unban.iter().any(|said| range(said) == range(kept)));
+        for said in ban {
+            if !settings.banned.iter().any(|kept| range(kept) == range(&said)) {
+                settings.banned.push(said);
+            }
+        }
+    })
+    .await?;
     let mut settings = engine.settings();
     println!("saving to {}", settings.download_folder.display());
     if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() || alt_limit.is_some() || alt_up_limit.is_some() || alt_at.is_some() || every_tracker.is_some() || every_tier.is_some() {
@@ -268,6 +447,15 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
+    }
+    let session = engine.snapshot().session;
+    if session.kept_out > 0 || session.ip_filter_failed.is_some() {
+        let unread = match session.ip_filter_lines_unread {
+            0 => String::new(),
+            lines => format!(" ({lines} line(s) of the list were not read)"),
+        };
+        let failed = session.ip_filter_failed.map(|why| format!("; the list: {why}")).unwrap_or_default();
+        println!("{} range(s) of addresses are kept out{unread}{failed}", session.kept_out);
     }
     if !watch.is_empty() {
         let mut settings = engine.settings();
@@ -335,11 +523,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {
+    for Source { what: s, priority, own_limit, in_order, super_seed, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
             engine.set_in_order(&id, in_order)?;
+            if let Some(on) = super_seed {
+                engine.set_super_seed(&id, on).await?;
+            }
             if let Some(files) = files {
                 engine.set_files(&id, files).await?;
             }
@@ -702,11 +893,12 @@ fn tracker_line(r: &TrackerEntry) -> String {
     };
     let count = |n: Option<u32>| n.map_or("-".to_owned(), |n| n.to_string());
     format!(
-        "tier {:<2} {status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  next {:>6}  {}{}",
+        "tier {:<2} {status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  fetched {:>6}  next {:>6}  {}{}",
         r.tier + 1,
         count(r.peers),
         count(r.seeders),
         count(r.leechers),
+        count(r.downloaded),
         r.next_in_secs.map_or("-".to_owned(), |s| format!("{s} s")),
         r.url,
         r.message.as_deref().map(|m| format!("  ({m})")).unwrap_or_default(),

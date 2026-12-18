@@ -358,14 +358,14 @@
   <div class="pane" role="tabpanel">
     {#if tab === "overview"}
       {#if s.error}
-        <p class="error" class:waits={s.away}><Icon name={s.away ? "pause" : "alert"} size={18} />{s.away ? t("away.waits") : s.error}</p>
+        <p class="error" class:waits={s.away}><Icon name={s.away ? "pause" : "alert"} size={18} />{s.away ? t(s.files_gone ? "away.gone" : "away.waits") : s.error}</p>
       {/if}
       <PieceMap pieces={details.pieces} chosen={details.pieces_chosen} {fraction} tone={tone(s.state, s.away)} rows={3} label={t("map.label", { percent: percent(s.progress_bytes, s.total_bytes) })} />
       <p class="map-note">{t("map.note")}{#if details.pieces_chosen.includes(false)} {t("map.notChosen")}{/if}</p>
       <dl>
         <div>
           <dt>{t("col.status")}</dt>
-          <dd>{s.away ? t("state.away") : t(`state.${s.state}`)}{#if s.eta_secs != null}, {t("details.left", { time: eta(s.eta_secs) })}{/if}{#if s.holdup}. {t(`holdup.${s.holdup.why}`)}{/if}</dd>
+          <dd>{s.away ? t(s.files_gone ? "state.gone" : "state.away") : t(`state.${s.state}`)}{#if s.eta_secs != null}, {t("details.left", { time: eta(s.eta_secs) })}{/if}{#if s.holdup}. {t(`holdup.${s.holdup.why}`)}{/if}</dd>
         </div>
         <div>
           <dt>{t("details.downloaded")}</dt>
@@ -616,7 +616,7 @@
         <table class="trackers">
           <thead>
             <tr>
-              <th class="tier" title={t("trackers.tiersHint")}>{t("trackers.tier")}</th><th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num">{t("trackers.next")}</th><th></th>
+              <th class="tier" title={t("trackers.tiersHint")}>{t("trackers.tier")}</th><th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num" title={t("trackers.downloadedHint")}>{t("trackers.downloaded")}</th><th class="num">{t("trackers.next")}</th><th></th>
             </tr>
           </thead>
           <tbody>
@@ -641,6 +641,7 @@
                 <td class="num figures">{count(r.peers)}</td>
                 <td class="num figures">{count(r.seeders)}</td>
                 <td class="num figures">{count(r.leechers)}</td>
+                <td class="num figures">{count(r.downloaded)}</td>
                 <td class="num figures">{r.next_in_secs == null || !asks(r) ? "–" : r.next_in_secs === 0 ? t("trackers.now") : eta(r.next_in_secs)}</td>
                 <td class="row-actions">
                   {#if removing === r.url}

@@ -254,7 +254,7 @@ pub struct Config {
     pub keep_alive: Duration,
     /// A peer that has sent nothing at all for this long is gone, whatever its socket says.
     pub dead_after: Duration,
-    /// What we are called, in the extended handshake.
+    /// What we are called, in the extended handshake: nothing, and it is not said.
     pub client: String,
     /// The port peers reach us at, which those we went to have no other way to know.
     pub listen_port: Option<u16>,
@@ -278,6 +278,13 @@ pub struct Config {
     pub dht_port: Option<u16>,
     /// What chance starts from: the same number, the same choices.
     pub seed: u64,
+    /// Of a torrent that has everything when it begins, and is the only one that has:
+    /// a peer is not told so. It is shown a piece or two that few have, as if they
+    /// had just come, and another when it says it has one of those (BEP 16). So what
+    /// goes up goes to pieces the others have not, and not many times over to the
+    /// ones they like best, and the whole of it is out among them having been given
+    /// little more than once. Until [`Torrent::show_everything`].
+    pub super_seed: bool,
 }
 
 impl Default for Config {
@@ -300,6 +307,7 @@ impl Default for Config {
             dht: false,
             dht_port: None,
             seed: 0,
+            super_seed: false,
         }
     }
 }
@@ -508,6 +516,10 @@ pub enum Why {
     Silent,
     /// It has everything and so have we.
     NothingToTrade,
+    /// It did nothing: what it was told of what is here holds no longer, and there
+    /// is more to tell it than is told a piece at a time. Met anew, it is told all of
+    /// it at once: so it is one to go to again now, and not to leave alone.
+    ToBeMetAnew,
 }
 
 /// A rule of the protocol that a peer broke.
@@ -652,7 +664,37 @@ struct Peer {
     told_of_node: bool,
     /// It is a web server, and is asked for blocks and nothing else.
     server: bool,
+    /// What it has been shown of what is here, if it was not told all of it
+    /// ([`Config::super_seed`]).
+    shown: Option<Shown>,
 }
+
+/// What a peer has been shown of what is here, a piece at a time.
+#[derive(Debug)]
+struct Shown {
+    /// Every piece it was shown: these it may ask for, and no other.
+    all: Bitfield,
+    /// Those it has not said it has, the one shown longest ago first: another is
+    /// shown when it says it has one.
+    now: Vec<u32>,
+    /// When it was last shown one.
+    at: Time,
+}
+
+/// How many pieces a peer is shown that it has not said it has: one to fetch, and one
+/// to go on to while it says so.
+const SHOWN_AT_ONCE: usize = 2;
+/// A peer that wants nothing of us, with as many pieces shown to it as are shown at
+/// once, is shown another after so long: it may want some of the files and not those
+/// the pieces it was shown are of, and would wait for ever to be shown one it wants.
+const SHOWN_ANOTHER_AFTER: Duration = Duration::from_secs(30);
+/// Of so many pieces that a peer has not and was not shown, the one to show it is
+/// chosen: not of all there are, which with a hundred thousand pieces would be gone
+/// through as many times.
+const LOOKED_AT_TO_SHOW: usize = 256;
+/// A peer is told of so many pieces one by one, when showing a piece at a time is
+/// over: one with more to hear of is met anew, and told all of it in one word.
+const MOST_TOLD_ONE_BY_ONE: usize = 512;
 
 impl Peer {
     /// Remembers a block as asked of this peer and not waited for any more.
@@ -710,6 +752,8 @@ pub struct Torrent {
     mending: BTreeSet<u32>,
     /// How many things to be let go wait to be said ([`Torrent::poll_let_go`]).
     letting_go: usize,
+    /// Peers are shown what is here a piece at a time ([`Config::super_seed`]).
+    showing: bool,
 }
 
 fn say(out: &mut VecDeque<Output>, key: PeerKey, peer: &mut Peer, now: Time, message: Outgoing) {
@@ -723,6 +767,8 @@ impl Torrent {
         let picker = Picker::new(layout.clone(), have, config.seed);
         let said_finished = picker.is_finished();
         Torrent {
+            // Only of one that has all of it: one that has some is no seed to pass for less.
+            showing: config.super_seed && have.all(),
             // Never nothing, which chance of this kind does not get away from.
             chance: config.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             config,
@@ -1001,11 +1047,12 @@ impl Torrent {
         m.push((LT_UPLOAD_ONLY.to_owned(), UPLOAD_ONLY_ID));
         ExtendedHandshake {
             m,
-            client: Some(self.config.client.clone()),
+            // One that is called nothing does not say what it is called.
+            client: Some(self.config.client.clone()).filter(|called| !called.is_empty()),
             listen_port: self.config.listen_port,
             request_queue: Some(self.config.request_queue),
             metadata_size: self.config.description.as_ref().and_then(|info| u32::try_from(info.len()).ok()),
-            upload_only: self.picker.is_finished(),
+            upload_only: self.wants_nothing(),
             ..ExtendedHandshake::default()
         }
     }
@@ -1061,7 +1108,7 @@ impl Torrent {
     /// either way; and under the number of its own that some have for it, who take
     /// nothing back for a second handshake.
     fn tell_whether_we_want(&mut self, now: Time) {
-        let finished = self.picker.is_finished();
+        let finished = self.wants_nothing();
         if !self.peers.values().any(|peer| peer.told_upload_only.is_some_and(|told| told != finished)) {
             return;
         }
@@ -1146,7 +1193,7 @@ impl Torrent {
             choked_by_us: true,
             interesting: false,
             upload_only: false,
-            told_upload_only: hello.extended.then(|| self.picker.is_finished()),
+            told_upload_only: hello.extended.then(|| self.wants_nothing()),
             upload_only_id: None,
             pace: {
                 let mut pace = Pace::new(None, self.config.tuning);
@@ -1184,6 +1231,12 @@ impl Torrent {
             sent_us: Sometimes::default(),
             told_of_node: false,
             server: hello.server,
+            // A web server is told nothing of what is here at all.
+            shown: (self.showing && !hello.server).then(|| Shown {
+                all: Bitfield::new(self.layout.piece_count()),
+                now: Vec::new(),
+                at: now,
+            }),
         };
         if hello.extended {
             // And where we see it, which it may not know: it is behind a router as
@@ -1193,7 +1246,12 @@ impl Torrent {
             say(&mut self.out, key, &mut peer, now, Outgoing::Extended { id: 0, payload: ours });
         }
         let have = self.picker.have();
-        if hello.fast && have.all() {
+        if peer.shown.is_some() {
+            // It is shown a piece at a time, as one that has nothing and is getting it.
+            if hello.fast && !hello.told_nothing {
+                say(&mut self.out, key, &mut peer, now, Outgoing::HaveNone);
+            }
+        } else if hello.fast && have.all() {
             say(&mut self.out, key, &mut peer, now, Outgoing::HaveAll);
         } else if hello.fast && have.none() {
             if !hello.told_nothing {
@@ -1206,6 +1264,91 @@ impl Torrent {
             say(&mut self.out, key, &mut peer, now, Outgoing::Port(port));
         }
         self.peers.insert(key, peer);
+        self.show(key, now);
+    }
+
+    /// Whether peers are told that we want nothing of anybody: with everything here,
+    /// but not by one that shows what is here a piece at a time, which would give it
+    /// away.
+    fn wants_nothing(&self) -> bool {
+        self.picker.is_finished() && !self.showing
+    }
+
+    /// Whether peers are shown what is here a piece at a time ([`Config::super_seed`]).
+    pub fn shows_piecewise(&self) -> bool {
+        self.showing
+    }
+
+    /// Peers are shown what is here a piece at a time no more: each is told of all
+    /// the rest at once, and is from now a peer of one that has everything. One
+    /// with more to hear of than is said piece by piece is let go to be met anew
+    /// ([`Why::ToBeMetAnew`]): a word for every piece of a large torrent, to every
+    /// peer, is more than is to be said at once.
+    pub fn show_everything(&mut self, now: Time) {
+        if !std::mem::take(&mut self.showing) {
+            return;
+        }
+        let have = self.picker.have();
+        let mut anew = Vec::new();
+        for (key, peer) in &mut self.peers {
+            let Some(shown) = peer.shown.take() else { continue };
+            let rest = have.ones().filter(|piece| !shown.all.get(*piece) && !peer.has.get(*piece));
+            let rest: Vec<u32> = rest.take(MOST_TOLD_ONE_BY_ONE + 1).collect();
+            if rest.len() > MOST_TOLD_ONE_BY_ONE {
+                anew.push(*key);
+                continue;
+            }
+            for piece in rest {
+                say(&mut self.out, *key, peer, now, Outgoing::Have(piece));
+            }
+        }
+        for key in anew {
+            self.close(key, Why::ToBeMetAnew);
+        }
+        self.tell_whether_we_want(now);
+    }
+
+    /// Shows a peer as many pieces as it is shown at once, of those it has not: when
+    /// it has come, and whenever it says what it has, which is how it says that one
+    /// shown to it has arrived.
+    fn show(&mut self, key: PeerKey, now: Time) {
+        while self.showing {
+            let Some(peer) = self.peers.get_mut(&key) else { return };
+            let Peer { shown: Some(shown), has, seed: false, .. } = peer else { return };
+            shown.now.retain(|piece| !has.get(*piece));
+            if shown.now.len() >= SHOWN_AT_ONCE {
+                return;
+            }
+            let Some(piece) = self.piece_to_show(key) else { return };
+            let Some(peer) = self.peers.get_mut(&key) else { return };
+            if let Some(shown) = &mut peer.shown {
+                shown.now.push(piece);
+                shown.all.set(piece, true);
+                shown.at = now;
+            }
+            say(&mut self.out, key, peer, now, Outgoing::Have(piece));
+        }
+    }
+
+    /// The piece to show a peer next: one it has not and was not shown, that the
+    /// fewest peers have, and of those one that the fewest are being shown; and of
+    /// those any, so that two peers that came together are not shown the same. Of
+    /// so many such pieces, from anywhere in the torrent on, and not of all of them.
+    fn piece_to_show(&mut self, key: PeerKey) -> Option<u32> {
+        let pieces = self.layout.piece_count();
+        let from = (self.roll() % u64::from(pieces.max(1))) as u32;
+        let peer = self.peers.get(&key)?;
+        let shown = peer.shown.as_ref()?;
+        let mut being_shown: BTreeMap<u32, u32> = BTreeMap::new();
+        for piece in self.peers.values().filter_map(|peer| peer.shown.as_ref()).flat_map(|shown| &shown.now) {
+            *being_shown.entry(*piece).or_default() += 1;
+        }
+        let have = self.picker.have();
+        (0..pieces)
+            .map(|at| (from + at) % pieces)
+            .filter(|piece| have.get(*piece) && !peer.has.get(*piece) && !shown.all.get(*piece))
+            .take(LOOKED_AT_TO_SHOW)
+            .min_by_key(|piece| (self.picker.availability(*piece), being_shown.get(piece).copied().unwrap_or(0)))
     }
 
     /// A peer is gone: its connection closed, of itself or by the driver.
@@ -1281,6 +1424,7 @@ impl Torrent {
                         peer.seed = true;
                     }
                     self.heard_what_it_has(key, now);
+                    self.show(key, now);
                 }
             }
             Message::Bitfield(bits) => {
@@ -1299,6 +1443,7 @@ impl Torrent {
                 }
                 peer.has = has;
                 self.heard_what_it_has(key, now);
+                self.show(key, now);
             }
             Message::HaveAll => {
                 if peer.announced {
@@ -1726,6 +1871,23 @@ impl Torrent {
         for key in dead {
             self.close(key, Why::Silent);
         }
+        // One shown a piece at a time that wants none of what it was shown is shown
+        // another in place of the one shown longest ago, which it may ask for still.
+        if self.showing {
+            let waits = |peer: &Peer| {
+                let shown = peer.shown.as_ref()?;
+                let long = shown.now.len() >= SHOWN_AT_ONCE && now.since(shown.at) >= SHOWN_ANOTHER_AFTER;
+                (long && !peer.interested_in_us && !peer.seed).then_some(())
+            };
+            let waiting: Vec<PeerKey> =
+                self.peers.iter().filter(|(_, peer)| waits(peer).is_some()).map(|(key, _)| *key).collect();
+            for key in waiting {
+                if let Some(shown) = self.peers.get_mut(&key).and_then(|peer| peer.shown.as_mut()) {
+                    shown.now.remove(0);
+                }
+                self.show(key, now);
+            }
+        }
         // A piece in doubt that is wanted no more is asked about no more: wrong is
         // all there is to know of it.
         let unwanted: Vec<u32> =
@@ -2151,7 +2313,9 @@ impl Torrent {
     /// A peer asked us for a block.
     fn asked_of_us(&mut self, key: PeerKey, request: BlockRequest, now: Time) {
         let Some(peer) = self.peers.get_mut(&key) else { return };
+        // One that is shown what is here a piece at a time is given what it was shown.
         let can = !peer.choked_by_us
+            && peer.shown.as_ref().is_none_or(|shown| shown.all.get(request.piece))
             && request.length <= BLOCK
             && self.layout.holds(request.piece, request.begin, request.length)
             && self.picker.have().get(request.piece)
@@ -2185,6 +2349,22 @@ impl Torrent {
             if peer.fast {
                 say(out, key, peer, now, Outgoing::Reject(request));
             }
+        }
+    }
+
+    /// How many peers want something of us that we could give: as many turns to be
+    /// uploaded to as it has a use for.
+    pub fn wanting_of_us(&self) -> usize {
+        self.peers.values().filter(|peer| peer.interested_in_us && !peer.seed).count()
+    }
+
+    /// So many peers are uploaded to at once from now on ([`Config::upload_slots`]),
+    /// which whoever has several torrents and turns for them all together says to
+    /// each as it goes. Who is uploaded to is looked at anew at once: one too many
+    /// is not kept until the next round, nor a turn that came free left empty.
+    pub fn set_upload_slots(&mut self, slots: usize, now: Time) {
+        if std::mem::replace(&mut self.config.upload_slots, slots) != slots {
+            self.review(now);
         }
     }
 
@@ -2425,6 +2605,92 @@ mod tests {
             }
         }
         rest
+    }
+
+    /// One that has everything and shows it a piece at a time (BEP 16): a peer is told
+    /// it has nothing, is shown two pieces, is given those and no other, and is shown
+    /// another for each it says it has; two peers are not shown the same; and when
+    /// that is over each is told of all the rest.
+    #[test]
+    fn one_that_has_everything_shows_a_peer_a_piece_at_a_time_and_gives_what_it_showed() {
+        let config = Config { super_seed: true, ..Config::default() };
+        let mut torrent = Torrent::new(layout(), &Bitfield::full(PIECES), config.clone());
+        assert!(torrent.shows_piecewise());
+        // One that has not everything is no seed to pass for less.
+        let mut some = Bitfield::full(PIECES);
+        some.set(3, false);
+        assert!(!Torrent::new(layout(), &some, config).shows_piecewise());
+
+        let shown_to = |torrent: &mut Torrent, to: u32| -> Vec<u32> {
+            let pieces = |message: Outgoing| match message {
+                Outgoing::Have(piece) => Some(piece),
+                Outgoing::HaveAll | Outgoing::Bitfield(_) => panic!("told what is here"),
+                _ => None,
+            };
+            said(&drain(torrent), to).into_iter().filter_map(pieces).collect()
+        };
+        torrent.peer_connected(PeerKey(1), FAST, at(0));
+        let hello = said(&drain(&mut torrent), 1);
+        let Outgoing::Extended { id: 0, payload } = &hello[0] else { panic!("{hello:?}") };
+        assert!(!ExtendedHandshake::decode(payload).unwrap().upload_only, "it does not say it wants nothing");
+        assert!(hello.contains(&Outgoing::HaveNone));
+        let first: Vec<u32> =
+            hello.iter().filter_map(|m| if let Outgoing::Have(p) = m { Some(*p) } else { None }).collect();
+        assert_eq!(first.len(), SHOWN_AT_ONCE);
+        // Another that comes is shown others.
+        torrent.peer_connected(PeerKey(2), FAST, at(0));
+        let second = shown_to(&mut torrent, 2);
+        assert!(
+            second.len() == SHOWN_AT_ONCE && second.iter().all(|piece| !first.contains(piece)),
+            "{first:?} {second:?}"
+        );
+
+        // What it was shown it is given, and nothing else, whatever it asks for.
+        torrent.message(PeerKey(1), &Message::Interested, at(1));
+        assert!(said(&drain(&mut torrent), 1).contains(&Outgoing::Unchoke));
+        let ask = |piece| BlockRequest { piece, begin: 0, length: BLOCK };
+        let hidden = (0..PIECES).find(|piece| !first.contains(piece)).unwrap();
+        torrent.message(PeerKey(1), &Message::Request(ask(first[0])), at(2));
+        torrent.message(PeerKey(1), &Message::Request(ask(hidden)), at(2));
+        let asked = drain(&mut torrent);
+        assert!(asked.contains(&Output::Upload { peer: PeerKey(1), request: ask(first[0]) }), "{asked:?}");
+        assert_eq!(said(&asked, 1), [Outgoing::Reject(ask(hidden))]);
+
+        // It says it has one of them: it is shown one more, which nobody else was.
+        torrent.message(PeerKey(1), &Message::Have(first[0]), at(3));
+        let next = shown_to(&mut torrent, 1);
+        assert!(next.len() == 1 && !first.contains(&next[0]) && !second.contains(&next[0]), "{next:?}");
+        // Saying it has one it was not shown gets it nothing more.
+        torrent.message(PeerKey(1), &Message::Have(second[0]), at(4));
+        assert!(shown_to(&mut torrent, 1).is_empty());
+
+        // One that wants none of what it was shown, and says so by saying nothing, is
+        // shown another after a while, and may still ask for those it was shown.
+        torrent.peer_connected(PeerKey(3), FAST, at(7));
+        let third = shown_to(&mut torrent, 3);
+        torrent.tick(at(8));
+        assert!(shown_to(&mut torrent, 3).is_empty());
+        torrent.tick(at(7 + SHOWN_ANOTHER_AFTER.as_millis() as u64));
+        let more = shown_to(&mut torrent, 3);
+        assert!(more.len() == 1 && !third.contains(&more[0]), "{third:?} {more:?}");
+        torrent.peer_closed(PeerKey(3), at(40_000));
+        drain(&mut torrent);
+
+        // Over: each is told of all it was not shown and has not, and that we want nothing.
+        torrent.show_everything(at(40_001));
+        assert!(!torrent.shows_piecewise());
+        let rest = said(&drain(&mut torrent), 2);
+        let told: Vec<u32> =
+            rest.iter().filter_map(|m| if let Outgoing::Have(p) = m { Some(*p) } else { None }).collect();
+        // (It was shown one more meanwhile, as one that wanted nothing of the first two.)
+        assert_eq!(told.len() as u32, PIECES - SHOWN_AT_ONCE as u32 - 1);
+        assert!(told.iter().all(|piece| !second.contains(piece)));
+        let again =
+            rest.iter().find_map(|m| if let Outgoing::Extended { id: 0, payload } = m { Some(payload) } else { None });
+        assert!(ExtendedHandshake::decode(again.unwrap()).unwrap().upload_only);
+        torrent.message(PeerKey(2), &Message::Interested, at(40_002));
+        torrent.message(PeerKey(2), &Message::Request(ask(told[0])), at(40_002));
+        assert!(drain(&mut torrent).contains(&Output::Upload { peer: PeerKey(2), request: ask(told[0]) }));
     }
 
     #[test]
@@ -3448,6 +3714,15 @@ mod tests {
         let mut miser = wanted_by(3, Config { upload_slots: 0, ..Config::default() });
         miser.tick(at(1000));
         assert_eq!(unchoked(&miser), []);
+        // Given turns as it goes, it has that many uploaded to at once, and with
+        // fewer again the rest are told so then and not a round later.
+        assert_eq!(miser.wanting_of_us(), 3);
+        miser.set_upload_slots(2, at(1100));
+        let given = unchoked(&miser);
+        assert_eq!(given.len(), 2, "{given:?}");
+        miser.set_upload_slots(1, at(1200));
+        let left = unchoked(&miser);
+        assert!(left.len() == 1 && given.contains(&left[0]), "{left:?} of {given:?}");
     }
 
     #[test]

@@ -28,7 +28,7 @@ use torrent_core::{
     PeerId,
     reach::{Trust, ends_in_a_number, local_by_its_look},
     socks::{Proxy, To},
-    tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, udp},
+    tracker::{self, Announce, Answer, Event, HttpReply, HttpUrl, Scrape, udp},
 };
 
 use crate::{
@@ -160,6 +160,8 @@ pub(crate) struct Way {
     pub seen: Option<Arc<dyn Fn(IpAddr) + Send + Sync>>,
     /// When what can wait is asked, where that is together with what else can.
     pub beat: Beat,
+    /// A tracker is not told what client asks it ([`crate::Config::nameless`]).
+    pub nameless: bool,
 }
 
 /// What of a torrent's tiers of trackers is asked (BEP 12). As it is unless said
@@ -236,10 +238,13 @@ const NOT_A_TRACKERS: &str =
     "where its name leads is the proxy's to know, and what is asked of it there is not what is asked of a tracker";
 
 /// Whether what is asked is what is asked of a tracker, by its look: one of the parts
-/// of the path begins with `announce`, as it does with trackers and with little else.
+/// of the path begins with `announce`, as it does with trackers and with little else;
+/// or with `scrape`, which is where such a one is asked how a swarm stands.
 fn a_trackers_by_its_look(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
-    path.split('/').any(|part| part.get(..8).is_some_and(|begins| begins.eq_ignore_ascii_case("announce")))
+    let begins =
+        |part: &str, with: &str| part.get(..with.len()).is_some_and(|begins| begins.eq_ignore_ascii_case(with));
+    path.split('/').any(|part| begins(part, "announce") || begins(part, "scrape"))
 }
 
 /// No more addresses of one name are tried than this.
@@ -327,7 +332,8 @@ async fn over_http(
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
         let parsed = HttpUrl::parse(&url).ok_or_else(|| not_asked(NO_ADDRESS))?;
-        let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
+        let agent = if way.nameless { "" } else { AGENT };
+        let request = tracker::http_request(&parsed, announce, tracker_id, agent);
         let bytes = fetch(&parsed, &request, tls, way).await?;
         // One that took us in and hung up has said nothing, which is not the same
         // as having said what a tracker does not.
@@ -377,7 +383,8 @@ async fn exchange<T>(
     Err(unreached(NO_ANSWER))
 }
 
-async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, Unanswered> {
+/// A socket to a tracker over UDP, where it is, and the number it gave to speak under.
+async fn spoken_to(url: &str, way: &Way) -> Result<(UdpSocket, SocketAddr, u64), Unanswered> {
     let (host, port) = tracker::udp_host(url).ok_or_else(|| not_asked(NO_ADDRESS))?;
     let mut found = whose(&way.net, host, port).await?.into_iter().peekable();
     found.peek().ok_or_else(|| not_found(NOBODYS))?;
@@ -387,8 +394,47 @@ async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, U
     let socket = way.net.udp(ours).await.map_err(unreached)?;
     socket.connect(addr).await.map_err(unreached)?;
     let connection = exchange(&socket, |transaction| udp::connect(transaction).to_vec(), udp::connected).await?;
+    Ok((socket, addr, connection))
+}
+
+async fn over_udp(url: &str, announce: &Announce, way: &Way) -> Result<Answer, Unanswered> {
+    let (socket, addr, connection) = spoken_to(url, way).await?;
     let packet = |transaction| udp::announce(connection, transaction, announce).to_vec();
     exchange(&socket, packet, |packet, transaction| udp::announced(packet, transaction, addr.is_ipv6())).await
+}
+
+/// How long a tracker is waited for to say how a swarm stands: nothing waits for it.
+const COUNTED_WITHIN: Duration = Duration::from_secs(20);
+/// A tracker is asked how a swarm stands no more often than this, however often it
+/// is told of us.
+const COUNTED_EVERY: Duration = Duration::from_secs(15 * 60);
+const NOT_THROUGH_A_PROXY: &str = "a tracker over UDP is not asked through a proxy";
+
+/// Asks one tracker how the swarm stands, and nothing else (BEP 48; BEP 15 over UDP):
+/// by the way it is told of us, and where that may not be gone it is not asked this
+/// either. One over HTTP is asked where its address says ([`tracker::scrape_url`]),
+/// if it says, and is not followed where it has moved.
+pub(crate) async fn scrape(url: &str, swarm: &[u8; 20], way: &Way) -> Result<Scrape, Unanswered> {
+    let asked = async {
+        if tracker::udp_host(url).is_some() {
+            if way.proxy.is_some() {
+                return Err(not_asked(NOT_THROUGH_A_PROXY));
+            }
+            let (socket, _, connection) = spoken_to(url, way).await?;
+            let packet = |transaction| udp::scrape(connection, transaction, swarm).to_vec();
+            return exchange(&socket, packet, udp::scraped).await;
+        }
+        let url = tracker::scrape_url(url).ok_or_else(|| not_asked("it has nowhere to be asked how a swarm stands"))?;
+        let parsed = HttpUrl::parse(&url).ok_or_else(|| not_asked(NO_ADDRESS))?;
+        let agent = if way.nameless { "" } else { AGENT };
+        let request = tracker::http_scrape_request(&parsed, swarm, agent);
+        let bytes = fetch(&parsed, &request, None, way).await?;
+        match tracker::http_reply(&bytes)? {
+            HttpReply::Body(body) => Ok(tracker::http_scraped(&body, swarm)?),
+            HttpReply::Moved(_) => Err(not_asked("it has moved")),
+        }
+    };
+    timeout(COUNTED_WITHIN, asked).await.unwrap_or_else(|_| Err(unreached(NO_ANSWER)))
 }
 
 /// Asks one tracker.
@@ -402,7 +448,7 @@ pub(crate) async fn ask(
         // What is to go through a proxy goes through it or not at all: asked from
         // here, it would be told where we are, which the proxy is there to keep.
         if way.proxy.is_some() {
-            return Err(not_asked("a tracker over UDP is not asked through a proxy"));
+            return Err(not_asked(NOT_THROUGH_A_PROXY));
         }
         over_udp(url, announce, way).await
     } else {
@@ -481,6 +527,10 @@ pub struct Tracker {
     /// the torrent becomes whole or stops; and of one that stands in for another, or
     /// stands back for another tier, it is not known.
     pub next: Option<std::time::Instant>,
+    /// How the swarm stands by its count, when it was last asked that and said: it
+    /// is asked after it has answered what it is told of us, and not often. Nothing,
+    /// of one that has nowhere to be asked it, or would not say.
+    pub scraped: Option<Scrape>,
     /// Which keeping of a tier asks it: one put in a tier, out of it and in it again
     /// is another's to ask, and not still the first's.
     pub(crate) kept: u64,
@@ -688,6 +738,7 @@ impl Trackers {
             soonest: None,
             plain: Vec::new(),
             held: Vec::new(),
+            counted: None,
             swarm: self.swarm,
             peer_id: self.peer_id,
             port: self.port,
@@ -727,6 +778,7 @@ impl Trackers {
                             tier: self.next,
                             state: TrackerState::NotAsked,
                             next: None,
+                            scraped: None,
                             kept: 0,
                             held_by: Vec::new(),
                         });
@@ -890,6 +942,8 @@ struct Tier {
     /// Those of its trackers that the tiers they left had yet to let go, when last
     /// looked at.
     held: Vec<String>,
+    /// When one of its trackers was last asked how the swarm stands.
+    counted: Option<Instant>,
     swarm: [u8; 20],
     peer_id: PeerId,
     port: u16,
@@ -1017,6 +1071,27 @@ impl Tier {
         ask(url, &announce, tracker_id, &self.way).await
     }
 
+    /// Has the tracker that answered asked how the swarm stands, behind what is done
+    /// here, which does not wait for it: what it says is written down beside it when
+    /// it comes, if the tracker is still this keeping's then. Not often, and not of
+    /// one that is being left.
+    fn count(&mut self, url: &str) {
+        if self.counted.is_some_and(|at| at.elapsed() < COUNTED_EVERY) {
+            return;
+        }
+        self.counted = Some(Instant::now());
+        let (states, way, swarm, url) = (self.states.clone(), self.way.clone(), self.swarm, url.to_owned());
+        let (tier, kept) = (self.tier, self.place.id);
+        tokio::spawn(async move {
+            let Ok(counted) = scrape(&url, &swarm, &way).await else { return };
+            let mut states = states.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mine = |tracker: &&mut Tracker| tracker.tier == tier && tracker.url == url && tracker.kept == kept;
+            if let Some(tracker) = states.iter_mut().find(mine) {
+                tracker.scraped = Some(counted);
+            }
+        });
+    }
+
     /// Asks the tier's trackers in turn until one answers, which is asked first from then
     /// on. `Err` if none did: with `true`, the first of them was taken away while it
     /// was asked, or the turn of this tier passed, and what is to be done then is not
@@ -1044,6 +1119,9 @@ impl Tier {
                     }
                     let answered = self.urls.remove(at);
                     self.urls.insert(0, answered);
+                    if event != Event::Stopped {
+                        self.count(&url);
+                    }
                     return Ok(answer);
                 }
                 // The first taken away meanwhile, whichever of them was being asked.
