@@ -478,6 +478,11 @@ struct RowMenu: View {
             }
         }
         Toggle(s.t("mac.orderOn"), isOn: Binding(get: { these.allSatisfy(\.inOrder) }, set: { model.setInOrder(ids, $0) }))
+        // Only one that has everything has it to show a piece at a time.
+        if these.allSatisfy(\.hasEverything) {
+            Toggle(s.t("menu.superSeed"), isOn: Binding(get: { these.allSatisfy { $0.superSeed == true } }, set: { model.setSuperSeed(ids, $0) }))
+                .help(s.t("menu.superSeedHint"))
+        }
         Menu(s.t("category.of")) {
             Toggle(s.t("category.none"), isOn: Binding(get: { these.allSatisfy { $0.category == nil } }, set: { _ in model.setCategory(ids, nil) }))
             ForEach(model.snapshot?.categories ?? []) { c in

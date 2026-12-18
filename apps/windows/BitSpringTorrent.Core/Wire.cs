@@ -55,6 +55,22 @@ public sealed partial class Wire : JsonSerializerContext
     public static JsonNode? Node<T>(T value) =>
         JsonSerializer.SerializeToNode(value, (System.Text.Json.Serialization.Metadata.JsonTypeInfo<T>)Default.GetTypeInfo(typeof(T))!);
 
+    /// <summary>What is different in <paramref name="after"/>, by the names the engine has
+    /// for the settings: all that needs saying of a change, the rest staying as the engine
+    /// has it.</summary>
+    public static JsonObject Changed(Settings before, Settings after)
+    {
+        var said = new JsonObject();
+        if (Node(before) is not JsonObject was || Node(after) is not JsonObject now) return said;
+        foreach (var (name, value) in now)
+            if (!System.Text.Json.Nodes.JsonNode.DeepEquals(was[name], value)) said[name] = value?.DeepClone();
+        return said;
+    }
+
+    /// <summary>Whether two sets of settings are the same on the wire (their lists by what
+    /// is in them, which the records' own comparison does not look at).</summary>
+    public static bool Same(Settings a, Settings b) => System.Text.Json.Nodes.JsonNode.DeepEquals(Node(a), Node(b));
+
     /// <summary>The enum's name on the wire ("high"), for an argument.</summary>
     public static JsonNode? Node(Core.Priority p) => JsonValue.Create(p switch
     {

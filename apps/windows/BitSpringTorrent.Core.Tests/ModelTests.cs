@@ -90,6 +90,74 @@ public sealed class ModelTests
         await Task.Delay(50);
         Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
     }
+
+    /// <summary>The stand-in, with what was said to it kept.</summary>
+    private sealed class Heard : IBackend
+    {
+        private readonly DemoBackend demo = new();
+        private readonly List<(string Command, string Args)> said = [];
+
+        public Task<string> Invoke(string command, string argsJson)
+        {
+            lock (said) said.Add((command, argsJson));
+            return demo.Invoke(command, argsJson);
+        }
+
+        /// <summary>The settings each save named, by the engine's names for them.</summary>
+        public List<List<string>> Saved()
+        {
+            lock (said)
+                return [.. said.Where(c => c.Command == "update_settings")
+                    .Select(c => System.Text.Json.Nodes.JsonNode.Parse(c.Args)!["settings"]!.AsObject().Select(f => f.Key).Order().ToList())];
+        }
+
+        public void Shutdown() { }
+    }
+
+    [Fact]
+    public async Task A_change_of_the_settings_says_what_changed_and_no_more()
+    {
+        var heard = new Heard();
+        var m = new AppModel(heard, En, new NoShell());
+        await m.LoadSettings();
+        m.Change(s => s with { Encryption = "required" });
+        m.Change(s => s with { Slow = new Slow { Download = 4096 }, ActiveUploads = 3 });
+        // Set to what it is already, nothing is said at all.
+        m.Change(s => s with { Encryption = "required" });
+        m.Change(s => s with { SeededThen = "super_seed", Preallocate = true, IpFilter = "/lists/level1.p2p" });
+        m.Change(s => s with { Slow = null });
+        // After the saves asked for: what is shown is what the engine came to have.
+        await m.LoadSettings();
+        Assert.Equal([["encryption"], ["active_uploads", "slow"], ["ip_filter", "preallocate", "seeded_then"], ["slow"]], heard.Saved());
+        var now = m.Settings!;
+        Assert.Equal(("required", 3, "super_seed", true, "/lists/level1.p2p"), (now.Encryption, now.ActiveUploads, now.SeededThen, now.Preallocate, now.IpFilter));
+        Assert.Null(now.Slow);
+        // What was not touched is as it was.
+        Assert.Equal(@"D:\Media", now.DownloadFolder);
+    }
+
+    [Fact]
+    public async Task Addresses_are_kept_out_by_hand_and_what_has_everything_shows_a_piece_at_a_time()
+    {
+        var (m, _) = await Started();
+        await m.LoadSettings();
+        m.Ban([" 10.0.0.0/8 ", "192.0.2.7", " "]);
+        for (var i = 0; i < 100 && m.Settings!.Banned.Count < 2; i++) await Task.Delay(20);
+        Assert.Equal(["10.0.0.0/8", "192.0.2.7"], m.Settings!.Banned);
+        await m.Refresh();
+        Assert.Equal(2, m.KeptOut.Ranges);
+        m.Unban(["192.0.2.7"]);
+        for (var i = 0; i < 100 && m.Settings!.Banned.Count > 1; i++) await Task.Delay(20);
+        Assert.Equal(["10.0.0.0/8"], m.Settings!.Banned);
+
+        var whole = m.Torrents.First(t => t.State == TorrentState.Seeding);
+        Assert.True(whole.HasEverything);
+        Assert.False(whole.SuperSeed);
+        Assert.False(m.Torrents.First(t => t.State == TorrentState.Downloading).HasEverything);
+        m.SetSuperSeed([whole.Id], true);
+        for (var i = 0; i < 100 && !m.Torrents.Single(t => t.Id == whole.Id).SuperSeed; i++) await Task.Delay(20);
+        Assert.True(m.Torrents.Single(t => t.Id == whole.Id).SuperSeed);
+    }
 }
 
 /// <summary>The add dialog's work on the stand-in engine.</summary>
@@ -221,5 +289,24 @@ public sealed class FeedsTests
         f.Change(r => r with { Must = "linux" });
         await f.Match();
         Assert.True(f.Matches.Count > 1);
+    }
+
+    [Fact]
+    public async Task A_tracker_says_how_many_fetched_the_torrent_whole()
+    {
+        var en = new Strings(Repo.Locales, "en");
+        // As the engine's names go: through the door's JSON, from the stand-in.
+        var demo = new DemoBackend();
+        var first = (await demo.Call<Snapshot>("snapshot")).Torrents[0];
+        var details = await demo.Call<TorrentDetails>("details", Wire.Args(("id", first.Id)));
+        Assert.Contains(details.Trackers, tr => tr.Downloaded == 1540);
+        Assert.Contains(details.Trackers, tr => tr.Downloaded == null);
+
+        var asked = new TrackerEntry { Seeders = 212, Leechers = 38, Downloaded = 1540 };
+        Assert.Equal("212 / 38 · Completed: 1540", InspectorPanel.Swarm(asked, en));
+        Assert.Equal("212 / 38", InspectorPanel.Swarm(asked with { Downloaded = null }, en));
+        Assert.Equal("Completed: 7", InspectorPanel.Swarm(new TrackerEntry { Downloaded = 7 }, en));
+        Assert.Equal("", InspectorPanel.Swarm(new TrackerEntry(), en));
+        Assert.Equal("212 / 38 · Скачали: 1540", InspectorPanel.Swarm(asked, new Strings(Repo.Locales, "ru")));
     }
 }

@@ -136,6 +136,7 @@ public sealed class DemoBackend : IBackend
                     OtherDownloadLimit = alt ? settings.DownloadLimit : settings.AltDownloadLimit,
                     OtherUploadLimit = alt ? settings.UploadLimit : settings.AltUploadLimit,
                     ActiveDownloads = 4,
+                    KeptOut = settings.Banned.Count + (settings.IpFilter != null ? 2317 : 0),
                 };
                 return Json(new Snapshot { Torrents = list, Session = session, Categories = settings.Categories, FeedsUnread = 3 });
             }
@@ -186,8 +187,27 @@ public sealed class DemoBackend : IBackend
             case "get_settings":
                 return Json(new SettingsView { Settings = settings });
             case "update_settings":
-                if (a["settings"] is JsonObject raw) settings = raw.Deserialize(Wire.Default.Settings) ?? settings;
+                // As the engine takes them: what is said is as it is said, the rest stays.
+                if (a["settings"] is JsonObject raw && Wire.Node(settings) is JsonObject all)
+                {
+                    foreach (var (name, value) in raw) all[name] = value?.DeepClone();
+                    settings = all.Deserialize(Wire.Default.Settings) ?? settings;
+                }
                 return "false";
+            case "ban" or "unban":
+            {
+                var said = a["addresses"] is JsonArray list ? list.Select(i => i!.GetValue<string>().Trim()).ToList() : [];
+                settings = settings with
+                {
+                    Banned = command == "ban" ? [.. settings.Banned.Union(said)] : [.. settings.Banned.Except(said)],
+                };
+                return "null";
+            }
+            case "read_ip_filter_again":
+                return "null";
+            case "set_super_seed":
+                Each(a, t => t with { SuperSeed = a["on"]?.GetValue<bool>() ?? false });
+                return "null";
             case "take_notices":
                 return "[]";
             case "incoming":
@@ -327,7 +347,7 @@ public sealed class DemoBackend : IBackend
         var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         List<TrackerEntry> trackers =
         [
-            new() { Url = "udp://tracker.opentrackr.org:1337/announce", Tier = 0, Status = TrackerStatus.Working, Peers = 50, Seeders = 212, Leechers = 38, LastAt = now - 240, NextInSecs = 1560 },
+            new() { Url = "udp://tracker.opentrackr.org:1337/announce", Tier = 0, Status = TrackerStatus.Working, Peers = 50, Seeders = 212, Leechers = 38, Downloaded = 1540, LastAt = now - 240, NextInSecs = 1560 },
             new() { Url = "udp://explodie.org:6969/announce", Tier = 1, Status = TrackerStatus.Working, Peers = 31, Seeders = 140, Leechers = 22, LastAt = now - 600, NextInSecs = 1200 },
             new() { Url = "wss://tracker.webtorrent.dev", Tier = 2, Status = TrackerStatus.Unsupported },
             new() { Url = "http://tracker.example.org/announce", Tier = 3, Status = TrackerStatus.Failed, Message = "connection timed out", LastAt = now - 60, NextInSecs = 300 },

@@ -48,6 +48,10 @@ public sealed class AppModel : Observable
     public SessionPanel Session { get; } = new();
     public Settings? Settings { get; private set; }
 
+    private KeptOut keptOut = new(0, null, 0);
+    /// <summary>What keeping addresses out has come to, as the engine last said it.</summary>
+    public KeptOut KeptOut { get => keptOut; private set => Set(ref keptOut, value); }
+
     private Filter filter = Filter.All;
     public Filter Filter
     {
@@ -134,6 +138,7 @@ public sealed class AppModel : Observable
             history.Add((snap.Session.DownloadSpeed, snap.Session.UploadSpeed));
             if (history.Count > 60) history.RemoveRange(0, history.Count - 60);
             Session.Update(snap.Session, history, S);
+            KeptOut = new(snap.Session.KeptOut, snap.Session.IpFilterFailed, snap.Session.IpFilterLinesUnread);
             SyncCategories(snap);
             Show();
             // The first torrent, when nothing is picked yet, so the inspector is never empty
@@ -183,15 +188,23 @@ public sealed class AppModel : Observable
     {
         // After the saves already asked for, so what comes back has them.
         await saving.WaitAsync();
+        try { await ReadSettings(); }
+        finally { saving.Release(); }
+    }
+
+    /// <summary>The settings as the engine has them, by one who holds <see cref="saving"/>.
+    /// Nothing is drawn again for settings that came back as they are shown.</summary>
+    private async Task ReadSettings()
+    {
         try
         {
             var view = await Backend.Call<SettingsView>("get_settings");
+            var same = Settings is { } shown && Wire.Same(shown, view.Settings);
             Settings = view.Settings;
             RestartPending = view.RestartPending;
-            Changed(nameof(Settings));
+            if (!same) Changed(nameof(Settings));
         }
         catch (EngineError e) { Say(e); }
-        finally { saving.Release(); }
     }
 
     // --- The list ------------------------------------------------------------------------
@@ -281,6 +294,10 @@ public sealed class AppModel : Observable
 
     public void SetInOrder(List<string> ids, bool on) =>
         Run(() => Backend.Send("set_in_order", Wire.Args(("ids", Wire.List(ids)), ("in_order", on))));
+
+    /// <summary>Whether torrents that have everything show it a piece at a time.</summary>
+    public void SetSuperSeed(List<string> ids, bool on) =>
+        Run(() => Backend.Send("set_super_seed", Wire.Args(("ids", Wire.List(ids)), ("on", on))));
 
     public void SetCategory(List<string> ids, string? name) =>
         Run(() => Backend.Send("set_category", Wire.Args(("ids", Wire.List(ids)), ("category", name))));
@@ -430,24 +447,60 @@ public sealed class AppModel : Observable
 
     public void SetAltLimits(bool second) => Run(() => Backend.Send("set_alt_limits", Wire.Args(("second", second))));
 
-    /// <summary>The settings with a change made: the limits of a set, the schedule, ...</summary>
+    /// <summary>The settings with a change made: the limits of a set, the schedule, ...
+    /// Only what the change made different is said to the engine, which leaves the rest as
+    /// it has it; and what is shown after is what the engine then has, not what was asked.</summary>
     public void Change(Func<Settings, Settings> edit)
     {
         if (Settings is not { } s) return;
         var changed = edit(s);
+        var said = Wire.Changed(s, changed);
+        if (said.Count == 0) return;
         Settings = changed;
         Changed(nameof(Settings));
+        unsaved++;
         Run(async () =>
         {
             // One save at a time, in the order of the edits (each made on the one before it):
             // a quicker answer to an older save never undoes a later change.
             await saving.WaitAsync();
-            try { RestartPending = await Backend.Call<bool>("update_settings", Wire.Args(("settings", Wire.Node(changed)))); }
-            finally { saving.Release(); }
+            try { RestartPending = await Backend.Call<bool>("update_settings", Wire.Args(("settings", said))); }
+            finally
+            {
+                // Read back once the last of them is saved (or refused: what is shown is
+                // then what holds), and not between two, where it would undo the later for
+                // a moment.
+                if (--unsaved == 0) await ReadSettings();
+                saving.Release();
+            }
         });
     }
 
     private readonly SemaphoreSlim saving = new(1, 1);
+    /// <summary>Changes made here that the engine has not answered yet.</summary>
+    private int unsaved;
+
+    /// <summary>Addresses kept out by hand from now: an address, a range or a network each.</summary>
+    public void Ban(IEnumerable<string> addresses) => KeepOut("ban", addresses);
+
+    /// <summary>Addresses kept out by hand let in again.</summary>
+    public void Unban(IEnumerable<string> addresses) => KeepOut("unban", addresses);
+
+    private void KeepOut(string command, IEnumerable<string> addresses)
+    {
+        var list = addresses.Select(a => a.Trim()).Where(a => a.Length > 0).ToList();
+        if (list.Count == 0) return;
+        Run(async () =>
+        {
+            // Those kept out are among the settings, and come back with them.
+            try { await Backend.Send(command, Wire.Args(("addresses", Wire.List(list)))); }
+            finally { await LoadSettings(); }
+        });
+    }
+
+    /// <summary>The list of addresses to keep out read again from its file, for one that was
+    /// replaced by a newer. What it came to is in the next snapshot.</summary>
+    public void ReadIpFilterAgain() => Run(() => Backend.Send("read_ip_filter_again"));
 
     private bool restartPending;
     /// <summary>Changes saved that hold only once the app is started again (the network's).</summary>
@@ -533,3 +586,7 @@ public sealed class AppModel : Observable
     });
 }
 
+/// <summary>What keeping addresses out has come to: how many ranges are kept out (the list's
+/// and those named by hand together), why the list could not be read if it could not, and
+/// how many of its lines were not understood.</summary>
+public sealed record KeptOut(int Ranges, string? Failed, int LinesUnread);
