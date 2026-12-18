@@ -1894,8 +1894,20 @@ pub(crate) fn something_there(folder: &Path, file: Option<&Path>) -> bool {
     if let Some(there) = torrent_drive::anything_in_storage(file.unwrap_or(folder)) {
         return there.unwrap_or(true);
     }
+    // A file that is not all here may go by its name with something after it, and by
+    // its own when it is ([`torrent_drive::UNFINISHED`]): either is the file, and which
+    // it goes by now is not asked again for this.
+    let other = |file: &Path| {
+        let name = file.file_name()?.to_str()?;
+        let other = match name.strip_suffix(torrent_drive::UNFINISHED).filter(|own| !own.is_empty()) {
+            Some(own) => own.to_owned(),
+            None => format!("{name}{}", torrent_drive::UNFINISHED),
+        };
+        Some(file.with_file_name(other))
+    };
+    let is_there = |file: &Path| fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true);
     match file {
-        Some(file) => fs::metadata(file).map_or_else(|error| !not_there(&error), |_| true),
+        Some(file) => is_there(file) || other(file).is_some_and(|other| is_there(&other)),
         None => fs::read_dir(folder).map_or_else(|error| !not_there(&error), |mut in_it| in_it.next().is_some()),
     }
 }

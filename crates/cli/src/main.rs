@@ -74,6 +74,8 @@
 //! showing what it has a piece at a time (both saved).
 //! `--preallocate on|off` is whether all a file will be long is set aside on its disk when
 //! the first of it is written (saved).
+//! `--mark-unfinished on|off` is whether a file that is not all here yet goes by its name
+//! with `.!bst` after it, and by its own once the last of it is written (saved).
 //! `--slow-free on|off` is whether a torrent that runs and hardly moves (under 2 KiB/s
 //! for a minute) takes no place among those that download or seed at once (saved).
 //! All of these hold from before the first torrent of the list has to do with anybody.
@@ -167,6 +169,7 @@ async fn main() -> anyhow::Result<()> {
     let mut anonymous = None;
     let mut slow_free = None;
     let mut preallocate = None;
+    let mut mark_unfinished = None;
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -223,6 +226,7 @@ async fn main() -> anyhow::Result<()> {
             "--active-all" => active_all = Some(args.next().context("--active-all needs a number")?.parse().context("--active-all needs a number")?),
             "--anonymous" => anonymous = Some(on_off(args.next(), "--anonymous")?),
             "--preallocate" => preallocate = Some(on_off(args.next(), "--preallocate")?),
+            "--mark-unfinished" => mark_unfinished = Some(on_off(args.next(), "--mark-unfinished")?),
             "--slow-free" => slow_free = Some(on_off(args.next(), "--slow-free")?),
             "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
             "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
@@ -339,6 +343,9 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(on) = preallocate {
             settings.preallocate = on;
+        }
+        if let Some(on) = mark_unfinished {
+            settings.mark_unfinished = on;
         }
         if let Some(on) = slow_free {
             settings.slow = on.then(|| settings.slow.unwrap_or_default());

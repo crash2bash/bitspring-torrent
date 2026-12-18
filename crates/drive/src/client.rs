@@ -97,6 +97,14 @@ pub struct Config {
     /// it known to be there. Off (as a rule), a file is as long as what was written of
     /// it and takes what was.
     pub preallocate: bool,
+    /// A file that is not all here yet goes by a name that says so: its own, and
+    /// [`UNFINISHED`] after it. It is given its own when the last of it is written
+    /// down. So whoever looks in the folder sees which files are whole, and nothing
+    /// that goes by names takes half a file for the file. Off (as a rule), every
+    /// file goes by its own name from the first; turned off, those that went by the
+    /// other are given their own the next time the torrent is opened. Not in a
+    /// folder that is not reached by name, where no file is given another name.
+    pub mark_unfinished: bool,
     /// The most peers being reached at once, for one torrent.
     pub dials_at_once: usize,
     /// The most peers of one torrent that are at one address, whatever their ports and
@@ -204,6 +212,7 @@ impl Default for Config {
             most_peers_in_all: None,
             upload_slots_in_all: None,
             preallocate: false,
+            mark_unfinished: false,
             dials_at_once: 8,
             peers_from_one_address: 4,
             torrent: torrent_core::torrent::Config::default(),
@@ -1354,6 +1363,8 @@ struct Open {
     had: bool,
     /// [`Config::preallocate`].
     whole: bool,
+    /// [`Config::mark_unfinished`].
+    mark: bool,
     /// Files of it that are here already, as other torrents' files: put where its own
     /// go before its disk is opened, and read then ([`Config::here_already`]).
     like: Vec<Like>,
@@ -1526,7 +1537,7 @@ fn in_turn_with_what_is_here(
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, whole, like } =
+    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, whole, mark, like } =
         with;
     // Asked here, on the thread that opens it and at the moment it does: which is
     // after its turn has come to be read, if it waited for one, and not when it
@@ -1570,7 +1581,7 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
         }
     }
     let opened =
-        Disk::open_setting_aside(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind, whole)?;
+        Disk::open_marking(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind, whole, mark)?;
     // Read, and written down as what it was found to be.
     if start != Start::Journal {
         let _ = std::fs::remove_file(&unread);
@@ -2156,7 +2167,7 @@ impl Client {
         // and with that, its disk.
         let off = Arc::new(Off::default());
         let looks = self.shared.config.here_already && !quiet && !had;
-        let preallocate = self.shared.config.preallocate;
+        let (preallocate, mark) = (self.shared.config.preallocate, self.shared.config.mark_unfinished);
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
@@ -2207,6 +2218,7 @@ impl Client {
                     behind,
                     had,
                     whole,
+                    mark,
                     like,
                 };
                 if fresh {
@@ -4483,6 +4495,7 @@ impl Running {
             behind: self.limits.disk.clone(),
             had,
             whole: self.shared.config.preallocate,
+            mark: self.shared.config.mark_unfinished,
             like: Vec::new(),
         }
     }

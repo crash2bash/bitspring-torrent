@@ -133,6 +133,13 @@ pub struct Settings {
     /// default), a file takes what was written of it. On Windows, writing far into a
     /// file set aside so waits for the system to fill all before it with zeros.
     pub preallocate: bool,
+    /// A file that is not all here yet goes by its name with `.!bst` after it, and by
+    /// its own when the last of it is written: so the folder shows which files are
+    /// whole, and nothing takes half a film for the film. Off (the default), every
+    /// file goes by its own name from the first. What the engine says of a torrent's
+    /// files is by their own names either way. Turned off, the files that went by the
+    /// other name are given their own the next time their torrents are opened.
+    pub mark_unfinished: bool,
     /// One that runs and hardly moves takes no place among those that download at
     /// once or seed at once, and the next in line goes in its stead: with a few dead
     /// torrents at the head of the line the rest would wait for ever. It still is one
@@ -247,6 +254,7 @@ impl Default for Settings {
             recent_folders: Vec::new(),
             active_downloads: None,
             preallocate: false,
+            mark_unfinished: false,
             slow: None,
             active_uploads: None,
             active_torrents: None,
@@ -355,6 +363,7 @@ impl Settings {
             || self.proxy != new.proxy
             || self.network() != new.network()
             || self.preallocate != new.preallocate
+            || self.mark_unfinished != new.mark_unfinished
             || self.encryption != new.encryption
             || self.anonymous != new.anonymous
     }

@@ -47,6 +47,28 @@ all the same. On Windows such a file is not asked to be kept thin, which is the
 setting aside there; and so what is said below of zeros holds for it, as whoever asks
 for this is told. A file that is there already is left as it is.
 
+**A file that is not all here yet goes by a name that says so, where that is asked
+for.** With `Config::mark_unfinished` such a file is `film.mkv.!bst` (`UNFINISHED`)
+until the last of it is written, and `film.mkv` from then: whoever looks in the
+folder sees which files are whole, and nothing that goes by names takes half a film
+for the film. It is one of the names a file may go by, written down with those of
+files that were found by other names, so what takes the torrent's files away, takes
+them to another folder or looks whether they are there finds them by it, and
+`named` tells whoever shows them. When the disk is opened every file that is not all
+here is to go by the name, and those that are there are given it; one is given its
+own when the pieces that made it whole are written down in the journal, and not
+before, so a file by its own name is one the journal has all of. Nothing that is
+there is written over for a name: with something by the name a file is to have, it
+stays by the one it has and is tried again, as is a file that somebody else has open
+on Windows, which will not be renamed. A run may end between a file being renamed and
+that being written down: so one written down as not all here is looked for by its own
+name as well, when the disk is opened. Files left by a torrent that was taken away
+are found by that name when it is added again and its files are read. Turned off,
+files that went by the name are given their own the next time the torrent is opened.
+Not in a folder that is not reached by name, where no file is given another name;
+nor of a file whose name would then be too long for a disk to keep (255 bytes), or
+that the torrent itself names so.
+
 **What is not written of a file takes no room, on Windows as anywhere.** A torrent's
 file is written wherever a piece of it belongs, its end as likely first as its
 beginning, and first of all for a film that is watched while it comes. A disk of

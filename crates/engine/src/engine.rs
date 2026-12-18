@@ -2313,6 +2313,13 @@ impl Engine {
         // By the names the details give them by, which are those they have now.
         let named: HashMap<usize, PathBuf> = self.session.named(&t).into_iter().collect();
         let files = info.files.iter().enumerate().filter(|(_, f)| !f.padding);
+        // A file is where it is by the name it has on the disk, which is another than
+        // it is shown by while it is not all here ([`path_now`]).
+        if let Some((index, _)) = files.clone().find(|(index, f)| path_now(&named, *index, &f.path) == path)
+            && let Some(way) = named.get(&index)
+        {
+            return Ok(folder.join(way));
+        }
         place_in(&folder, files.map(|(index, f)| path_now(&named, index, &f.path)), path)
             .with_context(|| format!("no such file or folder in the torrent: {path}"))
     }
@@ -2765,6 +2772,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
         },
         nameless: s.anonymous,
         preallocate: s.preallocate,
+        mark_unfinished: s.mark_unfinished,
         proxy,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
@@ -3019,7 +3027,10 @@ fn existing(folder: &Path, files: &[FileEntry]) -> Vec<usize> {
         Some(said) => said.map_or(true, |is| is.is_some()),
         None => path.exists(),
     };
-    files.iter().filter(|f| there(&folder.join(&f.path))).map(|f| f.index).collect()
+    // By its own name, or by the one a file that is not all here goes by: such a file
+    // is the torrent's as much, left by it when it was last here.
+    let unfinished = |f: &FileEntry| folder.join(format!("{}{}", f.path, torrent_drive::UNFINISHED));
+    files.iter().filter(|f| there(&folder.join(&f.path)) || there(&unfinished(f))).map(|f| f.index).collect()
 }
 
 /// The addresses in what a person typed or pasted: one to a line, blank lines between
@@ -3184,10 +3195,18 @@ fn tracker_entry(tracker: &Tracker, paused: bool) -> TrackerEntry {
 /// folders) or a folder of them.
 /// The path of a file of a torrent as it is now, with `/` between folders: by the name
 /// whoever has it gave it, if they did, and else by its own.
+///
+/// A file that is not all here may go by its name with something after it
+/// ([`torrent_drive::UNFINISHED`]): that is where it is on the disk, and not what it is
+/// called. It is shown by the name it will have, and found where it is ([`Engine::place_of`]).
 fn path_now(named: &HashMap<usize, PathBuf>, index: usize, own: &[String]) -> String {
-    match named.get(&index) {
-        Some(way) => way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/"),
-        None => own.join("/"),
+    let Some(way) = named.get(&index) else { return own.join("/") };
+    let now = way.iter().map(|part| part.to_string_lossy()).collect::<Vec<_>>().join("/");
+    let marked = |name: &str| name.len() > torrent_drive::UNFINISHED.len() && name.ends_with(torrent_drive::UNFINISHED);
+    let its_own = own.last().is_some_and(|name| marked(name));
+    match now.rsplit('/').next().filter(|name| marked(name) && !its_own) {
+        Some(_) => now[..now.len() - torrent_drive::UNFINISHED.len()].to_owned(),
+        None => now,
     }
 }
 
@@ -3861,6 +3880,68 @@ mod tests {
         assert_eq!(serde_json::to_value(nobody).unwrap(), serde_json::json!({"why": "no_peers", "count": 0}));
         engine.pause(&added.id).await.unwrap();
         assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Where that is asked for, a file that is not all here goes by a name that says
+    /// so: it is shown by its own all the same, and found where it is. Files a torrent
+    /// left by that name are its files when it is added again, and go by their own
+    /// once they are read and are all here.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_file_that_is_not_all_here_is_shown_by_its_own_name_and_found_by_the_one_it_has() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-unfinished", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let film: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+        std::fs::write(source.join("film.mkv"), &film).unwrap();
+        std::fs::write(source.join("notes.txt"), vec![7; 100]).unwrap();
+        let torrent = torrent_drive::make(&source, torrent_drive::Making::default(), |_, _| true).unwrap().0;
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.mark_unfinished = true;
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let until = async |what: &dyn Fn() -> bool| {
+            let began = Instant::now();
+            while !what() {
+                assert!(began.elapsed() < Duration::from_secs(30), "waited too long");
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let unfinished = |path: &Path| path.to_string_lossy().ends_with(torrent_drive::UNFINISHED);
+        let place = |id: &str| engine.place_of(id, "film.mkv").unwrap();
+
+        // Nothing of it is here: its files are to go by the other name, and are shown
+        // by their own, as what they are.
+        let added = engine.add(AddSource::File(torrent.clone()), AddOptions::default()).await.unwrap();
+        until(&|| unfinished(&place(&added.id))).await;
+        let details = engine.details(&added.id).await.unwrap();
+        let shown: Vec<_> = details.files.iter().map(|f| (f.path.as_str(), f.kind.is_some())).collect();
+        assert_eq!(shown, [("film.mkv", true), ("notes.txt", false)]);
+        let left = place(&added.id);
+        assert!(!left.exists() && left.parent() == engine.place_of(&added.id, "notes.txt").unwrap().parent());
+        engine.remove(&added.id, false).await.unwrap();
+
+        // What it left by that name is there for it when it is added again; and read,
+        // and all here, goes by its own.
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, &film).unwrap();
+        std::fs::write(left.with_file_name("notes.txt"), vec![7; 100]).unwrap();
+        let again = engine.preview(AddSource::File(torrent)).await.unwrap();
+        assert_eq!(again.existing_files.len(), 2);
+        let over = AddOptions { over_existing: true, ..Default::default() };
+        let added = engine.add(AddSource::Previewed(again.id), over).await.unwrap();
+        let own = left.with_file_name("film.mkv");
+        until(&|| own.exists() && !left.exists()).await;
+        until(&|| place(&added.id) == own).await;
+        assert!(std::fs::read(&own).unwrap() == film);
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

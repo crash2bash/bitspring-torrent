@@ -31,7 +31,7 @@ pub use client::{
     forget, found_again, hand_over, name_files, named, not_them, written_down,
 };
 pub use dht::{DhtConfig, ROUTERS};
-pub use disk::{Check, Folder, Found, Start, no_room};
+pub use disk::{Check, Folder, Found, Start, UNFINISHED, no_room};
 pub use limit::SpeedLimits;
 pub use lsd::LsdConfig;
 pub use make::{Making, Measured, make, measure};
