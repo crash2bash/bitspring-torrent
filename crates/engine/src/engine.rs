@@ -3065,6 +3065,7 @@ fn tracker_rows(kept: &[Vec<String>], asked: &[Tracker], paused: bool) -> Vec<Tr
                 peers: None,
                 seeders: None,
                 leechers: None,
+                downloaded: None,
                 last_at: None,
                 next_in_secs: None,
             },
@@ -3095,15 +3096,16 @@ fn tracker_entry(tracker: &Tracker, paused: bool) -> TrackerEntry {
         }
         TrackerState::Failed(_, why) => (TrackerStatus::Failed, Some(why.clone()), None),
     };
-    let now = Instant::now();
+    let (now, counted) = (Instant::now(), tracker.scraped);
     TrackerEntry {
         url: tracker.url.clone(),
         tier: tracker.tier as u32,
         status,
         message,
         peers: answer.map(|(peers, ..)| peers),
-        seeders: answer.and_then(|(_, seeders, _)| seeders),
-        leechers: answer.and_then(|(.., leechers)| leechers),
+        seeders: answer.and_then(|(_, seeders, _)| seeders.or(counted.map(|counted| counted.seeders))),
+        leechers: answer.and_then(|(.., leechers)| leechers.or(counted.map(|counted| counted.leechers))),
+        downloaded: answer.and(counted).map(|counted| counted.downloaded),
         last_at: None,
         // Rounded up: "in 0 s" is for a tracker that is due.
         next_in_secs: tracker.next.filter(|_| !paused).map(|at| {

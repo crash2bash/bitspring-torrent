@@ -222,6 +222,18 @@ async fn http_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 let request = String::from_utf8(request).unwrap();
                 let line = request.lines().next().unwrap();
                 assert!(request.contains("\r\nUser-Agent: BitSpring/"), "{request}");
+                // Asked how a swarm stands: those it knows of, none of them counted
+                // as having it all, and fetched whole nine times.
+                if let Some(query) = line.strip_prefix("GET /scrape?passkey=1&info_hash=") {
+                    let swarm = unpercent(query.strip_suffix(" HTTP/1.1").unwrap());
+                    let there = swarms.lock().unwrap().peers.get(&swarm).map_or(0, Vec::len) as u32;
+                    let counts = [("complete", 0), ("downloaded", 9), ("incomplete", there)];
+                    let counts = Item::dict(counts.map(|(what, count)| (what, Item::from(count))));
+                    let body = Item::dict([("files", Item::dict([(swarm, counts)]))]).encode();
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream.write_all(&[head.as_bytes(), &body].concat()).await.unwrap();
+                    return;
+                }
                 let query = line.strip_prefix("GET /announce?passkey=1&").unwrap().strip_suffix(" HTTP/1.1").unwrap();
                 let asked: HashMap<&str, &str> = query.split('&').map(|pair| pair.split_once('=').unwrap()).collect();
                 let SocketAddr::V4(from) = from else { panic!("not over IPv4") };
@@ -274,6 +286,13 @@ async fn udp_tracker() -> (String, Arc<Mutex<Swarms>>) {
                 reply.extend([0, 0, 0, 0]);
                 reply.extend(&packet[12..16]);
                 reply.extend(CONNECTION.to_be_bytes());
+            } else if length == 36 {
+                // Asked how a swarm stands: as the one over HTTP says it.
+                assert_eq!((&packet[..8], &packet[8..12]), (&CONNECTION.to_be_bytes()[..], &[0, 0, 0, 2][..]));
+                let there = kept.lock().unwrap().peers.get(&packet[16..36]).map_or(0, Vec::len) as u32;
+                reply.extend([0, 0, 0, 2]);
+                reply.extend(&packet[12..16]);
+                reply.extend([[0; 4], 9u32.to_be_bytes(), there.to_be_bytes()].concat());
             } else {
                 assert_eq!(length, 98);
                 assert_eq!(packet[..8], CONNECTION.to_be_bytes());
@@ -2486,6 +2505,28 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tracker_that_answered_is_asked_how_the_swarm_stands_and_what_it_says_is_kept_beside_it() {
+    let dir = scratch("counted");
+    let (over_http, _swarms) = http_tracker().await;
+    let (over_udp, _others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(50_000, 71))];
+    let tiers = [&over_http, &over_udp].map(std::slice::from_ref);
+    let torrent = make(&dir.join("files"), "counted", &files, 16 * 1024, &tiers);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    // Each knows of the one that told it of itself, and says what it says of how
+    // often the torrent was fetched: over HTTP where its address says, over UDP as
+    // one more thing asked under the number it gave.
+    let said = Some(torrent_core::tracker::Scrape { seeders: 0, leechers: 1, downloaded: 9 });
+    let stats = until(&mut seed, |stats| stats.trackers.iter().all(|tracker| tracker.scraped == said)).await;
+    assert_eq!(stats.trackers.len(), 2);
+    assert!(stats.trackers.iter().all(|tracker| matches!(tracker.state, TrackerState::Answered { .. })));
+    seed.stop().await;
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A proxy of the web on this machine that takes whoever asks it to `CONNECT` to
 /// where they ask, if they come with this name and password where it wants one.
 /// Where it was asked to go is kept, as it was asked.
@@ -4668,7 +4709,9 @@ async fn a_client_that_does_not_say_what_it_is_is_known_to_a_peer_and_a_tracker_
     let (named, unnamed): (Vec<&String>, Vec<&String>) =
         asked.iter().partition(|request| request.contains("User-Agent:"));
     assert!(!named.is_empty() && !unnamed.is_empty(), "{asked:?}");
-    assert!(named.iter().all(|request| request.contains("peer_id=-BS")), "{named:?}");
+    // (Asked how the swarm stands, neither says who it is at all.)
+    let says_who = |request: &&&String| request.contains("peer_id=");
+    assert!(named.iter().filter(says_who).all(|request| request.contains("peer_id=-BS")), "{named:?}");
     assert!(unnamed.iter().all(|request| !request.contains("peer_id=-BS") && !request.contains("BitSpring")));
     let _ = fs::remove_dir_all(seed_dir);
     let _ = fs::remove_dir_all(leech_dir);
