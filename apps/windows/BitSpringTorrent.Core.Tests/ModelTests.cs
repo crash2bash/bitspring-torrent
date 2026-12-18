@@ -199,6 +199,57 @@ public sealed class AddFlowTests
         Assert.Equal("http://127.0.0.1:0/demo", shell.Played);
     }
 
+    /// <summary>The stand-in, as an engine told to leave pictures out unless they are asked
+    /// for: the poster comes not chosen. What it is told to add is kept.</summary>
+    private sealed class Picky : IBackend
+    {
+        private readonly DemoBackend demo = new();
+        public System.Text.Json.Nodes.JsonNode? OnlyFiles = "nothing added";
+        public async Task<string> Invoke(string command, string argsJson)
+        {
+            var answer = await demo.Invoke(command, argsJson);
+            if (command == "add") OnlyFiles = System.Text.Json.Nodes.JsonNode.Parse(argsJson)!["options"]!["only_files"]?.DeepClone();
+            if (command != "preview") return answer;
+            var preview = System.Text.Json.Nodes.JsonNode.Parse(answer)!;
+            preview["files"]![4]!["included"] = false;
+            return preview.ToJsonString();
+        }
+        public void Shutdown() { }
+    }
+
+    [Fact]
+    public async Task What_the_engine_leaves_out_by_its_name_comes_unticked_and_is_asked_for_by_name_when_ticked()
+    {
+        var engine = new Picky();
+        var m = new AppModel(engine, new Strings(Repo.Locales, "en"), new NoShell());
+        await m.Refresh();
+        var flow = new AddFlow(m) { Link = "magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4" };
+        await flow.LookAtLink();
+        var poster = flow.Lines.Single(l => l.Name == "poster_4k.png");
+        Assert.False(poster.Chosen);
+        Assert.True(flow.Lines.Single(l => l.Name == "sintel_1080p.mkv").Chosen);
+        Assert.True(await flow.Commit());
+        Assert.Equal("[0,1,2,3]", engine.OnlyFiles?.ToJsonString());
+
+        // Ticked, every file is chosen: said one by one all the same, for an engine that is
+        // told nothing of the files leaves the poster out again.
+        flow = new AddFlow(m) { Link = "magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4" };
+        await flow.LookAtLink();
+        flow.Choose(flow.Lines.Single(l => l.Name == "poster_4k.png"), true);
+        Assert.True(await flow.Commit());
+        Assert.Equal("[0,1,2,3,4]", engine.OnlyFiles?.ToJsonString());
+    }
+
+    [Fact]
+    public void Lines_typed_one_under_another_are_a_list()
+    {
+        Assert.Equal(["*.lnk", "Thumbs.db"], Format.Lines("  *.lnk \r\n\r\n Thumbs.db\n\n"));
+        Assert.Equal([], Format.Lines(" \r \n"));
+        // The tiers of trackers: one empty line between two stays, and none at the ends.
+        Assert.Equal(["udp://a.example:1/announce", "http://b.example/announce", "", "udp://c.example:2/announce"],
+            Format.Lines("\rudp://a.example:1/announce\rhttp://b.example/announce\r\r\r udp://c.example:2/announce \r\r", kept: true));
+    }
+
     /// <summary>The stand-in, with files of the torrent's names in every folder but its own.</summary>
     private sealed class Crowded : IBackend
     {

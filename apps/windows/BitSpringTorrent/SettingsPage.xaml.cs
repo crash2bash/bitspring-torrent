@@ -174,6 +174,20 @@ public sealed partial class SettingsPage : UserControl
         return box;
     }
 
+    /// <summary>Lines typed one under another, saved when the box is left. With
+    /// <paramref name="tiers"/> an empty line between two stays (the tiers of trackers).</summary>
+    private TextBox LinesBox(IReadOnlyList<string> lines, string placeholder, bool tiers, Func<Settings, List<string>, Settings> set)
+    {
+        var box = new TextBox
+        {
+            Text = string.Join("\r", lines), AcceptsReturn = true, TextWrapping = TextWrapping.NoWrap,
+            MinHeight = 84, MaxHeight = 200, PlaceholderText = placeholder, IsSpellCheckEnabled = false,
+        };
+        ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
+        box.LostFocus += (_, _) => model.Change(st => set(st, Format.Lines(box.Text, tiers)));
+        return box;
+    }
+
     /// <summary>One of a few, by the engine's names for them; their words are under
     /// <paramref name="words"/>. A name this app does not know shows as nothing chosen.</summary>
     private ComboBox Choice(string value, string[] names, string words, Func<Settings, string, Settings> set)
@@ -255,6 +269,8 @@ public sealed partial class SettingsPage : UserControl
         // Windows fills a file with zeros up to where it is written, which is said here.
         Add(Card("\uEDA2", S.T("settings.preallocate"), $"{S.T("settings.preallocateHint")} {S.T("settings.preallocateWindows")} {S.T("settings.afterRestart")}",
             Switch(s.Preallocate, (st, on) => st with { Preallocate = on })));
+        Add(Card("\uE711", S.T("settings.skippedNames"), S.T("settings.skippedNamesHint"), null,
+            LinesBox(s.SkippedNames, "*.lnk", false, (st, lines) => st with { SkippedNames = lines })));
         if (s.RecentFolders.Count > 0)
         {
             Group(S.T("add.recent"));
@@ -355,6 +371,11 @@ public sealed partial class SettingsPage : UserControl
             Number(s.Connections, 1, 100_000, S.T("settings.auto"), (st, v) => st with { Connections = v is { } n ? (int)n : null })));
         Add(Card("\uE898", S.T("settings.uploadSlots"), S.T("settings.uploadSlotsHint"),
             Number(s.UploadSlots, 1, 1000, S.T("settings.auto"), (st, v) => st with { UploadSlots = v is { } n ? (int)n : null })));
+        Add(Card("\uE898", S.T("settings.uploadSlotsAll"), S.T("settings.uploadSlotsAllHint"),
+            Number(s.UploadSlotsAll, 1, 100_000, S.T("seed.noLimit"), (st, v) => st with { UploadSlotsAll = v is { } n ? (int)n : null })));
+        // Windows takes the asking and marks nothing without a policy of its own, which is said here.
+        Add(Card("\uE8EC", S.T("settings.dscp"), $"{S.T("settings.dscpHint")} {S.T("settings.dscpWindows")}",
+            Number(s.Dscp, 0, 63, S.T("settings.dscpNone"), (st, v) => st with { Dscp = v is { } n ? (int)n : null })));
         var proxy = new TextBox { Text = s.Proxy ?? "", Width = 260, PlaceholderText = "socks5://host:port" };
         proxy.LostFocus += (_, _) =>
         {
@@ -373,6 +394,8 @@ public sealed partial class SettingsPage : UserControl
         Add(Card("", S.T("settings.everyTier"), S.T("settings.everyTierHint"), Switch(s.AnnounceEveryTier, (st, on) => st with { AnnounceEveryTier = on })));
         Add(Card("", S.T("settings.everyTracker"), S.T("settings.everyTrackerHint"), Switch(s.AnnounceEveryTracker, (st, on) => st with { AnnounceEveryTracker = on })));
         Add(Card("", S.T("settings.localTrackers"), S.T("settings.localTrackersHint"), Switch(s.LocalTrackers, (st, on) => st with { LocalTrackers = on })));
+        Add(Card("\uE71B", S.T("settings.trackersForNew"), S.T("settings.trackersForNewHint"), null,
+            LinesBox(s.TrackersForNew, "udp://tracker.example:6969/announce", true, (st, lines) => st with { TrackersForNew = lines })));
         Group(S.T("settings.privacy"));
         Add(Card("\uE72E", S.T("settings.encryption"), S.T("settings.encryptionHint"),
             Choice(s.Encryption, ["preferred", "required", "off"], "settings.encryption", (st, v) => st with { Encryption = v })));

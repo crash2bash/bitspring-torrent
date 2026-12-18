@@ -104,11 +104,18 @@ public sealed class EngineTests(EngineFixture engine)
         m.Change(s => s with { SeedIdleMinutes = 45 });
         m.Change(s => s with { SeededThen = "super_seed" });
         m.Change(s => s with { Preallocate = true });
+        m.Change(s => s with { UploadSlotsAll = 20 });
+        m.Change(s => s with { Dscp = 8 });
+        m.Change(s => s with { TrackersForNew = ["udp://one.example:6969/announce", "", "http://two.example/announce"] });
+        m.Change(s => s with { SkippedNames = ["*.lnk", "Thumbs.db"] });
         await m.LoadSettings();
         var now = (await e.Call<SettingsView>("get_settings")).Settings;
         Assert.Equal(("required", true, 300, 6), (now.Encryption, now.Anonymous, now.Connections, now.UploadSlots));
         Assert.Equal((3, 8, 45u, "super_seed", true), (now.ActiveUploads, now.ActiveTorrents, now.SeedIdleMinutes, now.SeededThen, now.Preallocate));
         Assert.Equal(new Slow { Download = 5 * 1024, Upload = 2 * 1024, Secs = 90 }, now.Slow);
+        Assert.Equal((20, 8), (now.UploadSlotsAll, now.Dscp));
+        Assert.Equal(["udp://one.example:6969/announce", "", "http://two.example/announce"], now.TrackersForNew);
+        Assert.Equal(["*.lnk", "Thumbs.db"], now.SkippedNames);
         // What the window shows is what the engine has, and those of the network wait for a restart.
         Assert.True(Wire.Same(now, m.Settings!));
         Assert.True(m.RestartPending);
@@ -151,6 +158,7 @@ public sealed class EngineTests(EngineFixture engine)
         m.Change(s => before with { Categories = s.Categories, RecentFolders = s.RecentFolders });
         await m.LoadSettings();
         Assert.Equal(("preferred", "stop", null, null), (m.Settings!.Encryption, m.Settings.SeededThen, m.Settings.IpFilter, m.Settings.Slow));
+        Assert.Equal((null, null, 0, 0), (m.Settings.UploadSlotsAll, m.Settings.Dscp, m.Settings.TrackersForNew.Count, m.Settings.SkippedNames.Count));
         Assert.False(m.RestartPending);
     }
 
