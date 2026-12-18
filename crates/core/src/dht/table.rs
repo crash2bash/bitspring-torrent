@@ -13,7 +13,7 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     time::Duration,
 };
 
@@ -28,6 +28,15 @@ pub const QUIET: Duration = Duration::from_secs(15 * 60);
 const UNLOOKED: Duration = Duration::from_secs(15 * 60);
 /// The times a node may fail to answer before it is put out.
 const FAILS: u8 = 2;
+
+/// What "one node to an address" counts as one: the address, or over IPv6 the network
+/// it is in (its first sixty-four bits), where whoever has one address has all of them.
+pub fn home(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) & !u128::from(u64::MAX))),
+    }
+}
 
 /// How far `a` is from `b`: less is nearer.
 pub fn distance(a: &NodeId, b: &NodeId) -> NodeId {
@@ -54,7 +63,7 @@ fn alike(a: &NodeId, b: &NodeId) -> usize {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node {
     pub id: NodeId,
-    pub addr: SocketAddrV4,
+    pub addr: SocketAddr,
     /// When it last answered.
     heard: Time,
     /// When it was last asked anything.
@@ -81,7 +90,7 @@ pub struct Table {
     /// One node to an address: one machine is not let be many nodes, and so most of what
     /// is known.
     one_per_address: bool,
-    addresses: BTreeSet<Ipv4Addr>,
+    addresses: BTreeSet<IpAddr>,
 }
 
 impl Table {
@@ -118,8 +127,8 @@ impl Table {
 
     /// Whether a node that is not here would be put here if it answered: there is room
     /// for it, or one that is here is failing.
-    pub fn has_room_for(&self, id: &NodeId, addr: SocketAddrV4) -> bool {
-        if *id == self.own || (self.one_per_address && self.addresses.contains(addr.ip())) {
+    pub fn has_room_for(&self, id: &NodeId, addr: SocketAddr) -> bool {
+        if *id == self.own || (self.one_per_address && self.addresses.contains(&home(addr.ip()))) {
             return false;
         }
         let at = self.bucket_of(id);
@@ -132,7 +141,7 @@ impl Table {
     }
 
     /// A node answered a question of ours.
-    pub fn answered(&mut self, id: NodeId, addr: SocketAddrV4, now: Time) {
+    pub fn answered(&mut self, id: NodeId, addr: SocketAddr, now: Time) {
         if id == self.own {
             return;
         }
@@ -168,7 +177,7 @@ impl Table {
     /// that is failing to give way to it; and has it wait for room otherwise.
     fn place(&mut self, new: Node) {
         let (id, addr) = (new.id, new.addr);
-        if id == self.own || (self.one_per_address && self.addresses.contains(addr.ip())) {
+        if id == self.own || (self.one_per_address && self.addresses.contains(&home(addr.ip()))) {
             return;
         }
         // One that has room already is not given it twice: it may be waiting for it
@@ -182,7 +191,7 @@ impl Table {
             let bucket = &mut self.buckets[at];
             if bucket.nodes.len() < K {
                 bucket.nodes.push(new);
-                self.addresses.insert(*addr.ip());
+                self.addresses.insert(home(addr.ip()));
                 return;
             }
             // The bucket our own number is in is the one that is cut in two: it is near
@@ -199,9 +208,9 @@ impl Table {
             }
             // One that is failing gives way; otherwise the new one waits.
             if let Some(failing) = bucket.nodes.iter_mut().filter(|node| node.fails > 0).max_by_key(|node| node.fails) {
-                self.addresses.remove(failing.addr.ip());
+                self.addresses.remove(&home(failing.addr.ip()));
                 *failing = new;
-                self.addresses.insert(*addr.ip());
+                self.addresses.insert(home(addr.ip()));
                 // It waits no longer, if it did.
                 bucket.spare.retain(|node| node.id != id);
                 return;
@@ -224,7 +233,7 @@ impl Table {
 
     /// A node did not answer. One that has not twice running is put out, and the newest
     /// of those waiting is put in its place.
-    pub fn failed(&mut self, id: &NodeId, addr: SocketAddrV4) {
+    pub fn failed(&mut self, id: &NodeId, addr: SocketAddr) {
         let at = self.bucket_of(id);
         let bucket = &mut self.buckets[at];
         let Some(index) = bucket.nodes.iter().position(|node| node.id == *id && node.addr == addr) else { return };
@@ -235,15 +244,15 @@ impl Table {
     }
 
     /// A node is here no more: another answers at its address, or it has failed too often.
-    pub fn put_out(&mut self, id: &NodeId, addr: SocketAddrV4) {
+    pub fn put_out(&mut self, id: &NodeId, addr: SocketAddr) {
         let at = self.bucket_of(id);
         let bucket = &mut self.buckets[at];
         let Some(index) = bucket.nodes.iter().position(|node| node.id == *id && node.addr == addr) else { return };
         bucket.nodes.swap_remove(index);
-        self.addresses.remove(addr.ip());
+        self.addresses.remove(&home(addr.ip()));
         while let Some(spare) = bucket.spare.pop_back() {
-            if !(self.one_per_address && self.addresses.contains(spare.addr.ip())) {
-                self.addresses.insert(*spare.addr.ip());
+            if !(self.one_per_address && self.addresses.contains(&home(spare.addr.ip()))) {
+                self.addresses.insert(home(spare.addr.ip()));
                 bucket.nodes.push(spare);
                 break;
             }
@@ -252,7 +261,7 @@ impl Table {
 
     /// The `most` nodes nearest to `target`, nearest first. Those that are failing come
     /// after all that are not.
-    pub fn nearest(&self, target: &NodeId, most: usize) -> Vec<(NodeId, SocketAddrV4)> {
+    pub fn nearest(&self, target: &NodeId, most: usize) -> Vec<(NodeId, SocketAddr)> {
         let mut all: Vec<&Node> = self.nodes().collect();
         all.sort_unstable_by_key(|node| (node.fails > 0, distance(&node.id, target)));
         all.into_iter().take(most).map(|node| (node.id, node.addr)).collect()
@@ -260,7 +269,7 @@ impl Table {
 
     /// A node that has been quiet for long and has not been asked since whether it is
     /// still there: the one quiet longest.
-    pub fn quiet(&self, now: Time) -> Option<(NodeId, SocketAddrV4)> {
+    pub fn quiet(&self, now: Time) -> Option<(NodeId, SocketAddr)> {
         let quiet = |node: &&Node| now.since(node.heard) > QUIET && now.since(node.asked) > QUIET / 30;
         self.nodes().filter(quiet).min_by_key(|node| node.heard).map(|node| (node.id, node.addr))
     }
@@ -298,6 +307,8 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     fn at(seconds: u64) -> Time {
@@ -313,8 +324,8 @@ mod tests {
         id
     }
 
-    fn addr(which: u8) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(10, 0, which, 1), 6881)
+    fn addr(which: u8) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(10, 0, which, 1).into(), 6881)
     }
 
     const OWN: NodeId = [0x55; 20];
@@ -346,7 +357,7 @@ mod tests {
         assert_eq!(table.nearest(&other, 1)[0].0, near);
         assert_eq!(table.nodes().filter(|node| node.fails > 0).map(|node| node.id).collect::<Vec<_>>(), [failing]);
         // One to an address still, and nobody twice.
-        let addresses: BTreeSet<Ipv4Addr> = table.nodes().map(|node| *node.addr.ip()).collect();
+        let addresses: BTreeSet<IpAddr> = table.nodes().map(|node| node.addr.ip()).collect();
         assert_eq!(addresses.len(), table.len());
         assert!(!table.has_room_for(&near, addr(200)) && !table.has_room_for(&other, addr(201)));
         // The number of one that is known is gone by: that one is not known any more.

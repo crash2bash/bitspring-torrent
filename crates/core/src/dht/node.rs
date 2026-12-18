@@ -16,14 +16,14 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, SocketAddr},
     time::Duration,
 };
 
 use super::{
     krpc::{self, Body, NodeId, Query, Reply},
     number,
-    table::{K, Table, distance},
+    table::{K, Table, distance, home},
 };
 use crate::{
     hash,
@@ -84,11 +84,16 @@ pub struct Config {
     pub read_only: bool,
     /// What client the node is of is not said in what it sends.
     pub nameless: bool,
+    /// It is a node of the DHT there is over IPv6 (BEP 32), which is another than the
+    /// one over IPv4 and knows nothing of it: it hears those that come over IPv6,
+    /// knows nodes at such addresses and no others, and says where they are as
+    /// `nodes6`. A client has one of each, where it has both kinds of address.
+    pub newer: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { trust: Trust::default(), one_per_address: true, read_only: false, nameless: false }
+        Config { trust: Trust::default(), one_per_address: true, read_only: false, nameless: false, newer: false }
     }
 }
 
@@ -117,7 +122,7 @@ enum Why {
 /// A question that is out.
 #[derive(Debug)]
 struct Asked {
-    to: SocketAddrV4,
+    to: SocketAddr,
     /// Who we think is there.
     id: Option<NodeId>,
     at: Time,
@@ -157,7 +162,7 @@ enum State {
 struct Candidate {
     /// Nobody knows the number of a router before it answers.
     id: Option<NodeId>,
-    addr: SocketAddrV4,
+    addr: SocketAddr,
     state: State,
 }
 
@@ -167,7 +172,7 @@ struct Search {
     kind: Kind,
     /// Nearest first; those whose number is not known, last.
     candidates: Vec<Candidate>,
-    heard_of: BTreeSet<SocketAddrV4>,
+    heard_of: BTreeSet<SocketAddr>,
     found: BTreeSet<SocketAddr>,
     asked: usize,
     began: Time,
@@ -197,7 +202,7 @@ pub struct Dht {
     searches: BTreeMap<u32, Search>,
     next_search: u32,
     tellings: BTreeMap<u32, Telling>,
-    routers: Vec<SocketAddrV4>,
+    routers: Vec<SocketAddr>,
     /// When to begin again with few nodes known, and how long was waited the last time.
     again_at: Time,
     again_after: Duration,
@@ -214,7 +219,7 @@ pub struct Dht {
     allowance: u64,
     allowed_at: Time,
     /// Those that asked us something, and may be nodes worth knowing.
-    to_meet: VecDeque<(NodeId, SocketAddrV4)>,
+    to_meet: VecDeque<(NodeId, SocketAddr)>,
     /// When the number we go by was last made anew from an address, and how long
     /// from then it is not made anew.
     renumbered: Option<(Time, Duration)>,
@@ -280,10 +285,14 @@ impl Dht {
     /// are known still, as many as there is room for by the new number, and those
     /// nearest it are looked for. Whoever knew us by the old one finds nobody of
     /// that number here, and comes to know us again as anybody does.
-    pub fn seen_at(&mut self, ip: Ipv4Addr, now: Time) -> bool {
-        let ip = IpAddr::V4(ip);
+    pub fn seen_at(&mut self, ip: impl Into<IpAddr>, now: Time) -> bool {
+        let ip = ip.into();
         let too_soon = self.renumbered.is_some_and(|(at, wait)| now.since(at) < wait);
-        if reach(ip) != Reach::World || number::goes_by(self.table.own(), ip) || too_soon {
+        if ip.is_ipv6() != self.config.newer
+            || reach(ip) != Reach::World
+            || number::goes_by(self.table.own(), ip)
+            || too_soon
+        {
             return false;
         }
         let id = number::number_for(ip, self.draw());
@@ -293,6 +302,13 @@ impl Dht {
         // Now, or when there is room for one more search (`Dht::tick`).
         self.unlooked_for = !self.look(id, Kind::Nodes, now);
         true
+    }
+
+    /// Where a node or whoever sent a packet is, if that is an address of the kind
+    /// this node is of: the other kind is another node's.
+    fn of_ours(&self, addr: SocketAddr) -> Option<SocketAddr> {
+        let addr = normalised(addr);
+        (addr.is_ipv6() == self.config.newer).then_some(addr)
     }
 
     /// The nodes known.
@@ -305,7 +321,7 @@ impl Dht {
     }
 
     /// The nodes known, to be kept for another time.
-    pub fn nodes(&self) -> Vec<(NodeId, SocketAddrV4)> {
+    pub fn nodes(&self) -> Vec<(NodeId, SocketAddr)> {
         self.table.nodes().map(|node| (node.id, node.addr)).collect()
     }
 
@@ -349,17 +365,20 @@ impl Dht {
 
     /// What one at `ip` is given when it asks who has a torrent, and shows when it says
     /// that it has: nobody at another address could have been given it.
-    fn token(secret: &[u8; 20], ip: Ipv4Addr, info_hash: &NodeId) -> [u8; 8] {
-        let mut from = [0; 44];
-        from[..20].copy_from_slice(secret);
-        from[20..24].copy_from_slice(&ip.octets());
-        from[24..].copy_from_slice(info_hash);
+    fn token(secret: &[u8; 20], ip: IpAddr, info_hash: &NodeId) -> [u8; 8] {
+        let mut from = Vec::with_capacity(56);
+        from.extend_from_slice(secret);
+        match ip {
+            IpAddr::V4(ip) => from.extend_from_slice(&ip.octets()),
+            IpAddr::V6(ip) => from.extend_from_slice(&ip.octets()),
+        }
+        from.extend_from_slice(info_hash);
         let digest = hash::sha1(&from).0;
         [digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]
     }
 
     /// Asks a node something. Not if too much has been asked and not answered already.
-    fn ask(&mut self, to: SocketAddrV4, id: Option<NodeId>, query: &Query, why: Why, now: Time) -> bool {
+    fn ask(&mut self, to: SocketAddr, id: Option<NodeId>, query: &Query, why: Why, now: Time) -> bool {
         if self.asked.len() >= MOST_ASKED {
             return false;
         }
@@ -381,7 +400,7 @@ impl Dht {
         transaction[2..].copy_from_slice(&check);
         let packet = krpc::question(&transaction, self.table.own(), query, self.config.read_only);
         let packet = if self.config.nameless { krpc::unnamed(packet) } else { packet };
-        self.out.push_back(Output::Send { to: SocketAddr::V4(to), packet });
+        self.out.push_back(Output::Send { to, packet });
         true
     }
 
@@ -389,7 +408,7 @@ impl Dht {
     /// themselves counted among the nodes known: everybody begins from them.
     pub fn bootstrap(&mut self, routers: impl IntoIterator<Item = SocketAddr>, now: Time) {
         for router in routers {
-            if let SocketAddr::V4(router) = normalised(router)
+            if let Some(router) = self.of_ours(router)
                 && self.routers.len() < MOST_ROUTERS
                 && !self.routers.contains(&router)
             {
@@ -411,7 +430,7 @@ impl Dht {
     /// There may be a node there: a peer said it has one, or one was there another time.
     /// It is asked, and counted among the nodes known if it answers.
     pub fn add_node(&mut self, addr: SocketAddr, now: Time) {
-        let SocketAddr::V4(addr) = normalised(addr) else { return };
+        let Some(addr) = self.of_ours(addr) else { return };
         let known = self.routers.contains(&addr) || self.table.nodes().any(|node| node.addr == addr);
         if !known && !self.asked.values().any(|asked| asked.to == addr) {
             self.ask(addr, None, &Query::Ping, Why::Ping, now);
@@ -569,7 +588,7 @@ impl Dht {
 
     /// A packet came.
     pub fn packet(&mut self, from: SocketAddr, bytes: &[u8], now: Time) {
-        let SocketAddr::V4(from) = normalised(from) else { return };
+        let Some(from) = self.of_ours(from) else { return };
         let Ok(packet) = krpc::decode(bytes) else { return };
         match packet.body {
             Body::Query { id, query, read_only } => {
@@ -600,7 +619,7 @@ impl Dht {
 
     /// The question a packet answers, if it is from where that was asked and says back
     /// all of the transaction.
-    fn take(&mut self, transaction: &[u8], from: SocketAddrV4) -> Option<Asked> {
+    fn take(&mut self, transaction: &[u8], from: SocketAddr) -> Option<Asked> {
         let (&[high, low], check) = transaction.split_first_chunk::<2>()?;
         let number = u16::from_be_bytes([high, low]);
         let asked = self.asked.get(&number)?;
@@ -643,9 +662,11 @@ impl Dht {
         };
         candidate.id = Some(reply.id);
         candidate.state = State::Answered(reply.token);
-        let (trust, teller) = (self.config.trust, Some(IpAddr::V4(*from.ip())));
+        let (trust, teller) = (self.config.trust, Some(from.ip()));
         for (id, addr) in reply.nodes {
-            let somewhere = trust.worth_going(SocketAddr::V4(addr), teller);
+            // Those of the other kind of address are the other node's to hear of.
+            let Some(addr) = self.of_ours(addr) else { continue };
+            let somewhere = trust.worth_going(addr, teller);
             if id != *self.table.own()
                 && somewhere
                 && search.heard_of.len() < MOST_HEARD_OF
@@ -670,16 +691,14 @@ impl Dht {
     }
 
     /// The nodes known nearest a number that one at `to` may be told of.
-    fn near(&self, target: &NodeId, to: SocketAddrV4) -> Vec<(NodeId, SocketAddrV4)> {
-        let telling = |addr: &SocketAddrV4| {
-            *addr != to && self.config.trust.worth_telling(SocketAddr::V4(*addr), Some(IpAddr::V4(*to.ip())))
-        };
+    fn near(&self, target: &NodeId, to: SocketAddr) -> Vec<(NodeId, SocketAddr)> {
+        let telling = |addr: &SocketAddr| *addr != to && self.config.trust.worth_telling(*addr, Some(to.ip()));
         self.table.nearest(target, 2 * K).into_iter().filter(|(_, addr)| telling(addr)).take(K).collect()
     }
 
     fn asked_of_us(
         &mut self,
-        from: SocketAddrV4,
+        from: SocketAddr,
         transaction: &[u8],
         id: NodeId,
         query: Query,
@@ -692,7 +711,7 @@ impl Dht {
         self.allow(now);
         self.change_secrets(now);
         let own = *self.table.own();
-        let (to, ip) = (SocketAddr::V4(from), IpAddr::V4(*from.ip()));
+        let (to, ip) = (from, from.ip());
         let trust = self.config.trust;
         let packet = match query {
             Query::Ping => krpc::answer(transaction, &Reply { id: own, ..Reply::default() }, to, false),
@@ -712,12 +731,12 @@ impl Dht {
                     let around = kept.iter().cycle().skip(from_where % kept.len().max(1)).take(kept.len());
                     values.extend(around.filter(fresh).take(MOST_TOLD).map(|(addr, _)| *addr));
                 }
-                let token = Self::token(&self.secrets[0], *from.ip(), &info_hash).to_vec();
+                let token = Self::token(&self.secrets[0], from.ip(), &info_hash).to_vec();
                 let reply = Reply { id: own, nodes: self.near(&info_hash, from), values, token: Some(token) };
                 krpc::answer(transaction, &reply, to, true)
             }
             Query::AnnouncePeer { info_hash, port, implied_port, token } => {
-                let given = self.secrets.iter().any(|secret| token == Self::token(secret, *from.ip(), &info_hash));
+                let given = self.secrets.iter().any(|secret| token == Self::token(secret, from.ip(), &info_hash));
                 if given {
                     let peer = SocketAddr::new(ip, if implied_port { from.port() } else { port });
                     if trust.worth_going(peer, Some(ip)) {
@@ -896,12 +915,14 @@ impl Dht {
 
 /// What a node is told from others by in a search: where it is, or with one node to an
 /// address, the address alone.
-fn place(addr: SocketAddrV4, one_per_address: bool) -> SocketAddrV4 {
-    if one_per_address { SocketAddrV4::new(*addr.ip(), 0) } else { addr }
+fn place(addr: SocketAddr, one_per_address: bool) -> SocketAddr {
+    if one_per_address { SocketAddr::new(home(addr.ip()), 0) } else { addr }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
     use crate::dht::krpc::Packet;
 
@@ -913,8 +934,8 @@ mod tests {
         SocketAddr::from(([11, 0, 0, which], 6881))
     }
 
-    fn v4(which: u8) -> SocketAddrV4 {
-        SocketAddrV4::new(Ipv4Addr::new(11, 0, 0, which), 6881)
+    fn v4(which: u8) -> SocketAddr {
+        SocketAddr::new(Ipv4Addr::new(11, 0, 0, which).into(), 6881)
     }
 
     fn at_port(which: u8, port: u16) -> SocketAddr {
@@ -933,6 +954,65 @@ mod tests {
             }
         }
         sent
+    }
+
+    /// The DHT over IPv6 is another than the one over IPv4 (BEP 32): a node of it hears
+    /// those that come over IPv6 and no others, begins from and comes to know nodes at
+    /// such addresses alone, says where they are under a name of their own, and keeps
+    /// the peers that say over IPv6 that they have a torrent.
+    #[test]
+    fn a_node_over_ipv6_knows_and_tells_of_those_over_ipv6_and_of_no_others() {
+        let v6 = |which: u16, port: u16| SocketAddr::from(([0x2a00, 0x1450, 0x4001, which, 0, 0, 0, 1], port));
+        let mut dht = Dht::new([1; 20], [1; 20], Config { newer: true, ..Config::default() }, at(0));
+        let question = |from: u8, query: &Query| krpc::question(b"tx", &[from; 20], query, true);
+        // One over IPv4 is not heard at all; one over IPv6 is answered, and told of
+        // no nodes under the name of those over IPv6.
+        dht.packet(addr(50), &question(50, &Query::Ping), at(1));
+        assert!(sent(&mut dht).is_empty());
+        dht.packet(v6(50, 6881), &question(50, &Query::FindNode { target: [5; 20] }), at(2));
+        let (to, packet) = sent(&mut dht).pop().unwrap();
+        assert_eq!(to, v6(50, 6881));
+        let said = crate::bencode::decode(&packet, crate::bencode::Limits::MESSAGE).unwrap();
+        let said = said.root.get("r").unwrap();
+        assert!(said.bytes("nodes6") == Some(&[][..]) && said.get("nodes").is_none());
+        // Begun from a router of each kind, it asks the one over IPv6; and of the
+        // nodes that one tells it of, the one over IPv6.
+        dht.bootstrap([addr(9), v6(9, 6881)], at(10));
+        let asked = sent(&mut dht);
+        assert!(!asked.is_empty() && asked.iter().all(|(to, _)| *to == v6(9, 6881)), "{asked:?}");
+        let heard = Reply { id: [9; 20], nodes: vec![([3; 20], v4(3)), ([4; 20], v6(4, 6881))], ..Reply::default() };
+        for (to, packet) in asked {
+            let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
+            dht.packet(to, &krpc::answer(&transaction, &heard, v6(1, 6881), true), at(11));
+        }
+        let asked = sent(&mut dht);
+        assert!(!asked.is_empty() && asked.iter().all(|(to, _)| *to == v6(4, 6881)), "{asked:?}");
+        for (to, packet) in asked {
+            let transaction = krpc::decode(&packet).unwrap().transaction.to_vec();
+            let nobody = Reply { id: [4; 20], ..Reply::default() };
+            dht.packet(to, &krpc::answer(&transaction, &nobody, v6(1, 6881), true), at(12));
+        }
+        assert_eq!(dht.nodes(), [([4; 20], v6(4, 6881))]);
+        // One that says over IPv6 that it has a torrent is kept as a peer of it, and
+        // told of with the node that is known: by an address of sixteen bytes.
+        let hash = [0x33; 20];
+        let token = Dht::token(&dht.secrets[0], v6(60, 1).ip(), &hash).to_vec();
+        let having = Query::AnnouncePeer { info_hash: hash, port: 7000, implied_port: false, token };
+        dht.packet(v6(60, 1), &question(60, &having), at(100));
+        dht.packet(v6(61, 1), &question(61, &Query::GetPeers { info_hash: hash }), at(200));
+        let told: Vec<_> = sent(&mut dht).into_iter().filter(|(to, _)| *to == v6(61, 1)).collect();
+        let Body::Reply(told) = krpc::decode(&told[0].1).unwrap().body else { panic!("no answer") };
+        assert_eq!((told.values, told.nodes), (vec![v6(60, 7000)], vec![([4; 20], v6(4, 6881))]));
+        // And a token is for the address it was given to: another has not got it.
+        let token = Dht::token(&dht.secrets[0], v6(60, 1).ip(), &hash).to_vec();
+        let having = Query::AnnouncePeer { info_hash: hash, port: 7001, implied_port: false, token };
+        dht.packet(v6(62, 1), &question(62, &having), at(300));
+        assert_eq!(dht.kept[&hash].len(), 1);
+        // Where one node to an address is the rule, one network of somebody's is one.
+        let beside = SocketAddr::from(([0x2a00, 0x1450, 0x4001, 4, 9, 9, 9, 9], 7));
+        assert_eq!(place(beside, true), place(v6(4, 6881), true));
+        assert_ne!(place(v6(5, 6881), true), place(v6(4, 6881), true));
+        assert_ne!(place(beside, false), place(v6(4, 6881), false));
     }
 
     /// Whether all a node has to say is packets to send: nothing found, nothing ended.
@@ -980,7 +1060,7 @@ mod tests {
         // An address nobody outside sees us at makes no number; nor does one the
         // number we go by is a number of already.
         for local in [[192, 168, 1, 7], [10, 0, 0, 1], [127, 0, 0, 1], [169, 254, 1, 1], [0, 0, 0, 0]] {
-            assert!(!dht.seen_at(local.into(), at(1)), "{local:?}");
+            assert!(!dht.seen_at(Ipv4Addr::from(local), at(1)), "{local:?}");
         }
         assert_eq!((*dht.id(), sent(&mut dht).len()), ([1; 20], 0));
 
@@ -1225,7 +1305,7 @@ mod tests {
         let mut now = 0;
         let mut says = |dht: &mut Dht, from: u8, info_hash: NodeId, port: u16| {
             now += 100;
-            let token = Dht::token(&dht.secrets[0], Ipv4Addr::new(11, 0, 0, from), &info_hash).to_vec();
+            let token = Dht::token(&dht.secrets[0], Ipv4Addr::new(11, 0, 0, from).into(), &info_hash).to_vec();
             let having = Query::AnnouncePeer { info_hash, port, implied_port: false, token };
             reply(ask(dht, from, &having, at(now)));
         };
@@ -1335,7 +1415,7 @@ mod tests {
         assert!(matches!(body, Body::Query { query: Query::GetPeers { info_hash }, .. } if info_hash == hash));
         // It tells of nodes on this machine, on a network of somebody's own and at a
         // port of the system's, and of peers likewise; and of one of each that may be gone to.
-        let at_port = |ip: [u8; 4], port: u16| SocketAddrV4::new(Ipv4Addr::from(ip), port);
+        let at_port = |ip: [u8; 4], port: u16| SocketAddr::new(Ipv4Addr::from(ip).into(), port);
         let told = Reply {
             id: [2; 20],
             nodes: vec![

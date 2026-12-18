@@ -1709,6 +1709,65 @@ async fn one_that_would_not_hide_is_gone_to_in_the_open_from_the_first_by_the_ne
     fs::remove_dir_all(dir).unwrap();
 }
 
+/// The DHT over IPv6 is another than the one over IPv4 (BEP 32), with a node of its
+/// own at the socket peers come to over IPv6: a torrent with no tracker is found
+/// through it by one that knows of no node over IPv4 at all, and is had from the
+/// address of IPv6 that it was told of there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_with_no_tracker_is_found_through_the_dht_there_is_over_ipv6() {
+    if std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_err() {
+        eprintln!("this machine has no IPv6 to come to itself by: not tried");
+        return;
+    }
+    let (seed_dir, leech_dir) = (scratch("dht6-seed"), scratch("dht6-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["a.bin"], bytes(300_001, 15))];
+    let torrent = make(&seed_dir.join("files"), "found-newer", &files, 32 * 1024, &[]);
+    let parsed = Metainfo::from_bytes(&torrent, &Limits::default()).unwrap();
+    let hex = torrent_core::ids::to_hex(&parsed.info_hash.v1().unwrap().0);
+    // Each at a port that is free over both kinds of address, with a node of each DHT.
+    let with_nodes = async |routers: Vec<String>| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        let dht = Some(DhtConfig { routers, one_per_address: false, ..DhtConfig::default() });
+        for _ in 0..20 {
+            let listen6 = Some(Ipv6Addr::LOCALHOST);
+            let config = Config { listen, listen6, torrent: torrent.clone(), dht: dht.clone(), ..Config::default() };
+            let client = started(config).await;
+            if client.ipv6() && client.utp() {
+                return client;
+            }
+            client.close().await;
+        }
+        panic!("no port over IPv6, this machine having it")
+    };
+    // Four nodes on this machine, the first the one the others begin from: and they
+    // are told of it over IPv6 alone, so that over IPv4 nobody knows anybody.
+    let seeding = with_nodes(Vec::new()).await;
+    let router = vec![format!("[::1]:{}", seeding.port())];
+    let bystanders = [with_nodes(router.clone()).await, with_nodes(router.clone()).await];
+    let leeching = with_nodes(router).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    until(&mut seed, |stats| stats.dht.is_some_and(|(_, told)| told > 0)).await;
+    let magnet = Magnet::parse(&format!("magnet:?xt=urn:btih:{hex}")).unwrap();
+    let mut leech = leeching.add(Add::magnet(&magnet, leech_dir.join("files"), leech_dir.join("state"))).await.unwrap();
+    // Slowly, so that whoever it comes from is still there to be looked at.
+    leech.set_limits(SpeedLimits::of(64 * 1024, 0));
+    until(&mut leech, |stats| stats.downloaded > 0).await;
+    // It came from where the node over IPv6 said it is.
+    let from: Vec<SocketAddr> = leech.peers().await.unwrap().iter().map(|peer| peer.addr).collect();
+    assert!(!from.is_empty() && from.iter().all(SocketAddr::is_ipv6), "{from:?}");
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/found-newer"), &leech_dir.join("files/found-newer"), &files);
+    drop((bystanders, leeching, seeding));
+    for dir in [seed_dir, leech_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peers_come_over_ipv6_at_the_port_they_come_to_over_ipv4_by_tcp_and_by_utp() {
     let seed_dir = scratch("ipv6-seed");

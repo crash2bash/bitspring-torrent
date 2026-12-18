@@ -4,7 +4,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr},
 };
 
 use torrent_core::{
@@ -80,7 +80,7 @@ impl Net {
             let mut near = info_hash;
             near[16..].copy_from_slice(&self.lies.to_be_bytes());
             let [a, b, c, d] = self.lies.to_be_bytes();
-            nodes.push((near, SocketAddrV4::new(Ipv4Addr::new(12, b.max(a), c, d), 6881)));
+            nodes.push((near, SocketAddr::new(Ipv4Addr::new(12, b.max(a), c, d).into(), 6881)));
         }
         let reply = Reply { id: id(self.at[&to], "node"), nodes, token: Some(b"lie".to_vec()), ..Reply::default() };
         let arrives = (self.millis + 50, self.sent);
@@ -149,7 +149,7 @@ fn a_torrent_is_found_by_those_who_look_among_hundreds_of_nodes_some_dead_and_so
     assert!(fewest >= 8, "every node knows a bucket's worth of others: the fewest known is {fewest}");
     assert!(most < NODES, "and none knows all: the most known is {most}");
     // The router is nobody's node, though everybody began from it; and it knows many.
-    assert!(net.nodes[5].nodes().iter().all(|(_, addr)| SocketAddr::V4(*addr) != Net::addr(0)));
+    assert!(net.nodes[5].nodes().iter().all(|(_, addr)| *addr != Net::addr(0)));
 
     // One says it has a torrent. The eight nearest are told, and those whose word that
     // they heard was not lost on the way are counted.
@@ -203,7 +203,7 @@ fn a_torrent_is_found_by_those_who_look_among_hundreds_of_nodes_some_dead_and_so
     let honest = |which: &usize| !net.dead.contains(which) && !net.liars.contains(which);
     for (which, node) in net.nodes.iter().enumerate().filter(|(which, _)| honest(which)) {
         let known = node.nodes();
-        let dead = known.iter().filter(|(_, addr)| net.dead.contains(&net.at[&SocketAddr::V4(*addr)])).count();
+        let dead = known.iter().filter(|(_, addr)| net.dead.contains(&net.at[addr])).count();
         assert!(dead == 0 && known.len() >= 8, "node {which} knows {} nodes, {dead} of them dead", known.len());
     }
 }

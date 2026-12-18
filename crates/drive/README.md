@@ -113,6 +113,18 @@ such a tracker is one that does not answer, and the others are asked as ever.
 and the user's have been; one peer is heard twice a minute at most. A torrent marked
 private tells nobody of its peers and gives nobody its description.
 
+**There is a DHT over IPv6, and a node of it beside the one over IPv4.** The two are
+two networks that know nothing of one another (BEP 32): where peers come to the client
+over IPv6 there is a socket over UDP at that port, and a second node at it, in the
+task the first is in (`dht.rs`). Each hears what comes over its own kind of address,
+begins from the routers at such addresses, knows nodes at such addresses and tells of
+them under a name of their own (`nodes6`). A torrent is looked for in both, what both
+find is the torrent's, and how many were asked and told is said of both together.
+Those known are kept in the one file between runs, each kind under its name. One
+node to an address is, over IPv6, one to a network of somebody's (its first
+sixty-four bits). A machine with no way out over IPv6 has a node there that knows
+nobody and asks nobody, and costs nothing.
+
 **The DHT is one more way to hear of peers, and off unless asked for.** `Config::dht`
 is `None` until whoever makes the client says where to begin from (`ROUTERS` are the nodes
 most begin from); `bst own` does, and `--no-dht` does not. A torrent is searched for when
@@ -1121,7 +1133,11 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   opened again; telling one that would not from one that somebody between us
   kept from it, which nobody at either end can; and remembering it of TCP and of
   uTP apart, for where what is between us lets the one hide and not the other.
-- Of the DHT: nodes over IPv6 (BEP 32); whether the number another node goes by is
+- Of the DHT: telling one that asks over one kind of address of nodes of the other,
+  which it may ask for (`want`, BEP 32), each of our two nodes knowing its own kind
+  alone; a number for the node over IPv6 that is one of the address it is seen at
+  (BEP 42), which goes by the number the other began with; trying the one over IPv6
+  on a real network, which was done on this machine alone, at `::1`; whether the number another node goes by is
   one its address may go by (BEP 42), which is not looked at: such a one is known,
   asked and believed as any other; where nodes say they see us, which they say in
   every answer and is not listened to, the address being whatever the client is told
@@ -1217,8 +1233,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   is there and long enough from a time when it was wanted, the piece is believed
   until the torrent is checked.
 - Of IPv6: the router asked to let peers in over it, where it lets nothing in (PCP);
-  a tracker asked over one kind of address told of the other we have; the DHT
-  (BEP 32) and local discovery over it, of which more above; and a real network:
+  a tracker asked over one kind of address told of the other we have; local
+  discovery over it, of which more above; and a real network:
   it was tried on this machine alone, at `::1`; and an address of one wire alone
   (`fe80::`) to have peers come at, which wants the wire said with it.
 - Of a disk that is behind: pieces that

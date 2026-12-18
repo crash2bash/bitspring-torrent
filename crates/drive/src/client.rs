@@ -1675,12 +1675,12 @@ impl Client {
         let utp = wants_utp && has_udp;
         // Over IPv6 peers come to the same port, which is the one they are told of,
         // at sockets of its own that hear nothing else: so what comes over IPv4 is
-        // as it was. Over uTP likewise, where that is spoken, though the node of the
-        // DHT is not spoken with so. All of it or none of it: one told of the port
+        // as it was. Over uTP likewise, where that is spoken, and to the node of the
+        // DHT there is over IPv6, which is another. All of it or none of it: one told of the port
         // comes by whichever way it has. Where it cannot be had there is none.
         let ipv6 =
             if net.only() { over_ipv6(config.listen.ip(), config.listen6).is_some() } else { listener6.is_some() };
-        let has_udp6 = if net.only() { ipv6 && utp } else { udp6.is_some() };
+        let has_udp6 = if net.only() { ipv6 && (utp || config.dht.is_some()) } else { udp6.is_some() };
         let listener = Arc::new(Listener::of(listener));
         let listener6 = ipv6.then(|| Arc::new(Listener::of(listener6)));
         let udp_held = has_udp.then(|| Arc::new(udp.map_or_else(|| Udp::none(false), Udp::of)));
@@ -1697,17 +1697,17 @@ impl Client {
             };
             let (packets, coming) = mpsc::channel(1024);
             to_the_node = Some(packets);
-            node = Some(
-                dht::start(socket.clone(), net.clone(), coming, dht, config.torrent.trust, beat.clone(), found).await?,
-            );
+            let (trust, beat) = (config.torrent.trust, beat.clone());
+            let newer = udp6_held.clone();
+            node = Some(dht::start(socket.clone(), newer, net.clone(), coming, dht, trust, beat, found).await?);
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
         // Those kept out are not answered over uTP either, from the first packet.
         let kept_out = watch::Sender::new(config.kept_out.clone());
         let out = || Some(kept_out.subscribe());
-        let udp6 = udp6_held
-            .clone()
-            .map(|socket| utp::Socket::start_keeping_out(socket, true, None, came_over_utp.clone(), out()));
+        let udp6 = udp6_held.clone().map(|socket| {
+            utp::Socket::start_keeping_out(socket, utp, to_the_node.clone(), came_over_utp.clone(), out())
+        });
         let udp = udp_held
             .clone()
             .map(|socket| utp::Socket::start_keeping_out(socket, utp, to_the_node, came_over_utp, out()));
@@ -3020,7 +3020,8 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
             port = at.port();
         }
         let listener = TcpListener::from_std(socket.into())?;
-        if !utp {
+        // For uTP, or for the node of the DHT there is over IPv6, or for both.
+        if !(utp || config.dht.is_some()) {
             return Ok((listener, None));
         }
         let at = SocketAddr::new(ip.into(), port);
