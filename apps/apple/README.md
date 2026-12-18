@@ -32,7 +32,7 @@ state of its own and claims neither.
 - `-AppleLanguages "(ru)"`: the window in another language.
 - For screenshots: `-windowSize 1040x660`, `-select <start of a name>`, `-show add|type|limits|remove|settings|create|creating|made`,
   `-add <magnet link>` (with `-commit YES`, added as soon as it is described).
-  `-settingsTab general|folders|network` picks the Settings window's tab; `-tab files|peers|trackers|speed|info`
+  `-settingsTab general|folders|network|privacy` picks the Settings window's tab; `-tab files|peers|trackers|speed|info`
   the torrent card's; `-show feeds|rule|tabs` opens the Feeds screen, a rule's sheet, or walks the filters.
 - The list: `-sortKey name|size|progress|down|up|eta` with `-sortDescending YES|NO` sorts it (both kept
   from the last run otherwise); `-columns '{map = 200; down = 90;}'` gives columns the widths they

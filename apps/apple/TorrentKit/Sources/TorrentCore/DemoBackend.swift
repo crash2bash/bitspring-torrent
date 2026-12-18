@@ -173,7 +173,9 @@ public final class DemoBackend: Backend, @unchecked Sendable {
                     OwnAddress(ip: "203.0.113.42", router: true, tracker: true, peers: 12, itself: false, inner: false),
                     OwnAddress(ip: "2001:db8::1c", router: false, tracker: false, peers: 3, itself: true, inner: false),
                 ],
-                peersPassedOver: 2, providerNat: false
+                peersPassedOver: 2, providerNat: false, networkAway: nil,
+                keptOut: settings.banned.count + (settings.ipFilter != nil ? 231_847 : 0), ipFilterFailed: nil,
+                ipFilterLinesUnread: settings.ipFilter != nil ? 3 : 0
             )
             return try encode(Snapshot(torrents: list, session: session, categories: settings.categories, feedsUnread: feedsView.feeds.reduce(0) { $0 + $1.unread }))
         case "details":
@@ -201,17 +203,38 @@ public final class DemoBackend: Backend, @unchecked Sendable {
         case "set_in_order":
             for i in torrents.indices where ids.contains(torrents[i].id) { torrents[i].inOrder = a["in_order"] as? Bool ?? false }
             return Data("null".utf8)
+        case "set_super_seed":
+            for i in torrents.indices where ids.contains(torrents[i].id) { torrents[i].superSeed = a["on"] as? Bool ?? false }
+            return Data("null".utf8)
+        case "ban", "unban":
+            let said = (a["addresses"] as? [String] ?? []).map { $0.trimmingCharacters(in: .whitespaces) }
+            if let odd = said.first(where: { $0.rangeOfCharacter(from: .decimalDigits) == nil }) {
+                throw EngineError("not an address, a range of them or a network: \(odd)")
+            }
+            if command == "ban" {
+                settings.banned += said.filter { !settings.banned.contains($0) }
+            } else {
+                settings.banned.removeAll { said.contains($0) }
+            }
+            return Data("null".utf8)
+        case "read_ip_filter_again":
+            return Data("null".utf8)
         case "set_alt_limits":
             alt = a["second"] as? Bool ?? false
             return Data("null".utf8)
         case "get_settings":
             return try encode(SettingsView(settings: settings, restartPending: false))
         case "update_settings":
-            if let raw = a["settings"], let data = try? JSONSerialization.data(withJSONObject: raw) {
-                var new = try Wire.decoder().decode(Settings.self, from: data)
-                // As the engine: the categories and the recent folders are kept apart.
+            // As the engine takes them: what is said is as it is said, the rest stays.
+            if let given = a["settings"] as? [String: Any],
+               var all = try JSONSerialization.jsonObject(with: Wire.encoder().encode(settings)) as? [String: Any] {
+                all.merge(given) { _, said in said }
+                var new = try Wire.decoder().decode(Settings.self, from: JSONSerialization.data(withJSONObject: all))
+                // As the engine: the categories, the recent folders and those kept out by
+                // hand are kept apart.
                 new.categories = settings.categories
                 new.recentFolders = settings.recentFolders
+                new.banned = settings.banned
                 settings = new
             }
             return Data("false".utf8)
@@ -409,7 +432,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             PeerEntry(address: "203.0.113.\(10 + i * 7):\(51000 + i * 13)", client: ["qBittorrent 5.1", "Transmission 4.1", "libtorrent 2.0", "BitSpring 0.4"][i % 4], connection: i % 3 == 0 ? "utp" : "tcp", downloadedBytes: UInt64(9_000_000 / (i + 1)), uploadedBytes: UInt64(1_200_000 / (i + 1)))
         }
         let trackers = [
-            TrackerEntry(url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, status: .working, message: nil, peers: 50, seeders: 212, leechers: 38, lastAt: UInt64(Date().timeIntervalSince1970) - 240, nextInSecs: 1560),
+            TrackerEntry(url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, status: .working, message: nil, peers: 50, seeders: 212, leechers: 38, downloaded: 1540, lastAt: UInt64(Date().timeIntervalSince1970) - 240, nextInSecs: 1560),
             TrackerEntry(url: "udp://explodie.org:6969/announce", tier: 1, status: .working, message: nil, peers: 31, seeders: 140, leechers: 22, lastAt: UInt64(Date().timeIntervalSince1970) - 600, nextInSecs: 1200),
             TrackerEntry(url: "wss://tracker.webtorrent.dev", tier: 2, status: .unsupported, message: nil, peers: nil, seeders: nil, leechers: nil, lastAt: nil, nextInSecs: nil),
             TrackerEntry(url: "http://tracker.example.org/announce", tier: 3, status: .failed, message: "connection timed out", peers: nil, seeders: nil, leechers: nil, lastAt: UInt64(Date().timeIntervalSince1970) - 60, nextInSecs: 300),
