@@ -27,8 +27,8 @@ mod windows;
 
 pub use announce::{Failure, Tiers, Tracker, TrackerState};
 pub use client::{
-    Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, Wanted, WebSeedState, described, files_gone,
-    forget, found_again, hand_over, name_files, named, not_them, written_down,
+    Add, Client, Config, Error, FileState, Handle, PeerInfo, Stats, TrackersBy, Wanted, WebSeedState, described,
+    files_gone, forget, found_again, hand_over, name_files, named, not_them, written_down,
 };
 pub use dht::{DhtConfig, ROUTERS};
 pub use disk::{Check, Folder, Found, Start, UNFINISHED, no_room};

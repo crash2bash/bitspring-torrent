@@ -35,7 +35,8 @@ use torrent_core::{
 };
 use torrent_drive::{
     Add, Client, Config, DhtConfig, Encryption, Failure, Folder, HIGHEST, Handle, LsdConfig, Making, NORMAL, Order,
-    OwnAddress, Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, Transport, Wanted, WebSeedState,
+    OwnAddress, Proxy, SKIP, SpeedLimits, Start, Stats, Tiers, Tracker, TrackerState, TrackersBy, Transport, Wanted,
+    WebSeedState,
 };
 
 const LONG: Duration = Duration::from_secs(60);
@@ -2638,6 +2639,70 @@ async fn a_tracker_that_answered_is_asked_how_the_swarm_stands_and_what_it_says_
     assert!(stats.trackers.iter().all(|tracker| matches!(tracker.state, TrackerState::Answered { .. })));
     seed.stop().await;
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Trackers may be asked another way than peers are gone to: through a proxy of
+/// their own while peers are gone to from here, or from here while peers are gone
+/// to through a proxy. Each goes the way that is its own and no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trackers_are_asked_through_a_proxy_of_their_own_or_from_here_whatever_peers_are_gone_to_through() {
+    let (seed_dir, one_dir, other_dir) = (scratch("apart-seed"), scratch("apart-one"), scratch("apart-other"));
+    let (over_http, swarms) = http_tracker().await;
+    let (over_udp, others) = udp_tracker().await;
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(300_001, 67))];
+    let tiers = [&over_http, &over_udp].map(std::slice::from_ref);
+    let torrent = make(&seed_dir.join("files"), "apart", &files, 32 * 1024, &tiers);
+    // The one that has it tells no tracker: it is gone to because it is said where it is.
+    let seeding = client().await;
+    let alone = Add { trackers: Vec::new(), ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(alone).await.unwrap();
+    whole(&mut seed).await;
+    let where_it_is: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+    let tracker_at = over_http.strip_prefix("http://").unwrap().split('/').next().unwrap().to_owned();
+    let (port, asked) = socks_proxy(None).await;
+    let proxy = || Proxy::parse(&format!("socks5://127.0.0.1:{port}")).unwrap();
+    let going = async |proxy: Option<Proxy>, trackers_by: TrackersBy| {
+        let listen = "127.0.0.1:0".parse().unwrap();
+        let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+        started(Config { listen, torrent, proxy, trackers_by, ..Config::default() }).await
+    };
+    let answered = |tracker: &Tracker| matches!(tracker.state, TrackerState::Answered { .. });
+    let failed = |tracker: &Tracker| matches!(tracker.state, TrackerState::Failed(..));
+
+    // Trackers through a proxy, peers from here: the proxy is asked to go to the
+    // tracker and to nobody else, and the tracker over UDP is not asked at all.
+    let leeching = going(None, TrackersBy::Proxy(proxy())).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &one_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    let stats = until(&mut leech, |stats| answered(&stats.trackers[0]) && failed(&stats.trackers[1])).await;
+    let why = TrackerState::Failed(Failure::NotAsked, "a tracker over UDP is not asked through a proxy".to_owned());
+    assert_eq!(stats.trackers[1].state, why);
+    let went: Vec<String> = std::mem::take(&mut *asked.lock().unwrap());
+    assert!(!went.is_empty() && went.iter().all(|to| *to == tracker_at), "{went:?}");
+    assert!(others.lock().unwrap().told.is_empty());
+    leech.stop().await;
+    same(&seed_dir.join("files/apart"), &one_dir.join("files/apart"), &files);
+    leeching.close().await;
+
+    // Peers through a proxy, trackers from here: the proxy is asked to go to the peer
+    // and to nobody else, and both trackers are asked, the one over UDP as well.
+    asked.lock().unwrap().clear();
+    let leeching = going(Some(proxy()), TrackersBy::Directly).await;
+    let from = Add { peers: vec![where_it_is], ..adding(&torrent, &other_dir, Start::Journal) };
+    let mut leech = leeching.add(from).await.unwrap();
+    whole(&mut leech).await;
+    until(&mut leech, |stats| stats.trackers.iter().all(answered)).await;
+    let went: Vec<String> = asked.lock().unwrap().clone();
+    assert!(!went.is_empty() && went.iter().all(|to| *to == where_it_is.to_string()), "{went:?}");
+    assert!(swarms.lock().unwrap().told.iter().any(|told| told.port == leeching.port()));
+    assert!(others.lock().unwrap().told.iter().any(|told| told.port == leeching.port()));
+    leech.stop().await;
+    same(&seed_dir.join("files/apart"), &other_dir.join("files/apart"), &files);
+    seed.stop().await;
+    for dir in [seed_dir, one_dir, other_dir] {
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 /// A proxy of the web on this machine that takes whoever asks it to `CONNECT` to

@@ -680,6 +680,18 @@ is, how fast it gives and takes, how much it has given that was needed and been
 given, how many pieces it has, and what each of us wants of the other. Web servers
 asked as peers are not among them: `Stats::seeds` has those.
 
+**Trackers may be asked another way than peers are gone to.** `Config::trackers_by`
+(`--tracker-proxy`) is as peers, unless it says otherwise: through a proxy of their
+own, while peers and web seeds are gone to from here or through another; or from
+here, while those are gone to through a proxy. The first is for where trackers
+cannot be reached from here and peers can, who are then not slowed by what the
+trackers are asked through. Through a proxy, whichever it is, a tracker over UDP is
+not asked at all, and a tracker by a name is asked as the proxy has names looked up.
+A tracker that is asked through a proxy tells peers of the proxy's address and our
+port, and those it tells do not come to us: we go to them. Where either the
+trackers or the peers are gone to through a proxy, what they say of our address is
+not what the node of the DHT goes by.
+
 **Everything gone to is gone to through a proxy, where one is set.** `Config::proxy`
 (`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy, or with `http://`
 one of the web that is asked to `CONNECT` and takes us where it is asked to, the name

@@ -88,6 +88,11 @@
 //! given besides its own, each in a tier of its own (a private torrent is given none), and
 //! `--skip-names NAME[,NAME…]|none` the names of files that are not fetched unless asked
 //! for, with `*` and `?` in them for any letters and any one (`*.lnk,*.url,Thumbs.db`): both saved.
+//! `--proxy URL|none` is a proxy everything gone to is gone to through
+//! (`socks5://[name:password@]host:port`, or `http://…` for one of the web), and
+//! `--proxy-trackers URL|direct|same` how trackers, feeds and the addresses of .torrent
+//! files are asked where that is another way: through a proxy of their own, from here,
+//! or as the rest (both saved).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -165,6 +170,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
     let (mut upload_slots_all, mut dscp): (Option<usize>, Option<Option<u8>>) = (None, None);
     let (mut trackers_for_new, mut skip_names): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
+    let (mut proxy, mut proxy_trackers): (Option<Option<String>>, Option<Option<String>>) = (None, None);
     let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
     let mut anonymous = None;
     let mut slow_free = None;
@@ -237,6 +243,15 @@ async fn main() -> anyhow::Result<()> {
                     "off" => None,
                     class => Some(class.parse().ok().filter(|class| *class <= 63).context("--dscp needs a class from 0 to 63, or off")?),
                 });
+            }
+            "--proxy" | "--proxy-trackers" => {
+                let said = args.next().with_context(|| format!("{a} needs a proxy, as socks5://host:port or http://host:port"))?;
+                // Whether it is one that can be gone through is said when the engine starts.
+                let said = (!matches!(said.as_str(), "none" | "same")).then_some(said);
+                match a.as_str() {
+                    "--proxy" => proxy = Some(said),
+                    _ => proxy_trackers = Some(said),
+                }
             }
             "--trackers-for-new" | "--skip-names" => {
                 let said = args.next().with_context(|| format!("{a} needs a list with commas between, or none"))?;
@@ -373,6 +388,12 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(trackers) = trackers_for_new {
             settings.trackers_for_new = trackers;
+        }
+        if let Some(proxy) = proxy {
+            settings.proxy = proxy;
+        }
+        if let Some(proxy) = proxy_trackers {
+            settings.proxy_trackers = proxy;
         }
         if let Some(names) = skip_names {
             settings.skipped_names = names;

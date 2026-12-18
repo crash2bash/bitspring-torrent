@@ -24,7 +24,7 @@ use torrent_core::{
     metainfo::{Info, Limits, Metainfo},
 };
 use torrent_drive::{
-    Config, DhtConfig, Encryption, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers,
+    Config, DhtConfig, Encryption, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers, TrackersBy,
     Tracker, TrackerState, Transport, WebSeedState,
 };
 
@@ -2750,6 +2750,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
     // A proxy that cannot be gone through is not gone around: what it was set to hide
     // would be told to everybody.
     let proxy = proxy.map(|p| Proxy::parse(p).map_err(|e| anyhow!("the proxy in the settings: {e}"))).transpose()?;
+    let trackers_by = trackers_by(s)?;
     let mut config = Config {
         listen: (Ipv4Addr::UNSPECIFIED, port).into(),
         dht: s.dht.then(|| DhtConfig {
@@ -2774,6 +2775,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
         preallocate: s.preallocate,
         mark_unfinished: s.mark_unfinished,
         proxy,
+        trackers_by,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
     };
@@ -2814,8 +2816,20 @@ impl reqwest::dns::Resolve for WhileThere {
     }
 }
 
-/// What feeds and the addresses of .torrent files are asked through: the proxy of the
-/// settings, if there is one, and by `network` and no other, if one is given.
+/// How trackers are asked, as the settings have it ([`Settings::proxy_trackers`]): as
+/// everything else is, with nothing said; from here; or through a proxy of their own.
+fn trackers_by(s: &Settings) -> anyhow::Result<TrackersBy> {
+    Ok(match s.proxy_trackers.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        None => TrackersBy::AsPeers,
+        Some(direct) if direct.eq_ignore_ascii_case("direct") => TrackersBy::Directly,
+        // One that cannot be gone through is not gone around, as of the other.
+        Some(p) => TrackersBy::Proxy(Proxy::parse(p).map_err(|e| anyhow!("the proxy for trackers in the settings: {e}"))?),
+    })
+}
+
+/// What feeds and the addresses of .torrent files are asked through: the proxy
+/// trackers are asked through, which is that of the settings unless another is said
+/// for them, and by `network` and no other, if one is given.
 fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Client> {
     let mut client = reqwest::Client::builder();
     // Nor is a feed, or wherever a torrent's file is, told what asks it by one that
@@ -2862,11 +2876,16 @@ fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Cl
             client = client.local_address(ours.context(NETWORK_AWAY)?);
         }
     }
-    if let Some(proxy) = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+    let of_all = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty());
+    let proxy = match trackers_by(s)? {
+        TrackersBy::AsPeers => of_all.map(|p| Proxy::parse(p).map_err(|e| anyhow!("the proxy in the settings: {e}"))).transpose()?,
+        TrackersBy::Directly => None,
+        TrackersBy::Proxy(theirs) => Some(theirs),
+    };
+    if let Some(proxy) = proxy {
         // As this client reads it: `httph` is the engine's own word, and a proxy of
         // the web is given names by whoever asks it anything.
-        let proxy = Proxy::parse(proxy).map_err(|e| anyhow!("the proxy in the settings: {e}"))?.address();
-        client = client.proxy(reqwest::Proxy::all(proxy).context("the proxy in the settings")?);
+        client = client.proxy(reqwest::Proxy::all(proxy.address()).context("the proxy in the settings")?);
     }
     client.build().context("making the web client")
 }
@@ -3882,6 +3901,34 @@ mod tests {
         assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Trackers are asked as everything else is with nothing said of them; from here,
+    /// or through a proxy of their own, where that is said: and feeds with them.
+    #[test]
+    fn trackers_are_asked_as_the_settings_say_apart_from_the_rest() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-proxies", std::process::id()));
+        let mut settings = Settings::load(&dir.join("settings.json"), &dir.join("downloads"));
+        let config = |settings: &Settings| client_config(settings, &dir, 0).map(|config| (config.proxy, config.trackers_by));
+        let proxy = |said: &str| Proxy::parse(said).unwrap();
+        assert_eq!(config(&settings).unwrap(), (None, TrackersBy::AsPeers));
+        // Trackers alone through a proxy, and everything else from here.
+        settings.proxy_trackers = Some(" socks5h://name:word@127.0.0.1:9050 ".to_owned());
+        let theirs = TrackersBy::Proxy(proxy("socks5h://name:word@127.0.0.1:9050"));
+        assert_eq!(config(&settings).unwrap(), (None, theirs.clone()));
+        assert!(web_client(&settings, None).is_ok());
+        // A proxy for the rest, and theirs still their own; or none for them at all.
+        settings.proxy = Some("http://127.0.0.1:8080".to_owned());
+        assert_eq!(config(&settings).unwrap(), (Some(proxy("http://127.0.0.1:8080")), theirs));
+        settings.proxy_trackers = Some("Direct".to_owned());
+        assert_eq!(config(&settings).unwrap(), (Some(proxy("http://127.0.0.1:8080")), TrackersBy::Directly));
+        settings.proxy_trackers = Some("  ".to_owned());
+        assert_eq!(config(&settings).unwrap().1, TrackersBy::AsPeers);
+        // One that cannot be gone through is said, and not gone around.
+        settings.proxy_trackers = Some("ftp://127.0.0.1:21".to_owned());
+        let why = config(&settings).unwrap_err().to_string();
+        assert!(why.contains("the proxy for trackers in the settings"), "{why}");
+        assert!(web_client(&settings, None).is_err() && settings.needs_restart(&Settings { proxy_trackers: None, ..settings.clone() }));
     }
 
     /// Where that is asked for, a file that is not all here goes by a name that says

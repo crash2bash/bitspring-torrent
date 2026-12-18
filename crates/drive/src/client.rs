@@ -62,6 +62,19 @@ use crate::{
     utp, webseed,
 };
 
+/// How trackers are asked ([`Config::trackers_by`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TrackersBy {
+    /// As peers are gone to: through the proxy they are gone to through
+    /// ([`Config::proxy`]), or from here where there is none.
+    #[default]
+    AsPeers,
+    /// From here, whatever peers are gone to through.
+    Directly,
+    /// Through this proxy, whatever peers are gone to through.
+    Proxy(Proxy),
+}
+
 /// How a client is set up.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -149,8 +162,9 @@ pub struct Config {
     /// changes it. Each torrent may have limits of its own besides ([`Add::limits`]).
     pub limits: SpeedLimits,
     /// A proxy (SOCKS5, or one of the web that takes us where it is asked to with
-    /// `CONNECT`) that everything we go to is gone to through: peers, trackers
-    /// over HTTP and HTTPS, web seeds. What cannot go through it is not gone to at
+    /// `CONNECT`) that everything we go to is gone to through: peers, web seeds, and
+    /// trackers over HTTP and HTTPS unless they are asked another way
+    /// ([`Config::trackers_by`]). What cannot go through it is not gone to at
     /// all: nobody over uTP or through a hole in a router, and no tracker over UDP,
     /// each of which would be told where we are, which is what a proxy is set to
     /// keep. What comes to us comes as ever, and the DHT, local discovery and the
@@ -160,6 +174,13 @@ pub struct Config {
     /// up (`socks5h`, `httph`), only by an address: where the name leads, on the proxy's side,
     /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
+    /// How trackers are asked, where that is not as peers are gone to: straight from
+    /// here though peers are gone to through a proxy, or through a proxy of their own
+    /// though peers are gone to from here or through another. The second is for where
+    /// trackers cannot be reached from here and peers can, who are then not slowed
+    /// by what the trackers are asked through. Through a proxy, whichever it is, a
+    /// tracker over UDP is not asked at all.
+    pub trackers_by: TrackersBy,
     /// The class all that goes between us and peers is marked with, if it is to be
     /// (DSCP, from 0 to [`crate::net::MOST_DSCP`]): for a router that is told to let
     /// such a class wait behind what cannot. Over TCP both ways, uTP, and what the
@@ -227,6 +248,7 @@ impl Default for Config {
             transport: Transport::default(),
             limits: SpeedLimits::default(),
             proxy: None,
+            trackers_by: TrackersBy::AsPeers,
             dscp: None,
             only_by: None,
             here_already: true,
@@ -587,6 +609,9 @@ struct Shared {
     lsd: Option<mpsc::Sender<lsd::Command>>,
     /// By what peers are gone to.
     going: Going,
+    /// The proxy trackers are asked through, if they are through one
+    /// ([`Config::trackers_by`]).
+    trackers_through: Option<Arc<Proxy>>,
     /// Where peers were gone to through holes, by any torrent: they all go by the one
     /// socket, and it is the place that is not to be sent to at every peer's word.
     holes: Mutex<Holes>,
@@ -980,7 +1005,8 @@ const FIRST_REDIAL: Duration = Duration::from_secs(60);
 /// so seldom that it is no use (`Dht::seen_at`).
 ///
 /// With everything gone to through a proxy it is the proxy that trackers and peers
-/// see, and the node speaks from here: their word is not taken at all then, which
+/// see, and the node speaks from here: their word is not taken at all then, nor
+/// where only the trackers or only the peers are gone to through one, which
 /// would make the node's number one of the proxy's address, and a mark set by
 /// whoever chose what to say, to be looked for among nodes where we are.
 fn for_the_node(believed: &[OwnAddress], through_a_proxy: bool) -> Option<Ipv4Addr> {
@@ -1725,6 +1751,12 @@ impl Client {
         // Through a proxy nobody is gone to over uTP, there being no way through it
         // for that; nor then through a hole in its router, which is made over uTP.
         let proxy = config.proxy.clone().map(Arc::new);
+        // And trackers through the same, or as they are asked apart from peers.
+        let trackers_through = match &config.trackers_by {
+            TrackersBy::AsPeers => proxy.clone(),
+            TrackersBy::Directly => None,
+            TrackersBy::Proxy(theirs) => Some(Arc::new(theirs.clone())),
+        };
         let going = Going {
             tcp: config.transport != Transport::Utp,
             utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(|socket| socket.dialer().with(udp6.as_ref())),
@@ -1771,6 +1803,7 @@ impl Client {
             dht_answers,
             lsd: to_the_network,
             going,
+            trackers_through,
             holes: Mutex::default(),
             in_the_open: Mutex::default(),
             limits,
@@ -1799,7 +1832,9 @@ impl Client {
                     let Some(shared) = shared.upgrade() else { return };
                     let Some(dht) = shared.dht.as_ref().filter(|dht| !dht.is_closed()) else { return };
                     let believed = shared.own().believed(shared.now());
-                    if let Some(ip) = for_the_node(&believed, shared.config.proxy.is_some()) {
+                    // What a tracker and peers say together, and either through a proxy.
+                    let hidden = shared.going.proxy.is_some() || shared.trackers_through.is_some();
+                    if let Some(ip) = for_the_node(&believed, hidden) {
                         let _ = dht.try_send(Command::SeenAt(ip));
                     }
                 }
@@ -2309,7 +2344,7 @@ impl Client {
         let found = move |peers| drop(found.try_send(Event::Found(peers)));
         let config = &self.shared.config;
         let way = Way {
-            proxy: self.shared.going.proxy.clone(),
+            proxy: self.shared.trackers_through.clone(),
             net: self.shared.going.net.clone(),
             local: config.local_trackers,
             trust: config.torrent.trust,

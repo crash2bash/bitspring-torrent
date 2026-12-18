@@ -189,6 +189,14 @@ pub struct Settings {
     /// or `http://…` for a proxy of the web that is asked to `CONNECT`. With `socks5h://`
     /// or `httph://` it is the proxy that looks names up, and nobody here is asked.
     pub proxy: Option<String>,
+    /// How trackers are asked, where that is not as everything else is: a proxy of
+    /// their own, written as [`Settings::proxy`] is, or `direct` for from here though
+    /// there is a proxy for the rest. Unset, they are asked through that one, if
+    /// there is one. Feeds and the addresses of .torrent files, which are as often as
+    /// not a tracker's own pages, are asked the way trackers are. For where trackers
+    /// cannot be reached from here and peers can: peers are then gone to from here,
+    /// as fast as that is. Through a proxy no tracker over UDP is asked.
+    pub proxy_trackers: Option<String>,
     /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
     /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,
     /// nobody can come and nothing is asked of the web; torrents go on when it is back.
@@ -271,6 +279,7 @@ impl Default for Settings {
             trackers_for_new: Vec::new(),
             skipped_names: Vec::new(),
             proxy: None,
+            proxy_trackers: None,
             network: None,
             encryption: Hiding::default(),
             anonymous: false,
@@ -361,6 +370,7 @@ impl Settings {
             || self.upload_slots_all != new.upload_slots_all
             || self.dscp != new.dscp
             || self.proxy != new.proxy
+            || self.proxy_trackers != new.proxy_trackers
             || self.network() != new.network()
             || self.preallocate != new.preallocate
             || self.mark_unfinished != new.mark_unfinished
