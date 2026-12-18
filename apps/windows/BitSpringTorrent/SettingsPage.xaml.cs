@@ -385,6 +385,32 @@ public sealed partial class SettingsPage : UserControl
             model.Change(st => st with { Proxy = v.Length == 0 ? null : v });
         };
         Add(Card("", S.T("settings.proxy"), S.T("settings.proxyHint"), proxy));
+        // How trackers are asked: as all else, from here, or through a proxy of their own,
+        // whose address is said to the engine once it is typed.
+        string[] ways = ["same", "direct", "own"];
+        var via = Format.TrackersVia(s.ProxyTrackers);
+        var theirs = new TextBox
+        {
+            Text = via == "own" ? s.ProxyTrackers!.Trim() : "", Width = 260, PlaceholderText = "socks5://host:port",
+            Header = S.T("settings.proxyTrackersAddress"), HorizontalAlignment = HorizontalAlignment.Right,
+            Visibility = via == "own" ? Visibility.Visible : Visibility.Collapsed,
+        };
+        var how = new ComboBox { MinWidth = 280 };
+        foreach (var name in ways) how.Items.Add(S.T($"settings.proxyTrackers.{name}"));
+        how.SelectedIndex = Array.IndexOf(ways, via);
+        void Say()
+        {
+            var way = how.SelectedIndex >= 0 ? ways[how.SelectedIndex] : "same";
+            var address = theirs.Text;
+            model.Change(st => st with { ProxyTrackers = Format.ProxyTrackers(way, address, st.ProxyTrackers) });
+        }
+        how.SelectionChanged += (_, _) =>
+        {
+            theirs.Visibility = how.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
+            Say();
+        };
+        theirs.LostFocus += (_, _) => Say();
+        Add(Card("\uE71B", S.T("settings.proxyTrackers"), S.T("settings.proxyTrackersHint"), how, theirs));
         var network = new TextBox { Text = s.Network ?? "", Width = 260, PlaceholderText = "Wi-Fi, Ethernet 2" };
         network.LostFocus += (_, _) =>
         {

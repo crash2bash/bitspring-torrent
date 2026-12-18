@@ -7,6 +7,21 @@ namespace BitSpringTorrent.Core;
 /// torrent client show them.</summary>
 public static class Format
 {
+    /// <summary>How trackers are asked, by the setting for it: <c>same</c> (as everything
+    /// else), <c>direct</c>, or <c>own</c> (through a proxy of their own).</summary>
+    public static string TrackersVia(string? proxyTrackers) =>
+        string.IsNullOrWhiteSpace(proxyTrackers) ? "same" : proxyTrackers.Trim() == "direct" ? "direct" : "own";
+
+    /// <summary>The setting for how trackers are asked, from the way chosen and the address
+    /// typed for a proxy of their own. With that way chosen and no address yet, it stays
+    /// as it <paramref name="was"/>: there is nothing to say to the engine till one is typed.</summary>
+    public static string? ProxyTrackers(string way, string address, string? was) => way switch
+    {
+        "direct" => "direct",
+        "own" => address.Trim().Length > 0 ? address.Trim() : was,
+        _ => null,
+    };
+
     /// <summary>What was typed a line under another, as a list: each line without the
     /// spaces around it, and none of the empty ones, unless they are <paramref name="kept"/>:
     /// then one empty line stays between two that are not (the tiers of trackers).</summary>

@@ -105,6 +105,8 @@ public sealed class EngineTests(EngineFixture engine)
         m.Change(s => s with { SeededThen = "super_seed" });
         m.Change(s => s with { Preallocate = true });
         m.Change(s => s with { MarkUnfinished = true });
+        m.Change(s => s with { ProxyTrackers = "direct" });
+        m.Change(s => s with { ProxyTrackers = "socks5h://name:word@127.0.0.1:1080" });
         m.Change(s => s with { UploadSlotsAll = 20 });
         m.Change(s => s with { Dscp = 8 });
         m.Change(s => s with { TrackersForNew = ["udp://one.example:6969/announce", "", "http://two.example/announce"] });
@@ -116,6 +118,7 @@ public sealed class EngineTests(EngineFixture engine)
         Assert.Equal(new Slow { Download = 5 * 1024, Upload = 2 * 1024, Secs = 90 }, now.Slow);
         Assert.Equal((20, 8), (now.UploadSlotsAll, now.Dscp));
         Assert.True(now.MarkUnfinished);
+        Assert.Equal("socks5h://name:word@127.0.0.1:1080", now.ProxyTrackers);
         Assert.Equal(["udp://one.example:6969/announce", "", "http://two.example/announce"], now.TrackersForNew);
         Assert.Equal(["*.lnk", "Thumbs.db"], now.SkippedNames);
         // What the window shows is what the engine has, and those of the network wait for a restart.
@@ -162,6 +165,7 @@ public sealed class EngineTests(EngineFixture engine)
         Assert.Equal(("preferred", "stop", null, null), (m.Settings!.Encryption, m.Settings.SeededThen, m.Settings.IpFilter, m.Settings.Slow));
         Assert.Equal((null, null, 0, 0), (m.Settings.UploadSlotsAll, m.Settings.Dscp, m.Settings.TrackersForNew.Count, m.Settings.SkippedNames.Count));
         Assert.False(m.Settings.MarkUnfinished);
+        Assert.Null(m.Settings.ProxyTrackers);
         Assert.False(m.RestartPending);
     }
 

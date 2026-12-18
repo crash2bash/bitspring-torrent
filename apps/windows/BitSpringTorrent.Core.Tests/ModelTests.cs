@@ -241,6 +241,22 @@ public sealed class AddFlowTests
     }
 
     [Fact]
+    public void Trackers_are_asked_as_all_else_or_from_here_or_through_a_proxy_of_their_own()
+    {
+        Assert.Equal("same", Format.TrackersVia(null));
+        Assert.Equal("same", Format.TrackersVia("  "));
+        Assert.Equal("direct", Format.TrackersVia(" direct "));
+        Assert.Equal("own", Format.TrackersVia("socks5://127.0.0.1:1080"));
+
+        Assert.Null(Format.ProxyTrackers("same", "http://proxy.example:8080", "direct"));
+        Assert.Equal("direct", Format.ProxyTrackers("direct", "", null));
+        Assert.Equal("http://proxy.example:8080", Format.ProxyTrackers("own", " http://proxy.example:8080 ", "direct"));
+        // Their own proxy chosen and no address typed yet: as it was.
+        Assert.Equal("direct", Format.ProxyTrackers("own", " ", "direct"));
+        Assert.Null(Format.ProxyTrackers("own", "", null));
+    }
+
+    [Fact]
     public void Lines_typed_one_under_another_are_a_list()
     {
         Assert.Equal(["*.lnk", "Thumbs.db"], Format.Lines("  *.lnk \r\n\r\n Thumbs.db\n\n"));
