@@ -160,6 +160,8 @@ pub(crate) struct Way {
     pub seen: Option<Arc<dyn Fn(IpAddr) + Send + Sync>>,
     /// When what can wait is asked, where that is together with what else can.
     pub beat: Beat,
+    /// A tracker is not told what client asks it ([`crate::Config::nameless`]).
+    pub nameless: bool,
 }
 
 /// What of a torrent's tiers of trackers is asked (BEP 12). As it is unless said
@@ -327,7 +329,8 @@ async fn over_http(
     // A tracker that has moved is followed, and not for ever.
     for _ in 0..3 {
         let parsed = HttpUrl::parse(&url).ok_or_else(|| not_asked(NO_ADDRESS))?;
-        let request = tracker::http_request(&parsed, announce, tracker_id, AGENT);
+        let agent = if way.nameless { "" } else { AGENT };
+        let request = tracker::http_request(&parsed, announce, tracker_id, agent);
         let bytes = fetch(&parsed, &request, tls, way).await?;
         // One that took us in and hung up has said nothing, which is not the same
         // as having said what a tracker does not.

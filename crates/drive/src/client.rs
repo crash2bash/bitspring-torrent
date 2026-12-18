@@ -159,6 +159,14 @@ pub struct Config {
     /// no time on the network, and on some disks no room. Not of a torrent that has
     /// to do with nobody ([`Add::quiet`]), nor of one that had files ([`Add::had`]).
     pub here_already: bool,
+    /// The client does not say what it is. Its name among peers is letters and
+    /// digits that are nobody's mark, where it is a client's mark and its version
+    /// and then such letters; peers are not told what it is called and which
+    /// version it is when the two greet each other; a tracker or a web server asked
+    /// over HTTP is not told what asks it; nor are the nodes of the DHT. What it does is what it does: who
+    /// watches how a client behaves may know it by that. And a tracker that lets in
+    /// only the clients it knows by name will not let this one in.
+    pub nameless: bool,
     /// Those kept out from the first: nobody is gone to at such an address, and
     /// nobody that comes from one is heard. Others are said while the client runs
     /// ([`Client::keep_out`]).
@@ -189,6 +197,7 @@ impl Default for Config {
             only_by: None,
             here_already: true,
             kept_out: Arc::default(),
+            nameless: false,
         }
     }
 }
@@ -1473,7 +1482,14 @@ fn apart(info: &Info, chosen: &Wanted) -> Vec<bool> {
 }
 
 impl Client {
-    pub async fn start(config: Config) -> io::Result<Client> {
+    pub async fn start(mut config: Config) -> io::Result<Client> {
+        // One that does not say what it is, is called nothing where peers greet.
+        if config.nameless {
+            config.torrent.client.clear();
+            if let Some(dht) = &mut config.dht {
+                dht.nameless = true;
+            }
+        }
         // Nobody could be gone to at all: said now, and not found out of every peer.
         if config.proxy.is_some() && config.transport == Transport::Utp {
             let why = "peers are to be gone to over uTP alone, and through a proxy, which has no way over uTP";
@@ -1506,7 +1522,14 @@ impl Client {
             let byte = if at < 8 { random[at] } else { more[at - 8] };
             b"0123456789abcdefghijklmnopqrstuvwxyz"[(byte % 36) as usize]
         });
-        let peer_id = PeerId::ours(*b"BS", *b"0200", random);
+        let peer_id = match config.nameless {
+            false => PeerId::ours(*b"BS", *b"0200", random),
+            // Nobody's mark: letters and digits all through.
+            true => PeerId(std::array::from_fn(|at| match at {
+                0..12 => random[at],
+                _ => b"0123456789abcdefghijklmnopqrstuvwxyz"[(chance() % 36) as usize],
+            })),
+        };
         let torrents: Arc<Mutex<HashMap<[u8; 20], mpsc::Sender<Event>>>> = Arc::default();
         // The node of the DHT is at the same port, over UDP: a peer is told of the one
         // port, and a router that lets the one through lets the other. uTP goes by the
@@ -2117,6 +2140,7 @@ impl Client {
             trust: config.torrent.trust,
             tiers: config.tracker_tiers,
             beat: self.shared.beat.clone(),
+            nameless: config.nameless,
             seen: Some(Arc::new({
                 let shared = self.shared.clone();
                 move |ip| shared.own().tracker(ip, shared.now())
@@ -4824,12 +4848,12 @@ impl Running {
             let key = PeerKey(self.next_key);
             self.next_key += 1;
             let (url, trust) = (seed.url.clone(), self.shared.config.torrent.trust);
-            let nearby = self.shared.config.nearby_web_seeds;
+            let (nearby, nameless) = (self.shared.config.nearby_web_seeds, self.shared.config.nameless);
             let (proxy, net) = (self.shared.going.proxy.clone(), self.shared.going.net.clone());
             let wrap = move |what| Event::Peer(key, what);
             let limits = self.limits.clone();
             let line = webseed::run(
-                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy, net },
+                webseed::Seed { url, info: whole.info.clone(), trust, nearby, secret, limits, proxy, net, nameless },
                 TO_WRITE,
                 self.events.clone(),
                 wrap,

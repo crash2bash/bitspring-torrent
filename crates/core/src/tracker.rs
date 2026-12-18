@@ -249,9 +249,11 @@ pub fn http_request(url: &HttpUrl<'_>, announce: &Announce, tracker_id: Option<&
     }
     // Many a tracker's address has something asked in it already: a passkey.
     let joint = if url.path.contains('?') { '&' } else { '?' };
+    // One that does not say what it is says nothing, and not that it is nothing.
     let agent: String = agent.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    let agent = if agent.trim().is_empty() { String::new() } else { format!("User-Agent: {agent}\r\n") };
     format!(
-        "GET {}{joint}{query} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {agent}\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        "GET {}{joint}{query} HTTP/1.1\r\nHost: {}\r\n{agent}Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
         url.path,
         url.host_line(),
     )
@@ -586,6 +588,10 @@ mod tests {
         assert!(request.contains("&key=0000BEEF&trackerid=id%201 HTTP/1.1\r\n"), "{request}");
         assert!(!request.contains("event="));
         assert!(request.contains("User-Agent: BitSpring\r\n"), "a line cannot be added by a name: {request}");
+        // One that does not say what it is has no such line at all.
+        let request = http_request(&url, &quiet, None, "");
+        let request = text(&request);
+        assert!(!request.contains("User-Agent") && request.contains("HTTP/1.1\r\nHost: tracker.example\r\nAccept-"));
         for (event, word) in [(Event::Completed, "completed"), (Event::Stopped, "stopped"), (Event::Paused, "paused")] {
             let request = http_request(&url, &Announce { event, ..told() }, None, "x");
             assert!(text(&request).contains(&format!("&event={word} HTTP/1.1")));

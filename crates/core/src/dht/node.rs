@@ -82,11 +82,13 @@ pub struct Config {
     /// Ask, and answer nothing: for one that cannot be reached from outside, or that is
     /// to spend little (BEP 43).
     pub read_only: bool,
+    /// What client the node is of is not said in what it sends.
+    pub nameless: bool,
 }
 
 impl Default for Config {
     fn default() -> Config {
-        Config { trust: Trust::default(), one_per_address: true, read_only: false }
+        Config { trust: Trust::default(), one_per_address: true, read_only: false, nameless: false }
     }
 }
 
@@ -378,6 +380,7 @@ impl Dht {
         let mut transaction = [high, low, 0, 0, 0, 0, 0, 0];
         transaction[2..].copy_from_slice(&check);
         let packet = krpc::question(&transaction, self.table.own(), query, self.config.read_only);
+        let packet = if self.config.nameless { krpc::unnamed(packet) } else { packet };
         self.out.push_back(Output::Send { to: SocketAddr::V4(to), packet });
         true
     }
@@ -734,6 +737,7 @@ impl Dht {
         // than its question, and may be asked for in the name of somebody else.
         let Some(left) = self.allowance.checked_sub(packet.len() as u64) else { return };
         self.allowance = left;
+        let packet = if self.config.nameless { krpc::unnamed(packet) } else { packet };
         self.out.push_back(Output::Send { to, packet });
         // The asker may be a node worth knowing. Its word for that is not taken: it is
         // asked in its turn, a few at a time, and counted among the nodes known if it

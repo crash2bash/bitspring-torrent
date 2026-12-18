@@ -64,6 +64,8 @@
 //! hand and `--unban ADDR` lets it in again (all saved). How many ranges are kept out is
 //! printed at the start. `--encryption preferred|required|off` is whether what goes
 //! between peers and us is hidden (saved; it holds from the next start).
+//! `--anonymous on|off` is whether the engine keeps to itself what client it is (saved; it
+//! holds from the next start).
 //! `--connections N` is how many peers all the torrents have together and `--upload-slots
 //! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
 //! number of either; saved; they hold from the next start).
@@ -140,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
     let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
+    let mut anonymous = None;
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -184,6 +187,7 @@ async fn main() -> anyhow::Result<()> {
             }
             "--active-seeds" => active_seeds = Some(args.next().context("--active-seeds needs a number")?.parse().context("--active-seeds needs a number")?),
             "--active-all" => active_all = Some(args.next().context("--active-all needs a number")?.parse().context("--active-all needs a number")?),
+            "--anonymous" => anonymous = Some(on_off(args.next(), "--anonymous")?),
             "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
             "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
             "--trackers" => show_trackers = true,
@@ -302,13 +306,16 @@ async fn main() -> anyhow::Result<()> {
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
     }
-    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() || active_seeds.is_some() || active_all.is_some() {
+    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() || active_seeds.is_some() || active_all.is_some() || anonymous.is_some() {
         let mut settings = engine.settings();
         if let Some(file) = ip_filter {
             settings.ip_filter = file;
         }
         if let Some(hiding) = encryption {
             settings.encryption = hiding;
+        }
+        if let Some(on) = anonymous {
+            settings.anonymous = on;
         }
         if let Some(n) = active_seeds {
             settings.active_uploads = Some(n).filter(|&n| n > 0);

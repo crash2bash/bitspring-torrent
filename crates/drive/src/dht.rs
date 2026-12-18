@@ -57,11 +57,14 @@ pub struct DhtConfig {
     pub one_per_address: bool,
     /// Ask, and answer nothing.
     pub read_only: bool,
+    /// What client the node is of is not said in what it sends: so of a client that
+    /// does not say what it is ([`crate::Config::nameless`]), whatever is said here.
+    pub nameless: bool,
 }
 
 impl Default for DhtConfig {
     fn default() -> DhtConfig {
-        DhtConfig { routers: Vec::new(), state: None, one_per_address: true, read_only: false }
+        DhtConfig { routers: Vec::new(), state: None, one_per_address: true, read_only: false, nameless: false }
     }
 }
 
@@ -231,7 +234,8 @@ async fn run(
 ) {
     let began = Instant::now();
     let now = || Time::from_micros(began.elapsed().as_micros() as u64);
-    let core = dht::Config { trust, one_per_address: config.one_per_address, read_only: config.read_only };
+    let (one_per_address, read_only, nameless) = (config.one_per_address, config.read_only, config.nameless);
+    let core = dht::Config { trust, one_per_address, read_only, nameless };
     let mut dht = Dht::new(id, secret, core, now());
     // A file may say anything: where it says nodes were is weighed as a stranger's word.
     for node in nodes.into_iter().filter(|node| trust.worth_going(*node, Some(node.ip()))) {

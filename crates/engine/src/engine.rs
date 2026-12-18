@@ -2587,6 +2587,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
             Hiding::Required => Encryption::Required,
             Hiding::Off => Encryption::Off,
         },
+        nameless: s.anonymous,
         proxy,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
@@ -2629,7 +2630,12 @@ impl reqwest::dns::Resolve for WhileThere {
 /// What feeds and the addresses of .torrent files are asked through: the proxy of the
 /// settings, if there is one, and by `network` and no other, if one is given.
 fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Client> {
-    let mut client = reqwest::Client::builder().user_agent(CLIENT_NAME);
+    let mut client = reqwest::Client::builder();
+    // Nor is a feed, or wherever a torrent's file is, told what asks it by one that
+    // keeps to itself what it is.
+    if !s.anonymous {
+        client = client.user_agent(CLIENT_NAME);
+    }
     if let Some(name) = network {
         // A name is asked after only while that network is there, looked at each time
         // one is: the first, and whichever an answer sends us on to.

@@ -123,6 +123,11 @@ pub struct Settings {
     /// What goes between peers and us is hidden: with whoever will, with everybody or
     /// nobody, or not at all.
     pub encryption: Hiding,
+    /// The engine does not say what client it is: not to peers, by its name among
+    /// them and where the two greet each other, and not to the trackers and web
+    /// servers it asks. A tracker that lets in only the clients it knows by name will
+    /// not let it in.
+    pub anonymous: bool,
     /// A list of addresses to have nothing to do with, kept by somebody else (a
     /// "blocklist"): a file of ranges of addresses, as PeerGuardian wrote them (`.p2p`),
     /// as eMule did (`.dat`), or a range, an address or a network to a line. Nobody at
@@ -173,6 +178,7 @@ impl Default for Settings {
             proxy: None,
             network: None,
             encryption: Hiding::default(),
+            anonymous: false,
             ip_filter: None,
             banned: Vec::new(),
             video_player: None,
@@ -265,6 +271,7 @@ impl Settings {
             || self.proxy != new.proxy
             || self.network() != new.network()
             || self.encryption != new.encryption
+            || self.anonymous != new.anonymous
     }
 
     /// The one network everything goes by, if one is named.

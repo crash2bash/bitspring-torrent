@@ -222,7 +222,7 @@ impl Fetch {
         self.peers.insert(key, Peer { since: now, ..Peer::default() });
         let ours = ExtendedHandshake {
             m: vec![(UT_METADATA.to_owned(), OUR_ID)],
-            client: Some(self.client.clone()),
+            client: Some(self.client.clone()).filter(|called| !called.is_empty()),
             listen_port: self.listen_port,
             ..ExtendedHandshake::default()
         };

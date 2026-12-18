@@ -263,9 +263,41 @@ fn compact(addr: &SocketAddr) -> Vec<u8> {
     if v4.is_empty() { v6 } else { v4 }
 }
 
+/// A packet of ours, without what says what we are: for a node that keeps that to
+/// itself. That is said right before the last thing a packet says, which is what kind
+/// of packet it is, a letter long: so it is taken out of where it is, and the packet is
+/// as one that never had it.
+pub fn unnamed(mut packet: Vec<u8>) -> Vec<u8> {
+    const KIND: usize = b"1:y1:qe".len();
+    let named = [b"1:v", VERSION.len().to_string().as_bytes(), b":", VERSION].concat();
+    if let Some(from) = packet.len().checked_sub(named.len() + KIND)
+        && packet[from..from + named.len()] == named[..]
+        && packet[from + named.len()..].starts_with(b"1:y1:")
+    {
+        packet.drain(from..from + named.len());
+    }
+    packet
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_packet_without_what_we_are_is_the_same_packet_with_that_not_in_it() {
+        let asked = question(b"ab", &US, &Query::Ping, true);
+        let said = answer(b"ab", &Reply { id: US, ..Reply::default() }, "1.2.3.4:5".parse().unwrap(), false);
+        let refused = error(b"ab", PROTOCOL, "no");
+        for packet in [asked, said, refused] {
+            let read = decode(&packet).unwrap();
+            let without = unnamed(packet.clone());
+            assert_eq!(without.len() + b"1:v4:".len() + VERSION.len(), packet.len());
+            assert!(!without.windows(2).any(|two| two == b"BS"));
+            let again = decode(&without).unwrap();
+            assert_eq!((&again.transaction, &again.body), (&read.transaction, &read.body));
+            assert_eq!(unnamed(without.clone()), without);
+        }
+    }
 
     const US: NodeId = *b"abcdefghij0123456789";
     const THEM: NodeId = *b"mnopqrstuvwxyz123456";

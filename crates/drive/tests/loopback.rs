@@ -1361,7 +1361,7 @@ async fn a_torrent_with_no_tracker_is_found_through_the_dht() {
     // Four nodes, all on this machine: the first is the one the others begin from, and
     // keeps what it comes to know in a file. Nothing outside is asked.
     let on_this_machine =
-        |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, read_only: false };
+        |routers: Vec<String>, state| DhtConfig { routers, state, one_per_address: false, ..DhtConfig::default() };
     let kept = seed_dir.join("state").join("dht.nodes");
     let seeding = client_with(Some(on_this_machine(Vec::new(), Some(kept.clone())))).await;
     assert_eq!((seeding.dht_nodes(), client().await.dht_nodes()), (Some(0), None));
@@ -4524,4 +4524,62 @@ async fn the_places_among_the_peers_of_all_the_torrents_are_evened_out_between_t
     for dir in dirs.into_iter().chain([leech_dir]) {
         let _ = fs::remove_dir_all(dir);
     }
+}
+
+/// A client that does not say what it is: a peer knows it by no client's mark and is
+/// not told what it is called, and a tracker is not told what asks it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_say_what_it_is_is_known_to_a_peer_and_a_tracker_by_no_name() {
+    let (seed_dir, leech_dir) = (scratch("nameless-seed"), scratch("nameless-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 21))];
+    // A tracker that keeps what it was asked, as it was asked.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tracker = format!("http://127.0.0.1:{}/announce", listener.local_addr().unwrap().port());
+    let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+    let kept = asked.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let mut request = vec![0; 4096];
+            let length = stream.read(&mut request).await.unwrap_or(0);
+            kept.lock().unwrap().push(String::from_utf8_lossy(&request[..length]).into_owned());
+            let body = b"d8:intervali1800e5:peers0:e";
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&[head.as_bytes(), body].concat()).await;
+        }
+    });
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[&[tracker]]);
+    let trust = Trust { this_machine: true };
+    let config = || Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        torrent: torrent_core::torrent::Config { trust, ..Default::default() },
+        local_trackers: true,
+        ..Config::default()
+    };
+    let seeding = started(config()).await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+    let leeching = started(Config { nameless: true, ..config() }).await;
+    assert!(leeching.peer_id().client().is_none() && leeching.peer_id().0.iter().all(u8::is_ascii_alphanumeric));
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    leech.set_limits(SpeedLimits::of(512 * 1024, 0));
+    leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+    until(&mut leech, |stats| stats.downloaded > 0).await;
+    // Each as the other sees it: the one by its name, the other by none.
+    let theirs = seed.peers().await.unwrap();
+    assert_eq!(theirs.len(), 1);
+    assert_eq!((theirs[0].client.as_deref(), theirs[0].id), (None, leeching.peer_id()));
+    let ours = leech.peers().await.unwrap();
+    assert!(ours[0].client.as_deref().is_some_and(|called| called.starts_with("BitSpring")), "{:?}", ours[0].client);
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    let asked = asked.lock().unwrap().clone();
+    let (named, unnamed): (Vec<&String>, Vec<&String>) =
+        asked.iter().partition(|request| request.contains("User-Agent:"));
+    assert!(!named.is_empty() && !unnamed.is_empty(), "{asked:?}");
+    assert!(named.iter().all(|request| request.contains("peer_id=-BS")), "{named:?}");
+    assert!(unnamed.iter().all(|request| !request.contains("peer_id=-BS") && !request.contains("BitSpring")));
+    let _ = fs::remove_dir_all(seed_dir);
+    let _ = fs::remove_dir_all(leech_dir);
 }

@@ -75,6 +75,13 @@ has more peers than it and one to spare, which parts from the peer of its own th
 nothing comes from and nothing goes to, a peer a second: the places are evened out
 between the torrents that want them, and are nobody's for having been there first.
 
+**The client need not say what it is.** With `Config::nameless` its name among peers
+is letters and digits that are nobody's mark, peers are not told what it is called
+when the two greet each other, and a tracker or a web server asked over HTTP is not
+told what asks it. It is what the client says of itself that is kept back: who
+watches what a client does may know it by that, and a tracker that lets in only the
+clients it knows by name will not let this one in.
+
 **Who a tracker over HTTPS is, is the system's to say.** Its certificate is checked by
 the store of authorities and the rules of the system we run on, as a browser on it would,
 and not by a list carried along. A tracker asked in secret that sends us on to plain HTTP

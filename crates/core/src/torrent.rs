@@ -254,7 +254,7 @@ pub struct Config {
     pub keep_alive: Duration,
     /// A peer that has sent nothing at all for this long is gone, whatever its socket says.
     pub dead_after: Duration,
-    /// What we are called, in the extended handshake.
+    /// What we are called, in the extended handshake: nothing, and it is not said.
     pub client: String,
     /// The port peers reach us at, which those we went to have no other way to know.
     pub listen_port: Option<u16>,
@@ -1001,7 +1001,8 @@ impl Torrent {
         m.push((LT_UPLOAD_ONLY.to_owned(), UPLOAD_ONLY_ID));
         ExtendedHandshake {
             m,
-            client: Some(self.config.client.clone()),
+            // One that is called nothing does not say what it is called.
+            client: Some(self.config.client.clone()).filter(|called| !called.is_empty()),
             listen_port: self.config.listen_port,
             request_queue: Some(self.config.request_queue),
             metadata_size: self.config.description.as_ref().and_then(|info| u32::try_from(info.len()).ok()),
