@@ -339,12 +339,12 @@ function trackersOf(id: string): MockTracker[] {
     const ago = (secs: number) => Math.round(now / 1000) - secs;
     // A tier of two addresses of one tracker (the second in reserve), and three tiers of one.
     list = [
-      { url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, current: true, status: "working", message: null, peers: 200, seeders: 298, leechers: 107, last_at: ago(412), next_at: now + 3291_000 },
-      { url: "udp://open.tracker.cl:1337/announce", tier: 0, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(1395), next_at: now + 405_000 },
-      { url: "https://tracker.example.org/announce?passkey=4f2a", tier: 1, status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, last_at: ago(31), next_at: now + 49_000 },
-      { url: "udp://explodie.org:6969/announce", tier: 2, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, last_at: ago(95), next_at: now + 2005_000 },
-      { url: "wss://tracker.btorrent.xyz/", tier: 3, status: "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
-      { url: "http://192.168.1.1/announce", tier: 4, status: "refused", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: 0 },
+      { url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, current: true, status: "working", message: null, peers: 200, seeders: 298, leechers: 107, downloaded: 4812, last_at: ago(412), next_at: now + 3291_000 },
+      { url: "udp://open.tracker.cl:1337/announce", tier: 0, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, downloaded: null, last_at: ago(1395), next_at: now + 405_000 },
+      { url: "https://tracker.example.org/announce?passkey=4f2a", tier: 1, status: "failed", message: "error sending request: client error (Connect): dns error: failed to lookup address information", peers: null, seeders: null, leechers: null, downloaded: null, last_at: ago(31), next_at: now + 49_000 },
+      { url: "udp://explodie.org:6969/announce", tier: 2, status: "working", message: null, peers: 50, seeders: 53, leechers: 25, downloaded: 1377, last_at: ago(95), next_at: now + 2005_000 },
+      { url: "wss://tracker.btorrent.xyz/", tier: 3, status: "unsupported", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: 0 },
+      { url: "http://192.168.1.1/announce", tier: 4, status: "refused", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: 0 },
     ];
     trackerLists.set(id, list);
   }
@@ -644,7 +644,7 @@ export const mock: Api = {
       }
       if (list.some((r) => r.url === line)) continue;
       const known = /^(https?|udp):/.test(line);
-      list.push({ url: line, tier, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, last_at: null, next_at: Date.now() + 1500 });
+      list.push({ url: line, tier, status: known ? "waiting" : "unsupported", message: null, peers: null, seeders: null, leechers: null, downloaded: null, last_at: null, next_at: Date.now() + 1500 });
       added++;
       inTier++;
     }

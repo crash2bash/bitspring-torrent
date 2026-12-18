@@ -441,8 +441,8 @@
           <label class="check"><input type="checkbox" bind:checked={s.announce_every_tier} /><span>{t("settings.everyTier")}<small>{t("settings.everyTierHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.utp} /><span>{t("settings.utp")}<small>{t("settings.utpHint")}</small></span></label>
           <div class="row">
-            <label for="set-proxy">{t("settings.proxy")}</label>
-            <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" />
+            <label for="set-proxy" title={t("settings.proxyHint")}>{t("settings.proxy")}</label>
+            <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" autocapitalize="off" title={t("settings.proxyHint")} />
           </div>
           <div class="row">
             <label for="set-network" title={t("settings.networkHint")}>{t("settings.network")}</label>

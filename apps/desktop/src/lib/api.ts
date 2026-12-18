@@ -329,6 +329,9 @@ export interface TrackerEntry {
   /** How many peers it knows of with the whole torrent, and without. */
   seeders: number | null;
   leechers: number | null;
+  /** How many times the torrent was fetched whole, by its count: known of one that was asked
+   *  how the swarm stands, and said. */
+  downloaded: number | null;
   /** When it last answered or failed to, seconds since 1970. */
   last_at: number | null;
   /** In how many seconds it is asked again. */
