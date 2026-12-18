@@ -304,8 +304,13 @@ impl Engine {
         let settings_file = paths.state.join("settings.json");
         let mut settings = Settings::load(&settings_file, &paths.default_downloads);
         if let Some(settle) = settle {
+            // Kept if it changed anything: a file that could not be read, or says
+            // what a later engine understands, is not written over for nothing.
+            let were = settings.clone();
             settle(&mut settings);
-            settings.save(&settings_file)?;
+            if settings != were {
+                settings.save(&settings_file)?;
+            }
         }
         // The set of speed limits the clock says holds now is the one to start with.
         let mut clock = Followed::default();

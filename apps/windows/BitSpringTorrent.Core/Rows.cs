@@ -7,13 +7,17 @@ public static class Filters
 {
     public static readonly Filter[] All = Enum.GetValues<Filter>();
 
+    /// One that has everything and waits its turn to seed: complete, and no download.
+    static bool WaitsToSeed(TorrentSummary t) =>
+        t.State == TorrentState.Queued && t.TotalBytes > 0 && t.ProgressBytes >= t.TotalBytes;
+
     public static bool Matches(this Filter f, TorrentSummary t) => f switch
     {
         Filter.All => true,
         // Those waiting their turn are downloads too: they start by themselves.
-        Filter.Downloading => t.State is TorrentState.Downloading or TorrentState.Checking or TorrentState.Queued,
+        Filter.Downloading => t.State is TorrentState.Downloading or TorrentState.Checking || (t.State == TorrentState.Queued && !WaitsToSeed(t)),
         // "Completed" is about the data, not the activity: a seeding torrent is complete too.
-        Filter.Completed => t.State is TorrentState.Completed or TorrentState.Seeding,
+        Filter.Completed => t.State is TorrentState.Completed or TorrentState.Seeding || WaitsToSeed(t),
         Filter.Seeding => t.State == TorrentState.Seeding,
         Filter.Paused => t.State == TorrentState.Paused,
         Filter.Error => t.State == TorrentState.Error,

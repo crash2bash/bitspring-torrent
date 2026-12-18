@@ -498,6 +498,12 @@ impl Mux {
     /// not again until whatever else there is has been seen to, since it is this task
     /// that reads what comes too. What it did not take is as one lost on the way.
     async fn send(&mut self, to: SocketAddr) -> bool {
+        // Nothing goes to one that is kept out: not what was still to arrive of a
+        // connection that was let go, said again until it does, and not that there
+        // is none. It is as lost on the way.
+        if self.out(to) {
+            return true;
+        }
         // A socket of the newer kind of address goes to an older one by its newer name.
         let to = match to {
             SocketAddr::V4(older) if self.newer => SocketAddr::new(older.ip().to_ipv6_mapped().into(), older.port()),
@@ -515,6 +521,11 @@ impl Mux {
         }
     }
 
+    /// Whether uTP is not spoken to whoever is there.
+    fn out(&self, there: SocketAddr) -> bool {
+        self.kept_out.as_ref().is_some_and(|out| out.borrow().has(there.ip()))
+    }
+
     async fn packet(&mut self, bytes: &[u8], from: SocketAddr) {
         let Some(packet) = Packet::read(bytes) else {
             if let Some(others) = &self.others
@@ -524,7 +535,7 @@ impl Mux {
             }
             return;
         };
-        if !self.speaks || self.kept_out.as_ref().is_some_and(|out| out.borrow().has(from.ip())) {
+        if !self.speaks || self.out(from) {
             return;
         }
         let now = self.now();
@@ -664,6 +675,7 @@ impl Mux {
     /// Nobody has this connection any more. What was written to it and has not got
     /// there is given a while to; then the other end is told, and it is forgotten.
     async fn dropped(&mut self, key: Key, shared: &Arc<Shared>) {
+        let out = self.out(key.0);
         let Some(conn) = self.conns.get_mut(&key).filter(|conn| Arc::ptr_eq(&conn.shared, shared)) else { return };
         let now = Time::from_micros(self.began.elapsed().as_micros() as u64);
         let waits = {
@@ -674,7 +686,8 @@ impl Mux {
             }
             waits
         };
-        if waits {
+        // What one that is kept out has not had, it is not to have: nothing is waited for.
+        if waits && !out {
             conn.left = Some(now + LEFT_TO_ARRIVE);
             self.flush(key).await;
         } else {

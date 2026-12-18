@@ -27,15 +27,17 @@ export type Filter = "all" | "downloading" | "seeding" | "completed" | "paused" 
 export const FILTERS: Filter[] = ["all", "downloading", "seeding", "completed", "paused", "error"];
 
 export function matches(t: TorrentSummary, filter: Filter): boolean {
+  // One that has everything and waits its turn to seed: complete, and no download.
+  const waitsToSeed = t.state === "queued" && t.total_bytes > 0 && t.progress_bytes >= t.total_bytes;
   switch (filter) {
     case "all":
       return true;
     // Those waiting their turn are downloads too: they start by themselves.
     case "downloading":
-      return t.state === "downloading" || t.state === "checking" || t.state === "queued";
+      return t.state === "downloading" || t.state === "checking" || (t.state === "queued" && !waitsToSeed);
     // "Completed" is about the data, not the activity: a seeding torrent is complete too.
     case "completed":
-      return t.state === "completed" || t.state === "seeding";
+      return t.state === "completed" || t.state === "seeding" || waitsToSeed;
     default:
       return t.state === filter;
   }

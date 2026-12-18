@@ -23,12 +23,14 @@ public enum Filter: String, CaseIterable, Sendable {
     case all, downloading, seeding, completed, paused, error
 
     public func matches(_ t: TorrentSummary) -> Bool {
-        switch self {
+        // One that has everything and waits its turn to seed: complete, and no download.
+        let waitsToSeed = t.state == .queued && t.totalBytes > 0 && t.progressBytes >= t.totalBytes
+        return switch self {
         case .all: true
         // Those waiting their turn are downloads too: they start by themselves.
-        case .downloading: t.state == .downloading || t.state == .checking || t.state == .queued
+        case .downloading: t.state == .downloading || t.state == .checking || (t.state == .queued && !waitsToSeed)
         // "Completed" is about the data, not the activity: a seeding torrent is complete too.
-        case .completed: t.state == .completed || t.state == .seeding
+        case .completed: t.state == .completed || t.state == .seeding || waitsToSeed
         case .seeding: t.state == .seeding
         case .paused: t.state == .paused
         case .error: t.state == .error

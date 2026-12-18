@@ -156,10 +156,36 @@ fn line_of(line: &str) -> Line {
             _ => Line::Range(found),
         };
     }
-    // A name, and a range after it: after the first colon that has one after it, a
-    // name being free to have colons in it and an address of the newer kind made of them.
-    let after_a_name = line.match_indices(':').find_map(|(at, _)| range(&line[at + 1..]));
+    // Addresses that make no range, their ends being the wrong way round or of two
+    // kinds, are that and nothing else: not a name with a range after it, which the
+    // end of an address of the newer kind and what follows could be taken for.
+    if of_addresses(first) {
+        return Line::NotRead;
+    }
+    // A name, and a range after it: after the first colon that has addresses after
+    // it, a name being free to have colons in it and an address of the newer kind
+    // made of them. Whether they make a range is asked of those and of no later
+    // part of them. A range is no longer than two addresses are: what is further than
+    // that from the end of the line is not looked at, or a long line of colons would
+    // be gone through once for each of them.
+    let near = |length: &usize| *length <= LONGEST_RANGE;
+    let colons = line.match_indices(':').map(|(at, _)| &line[at + 1..]).skip_while(|rest| !near(&rest.len()));
+    let written = |rest: &&str| of_addresses(rest) || address(rest).is_some();
+    let after_a_name = colons.take(COLONS_TRIED).find(written).and_then(range);
     after_a_name.map_or(Line::NotRead, Line::Range)
+}
+
+/// How long a range is at the most, as text: two addresses of the newer kind, each
+/// written at its longest, with what is between and around them.
+const LONGEST_RANGE: usize = 128;
+/// After how many colons of a line, at the most, a range is looked for.
+const COLONS_TRIED: usize = 32;
+
+/// Whether this is two addresses with a dash between them, or an address with
+/// something after a stroke: what a range is written as, whether or not it is one.
+fn of_addresses(text: &str) -> bool {
+    let two = text.split_once('-').is_some_and(|(first, last)| address(first).is_some() && address(last).is_some());
+    two || text.split_once('/').is_some_and(|(of, _)| address(of).is_some())
 }
 
 /// A range as a person writes one: `first-last`, an address by itself, or a network
@@ -178,7 +204,9 @@ pub fn range(text: &str) -> Option<Range> {
     }
     if let Some((of, bits)) = text.split_once('/') {
         let bits: u32 = bits.trim().parse().ok()?;
-        return match address(of)? {
+        // As it is written, an older address written as a newer one being a network
+        // of the newer kind by its bits: its ends are what they come to afterwards.
+        return match written(of)? {
             IpAddr::V4(of) if bits <= 32 => {
                 let rest = u32::MAX.checked_shr(bits).unwrap_or(0);
                 let first = of.to_bits() & !rest;
@@ -187,7 +215,8 @@ pub fn range(text: &str) -> Option<Range> {
             IpAddr::V6(of) if bits <= 128 => {
                 let rest = u128::MAX.checked_shr(bits).unwrap_or(0);
                 let first = of.to_bits() & !rest;
-                Some((Ipv6Addr::from_bits(first).into(), Ipv6Addr::from_bits(first | rest).into()))
+                let ends = [first, first | rest].map(|end| IpAddr::V6(Ipv6Addr::from_bits(end)).to_canonical());
+                (ends[0].is_ipv4() == ends[1].is_ipv4()).then_some((ends[0], ends[1]))
             }
             _ => None,
         };
@@ -199,10 +228,15 @@ pub fn range(text: &str) -> Option<Range> {
 /// (`001.009.096.105`), which are not eights: lists are written so to be put in order
 /// as text.
 fn address(text: &str) -> Option<IpAddr> {
+    written(text).map(|ip| ip.to_canonical())
+}
+
+/// An address as it is written: an older one written as a newer one is a newer one.
+fn written(text: &str) -> Option<IpAddr> {
     let text = text.trim();
     if text.contains(':') {
         let text = text.strip_prefix('[').and_then(|text| text.strip_suffix(']')).unwrap_or(text);
-        return text.parse::<Ipv6Addr>().ok().map(|ip| IpAddr::V6(ip).to_canonical());
+        return text.parse::<Ipv6Addr>().ok().map(IpAddr::V6);
     }
     let mut parts = text.split('.');
     let mut numbers = [0u8; 4];
@@ -242,9 +276,20 @@ mod tests {
             2001:dbb::/32\n\
             not a line of any kind\n\
             9.9.9.9-9.9.9.1\n\
+            2001:dbc::2-2001:dbc::1\n\
+            The wrong way round:2001:dbc::2-2001:dbc::1\n\
+            ::ffff:192.0.2.0/120\n\
             300.1.1.1\n";
         let read = read(list.as_bytes());
-        assert_eq!(read.not_read, 3);
+        // Ends the wrong way round make no range: nor does what is left of them
+        // with the beginning of the first taken for a name.
+        assert_eq!(read.not_read, 5);
+        assert!(!read.ranges.iter().any(|(first, _)| *first == ip("dbc::2")));
+        // A line of nothing but colons, however long, is gone through once.
+        let long = ":".repeat(1 << 20);
+        let began = std::time::Instant::now();
+        assert_eq!(super::read(long.as_bytes()).not_read, 1);
+        assert!(began.elapsed() < std::time::Duration::from_secs(2));
         let out = KeptOut::of(read.ranges);
         for kept_out in [
             "1.2.3.0",
@@ -261,6 +306,8 @@ mod tests {
             "2001:dba::1",
             "2001:dbb:ffff::1",
             "::ffff:8.8.8.8",
+            "192.0.2.0",
+            "192.0.2.255",
         ] {
             assert!(out.has(ip(kept_out)), "{kept_out}");
         }
