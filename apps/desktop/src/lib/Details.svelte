@@ -616,7 +616,7 @@
         <table class="trackers">
           <thead>
             <tr>
-              <th class="tier" title={t("trackers.tiersHint")}>{t("trackers.tier")}</th><th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num">{t("trackers.next")}</th><th></th>
+              <th class="tier" title={t("trackers.tiersHint")}>{t("trackers.tier")}</th><th>{t("trackers.address")}</th><th>{t("trackers.status")}</th><th class="num">{t("trackers.peers")}</th><th class="num">{t("trackers.seeds")}</th><th class="num">{t("trackers.leeches")}</th><th class="num" title={t("trackers.downloadedHint")}>{t("trackers.downloaded")}</th><th class="num">{t("trackers.next")}</th><th></th>
             </tr>
           </thead>
           <tbody>
@@ -641,6 +641,7 @@
                 <td class="num figures">{count(r.peers)}</td>
                 <td class="num figures">{count(r.seeders)}</td>
                 <td class="num figures">{count(r.leechers)}</td>
+                <td class="num figures">{count(r.downloaded)}</td>
                 <td class="num figures">{r.next_in_secs == null || !asks(r) ? "–" : r.next_in_secs === 0 ? t("trackers.now") : eta(r.next_in_secs)}</td>
                 <td class="row-actions">
                   {#if removing === r.url}

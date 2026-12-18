@@ -2,7 +2,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { chooseFolder as pick, onPhone } from "./folders";
   import { api, inTauri, message, type Category, type SessionSummary, type Settings } from "./api";
-  import { i18n, LOCALES, t } from "./i18n.svelte";
+  import { i18n, LOCALES, plural, t } from "./i18n.svelte";
   import Combo from "./Combo.svelte";
   import Icon from "./Icon.svelte";
   import ScheduleEditor from "./ScheduleEditor.svelte";
@@ -26,16 +26,20 @@
     mobile?: boolean;
   } = $props();
 
-  type Section = "general" | "speed" | "seeding" | "network";
+  type Section = "general" | "speed" | "seeding" | "network" | "privacy";
   const SECTIONS: { id: Section; label: string }[] = [
     { id: "general", label: "settings.general" },
     { id: "speed", label: "settings.speedTab" },
     { id: "seeding", label: "settings.seeding" },
     { id: "network", label: "settings.network" },
+    { id: "privacy", label: "settings.privacy" },
   ];
   let section = $state<Section>("general");
 
   let s = $state<Settings | null>(null);
+  // The settings as the engine had them when the dialog opened: only what differs from
+  // them is said when it is saved, and the rest stays as the engine has it by then.
+  let loaded = $state.raw<Settings | null>(null);
   let restartPending = $state(false);
   let error = $state("");
   let saving = $state(false);
@@ -45,6 +49,26 @@
   // And an empty limit of seeding is no limit.
   let seedRatio = $state("");
   let seedMinutes = $state("");
+  let seedIdle = $state("");
+  // And as many as there are seed at once and run at once, with as many peers as the engine
+  // sees fit.
+  let activeUploads = $state("");
+  let activeTorrents = $state("");
+  let connections = $state("");
+  let uploadSlots = $state("");
+  // What a slow torrent is, in KiB/s and seconds, while those are counted at all.
+  let slowOn = $state(false);
+  let slowDownload = $state("2");
+  let slowUpload = $state("2");
+  let slowSecs = $state("60");
+  // An address to keep out, as it is being typed, and what the engine said of the last.
+  let toBan = $state("");
+  let banError = $state("");
+
+  /** Writing far into a file set aside waits for zeros only there. */
+  const onWindows = typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
+
+  const number = (n: number) => new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: 2 }).format(n);
 
   const count = (v: string, most: number) => {
     const n = Number.parseInt(v, 10);
@@ -55,7 +79,19 @@
     .getSettings()
     .then((view) => {
       s = view.settings;
+      loaded = structuredClone(view.settings);
       restartPending = view.restart_pending;
+      activeUploads = view.settings.active_uploads ? String(view.settings.active_uploads) : "";
+      activeTorrents = view.settings.active_torrents ? String(view.settings.active_torrents) : "";
+      connections = view.settings.connections ? String(view.settings.connections) : "";
+      uploadSlots = view.settings.upload_slots ? String(view.settings.upload_slots) : "";
+      seedIdle = view.settings.seed_idle_minutes ? String(view.settings.seed_idle_minutes) : "";
+      if (view.settings.slow) {
+        slowOn = true;
+        slowDownload = number(view.settings.slow.download / 1024);
+        slowUpload = number(view.settings.slow.upload / 1024);
+        slowSecs = String(view.settings.slow.secs);
+      }
       peers = view.settings.peers_per_torrent ? String(view.settings.peers_per_torrent) : "";
       active = view.settings.active_downloads ? String(view.settings.active_downloads) : "";
       seedRatio = view.settings.seed_ratio ? new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: 2 }).format(view.settings.seed_ratio) : "";
@@ -79,6 +115,37 @@
     typedWatch = "";
   }
 
+  async function chooseIpFilter() {
+    if (!inTauri || !s) return;
+    const path = await open({ multiple: false });
+    if (typeof path === "string") s.ip_filter = path;
+  }
+
+  /** Those kept out by hand are named where they are seen, not saved with the rest: the
+      engine is told at once, and says who is kept out after. */
+  async function keepOut(command: "ban" | "unban", addresses: string[]) {
+    if (!s || addresses.length === 0) return;
+    banError = "";
+    try {
+      await api[command](addresses);
+      if (command === "ban") toBan = "";
+    } catch (e) {
+      banError = message(e);
+    }
+    try {
+      const { banned } = (await api.getSettings()).settings;
+      s.banned = banned;
+      if (loaded) loaded = { ...loaded, banned: [...banned] };
+    } catch (e) {
+      banError ||= message(e);
+    }
+  }
+
+  const ban = () => keepOut("ban", toBan.split(",").map((a) => a.trim()).filter(Boolean));
+
+  /** A speed typed in KiB/s, as bytes; zero for nothing that is a number. */
+  const kib = (text: string) => Math.round((typed(text) ?? 0) * 1024);
+
   async function choosePlayer() {
     if (!inTauri || !s) return;
     const path = await open({ multiple: false });
@@ -97,18 +164,30 @@
     saving = true;
     error = "";
     try {
-      const restart = await api.updateSettings({
+      const now: Settings = {
         // As plain data: the schedule is a list inside, which is not copied by spreading.
         ...$state.snapshot(s),
         listen_port: port,
         active_downloads: count(active, 99),
+        active_uploads: count(activeUploads, 99),
+        active_torrents: count(activeTorrents, 999),
+        slow: slowOn ? { download: kib(slowDownload), upload: kib(slowUpload), secs: count(slowSecs, 86_400) ?? 60 } : null,
         seed_ratio: typed(seedRatio),
         seed_minutes: count(seedMinutes, 5_000_000),
+        seed_idle_minutes: count(seedIdle, 5_000_000),
         peers_per_torrent: count(peers, 10_000),
+        connections: count(connections, 100_000),
+        upload_slots: count(uploadSlots, 1000),
         proxy: s.proxy?.trim() ? s.proxy.trim() : null,
         network: s.network?.trim() ? s.network.trim() : null,
+        ip_filter: s.ip_filter?.trim() ? s.ip_filter.trim() : null,
         video_player: s.video_player?.trim() ? s.video_player.trim() : null,
-      });
+      };
+      // Only what was changed here: a setting this dialog did not touch (or does not know
+      // of) is not put back as it was when the dialog opened.
+      const was = loaded as Settings;
+      const changed = Object.fromEntries(Object.entries(now).filter(([name, value]) => JSON.stringify(value) !== JSON.stringify(was[name as keyof Settings])));
+      const restart = await api.updateSettings(changed);
       onsaved(restart);
     } catch (e) {
       error = message(e);
@@ -154,6 +233,13 @@
               {#if inTauri || onPhone}<button class="btn" onclick={chooseFolder}>{t("settings.choose")}</button>{/if}
             </div>
           </div>
+
+          <h3>{t("settings.disk")}</h3>
+          <label class="check"
+            ><input type="checkbox" bind:checked={s.preallocate} /><span
+              >{t("settings.preallocate")}<small>{t("settings.preallocateHint")}{onWindows ? ` ${t("settings.preallocateWindows")}` : ""} {t("settings.afterRestart")}</small></span
+            ></label
+          >
 
           {#if !mobile}
             <h3>{t("watch.title")}</h3>
@@ -218,6 +304,33 @@
             <input id="set-active" class="field figures" inputmode="numeric" bind:value={active} placeholder={t("settings.activeAll")} />
           </div>
           <p class="note">{t("settings.activeHint")}</p>
+          <div class="row inline">
+            <label for="set-active-uploads">{t("settings.activeUploads")}</label>
+            <input id="set-active-uploads" class="field figures" inputmode="numeric" bind:value={activeUploads} placeholder={t("settings.activeAll")} />
+          </div>
+          <p class="note">{t("settings.activeUploadsHint")}</p>
+          <div class="row inline">
+            <label for="set-active-torrents">{t("settings.activeTorrents")}</label>
+            <input id="set-active-torrents" class="field figures" inputmode="numeric" bind:value={activeTorrents} placeholder={t("seed.noLimit")} />
+          </div>
+          <p class="note">{t("settings.activeTorrentsHint")}</p>
+          <label class="check"><input type="checkbox" bind:checked={slowOn} /><span>{t("settings.slow")}<small>{t("settings.slowHint")}</small></span></label>
+          {#if slowOn}
+            <div class="row three">
+              <div>
+                <label for="set-slow-down">{t("settings.slowDownload")}</label>
+                <input id="set-slow-down" class="field figures" inputmode="decimal" bind:value={slowDownload} />
+              </div>
+              <div>
+                <label for="set-slow-up">{t("settings.slowUpload")}</label>
+                <input id="set-slow-up" class="field figures" inputmode="decimal" bind:value={slowUpload} />
+              </div>
+              <div>
+                <label for="set-slow-secs">{t("settings.slowSecs")}</label>
+                <input id="set-slow-secs" class="field figures" inputmode="numeric" bind:value={slowSecs} />
+              </div>
+            </div>
+          {/if}
         {:else if section === "seeding"}
           <h3>{t("settings.seedStop")}</h3>
           <p class="note">{t("settings.seedNote")}</p>
@@ -231,11 +344,73 @@
               <input id="set-seed-minutes" class="field figures" inputmode="numeric" bind:value={seedMinutes} placeholder={t("seed.noLimit")} />
             </div>
           </div>
+          <div class="row inline">
+            <label for="set-seed-idle">{t("settings.seedIdle")}</label>
+            <input id="set-seed-idle" class="field figures" inputmode="numeric" bind:value={seedIdle} placeholder={t("seed.noLimit")} />
+          </div>
+          <p class="note">{t("settings.seedIdleHint")}</p>
           <p class="note after">{t("settings.seedOwnNote")}</p>
+
+          <h3>{t("settings.seededThen")}</h3>
+          <Combo
+            bind:value={s.seeded_then}
+            label={t("settings.seededThen")}
+            choices={(["stop", "remove", "remove_with_files", "super_seed"] as const).map((then) => ({ value: then, label: t(`settings.seededThen.${then}`) }))}
+          />
+          <!-- Files deleted with nobody asked: said for as long as it is chosen. -->
+          {#if s.seeded_then === "remove_with_files"}<p class="warning" role="alert">{t("settings.seededThenWarn")}</p>{/if}
           {#if onPhone}
             <!-- Downloading goes on unseen always; seeding only when asked: it spends the battery and the data on others. -->
             <label class="check"><input type="checkbox" bind:checked={s.seed_in_background} /><span>{t("settings.seedBackground")}<small>{t("settings.seedBackgroundHint")}</small></span></label>
           {/if}
+        {:else if section === "privacy"}
+          <p class="note lead">{t("settings.encryptionHint")}</p>
+          <Combo
+            bind:value={s.encryption}
+            label={t("settings.encryption")}
+            choices={(["preferred", "required", "off"] as const).map((how) => ({ value: how, label: t(`settings.encryption.${how}`) }))}
+          />
+          <label class="check"><input type="checkbox" bind:checked={s.anonymous} /><span>{t("settings.anonymous")}<small>{t("settings.anonymousHint")}</small></span></label>
+          <p class="note after">{t("settings.afterRestart")}</p>
+
+          <h3>{t("settings.keptOutTitle")}</h3>
+          <div class="row">
+            <label for="set-ip-filter">{t("settings.ipFilter")}</label>
+            <div class="with-button">
+              <input id="set-ip-filter" class="field" bind:value={s.ip_filter} placeholder={t("settings.ipFilterNone")} spellcheck="false" />
+              {#if inTauri}<button class="btn" onclick={chooseIpFilter}>{t("settings.choose")}</button>{/if}
+              <!-- The file the engine has, read again: not one only typed here so far. -->
+              {#if loaded?.ip_filter && loaded.ip_filter === s.ip_filter}
+                <button class="btn" title={t("settings.ipFilterReloadHint")} onclick={() => api.readIpFilterAgain().catch((e) => (error = message(e)))}>{t("settings.ipFilterReload")}</button>
+              {/if}
+            </div>
+          </div>
+          <p class="note">{t("settings.ipFilterHint")}</p>
+          {#if session?.ip_filter_failed}<p class="warning" role="alert">{t("settings.ipFilterFailed", { why: session.ip_filter_failed })}</p>{/if}
+          <p class="note">
+            {session?.kept_out ? plural("settings.keptOut", session.kept_out) : t("settings.keptOutNone")}
+            {#if session?.ip_filter_lines_unread}{plural("settings.ipFilterUnread", session.ip_filter_lines_unread)}{/if}
+          </p>
+
+          <h3>{t("settings.banned")}</h3>
+          <p class="note">{t("settings.bannedHint")} {t("settings.keptOutNote")}</p>
+          {#if s.banned.length > 0}
+            <ul class="watched banned">
+              {#each s.banned as address (address)}
+                <li>
+                  <span class="path selectable figures">{address}</span>
+                  <button type="button" class="icon-btn" onclick={() => keepOut("unban", [address])} aria-label={t("settings.unbanOne", { address })} title={t("settings.unban")}><Icon name="close" size={16} /></button>
+                </li>
+              {/each}
+            </ul>
+          {:else}
+            <p class="note">{t("settings.bannedNone")}</p>
+          {/if}
+          <div class="with-button">
+            <input class="field figures" bind:value={toBan} placeholder="1.2.3.4, 1.2.3.0/24" spellcheck="false" autocapitalize="off" aria-label={t("settings.banned")} onkeydown={(e) => e.key === "Enter" && (e.preventDefault(), void ban())} />
+            <button type="button" class="btn" onclick={ban} disabled={!toBan.trim()}>{t("settings.ban")}</button>
+          </div>
+          {#if banError}<p class="error" role="alert">{banError}</p>{/if}
         {:else}
           <p class="note lead">{restartPending ? t("settings.restartPending") : t("settings.restartNote")}</p>
           <div class="row two">
@@ -248,6 +423,16 @@
               <input id="set-peers" class="field figures" inputmode="numeric" bind:value={peers} placeholder={t("settings.auto")} />
             </div>
           </div>
+          <div class="row two">
+            <div>
+              <label for="set-connections" title={t("settings.connectionsHint")}>{t("settings.connections")}</label>
+              <input id="set-connections" class="field figures" inputmode="numeric" bind:value={connections} placeholder={t("settings.auto")} title={t("settings.connectionsHint")} />
+            </div>
+            <div>
+              <label for="set-upload-slots" title={t("settings.uploadSlotsHint")}>{t("settings.uploadSlots")}</label>
+              <input id="set-upload-slots" class="field figures" inputmode="numeric" bind:value={uploadSlots} placeholder={t("settings.auto")} title={t("settings.uploadSlotsHint")} />
+            </div>
+          </div>
           <label class="check"><input type="checkbox" bind:checked={s.upnp} /><span>{t("settings.upnp")}<small>{t("settings.upnpHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.dht} /><span>{t("settings.dht")}<small>{t("settings.dhtHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.local_discovery} /><span>{t("settings.lsd")}<small>{t("settings.lsdHint")}</small></span></label>
@@ -256,8 +441,8 @@
           <label class="check"><input type="checkbox" bind:checked={s.announce_every_tier} /><span>{t("settings.everyTier")}<small>{t("settings.everyTierHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.utp} /><span>{t("settings.utp")}<small>{t("settings.utpHint")}</small></span></label>
           <div class="row">
-            <label for="set-proxy">{t("settings.proxy")}</label>
-            <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" />
+            <label for="set-proxy" title={t("settings.proxyHint")}>{t("settings.proxy")}</label>
+            <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" autocapitalize="off" title={t("settings.proxyHint")} />
           </div>
           <div class="row">
             <label for="set-network" title={t("settings.networkHint")}>{t("settings.network")}</label>
@@ -325,6 +510,13 @@
     grid-template-columns: 1fr 1fr;
     gap: 12px;
   }
+  .row.three {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    align-items: end;
+    gap: 12px;
+    margin-top: 8px;
+  }
   .row label {
     display: block;
     margin-bottom: 4px;
@@ -381,6 +573,20 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  /* Those kept out by hand: an address and the way to let it in again. */
+  .watched.banned li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  /* What is lost for good, or did not work, said where it is chosen. */
+  .warning {
+    margin: 10px 0 12px;
+    padding: 8px 12px;
+    border-radius: var(--r-md, 10px);
+    color: var(--alarm);
+    background: color-mix(in srgb, var(--alarm) 14%, transparent);
+    font-size: var(--t-sm);
+    max-width: 62ch;
   }
   .with-button .btn {
     display: inline-flex;
