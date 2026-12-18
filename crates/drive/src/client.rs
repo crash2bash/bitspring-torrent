@@ -83,6 +83,14 @@ pub struct Config {
     /// own that nothing comes from or goes to: so the places are nobody's for having
     /// been there first. A web server asked as a peer takes no place.
     pub most_peers_in_all: Option<usize>,
+    /// To how many peers all the torrents together upload at once, if there is to be
+    /// a most: each has its part of that and no more than it has a use for, nor than
+    /// a torrent has by itself (`torrent.upload_slots`). The turns are shared out
+    /// anew every second, evenly among the torrents that somebody wants something
+    /// of, what one has no use for going to the others; and where there are fewer
+    /// turns than such torrents, as many of them as there are turns have one each,
+    /// turn about, a minute at a time.
+    pub upload_slots_in_all: Option<usize>,
     /// All a file will be long is set aside on its disk when the first of it is
     /// written, and it is that long from then: in one place, where a disk that turns
     /// would have it in as many as its pieces came in, and with room for the last of
@@ -144,6 +152,13 @@ pub struct Config {
     /// up (`socks5h`, `httph`), only by an address: where the name leads, on the proxy's side,
     /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
+    /// The class all that goes between us and peers is marked with, if it is to be
+    /// (DSCP, from 0 to [`crate::net::MOST_DSCP`]): for a router that is told to let
+    /// such a class wait behind what cannot. Over TCP both ways, uTP, and what the
+    /// node of the DHT says, which goes by the socket uTP does; trackers and web
+    /// servers are asked unmarked. See [`crate::net::mark`] for where a system does
+    /// as it is asked.
+    pub dscp: Option<u8>,
     /// The one network everything goes by, if there is to be one: a network of this
     /// machine's by the name the system has for it (`utun4`, `wg0`, `Wi-Fi`), as a
     /// tunnel is that is to keep where we are from those we speak with. Every socket
@@ -187,6 +202,7 @@ impl Default for Config {
             listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
             most_peers_in_all: None,
+            upload_slots_in_all: None,
             preallocate: false,
             dials_at_once: 8,
             peers_from_one_address: 4,
@@ -202,6 +218,7 @@ impl Default for Config {
             transport: Transport::default(),
             limits: SpeedLimits::default(),
             proxy: None,
+            dscp: None,
             only_by: None,
             here_already: true,
             kept_out: Arc::default(),
@@ -602,6 +619,51 @@ struct Shared {
     /// place taken, and has the fewest of those that did; [`NOBODY_WANTS`] when none
     /// did, or when room was made for it.
     wanting: AtomicUsize,
+    /// The turns to be uploaded to that the torrents have together
+    /// ([`Config::upload_slots_in_all`]), as they were last shared out.
+    turns: Mutex<Turns>,
+}
+
+/// How the turns to be uploaded to that all the torrents have together are shared
+/// out among them ([`Config::upload_slots_in_all`]).
+#[derive(Default)]
+struct Turns {
+    /// How many each torrent has a use for, and when it last said: one that has
+    /// stopped saying is one that has stopped.
+    wanted: HashMap<[u8; 20], (usize, Instant)>,
+    given: HashMap<[u8; 20], usize>,
+    shared_out: Option<Instant>,
+}
+
+/// The turns are shared out no more often than this: each torrent asks every second.
+const TURNS_SHARED_EVERY: Duration = Duration::from_millis(900);
+/// A torrent that has not said for so long how many turns it has a use for has none.
+const TURNS_WANTED_FOR: Duration = Duration::from_secs(4);
+/// Where there are fewer turns than torrents to take them, who has one changes this often.
+const TURN_ABOUT_EVERY: Duration = Duration::from_secs(60);
+
+/// Shares out so many turns to be uploaded to (`most`) among torrents that have a
+/// use for so many each. Evenly, the least wanting first, so that what one has no
+/// use for is the others'; of two that want as many the same one has the odd turn
+/// each time, and nobody is taken from one to be given to the other every second.
+/// With fewer turns than torrents, as many of them as there are turns have one each,
+/// and which they are moves on by one with every `round`.
+fn shared_out(most: usize, mut wanted: Vec<([u8; 20], usize)>, round: u64) -> HashMap<[u8; 20], usize> {
+    wanted.retain(|(_, wants)| *wants > 0);
+    if most < wanted.len() {
+        wanted.sort_unstable();
+        let from = (round % wanted.len() as u64) as usize;
+        return wanted.iter().cycle().skip(from).take(most).map(|(swarm, _)| (*swarm, 1)).collect();
+    }
+    wanted.sort_unstable_by_key(|(swarm, wants)| (*wants, *swarm));
+    let (mut left, torrents) = (most, wanted.len());
+    let mut given = HashMap::with_capacity(torrents);
+    for (at, (swarm, wants)) in wanted.into_iter().enumerate() {
+        let part = wants.min(left / (torrents - at));
+        given.insert(swarm, part);
+        left -= part;
+    }
+    given
 }
 
 /// [`Shared::wanting`], when no torrent is in want of a place.
@@ -737,6 +799,26 @@ impl Shared {
         // It is taken, by one it was kept for or by anybody when none was.
         *room_for = None;
         Some(Place(self.peers.clone()))
+    }
+
+    /// To how many peers a torrent that has a use for so many turns may upload at
+    /// once, of the turns all the torrents have together: nothing where they have
+    /// none together, and each goes by its own. It is asked every second by every
+    /// torrent that runs, which is how it is known what each has a use for; one
+    /// that has only now said has none until they are next shared out.
+    fn turns_for(&self, swarm: [u8; 20], wants: usize) -> Option<usize> {
+        let most = self.config.upload_slots_in_all?;
+        let now = Instant::now();
+        let mut turns = self.turns.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.wanted.insert(swarm, (wants.min(self.config.torrent.upload_slots), now));
+        if turns.shared_out.is_none_or(|at| now.duration_since(at) >= TURNS_SHARED_EVERY) {
+            turns.wanted.retain(|_, (_, said)| now.duration_since(*said) < TURNS_WANTED_FOR);
+            let wanted = turns.wanted.iter().map(|(swarm, (wants, _))| (*swarm, *wants)).collect();
+            let round = self.began.elapsed().as_secs() / TURN_ABOUT_EVERY.as_secs();
+            turns.given = shared_out(most, wanted, round);
+            turns.shared_out = Some(now);
+        }
+        Some(turns.given.get(&swarm).copied().unwrap_or(0))
     }
 
     /// Room was made for a torrent with so many peers: it is kept for one with no
@@ -1637,6 +1719,7 @@ impl Client {
             utp: udp.as_ref().filter(|_| utp && proxy.is_none()).map(|socket| socket.dialer().with(udp6.as_ref())),
             proxy,
             net: net.clone(),
+            dscp: config.dscp,
         };
         let (commands, node) = match node {
             Some(node) => (Some(node.commands), Some((node.known, node.id, node.task))),
@@ -1691,6 +1774,7 @@ impl Client {
             peers: Arc::default(),
             room_for: Mutex::new(None),
             wanting: AtomicUsize::new(NOBODY_WANTS),
+            turns: Mutex::default(),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -1782,11 +1866,17 @@ impl Client {
         let greeting = Greeting::default();
         let accepting = tokio::spawn({
             let shared = shared.clone();
+            let dscp = shared.config.dscp;
+            // What goes back to one that came is marked as what goes to one gone to.
+            let marked = move |(stream, addr): (tokio::net::TcpStream, SocketAddr)| {
+                crate::net::mark(&stream, dscp);
+                (Stream::Tcp(stream), addr)
+            };
             async move {
                 loop {
                     let came = tokio::select! {
-                        came = listener.accept() => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
-                        came = came_to(listener6.as_deref()) => came.map(|(stream, addr)| (Stream::Tcp(stream), addr)),
+                        came = listener.accept() => came.map(marked),
+                        came = came_to(listener6.as_deref()) => came.map(marked),
                         // Those over uTP are known by now to be where they say.
                         Some((stream, addr)) = coming_over_utp.recv() => Ok((Stream::Utp(stream), addr)),
                     };
@@ -2904,6 +2994,7 @@ async fn sockets(config: &Config, net: &Net, port: u16) -> io::Result<Sockets> {
         let held = socket2::SockRef::from(socket);
         let _ = held.set_recv_buffer_size(UDP_HELD);
         let _ = held.set_send_buffer_size(UDP_HELD);
+        crate::net::mark(socket, config.dscp);
     };
     let mut udp = None;
     if listener.is_some() && (config.dht.is_some() || wants_utp) {
@@ -3176,6 +3267,9 @@ impl Whole {
             dht: open && shared.dht.is_some(),
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
             super_seed,
+            // Of the turns all the torrents have together it has none until it is
+            // given its part, the next second (`Shared::turns_for`).
+            upload_slots: shared.config.upload_slots_in_all.map_or(shared.config.torrent.upload_slots, |_| 0),
             ..shared.config.torrent.clone()
         };
         let missing = layout.size() - have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum::<u64>();
@@ -3725,6 +3819,10 @@ impl Running {
                             // was behind: no peer is gone or late for that.
                             if self.limits.disk.held_since_asked() {
                                 whole.torrent.not_read(now);
+                            }
+                            // Its part of the turns all the torrents have together.
+                            if let Some(turns) = self.shared.turns_for(self.swarm, whole.torrent.wanting_of_us()) {
+                                whole.torrent.set_upload_slots(turns, now);
                             }
                             whole.torrent.tick(now);
                         }
@@ -5259,7 +5357,7 @@ impl Running {
         }
         let (events, ours, encryption) = (self.events.clone(), self.ours(addr), config.encryption);
         let open_first = self.open_first(addr);
-        let going = Going { tcp: false, utp: Some(utp), proxy: None, net: self.shared.going.net.clone() };
+        let going = Going { tcp: false, utp: Some(utp), proxy: None, net: self.shared.going.net.clone(), dscp: None };
         let task = tokio::spawn(async move {
             let result = peer::dial(addr, ours, encryption, open_first, going).await;
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
@@ -5466,6 +5564,28 @@ impl Running {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_turns_all_the_torrents_have_together_are_shared_out_evenly_and_turn_about_when_too_few() {
+        let swarm = |n: u8| [n; 20];
+        let wanted = |wants: &[usize]| wants.iter().enumerate().map(|(n, wants)| (swarm(n as u8), *wants)).collect();
+        let given = |most: usize, wants: &[usize], round: u64| {
+            let given = super::shared_out(most, wanted(wants), round);
+            (0..wants.len()).map(|n| given.get(&swarm(n as u8)).copied().unwrap_or(0)).collect::<Vec<_>>()
+        };
+        // Evenly, what one has no use for going to the others, and no more in all.
+        assert_eq!(given(8, &[4, 4, 4], 0), [2, 3, 3]);
+        assert_eq!(given(8, &[1, 4, 4, 0], 0), [1, 3, 4, 0]);
+        assert_eq!(given(20, &[4, 2, 4], 0), [4, 2, 4]);
+        assert_eq!(given(3, &[4, 4, 4], 7), [1, 1, 1]);
+        // The same each time it is asked, whatever the round, while there is one for each.
+        assert_eq!(given(8, &[4, 4, 4], 5), given(8, &[4, 4, 4], 0));
+        // Fewer turns than torrents: one each to so many, and others the next round.
+        assert_eq!(given(2, &[4, 1, 4, 4], 0), [1, 1, 0, 0]);
+        assert_eq!(given(2, &[4, 1, 4, 4], 1), [0, 1, 1, 0]);
+        assert_eq!(given(2, &[4, 1, 4, 4], 3), [1, 0, 0, 1]);
+        assert_eq!(given(0, &[4, 1], 0), [0, 0]);
+    }
+
     use std::net::Ipv6Addr;
 
     use super::*;

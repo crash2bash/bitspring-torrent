@@ -2352,6 +2352,22 @@ impl Torrent {
         }
     }
 
+    /// How many peers want something of us that we could give: as many turns to be
+    /// uploaded to as it has a use for.
+    pub fn wanting_of_us(&self) -> usize {
+        self.peers.values().filter(|peer| peer.interested_in_us && !peer.seed).count()
+    }
+
+    /// So many peers are uploaded to at once from now on ([`Config::upload_slots`]),
+    /// which whoever has several torrents and turns for them all together says to
+    /// each as it goes. Who is uploaded to is looked at anew at once: one too many
+    /// is not kept until the next round, nor a turn that came free left empty.
+    pub fn set_upload_slots(&mut self, slots: usize, now: Time) {
+        if std::mem::replace(&mut self.config.upload_slots, slots) != slots {
+            self.review(now);
+        }
+    }
+
     /// A peer that has just said it is interested is not kept waiting for the next round
     /// if there is a turn free.
     fn unchoke_if_room(&mut self, key: PeerKey, now: Time) {
@@ -3698,6 +3714,15 @@ mod tests {
         let mut miser = wanted_by(3, Config { upload_slots: 0, ..Config::default() });
         miser.tick(at(1000));
         assert_eq!(unchoked(&miser), []);
+        // Given turns as it goes, it has that many uploaded to at once, and with
+        // fewer again the rest are told so then and not a round later.
+        assert_eq!(miser.wanting_of_us(), 3);
+        miser.set_upload_slots(2, at(1100));
+        let given = unchoked(&miser);
+        assert_eq!(given.len(), 2, "{given:?}");
+        miser.set_upload_slots(1, at(1200));
+        let left = unchoked(&miser);
+        assert!(left.len() == 1 && given.contains(&left[0]), "{left:?} of {given:?}");
     }
 
     #[test]

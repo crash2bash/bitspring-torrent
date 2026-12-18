@@ -166,6 +166,18 @@ pub struct Settings {
     /// To how many peers of one torrent pieces are given at once; `None` for the
     /// engine's own number. More of them, and each gets less of what goes up.
     pub upload_slots: Option<usize>,
+    /// To how many peers of all the torrents together pieces are given at once;
+    /// `None` for no such limit, each torrent going by its own. With one, the turns
+    /// are shared out evenly among the torrents somebody wants something of, none
+    /// having more than `upload_slots`; and where there are fewer turns than such
+    /// torrents, they have one each turn about, a minute at a time.
+    pub upload_slots_all: Option<usize>,
+    /// The class all that goes between us and peers is marked with (DSCP, 0 to 63),
+    /// for a router that is told to let such a class wait behind calls and games: 8
+    /// (CS1) is what is meant to wait behind everything. `None` for no mark. A
+    /// system may take the asking and mark nothing: Windows does, without a policy
+    /// of its own.
+    pub dscp: Option<u8>,
     /// Everything that is gone to, through this proxy: `socks5://[user:password@]host:port`,
     /// or `http://…` for a proxy of the web that is asked to `CONNECT`. With `socks5h://`
     /// or `httph://` it is the proxy that looks names up, and nobody here is asked.
@@ -233,6 +245,8 @@ impl Default for Settings {
             peers_per_torrent: None,
             connections: None,
             upload_slots: None,
+            upload_slots_all: None,
+            dscp: None,
             proxy: None,
             network: None,
             encryption: Hiding::default(),
@@ -321,6 +335,8 @@ impl Settings {
             || self.peers_per_torrent != new.peers_per_torrent
             || self.connections != new.connections
             || self.upload_slots != new.upload_slots
+            || self.upload_slots_all != new.upload_slots_all
+            || self.dscp != new.dscp
             || self.proxy != new.proxy
             || self.network() != new.network()
             || self.preallocate != new.preallocate

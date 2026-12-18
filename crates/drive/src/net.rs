@@ -67,6 +67,27 @@ fn named(name: &str) -> Option<String> {
     (!name.is_empty() && long <= LONGEST_NAME && !name.contains('\0')).then_some(name)
 }
 
+/// Marks what a socket sends from now on with the class the networks it crosses may
+/// sort it by (DSCP, RFC 2474: the six bits at the top of the byte that was once the
+/// "type of service"): for a router at home that is told to let such a class wait
+/// behind calls and games. Asked of the system and no more: where it will not, what
+/// is sent goes unmarked as it did, and nothing is the worse for it. Windows takes
+/// the asking and marks nothing without a policy of its own; and over IPv6 it is
+/// asked where the system has a way to ask it.
+pub(crate) fn mark<'s>(socket: impl Into<SockRef<'s>>, dscp: Option<u8>) {
+    let Some(dscp) = dscp else { return };
+    let (socket, class) = (socket.into(), u32::from(dscp.min(MOST_DSCP)) << 2);
+    match socket.local_addr().ok().and_then(|at| at.as_socket()) {
+        Some(SocketAddr::V4(_)) => drop(socket.set_tos_v4(class)),
+        #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+        Some(SocketAddr::V6(_)) => drop(socket.set_tclass_v6(class)),
+        _ => {}
+    }
+}
+
+/// The highest class there is to mark with: six bits of it.
+pub const MOST_DSCP: u8 = 63;
+
 /// The rule every socket is made by: by any network, as the system would have it, or
 /// by the one that was named and no other.
 #[derive(Clone, Default)]
@@ -624,6 +645,27 @@ pub(crate) mod tests {
     } else {
         "lo"
     };
+
+    /// What a socket is marked with is what the system says it sends with: over UDP,
+    /// and over TCP at both ends of a connection.
+    #[tokio::test]
+    async fn a_socket_that_is_marked_sends_with_the_class_it_was_given() {
+        let class = |socket: SockRef<'_>| socket.tos_v4().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        assert_eq!(class(SockRef::from(&udp)), 0);
+        mark(&udp, None);
+        assert_eq!(class(SockRef::from(&udp)), 0);
+        // CS1, which is what is asked to wait behind everything else.
+        mark(&udp, Some(8));
+        assert_eq!(class(SockRef::from(&udp)), 0x20);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (ours, theirs) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let (ours, theirs) = (ours.unwrap(), theirs.unwrap().0);
+        // No more than six bits of it, whatever was said.
+        mark(&ours, Some(200));
+        mark(&theirs, Some(10));
+        assert_eq!((class(SockRef::from(&ours)), class(SockRef::from(&theirs))), (63 << 2, 10 << 2));
+    }
 
     /// A network that is there is seen, and one that is not is not; under the rule a
     /// socket is made by the one that was named, gets where that network gets, and is

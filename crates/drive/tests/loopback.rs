@@ -2505,6 +2505,60 @@ async fn through_a_proxy_everything_gone_to_is_gone_to_through_it_and_what_canno
     }
 }
 
+/// With one turn to be uploaded to for all its torrents together, a client gives of
+/// one of two that are wanted and not of the other, and of the other once nobody
+/// wants the first any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_torrents_wanted_one_is_given_of_at_a_time_where_there_is_one_turn_for_them_all() {
+    let dir = scratch("one-turn");
+    let torrents: Vec<Vec<u8>> = (0..2u64)
+        .map(|n| {
+            let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(1024 * 1024, 90 + n))];
+            make(&dir.join("seed").join("files"), &format!("turn-{n}"), &files, 16 * 1024, &[])
+        })
+        .collect();
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let torrent = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    let seeding = started(Config { listen, torrent, upload_slots_in_all: Some(1), ..Config::default() }).await;
+    let leeching = client().await;
+    let (mut seeds, mut leeches) = (Vec::new(), Vec::new());
+    for torrent in &torrents {
+        let mut seed = seeding.add(adding(torrent, &dir.join("seed"), Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        seeds.push(seed);
+    }
+    for torrent in &torrents {
+        let leech = leeching.add(adding(torrent, &dir.join("leech"), Start::Journal)).await.unwrap();
+        // Slowly, so that the one is long in coming and the other is seen to wait.
+        leech.set_limits(SpeedLimits::of(128 * 1024, 0));
+        leech.add_peers(vec![([127, 0, 0, 1], seeding.port()).into()]);
+        leeches.push(leech);
+    }
+    let coming = |leeches: &[Handle]| leeches.iter().map(|leech| leech.stats().downloaded).collect::<Vec<_>>();
+    let begun = async {
+        while coming(&leeches).iter().all(|downloaded| *downloaded == 0) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    timeout(LONG, begun).await.expect("in a minute");
+    // For as long as the one is wanted, nothing of the other comes.
+    for _ in 0..25 {
+        let coming = coming(&leeches);
+        assert!(coming.contains(&0), "{coming:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for leech in &mut leeches {
+        leech.set_limits(SpeedLimits::default());
+    }
+    for leech in &mut leeches {
+        whole(leech).await;
+    }
+    for handle in seeds.into_iter().chain(leeches) {
+        handle.stop().await;
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tracker_that_answered_is_asked_how_the_swarm_stands_and_what_it_says_is_kept_beside_it() {
     let dir = scratch("counted");

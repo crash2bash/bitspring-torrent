@@ -2715,6 +2715,8 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
     if let Some(slots) = s.upload_slots {
         config.torrent.upload_slots = slots.max(1);
     }
+    config.upload_slots_in_all = s.upload_slots_all.map(|slots| slots.max(1));
+    config.dscp = s.dscp.map(|class| class.min(63));
     Ok(config)
 }
 

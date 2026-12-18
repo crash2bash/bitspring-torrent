@@ -79,7 +79,9 @@
 //! All of these hold from before the first torrent of the list has to do with anybody.
 //! `--connections N` is how many peers all the torrents have together and `--upload-slots
 //! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
-//! number of either; saved).
+//! number of either; saved). `--upload-slots-all N` is to how many peers of all the
+//! torrents together pieces are given at once (0 for no such limit; saved), and `--dscp
+//! N|off` the class all that goes between us and peers is marked with, 0 to 63 (saved).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -155,6 +157,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut seed_idle_minutes, mut seeded_then) = (None, None);
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
+    let (mut upload_slots_all, mut dscp): (Option<usize>, Option<Option<u8>>) = (None, None);
     let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
     let mut anonymous = None;
     let mut slow_free = None;
@@ -218,6 +221,14 @@ async fn main() -> anyhow::Result<()> {
             "--slow-free" => slow_free = Some(on_off(args.next(), "--slow-free")?),
             "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
             "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
+            "--upload-slots-all" => upload_slots_all = Some(args.next().context("--upload-slots-all needs a number")?.parse().context("--upload-slots-all needs a number")?),
+            "--dscp" => {
+                let said = args.next().context("--dscp needs a class from 0 to 63, or off")?;
+                dscp = Some(match said.as_str() {
+                    "off" => None,
+                    class => Some(class.parse().ok().filter(|class| *class <= 63).context("--dscp needs a class from 0 to 63, or off")?),
+                });
+            }
             "--trackers" => show_trackers = true,
             "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
             "--every-tier" => every_tier = Some(on_off(args.next(), "--every-tier")?),
@@ -332,6 +343,12 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(slots) = upload_slots {
             settings.upload_slots = Some(slots).filter(|&slots| slots > 0);
+        }
+        if let Some(slots) = upload_slots_all {
+            settings.upload_slots_all = Some(slots).filter(|&slots| slots > 0);
+        }
+        if let Some(class) = dscp {
+            settings.dscp = class;
         }
         let range = torrent_core::kept_out::range;
         settings.banned.retain(|kept| !unban.iter().any(|said| range(said) == range(kept)));

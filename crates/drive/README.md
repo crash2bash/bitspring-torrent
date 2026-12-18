@@ -509,6 +509,26 @@ as ever, and a name is refused by its look alone, one that is local by it
 where we do not (`127.1`, `0x7f.0.0.1`); which keeps out what a torrent names in
 passing, and nobody who has a name of their own lead there.
 
+**The turns to be uploaded to can be for all the torrents together.** Each torrent
+uploads to so many peers at once (`torrent.upload_slots`), which with fifty torrents
+is two hundred, each given a trickle. With `Config::upload_slots_in_all` there are so
+many turns in all: every second each torrent says how many it has a use for (the
+peers that want something of it, and no more than it has by itself), and they are
+shared out evenly, what one has no use for going to the others, the same way each
+time so that nobody is taken from one torrent to be given to another for nothing
+(`shared_out`). The core is told its part as it goes (`Torrent::set_upload_slots`)
+and looks at once at who is uploaded to. Where there are fewer turns than torrents
+somebody wants something of, as many of them as there are turns have one each, and
+which they are moves on by one every minute.
+
+**What goes between us and peers can be marked for a router to sort.** With
+`Config::dscp`, what is sent to peers carries that class (DSCP: `net::mark`): over
+TCP whichever of the two came to the other, and on the socket uTP and the node of
+the DHT go by. A router that is told to can then let it wait behind calls and games,
+which a limit set by hand only guesses at. Trackers and web servers are asked
+unmarked. The system is asked and no more: Windows takes the asking and marks
+nothing without a policy of its own, and over IPv6 it is asked on Linux and macOS.
+
 **A tracker that answered is asked how the swarm stands.** Not every tracker says
 with its answer how many have the torrent and how many have not, and none says there
 how often it was fetched whole: so after a tracker has answered what it is told of us
