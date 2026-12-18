@@ -274,6 +274,9 @@
               >{t("settings.preallocate")}<small>{t("settings.preallocateHint")}{onWindows ? ` ${t("settings.preallocateWindows")}` : ""} {t("settings.afterRestart")}</small></span
             ></label
           >
+          <label class="check"
+            ><input type="checkbox" bind:checked={s.mark_unfinished} /><span>{t("settings.markUnfinished")}<small>{t("settings.markUnfinishedHint")} {t("settings.afterRestart")}</small></span></label
+          >
 
           {#if !mobile}
             <h3>{t("watch.title")}</h3>

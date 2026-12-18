@@ -524,6 +524,9 @@ export interface Settings {
   active_torrents: number | null;
   /** All a file will be long is set aside on its disk from the first. From the next start. */
   preallocate: boolean;
+  /** A file that is not all here yet goes by its name with ".!bst" after it, and by its own
+      when the last of it is written. From the next start. */
+  mark_unfinished: boolean;
   /** One that runs and hardly moves takes no place in the line; null for every running
       one taking its place. */
   slow: Slow | null;

@@ -284,6 +284,7 @@ let settings: Settings = {
   active_uploads: null,
   active_torrents: null,
   preallocate: false,
+  mark_unfinished: false,
   slow: null,
   seed_ratio: 6,
   seed_minutes: null,
@@ -913,7 +914,7 @@ export const mock: Api = {
   async updateSettings(given) {
     // As the engine takes them: what is said is as it is said, the rest stays.
     const s = { ...settings, ...structuredClone(given) };
-    const restart = (["listen_port", "dht", "utp", "upnp", "connections", "upload_slots", "upload_slots_all", "dscp", "preallocate", "encryption", "anonymous"] as const).some((k) => s[k] !== settings[k]);
+    const restart = (["listen_port", "dht", "utp", "upnp", "connections", "upload_slots", "upload_slots_all", "dscp", "preallocate", "mark_unfinished", "encryption", "anonymous"] as const).some((k) => s[k] !== settings[k]);
     // Which set holds is not saved with the rest; a schedule that is new is followed at once.
     const follow = s.alt_schedule.on && JSON.stringify(s.alt_schedule) !== JSON.stringify(settings.alt_schedule);
     // Nor are the folders saved into of late, or those kept out by hand.
