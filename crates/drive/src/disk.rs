@@ -266,7 +266,11 @@ fn room_at(folder: &Path) -> Option<(u64, u64)> {
         let said = rustix::fs::statvfs(folder).ok()?;
         Some((said.f_bavail.saturating_mul(said.f_frsize), said.f_frsize))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::room(folder)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = folder;
         None
@@ -291,7 +295,18 @@ fn on_disk(path: &Path, unit: u64) -> u64 {
             taken => is.len().min(taken),
         }
     };
-    #[cfg(not(unix))]
+    // The same of a file on Windows, which is asked of it open: one that will not
+    // open takes what it is long.
+    #[cfg(windows)]
+    let taken = {
+        const AMONG_THE_NAMES: u64 = 4096;
+        match File::open(path).ok().and_then(|file| crate::windows::taken(&file)) {
+            Some((0, _)) if is.len() <= AMONG_THE_NAMES => is.len(),
+            Some((taken, _)) => is.len().min(taken),
+            None => is.len(),
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let taken = is.len();
     taken.div_ceil(unit.max(1)).saturating_mul(unit.max(1))
 }
@@ -340,7 +355,11 @@ fn renamed(old: &Path, new: &Path) -> io::Result<()> {
             done => Ok(done?),
         }
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    {
+        crate::windows::renamed(old, new)
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (old, new);
         Err(io::ErrorKind::Unsupported.into())
@@ -368,7 +387,16 @@ fn something_from(file: &File, at: u64) -> Result<Option<u64>, Unsaid> {
         Err(rustix::io::Errno::NXIO) => Ok(None),
         _ => Err(Unsaid),
     }
-    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    match crate::windows::something_from(file, at) {
+        Some(Some(there)) => {
+            let mut left = file;
+            left.seek(SeekFrom::Start(there)).map(|_| Some(there)).map_err(|_| Unsaid)
+        }
+        Some(None) => Ok(None),
+        None => Err(Unsaid),
+    }
+    #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows)))]
     {
         let _ = (file, at);
         Err(Unsaid)
@@ -382,7 +410,11 @@ fn has_what_is_empty(file: &File) -> bool {
         let taken = |is: &fs::Metadata| std::os::unix::fs::MetadataExt::blocks(is).saturating_mul(512);
         file.metadata().is_ok_and(|is| taken(&is) < is.len())
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        crate::windows::taken(file).is_some_and(|(taken, long)| taken < long)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
         false
@@ -501,6 +533,7 @@ fn anew_of(from: File, new: &Path, written: &AtomicU64, off: &AtomicBool) -> io:
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut into = options.open(new)?;
+    thin(&into);
     let like = |into: &File| match cfg!(unix) {
         true => into.set_permissions(from.metadata()?.permissions()),
         false => Ok(()),
@@ -994,9 +1027,23 @@ fn mark(path: &Path) -> io::Result<Mark> {
     let is = fs::symlink_metadata(path)?;
     #[cfg(unix)]
     let which = (std::os::unix::fs::MetadataExt::dev(&is), std::os::unix::fs::MetadataExt::ino(&is));
-    #[cfg(not(unix))]
+    // (A disk that has no number for a file has none each time it is asked.)
+    #[cfg(windows)]
+    let which = crate::windows::which_at(path)?.unwrap_or((0, 0));
+    #[cfg(not(any(unix, windows)))]
     let which = (0, 0);
     Ok((is.len(), is.modified().ok(), which))
+}
+
+/// Has the disk keep what is not written of a file as nothing, where a disk does
+/// not unless it is asked (Windows): or a file written at its end first is filled
+/// with zeros up to there before the write comes back, however long that is. A disk
+/// that cannot is written to as it can be.
+fn thin(file: &File) {
+    #[cfg(windows)]
+    let _ = crate::windows::sparse(file);
+    #[cfg(not(windows))]
+    let _ = file;
 }
 
 /// How often it is said how far the reading of a torrent's files has come.
@@ -1104,6 +1151,11 @@ struct Files {
     open: HashMap<usize, File>,
     /// Of each file, whether it has been open since the disk was.
     was_open: Vec<bool>,
+    /// Of each file, whether its disk has been asked to keep what is not written of
+    /// it as nothing ([`thin`]): once, before the first that is written to it, and
+    /// not of a file that is only read, which is as whoever has it left it.
+    #[cfg(windows)]
+    thinned: Vec<bool>,
     /// Files written to since they were last made safe.
     dirty: BTreeSet<usize>,
     /// Of each file, whether it is not wanted.
@@ -1149,6 +1201,8 @@ impl Files {
             names: names(&parts.with_extension("names"))?,
             open: HashMap::new(),
             was_open: Vec::new(),
+            #[cfg(windows)]
+            thinned: Vec::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
             parts: parts.to_owned(),
@@ -1158,6 +1212,10 @@ impl Files {
         reached_as_one(dir, &files.paths)?;
         files.apart = files.said_apart(apart);
         files.was_open = vec![false; files.paths.len()];
+        #[cfg(windows)]
+        {
+            files.thinned = vec![false; files.paths.len()];
+        }
         // What was kept apart before: each by its name, if it is as long as it should
         // be. Anything else in the folder is nothing of ours to read.
         // No such folder is nothing kept. One that cannot be read is not that: taken
@@ -1197,6 +1255,10 @@ impl Files {
         self.names = names;
         self.open.clear();
         self.was_open = vec![false; self.paths.len()];
+        #[cfg(windows)]
+        {
+            self.thinned = vec![false; self.paths.len()];
+        }
         Ok(())
     }
 
@@ -1419,6 +1481,16 @@ impl Files {
                 *was_open = true;
             }
             self.open.insert(index, file);
+        }
+        // It is to be written to, wherever in it: which is not to be the writing
+        // of all that comes before.
+        #[cfg(windows)]
+        if create
+            && let Some(thinned) = self.thinned.get_mut(index).filter(|thinned| !**thinned)
+            && let Some(file) = self.open.get(&index)
+        {
+            thin(file);
+            *thinned = true;
         }
         Ok(self.open.get(&index))
     }
@@ -2471,9 +2543,9 @@ struct Journal {
     file: Option<File>,
     path: PathBuf,
     /// How long it is, as it was left; and which file it is, by what the disk it is
-    /// on knows it by.
+    /// on knows it by, if that disk knows a file by anything.
     length: u64,
-    which: (u64, u64),
+    which: Option<(u64, u64)>,
     salt: u32,
     pending: Vec<u32>,
 }
@@ -2481,17 +2553,23 @@ struct Journal {
 /// Which file one is, by what stays the same of it whatever it is called and
 /// whatever is put where it was: its number on the disk it is on. Where there is no
 /// such thing to be asked, a journal is not closed while its disk rests
-/// ([`Worker::rest`]), and is never to be known again.
-fn which(is: &fs::Metadata) -> (u64, u64) {
+/// ([`Worker::rest`]), and is never to be known again. With it, by how many names
+/// the file is there.
+fn which(file: &File) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        (is.dev(), is.ino())
+        let is = file.metadata().ok()?;
+        Some(((is.dev(), is.ino()), is.nlink()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = is;
-        (0, 0)
+        crate::windows::which(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
     }
 }
 
@@ -2550,21 +2628,18 @@ impl Journal {
     /// if it is that very file still, and as long ([`Journal::write_down`]). So
     /// only where a file can be known again ([`which`]).
     fn as_left(path: &Path, id: &[u8; 20], have: &Bitfield) -> Option<Journal> {
-        if !cfg!(unix) {
-            return None;
-        }
         // To be added to, as it will be: one that cannot be is written anew, as one
         // by more names than this is, which is somebody's copy of it as well.
         let mut options = OpenOptions::new();
         options.read(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        // (The link itself is opened, on Windows, and is then seen to be no file.)
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
         let mut file = options.open(path).ok()?;
-        let is = file.metadata().ok().filter(|is| is.is_file())?;
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&is) != 1 {
-            return None;
-        }
+        file.metadata().ok().filter(|is| is.is_file())?;
+        let (which, 1) = which(&file)? else { return None };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).ok()?;
         let (salt, entries) = (Journal::salt(id), bytes.get(HEADER..)?);
@@ -2580,7 +2655,7 @@ impl Journal {
             }
             said.set(piece, true);
         }
-        let (length, which) = (bytes.len() as u64, which(&is));
+        let (length, which) = (bytes.len() as u64, Some(which));
         Some(Journal { file: None, path: path.to_owned(), length, which, salt, pending: Vec::new() })
     }
 
@@ -2605,7 +2680,7 @@ impl Journal {
         drop(file);
         fs::rename(&fresh, path)?;
         let file = OpenOptions::new().append(true).open(path)?;
-        let (which, length) = (which(&file.metadata()?), bytes.len() as u64);
+        let (which, length) = (which(&file).map(|(which, _)| which), bytes.len() as u64);
         Ok(Journal { file: Some(file), path: path.to_owned(), length, which, salt, pending: Vec::new() })
     }
 
@@ -2630,7 +2705,8 @@ impl Journal {
                 }
                 let file = OpenOptions::new().append(true).open(&self.path)?;
                 let is = file.metadata()?;
-                if !is.is_file() || is.len() != self.length || which(&is) != self.which {
+                let which = which(&file).map(|(which, _)| which);
+                if !is.is_file() || is.len() != self.length || which.is_none() || which != self.which {
                     return Err(other());
                 }
                 closed.insert(file)
@@ -3457,9 +3533,9 @@ impl Worker {
     /// made so by their names, when the time comes.
     fn rest(&mut self) {
         self.files.open.clear();
-        // The journal only where it is known again for the file it was: elsewhere
-        // it stays open, which costs nothing that is short there.
-        if cfg!(unix) {
+        // The journal only where it is known again for the file it was: on a disk
+        // that has no way to say so it stays open.
+        if self.journal.which.is_some() {
             self.journal.file = None;
         }
     }
@@ -3955,10 +4031,10 @@ mod tests {
         // Closed as it rests, it is closed; and what it had is here the next time,
         // with the journal as it was left: that very file, where one can be known.
         disk.close().unwrap();
-        let was = which(&fs::metadata(&journal).unwrap());
+        let was = which(&File::open(&journal).unwrap()).unwrap();
         let (disk, have, _) = open(said.clone()).unwrap();
         assert_eq!(have.ones().collect::<Vec<_>>(), [0, 1]);
-        assert!(cfg!(not(unix)) || which(&fs::metadata(&journal).unwrap()) == was);
+        assert_eq!(which(&File::open(&journal).unwrap()).unwrap(), was);
         // A journal that is not as it was left when the disk rested is not added
         // to: the disk says so, and does no more.
         fs::write(&journal, b"something else in its place").unwrap();
@@ -4837,7 +4913,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn a_journal_that_says_just_what_is_here_is_taken_up_as_it_was_left() {
         let dir = scratch("as-left");
@@ -4888,8 +4963,14 @@ mod tests {
         fs::set_permissions(&path, may).unwrap();
         // Nor what a name in its place leads to; nor is there one where there is none.
         fs::write(&path, &good).unwrap();
+        // (Where a link is not for everybody to make, it is looked at where one was.)
         let link = dir.join("b.journal");
-        std::os::unix::fs::symlink(&path, &link).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&path, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&path, &link).is_ok();
+        assert!(cfg!(windows) || linked);
+        assert!(!linked || Journal::read(&link, &ID, 100).ones().eq([5, 6]));
         assert!(Journal::as_left(&link, &ID, &having(100, &[5, 6])).is_none());
         assert!(Journal::as_left(&dir.join("none.journal"), &ID, &having(100, &[])).is_none());
         fs::remove_dir_all(dir).unwrap();

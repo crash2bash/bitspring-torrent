@@ -30,13 +30,18 @@ rustix = { version = "1", default-features = false, features = ["std", "fs"] }
 libc = "0.2"
 
 # The networks of the machine and their addresses, for the same on Windows, where a
-# socket is held to a network by an address of it. (It is built already.)
+# socket is held to a network by an address of it; and what a disk is asked there that
+# the standard library does not ask: to keep what is not written of a file as nothing,
+# how much room it has, and which file one is. (It is built already.)
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
 ] }
 
 [dev-dependencies]

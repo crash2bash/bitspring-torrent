@@ -22,6 +22,8 @@ mod storage;
 mod stream;
 mod utp;
 mod webseed;
+#[cfg(windows)]
+mod windows;
 
 pub use announce::{Failure, Tiers, Tracker, TrackerState};
 pub use client::{

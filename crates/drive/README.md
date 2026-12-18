@@ -37,6 +37,20 @@ What it cannot be believed about is looked at: an entry carries a check of itsel
 crash can leave a file longer than what was written to it; and a file that is gone or
 shorter than the journal has it loses the pieces past its end, and only those.
 
+**What is not written of a file takes no room, on Windows as anywhere.** A torrent's
+file is written wherever a piece of it belongs, its end as likely first as its
+beginning, and first of all for a film that is watched while it comes. A disk of
+Windows keeps a file whole unless it is asked otherwise: written at its end, the file
+is filled with zeros up to there before the write comes back, which for many gigabytes
+is minutes with nothing else done and all the room the file will ever take, taken. So
+each file is asked to be kept as files are elsewhere before the first that is written
+to it (`windows.rs`), and one written anew on another disk likewise; a file that is
+only read is left as whoever has it left it. There too a disk says how much room it
+has before files are taken to it, a file is given another name on a disk that has no
+second names (FAT) and not written anew for it, what is empty of a file is neither
+read nor written when it is, and a journal is known again for the file it was, so
+that a torrent taken up again writes nothing to begin.
+
 **What a peer may do to us is bounded.** A message is refused by its length and kind
 before any of it is waited for, a peer that does not read what is written to it is
 dropped, no more than 64 strangers at a time may be saying who they are, and where a
