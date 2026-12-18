@@ -214,3 +214,18 @@ private final class Picky: Backend, @unchecked Sendable {
     try await added(2)
     #expect(engine.onlyFiles.last == .some(preview.files.map(\.index).sorted()))
 }
+
+/// Trackers are asked as everything else, or from here, or through a proxy of their own;
+/// and that one chosen with no address typed yet leaves the setting as it was.
+@Test func trackersAreAskedAsAllElseOrFromHereOrThroughAProxyOfTheirOwn() {
+    #expect(Format.trackersVia(nil) == "same")
+    #expect(Format.trackersVia("  ") == "same")
+    #expect(Format.trackersVia(" direct ") == "direct")
+    #expect(Format.trackersVia("socks5://127.0.0.1:1080") == "own")
+
+    #expect(Format.proxyTrackers(way: "same", address: "http://proxy.example:8080", was: "direct") == nil)
+    #expect(Format.proxyTrackers(way: "direct", address: "", was: nil) == "direct")
+    #expect(Format.proxyTrackers(way: "own", address: " http://proxy.example:8080 ", was: "direct") == "http://proxy.example:8080")
+    #expect(Format.proxyTrackers(way: "own", address: " ", was: "direct") == "direct")
+    #expect(Format.proxyTrackers(way: "own", address: "", was: nil) == nil)
+}
