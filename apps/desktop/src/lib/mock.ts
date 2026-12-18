@@ -111,6 +111,16 @@ const files = (name: string, total: number): FileEntry[] => name === HUGE ? many
   { index: 4, path: `Extras/Soundtrack.flac`, length: Math.round(total * 0.01), progress_bytes: 0, included: true, priority: "normal", kind: "audio" },
 ];
 
+/** Whether a file is one of those not fetched unasked, by its name: the settings' names,
+    with * for any letters and ? for any one, a capital letter the same as a small one. */
+function skipped(path: string): boolean {
+  const name = path.split("/").pop() ?? path;
+  return settings.skipped_names.some((pattern) => {
+    const like = pattern.trim().replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+    return like !== "" && new RegExp(`^${like}$`, "i").test(name);
+  });
+}
+
 /** A discography: albums in folders of their own, one in two discs, with what goes with
     the tracks. Enough files that a flat list of them is no use. */
 function discography(): FileEntry[] {
@@ -283,6 +293,10 @@ let settings: Settings = {
   peers_per_torrent: null,
   connections: null,
   upload_slots: null,
+  upload_slots_all: null,
+  dscp: null,
+  trackers_for_new: [],
+  skipped_names: [],
   proxy: null,
   network: null,
   encryption: "preferred",
@@ -549,7 +563,7 @@ export const mock: Api = {
       return { id: "c".repeat(40), name, total_bytes: all.reduce((a, f) => a + f.length, 0), files: all, output_folder: `${settings.download_folder}/${name}`, play_file: null, existing_files: [] };
     }
     const name = "Spring (2019) Blender Open Movie";
-    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: true })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
+    return { id: "b".repeat(40), name, total_bytes: 1.4 * GIB, files: files(name, 1.4 * GIB).map((f) => ({ ...f, progress_bytes: 0, included: !skipped(f.path) })), output_folder: `${settings.download_folder}/${name}`, play_file: 0, existing_files: source.kind === "path" ? [1, 2] : [] };
   },
   async existingFiles(_id, folder) {
     return folder ? [] : [1, 2];
@@ -899,7 +913,7 @@ export const mock: Api = {
   async updateSettings(given) {
     // As the engine takes them: what is said is as it is said, the rest stays.
     const s = { ...settings, ...structuredClone(given) };
-    const restart = (["listen_port", "dht", "utp", "upnp", "connections", "upload_slots", "preallocate", "encryption", "anonymous"] as const).some((k) => s[k] !== settings[k]);
+    const restart = (["listen_port", "dht", "utp", "upnp", "connections", "upload_slots", "upload_slots_all", "dscp", "preallocate", "encryption", "anonymous"] as const).some((k) => s[k] !== settings[k]);
     // Which set holds is not saved with the rest; a schedule that is new is followed at once.
     const follow = s.alt_schedule.on && JSON.stringify(s.alt_schedule) !== JSON.stringify(settings.alt_schedule);
     // Nor are the folders saved into of late, or those kept out by hand.

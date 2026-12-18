@@ -56,6 +56,12 @@
   let activeTorrents = $state("");
   let connections = $state("");
   let uploadSlots = $state("");
+  let uploadSlotsAll = $state("");
+  let dscp = $state("");
+  // Lists typed a line under another: the trackers every new torrent is given (an empty
+  // line before the next tier), and the names of files that are not fetched unasked.
+  let trackersForNew = $state("");
+  let skippedNames = $state("");
   // What a slow torrent is, in KiB/s and seconds, while those are counted at all.
   let slowOn = $state(false);
   let slowDownload = $state("2");
@@ -67,6 +73,8 @@
 
   /** Writing far into a file set aside waits for zeros only there. */
   const onWindows = typeof navigator !== "undefined" && /Windows/.test(navigator.userAgent);
+  // Windows takes the asking and marks nothing without a policy of its own: said there.
+  const dscpHint = $derived(`${t("settings.dscpHint")}${onWindows ? ` ${t("settings.dscpWindows")}` : ""}`);
 
   const number = (n: number) => new Intl.NumberFormat(i18n.locale, { maximumFractionDigits: 2 }).format(n);
 
@@ -85,6 +93,10 @@
       activeTorrents = view.settings.active_torrents ? String(view.settings.active_torrents) : "";
       connections = view.settings.connections ? String(view.settings.connections) : "";
       uploadSlots = view.settings.upload_slots ? String(view.settings.upload_slots) : "";
+      uploadSlotsAll = view.settings.upload_slots_all ? String(view.settings.upload_slots_all) : "";
+      dscp = view.settings.dscp == null ? "" : String(view.settings.dscp);
+      trackersForNew = (view.settings.trackers_for_new ?? []).join("\n");
+      skippedNames = (view.settings.skipped_names ?? []).join("\n");
       seedIdle = view.settings.seed_idle_minutes ? String(view.settings.seed_idle_minutes) : "";
       if (view.settings.slow) {
         slowOn = true;
@@ -144,6 +156,19 @@
   const ban = () => keepOut("ban", toBan.split(",").map((a) => a.trim()).filter(Boolean));
 
   /** A speed typed in KiB/s, as bytes; zero for nothing that is a number. */
+  /** What was typed a line under another, as a list: each line without the spaces around
+      it and none of the empty ones, unless they are kept: then one empty line stays between
+      two that are not (the tiers of trackers). */
+  function lines(text: string, kept = false): string[] {
+    const list: string[] = [];
+    for (const line of text.split(/\r?\n/).map((l) => l.trim())) {
+      if (line) list.push(line);
+      else if (kept && list.length > 0 && list[list.length - 1] !== "") list.push("");
+    }
+    if (list[list.length - 1] === "") list.pop();
+    return list;
+  }
+
   const kib = (text: string) => Math.round((typed(text) ?? 0) * 1024);
 
   async function choosePlayer() {
@@ -178,6 +203,10 @@
         peers_per_torrent: count(peers, 10_000),
         connections: count(connections, 100_000),
         upload_slots: count(uploadSlots, 1000),
+        upload_slots_all: count(uploadSlotsAll, 100_000),
+        dscp: /^\d+$/.test(dscp.trim()) ? Math.min(Number(dscp.trim()), 63) : null,
+        trackers_for_new: lines(trackersForNew, true),
+        skipped_names: lines(skippedNames),
         proxy: s.proxy?.trim() ? s.proxy.trim() : null,
         network: s.network?.trim() ? s.network.trim() : null,
         ip_filter: s.ip_filter?.trim() ? s.ip_filter.trim() : null,
@@ -232,6 +261,11 @@
               <input id="set-folder" class="field" bind:value={s.download_folder} spellcheck="false" />
               {#if inTauri || onPhone}<button class="btn" onclick={chooseFolder}>{t("settings.choose")}</button>{/if}
             </div>
+          </div>
+          <div class="row">
+            <label for="set-skipped">{t("settings.skippedNames")}</label>
+            <textarea id="set-skipped" class="field" rows="3" bind:value={skippedNames} placeholder={"*.lnk\n*.url\nThumbs.db"} spellcheck="false" autocapitalize="off"></textarea>
+            <p class="note after">{t("settings.skippedNamesHint")}</p>
           </div>
 
           <h3>{t("settings.disk")}</h3>
@@ -433,12 +467,27 @@
               <input id="set-upload-slots" class="field figures" inputmode="numeric" bind:value={uploadSlots} placeholder={t("settings.auto")} title={t("settings.uploadSlotsHint")} />
             </div>
           </div>
+          <div class="row two">
+            <div>
+              <label for="set-upload-slots-all" title={t("settings.uploadSlotsAllHint")}>{t("settings.uploadSlotsAll")}</label>
+              <input id="set-upload-slots-all" class="field figures" inputmode="numeric" bind:value={uploadSlotsAll} placeholder={t("seed.noLimit")} title={t("settings.uploadSlotsAllHint")} />
+            </div>
+            <div>
+              <label for="set-dscp" title={dscpHint}>{t("settings.dscp")}</label>
+              <input id="set-dscp" class="field figures" inputmode="numeric" bind:value={dscp} placeholder={t("settings.dscpNone")} title={dscpHint} />
+            </div>
+          </div>
           <label class="check"><input type="checkbox" bind:checked={s.upnp} /><span>{t("settings.upnp")}<small>{t("settings.upnpHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.dht} /><span>{t("settings.dht")}<small>{t("settings.dhtHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.local_discovery} /><span>{t("settings.lsd")}<small>{t("settings.lsdHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.local_trackers} /><span>{t("settings.localTrackers")}<small>{t("settings.localTrackersHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.announce_every_tracker} /><span>{t("settings.everyTracker")}<small>{t("settings.everyTrackerHint")}</small></span></label>
           <label class="check"><input type="checkbox" bind:checked={s.announce_every_tier} /><span>{t("settings.everyTier")}<small>{t("settings.everyTierHint")}</small></span></label>
+          <div class="row">
+            <label for="set-trackers-new">{t("settings.trackersForNew")}</label>
+            <textarea id="set-trackers-new" class="field" rows="3" bind:value={trackersForNew} placeholder="udp://tracker.example:6969/announce" spellcheck="false" autocapitalize="off"></textarea>
+            <p class="note after">{t("settings.trackersForNewHint")}</p>
+          </div>
           <label class="check"><input type="checkbox" bind:checked={s.utp} /><span>{t("settings.utp")}<small>{t("settings.utpHint")}</small></span></label>
           <div class="row">
             <label for="set-proxy" title={t("settings.proxyHint")}>{t("settings.proxy")}</label>
@@ -504,6 +553,15 @@
   }
   .row {
     margin-bottom: 12px;
+  }
+  textarea.field {
+    display: block;
+    width: 100%;
+    resize: vertical;
+    font: inherit;
+  }
+  .row .note.after {
+    margin-bottom: 0;
   }
   .row.two {
     display: grid;
