@@ -136,6 +136,7 @@ public sealed class DemoBackend : IBackend
                     OtherDownloadLimit = alt ? settings.DownloadLimit : settings.AltDownloadLimit,
                     OtherUploadLimit = alt ? settings.UploadLimit : settings.AltUploadLimit,
                     ActiveDownloads = 4,
+                    KeptOut = settings.Banned.Count + (settings.IpFilter != null ? 2317 : 0),
                 };
                 return Json(new Snapshot { Torrents = list, Session = session, Categories = settings.Categories, FeedsUnread = 3 });
             }
@@ -186,8 +187,27 @@ public sealed class DemoBackend : IBackend
             case "get_settings":
                 return Json(new SettingsView { Settings = settings });
             case "update_settings":
-                if (a["settings"] is JsonObject raw) settings = raw.Deserialize(Wire.Default.Settings) ?? settings;
+                // As the engine takes them: what is said is as it is said, the rest stays.
+                if (a["settings"] is JsonObject raw && Wire.Node(settings) is JsonObject all)
+                {
+                    foreach (var (name, value) in raw) all[name] = value?.DeepClone();
+                    settings = all.Deserialize(Wire.Default.Settings) ?? settings;
+                }
                 return "false";
+            case "ban" or "unban":
+            {
+                var said = a["addresses"] is JsonArray list ? list.Select(i => i!.GetValue<string>().Trim()).ToList() : [];
+                settings = settings with
+                {
+                    Banned = command == "ban" ? [.. settings.Banned.Union(said)] : [.. settings.Banned.Except(said)],
+                };
+                return "null";
+            }
+            case "read_ip_filter_again":
+                return "null";
+            case "set_super_seed":
+                Each(a, t => t with { SuperSeed = a["on"]?.GetValue<bool>() ?? false });
+                return "null";
             case "take_notices":
                 return "[]";
             case "incoming":

@@ -70,6 +70,8 @@ public sealed partial class SettingsPage : UserControl
         // is being typed in.
         if (e.PropertyName is nameof(AppModel.Settings) or nameof(AppModel.RestartPending) && FocusManager.GetFocusedElement(XamlRoot) is not (TextBox or NumberBox))
             Draw();
+        // What the list of addresses came to is said as it comes, with nothing drawn again.
+        if (e.PropertyName == nameof(AppModel.KeptOut)) ShowKeptOut();
     }
 
     private void OnBack(object sender, RoutedEventArgs e) => back();
@@ -88,6 +90,7 @@ public sealed partial class SettingsPage : UserControl
     private void Draw()
     {
         Body.Children.Clear();
+        keptOutWords = null;
         if (model.Settings is not { } s) return;
         var title = All.First(a => a.Key == section).Word;
         Body.Children.Add(new TextBlock { Text = S.T(title), FontFamily = Font("FiguresBold"), FontSize = 28, Margin = new Thickness(0, 6, 0, 12) });
@@ -171,6 +174,20 @@ public sealed partial class SettingsPage : UserControl
         return box;
     }
 
+    /// <summary>One of a few, by the engine's names for them; their words are under
+    /// <paramref name="words"/>. A name this app does not know shows as nothing chosen.</summary>
+    private ComboBox Choice(string value, string[] names, string words, Func<Settings, string, Settings> set)
+    {
+        var box = new ComboBox { MinWidth = 280 };
+        foreach (var n in names) box.Items.Add(S.T($"{words}.{n}"));
+        box.SelectedIndex = Array.IndexOf(names, value);
+        box.SelectionChanged += (_, _) =>
+        {
+            if (box.SelectedIndex >= 0) model.Change(st => set(st, names[box.SelectedIndex]));
+        };
+        return box;
+    }
+
     private Button Button(string text, Action act, bool accent = false)
     {
         var b = new Button { Content = text };
@@ -234,6 +251,10 @@ public sealed partial class SettingsPage : UserControl
         {
             if (await PickFolder() is { } f) model.Change(st => st with { DownloadFolder = f });
         })));
+        Group(S.T("settings.disk"));
+        // Windows fills a file with zeros up to where it is written, which is said here.
+        Add(Card("\uEDA2", S.T("settings.preallocate"), $"{S.T("settings.preallocateHint")} {S.T("settings.preallocateWindows")} {S.T("settings.afterRestart")}",
+            Switch(s.Preallocate, (st, on) => st with { Preallocate = on })));
         if (s.RecentFolders.Count > 0)
         {
             Group(S.T("add.recent"));
@@ -261,6 +282,22 @@ public sealed partial class SettingsPage : UserControl
         Group(S.T("settings.queue"));
         Add(Card("", S.T("settings.active"), S.T("settings.activeHint"),
             Number(s.ActiveDownloads, 1, 100, S.T("settings.activeAll"), (st, v) => st with { ActiveDownloads = v is { } n ? (int)n : null })));
+        Add(Card("\uE898", S.T("settings.activeUploads"), S.T("settings.activeUploadsHint"),
+            Number(s.ActiveUploads, 1, 100, S.T("settings.activeAll"), (st, v) => st with { ActiveUploads = v is { } n ? (int)n : null })));
+        Add(Card("\uE8CB", S.T("settings.activeTorrents"), S.T("settings.activeTorrentsHint"),
+            Number(s.ActiveTorrents, 1, 1000, S.T("seed.noLimit"), (st, v) => st with { ActiveTorrents = v is { } n ? (int)n : null })));
+        // Switched on, it is as the engine would have it: under 2 KiB/s for a minute.
+        Add(Card("\uEC48", S.T("settings.slow"), S.T("settings.slowHint"),
+            Switch(s.Slow != null, (st, on) => st with { Slow = on ? st.Slow ?? new Slow() : null })));
+        if (s.Slow is { } slow)
+        {
+            Add(Card("\uE896", S.T("settings.slowDownload"), null, Number(slow.Download / 1024.0, 0, 1_000_000, "2",
+                (st, v) => st.Slow is { } was && v is { } k ? st with { Slow = was with { Download = (uint)(k * 1024) } } : st, 1)));
+            Add(Card("\uE898", S.T("settings.slowUpload"), null, Number(slow.Upload / 1024.0, 0, 1_000_000, "2",
+                (st, v) => st.Slow is { } was && v is { } k ? st with { Slow = was with { Upload = (uint)(k * 1024) } } : st, 1)));
+            Add(Card("\uE916", S.T("settings.slowSecs"), null, Number(slow.Secs, 1, 86_400, "60",
+                (st, v) => st.Slow is { } was && v is { } secs ? st with { Slow = was with { Secs = (uint)secs } } : st)));
+        }
     }
 
     /// <summary>A limit on the scale of round values, its value beside it.</summary>
@@ -294,6 +331,13 @@ public sealed partial class SettingsPage : UserControl
             Number(s.SeedRatio, 0, 100, S.T("seed.noLimit"), (st, v) => st with { SeedRatio = v is { } r ? (float)r : null }, 1)));
         Add(Card("", S.T("settings.seedMinutes"), null,
             Number(s.SeedMinutes, 1, 1_000_000, S.T("seed.noLimit"), (st, v) => st with { SeedMinutes = v is { } m ? (uint)m : null })));
+        Add(Card("\uE916", S.T("settings.seedIdle"), S.T("settings.seedIdleHint"),
+            Number(s.SeedIdleMinutes, 1, 1_000_000, S.T("seed.noLimit"), (st, v) => st with { SeedIdleMinutes = v is { } m ? (uint)m : null })));
+        Add(Card("\uE8CB", S.T("settings.seededThen"), null,
+            Choice(s.SeededThen, ["stop", "remove", "remove_with_files", "super_seed"], "settings.seededThen", (st, v) => st with { SeededThen = v })));
+        // Files deleted with nobody asked: said for as long as it is chosen.
+        if (s.SeededThen == "remove_with_files")
+            Add(new InfoBar { IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Error, Message = S.T("settings.seededThenWarn"), Margin = new Thickness(0, 4, 0, 8) });
         Note(S.T("settings.seedOwnNote"));
     }
 
@@ -307,6 +351,10 @@ public sealed partial class SettingsPage : UserControl
         Add(Card("", S.T("settings.utp"), S.T("settings.utpHint"), Switch(s.Utp, (st, on) => st with { Utp = on })));
         Add(Card("", S.T("settings.peers"), null,
             Number(s.PeersPerTorrent, 1, 10_000, S.T("settings.auto"), (st, v) => st with { PeersPerTorrent = v is { } n ? (int)n : null })));
+        Add(Card("\uE716", S.T("settings.connections"), S.T("settings.connectionsHint"),
+            Number(s.Connections, 1, 100_000, S.T("settings.auto"), (st, v) => st with { Connections = v is { } n ? (int)n : null })));
+        Add(Card("\uE898", S.T("settings.uploadSlots"), S.T("settings.uploadSlotsHint"),
+            Number(s.UploadSlots, 1, 1000, S.T("settings.auto"), (st, v) => st with { UploadSlots = v is { } n ? (int)n : null })));
         var proxy = new TextBox { Text = s.Proxy ?? "", Width = 260, PlaceholderText = "socks5://host:port" };
         proxy.LostFocus += (_, _) =>
         {
@@ -325,6 +373,87 @@ public sealed partial class SettingsPage : UserControl
         Add(Card("", S.T("settings.everyTier"), S.T("settings.everyTierHint"), Switch(s.AnnounceEveryTier, (st, on) => st with { AnnounceEveryTier = on })));
         Add(Card("", S.T("settings.everyTracker"), S.T("settings.everyTrackerHint"), Switch(s.AnnounceEveryTracker, (st, on) => st with { AnnounceEveryTracker = on })));
         Add(Card("", S.T("settings.localTrackers"), S.T("settings.localTrackersHint"), Switch(s.LocalTrackers, (st, on) => st with { LocalTrackers = on })));
+        Group(S.T("settings.privacy"));
+        Add(Card("\uE72E", S.T("settings.encryption"), S.T("settings.encryptionHint"),
+            Choice(s.Encryption, ["preferred", "required", "off"], "settings.encryption", (st, v) => st with { Encryption = v })));
+        Add(Card("\uED1A", S.T("settings.anonymous"), S.T("settings.anonymousHint"), Switch(s.Anonymous, (st, on) => st with { Anonymous = on })));
+        ThoseKeptOut(s);
+    }
+
+    /// <summary>What keeping addresses out has come to, under the list's file.</summary>
+    private TextBlock? keptOutWords;
+
+    /// <summary>Addresses kept out: by a list somebody else keeps, and by hand. They hold at
+    /// once, which the note at the top of the section does not say of them.</summary>
+    private void ThoseKeptOut(Settings s)
+    {
+        Group(S.T("settings.keptOutTitle"));
+        Note(S.T("settings.keptOutNote"));
+        var file = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        file.Children.Add(Button(S.T("settings.choose"), async () =>
+        {
+            var picker = new FileOpenPicker { SuggestedStartLocation = PickerLocationId.Downloads };
+            picker.FileTypeFilter.Add("*");
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, window);
+            if (await picker.PickSingleFileAsync() is { } chosen) model.Change(st => st with { IpFilter = chosen.Path });
+        }));
+        if (s.IpFilter != null)
+        {
+            var again = Button(S.T("settings.ipFilterReload"), model.ReadIpFilterAgain);
+            ToolTipService.SetToolTip(again, S.T("settings.ipFilterReloadHint"));
+            file.Children.Add(again);
+            file.Children.Add(Button(S.T("settings.ipFilterClear"), () => model.Change(st => st with { IpFilter = null })));
+        }
+        var below = new StackPanel { Spacing = 4 };
+        below.Children.Add(new TextBlock { Text = s.IpFilter ?? S.T("settings.ipFilterNone"), FontSize = 12.5, IsTextSelectionEnabled = s.IpFilter != null, TextWrapping = TextWrapping.Wrap });
+        keptOutWords = new TextBlock { FontSize = 12.5, TextWrapping = TextWrapping.Wrap };
+        below.Children.Add(keptOutWords);
+        ShowKeptOut();
+        Add(Card("\uE8F8", S.T("settings.ipFilter"), S.T("settings.ipFilterHint"), file, below));
+
+        var address = new TextBox { Width = 220, PlaceholderText = "1.2.3.4, 1.2.3.0/24" };
+        Button? keep = null;
+        void Ban()
+        {
+            var said = address.Text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (said.Length == 0) return;
+            address.Text = "";
+            // Out of the box, so that the list is drawn again with them in it.
+            keep?.Focus(FocusState.Programmatic);
+            model.Ban(said);
+        }
+        keep = Button(S.T("settings.ban"), Ban);
+        address.KeyDown += (_, e) =>
+        {
+            if (e.Key != Windows.System.VirtualKey.Enter) return;
+            e.Handled = true;
+            Ban();
+        };
+        var add = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        add.Children.Add(address);
+        add.Children.Add(keep);
+        Add(Card("\uE8F8", S.T("settings.banned"), S.T("settings.bannedHint"), add));
+        if (s.Banned.Count == 0) Note(S.T("settings.bannedNone"));
+        foreach (var kept in s.Banned)
+        {
+            var let = new Button { Content = new FontIcon { Glyph = "\uE711", FontSize = 12 }, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0) };
+            ToolTipService.SetToolTip(let, S.T("settings.unbanOne", ("address", kept)));
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(let, S.T("settings.unbanOne", ("address", kept)));
+            let.Click += (_, _) => model.Unban([kept]);
+            Add(Card("\uE8F8", kept, null, let));
+        }
+    }
+
+    private void ShowKeptOut()
+    {
+        if (keptOutWords is not { } words) return;
+        var k = model.KeptOut;
+        var lines = new List<string>();
+        if (k.Failed is { } why) lines.Add(S.T("settings.ipFilterFailed", ("why", why)));
+        lines.Add(k.Ranges > 0 ? S.Plural("settings.keptOut", k.Ranges) : S.T("settings.keptOutNone"));
+        if (k.LinesUnread > 0) lines.Add(S.Plural("settings.ipFilterUnread", k.LinesUnread));
+        words.Text = string.Join("\n", lines);
+        words.Foreground = Look.Brush(k.Failed != null ? Look.Alarm : Look.Mist);
     }
 
     private void Watch(Settings s)

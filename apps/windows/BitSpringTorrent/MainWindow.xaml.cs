@@ -370,6 +370,14 @@ public sealed partial class MainWindow : Window
         var order = new ToggleMenuFlyoutItem { Text = S.T("order.inOrder"), IsChecked = torrents.All(t => t.InOrder) };
         order.Click += (_, _) => Model.SetInOrder(ids, order.IsChecked);
         menu.Items.Add(order);
+        // Only one that has everything has it to show a piece at a time.
+        if (torrents.All(t => t.HasEverything))
+        {
+            var super = new ToggleMenuFlyoutItem { Text = S.T("menu.superSeed"), IsChecked = torrents.All(t => t.SuperSeed) };
+            ToolTipService.SetToolTip(super, S.T("menu.superSeedHint"));
+            super.Click += (_, _) => Model.SetSuperSeed(ids, super.IsChecked);
+            menu.Items.Add(super);
+        }
         if (Model.Categories.Count > 0)
         {
             var category = new MenuFlyoutSubItem { Text = S.T("win.category"), Icon = new FontIcon { Glyph = "" } };

@@ -85,6 +85,83 @@ public sealed class EngineTests(EngineFixture engine)
     }
 
     [Fact]
+    public async Task What_the_engine_learned_of_late_is_set_from_the_window_and_read_back()
+    {
+        var m = new AppModel(e, new Strings(Repo.Locales, "en"), new NoShell());
+        await m.LoadSettings();
+        var before = m.Settings!;
+        Assert.Equal(("preferred", "stop", false, false), (before.Encryption, before.SeededThen, before.Anonymous, before.Preallocate));
+
+        // Each by itself, as the cards of the settings page change them.
+        m.Change(s => s with { Encryption = "required" });
+        m.Change(s => s with { Anonymous = true });
+        m.Change(s => s with { Connections = 300 });
+        m.Change(s => s with { UploadSlots = 6 });
+        m.Change(s => s with { ActiveUploads = 3 });
+        m.Change(s => s with { ActiveTorrents = 8 });
+        m.Change(s => s with { Slow = new Slow() });
+        m.Change(s => s with { Slow = s.Slow! with { Download = 5 * 1024, Secs = 90 } });
+        m.Change(s => s with { SeedIdleMinutes = 45 });
+        m.Change(s => s with { SeededThen = "super_seed" });
+        m.Change(s => s with { Preallocate = true });
+        await m.LoadSettings();
+        var now = (await e.Call<SettingsView>("get_settings")).Settings;
+        Assert.Equal(("required", true, 300, 6), (now.Encryption, now.Anonymous, now.Connections, now.UploadSlots));
+        Assert.Equal((3, 8, 45u, "super_seed", true), (now.ActiveUploads, now.ActiveTorrents, now.SeedIdleMinutes, now.SeededThen, now.Preallocate));
+        Assert.Equal(new Slow { Download = 5 * 1024, Upload = 2 * 1024, Secs = 90 }, now.Slow);
+        // What the window shows is what the engine has, and those of the network wait for a restart.
+        Assert.True(Wire.Same(now, m.Settings!));
+        Assert.True(m.RestartPending);
+
+        // Kept out by hand, and let in again; one that is no address is turned down and said.
+        m.Ban(["10.1.0.0/16", "192.0.2.7"]);
+        await Until(() => m.Settings!.Banned.Count == 2);
+        Assert.Equal(["10.1.0.0/16", "192.0.2.7"], m.Settings!.Banned);
+        await m.Refresh();
+        Assert.Equal(2, m.KeptOut.Ranges);
+        m.Unban(["192.0.2.7"]);
+        await Until(() => m.Settings!.Banned.Count == 1);
+        m.Ban(["not an address"]);
+        await Until(() => m.HasToast);
+        Assert.Contains("not an address", m.Toast);
+        Assert.Equal(["10.1.0.0/16"], m.Settings!.Banned);
+
+        // A list somebody else keeps: two ranges and a line that is neither.
+        var list = Path.Combine(engine.State, "list.p2p");
+        await File.WriteAllTextAsync(list, "Somebody:198.51.100.0-198.51.100.255\n203.0.113.0/24\nnobody at all\n");
+        m.Change(s => s with { IpFilter = list });
+        await m.LoadSettings();
+        await m.Refresh();
+        Assert.Equal(new KeptOut(3, null, 1), m.KeptOut);
+        // Replaced by a newer, it is read again when that is asked.
+        await File.WriteAllTextAsync(list, "198.51.100.0/24\n");
+        m.ReadIpFilterAgain();
+        await Until(async () => { await m.Refresh(); return m.KeptOut.Ranges == 2; });
+        Assert.Equal(new KeptOut(2, null, 0), m.KeptOut);
+        // One that is not there keeps nobody out, and why is said.
+        m.Change(s => s with { IpFilter = Path.Combine(engine.State, "no-such-list.p2p") });
+        await m.LoadSettings();
+        await m.Refresh();
+        Assert.NotNull(m.KeptOut.Failed);
+        Assert.Equal(1, m.KeptOut.Ranges);
+
+        // As it was, for the tests that share the engine.
+        m.Unban(["10.1.0.0/16"]);
+        await Until(() => m.Settings!.Banned.Count == 0);
+        m.Change(s => before with { Categories = s.Categories, RecentFolders = s.RecentFolders });
+        await m.LoadSettings();
+        Assert.Equal(("preferred", "stop", null, null), (m.Settings!.Encryption, m.Settings.SeededThen, m.Settings.IpFilter, m.Settings.Slow));
+        Assert.False(m.RestartPending);
+    }
+
+    private static Task Until(Func<bool> done) => Until(() => Task.FromResult(done()));
+
+    private static async Task Until(Func<Task<bool>> done)
+    {
+        for (var i = 0; i < 100 && !await done(); i++) await Task.Delay(50);
+    }
+
+    [Fact]
     public async Task A_torrent_is_made_of_a_folder()
     {
         var folder = Path.Combine(engine.State, "to-share", "Things");
