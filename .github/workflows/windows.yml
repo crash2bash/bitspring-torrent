@@ -46,6 +46,24 @@ jobs:
           path: target/release/bitspring_torrent.dll
           retention-days: 3
 
+  # The engine's own tests, on the disk and the sockets Windows has: what the Core's tests
+  # below ask of it through the door is a little of what it does.
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: tests-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: tests-${{ runner.os }}-
+      - name: The engine's tests
+        run: cargo test -p torrent-core -p torrent-drive -p torrent-engine -p torrent-door --no-fail-fast
+
   app:
     needs: engine
     runs-on: windows-latest
