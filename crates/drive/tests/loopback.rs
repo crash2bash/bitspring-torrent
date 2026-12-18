@@ -4412,3 +4412,57 @@ async fn a_file_another_torrent_has_whole_is_not_fetched_and_one_as_long_that_is
         let _ = fs::remove_dir_all(dir);
     }
 }
+
+/// Whoever has the client keeps addresses out (`Client::keep_out`): one at such an
+/// address is not gone to though the torrent is told of it, is not heard when it
+/// comes, and is parted from if it is a peer already; let in again, it is a peer as
+/// any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nobody_kept_out_is_gone_to_or_heard_and_one_that_is_a_peer_is_parted_from() {
+    use torrent_core::kept_out::{self, KeptOut};
+    let (seed_dir, leech_dir) = (scratch("out-seed"), scratch("out-leech"));
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 5))];
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[]);
+    let seeding = client().await;
+    let mut seed = seeding.add(adding(&torrent, &seed_dir, Start::Check)).await.unwrap();
+    whole(&mut seed).await;
+
+    let leeching = client().await;
+    let this_machine = || KeptOut::of(kept_out::range("127.0.0.0/8"));
+    let (at_seed, at_leech) = (SocketAddr::from(([127, 0, 0, 1], seeding.port())), ([127, 0, 0, 1], leeching.port()));
+    leeching.keep_out(this_machine());
+    assert_eq!(leeching.kept_out().ranges(), 1);
+    let mut leech = leeching.add(adding(&torrent, &leech_dir, Start::Journal)).await.unwrap();
+    // Each is told of the other: the one goes nowhere, and does not hear the other come.
+    leech.add_peers(vec![at_seed]);
+    seed.add_peers(vec![at_leech.into()]);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!((leech.stats().downloaded, leech.stats().peers, leech.stats().have), (0, 0, 0));
+
+    // Let in, the same one is gone to; and kept out again while it gives, it is parted
+    // from within the second, and nothing more comes of it.
+    leech.set_limits(SpeedLimits::of(256 * 1024, 0));
+    leeching.keep_out(KeptOut::default());
+    leech.add_peers(vec![at_seed]);
+    until(&mut leech, |stats| stats.downloaded > 0 && stats.peers == 1).await;
+    leeching.keep_out(this_machine());
+    let parted = until(&mut leech, |stats| stats.peers == 0).await;
+    assert!(!parted.finished);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let later = leech.stats();
+    assert_eq!((later.have, later.peers, later.finished), (leech.stats().have, 0, false));
+    seed.add_peers(vec![at_leech.into()]);
+    leech.add_peers(vec![at_seed]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(leech.stats().peers, 0);
+
+    leeching.keep_out(KeptOut::default());
+    leech.set_limits(SpeedLimits::default());
+    leech.add_peers(vec![at_seed]);
+    whole(&mut leech).await;
+    leech.stop().await;
+    seed.stop().await;
+    same(&seed_dir.join("files/stuff"), &leech_dir.join("files/stuff"), &files);
+    let _ = fs::remove_dir_all(seed_dir);
+    let _ = fs::remove_dir_all(leech_dir);
+}

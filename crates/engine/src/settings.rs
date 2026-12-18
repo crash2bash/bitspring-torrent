@@ -16,6 +16,20 @@ use crate::{
 /// How many folders torrents were saved into of late are kept to be offered again.
 const RECENT_FOLDERS: usize = 10;
 
+/// Whether what goes between peers and us is hidden from whoever carries it (a provider
+/// that slows BitTorrent down knows it by what is said in the open).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hiding {
+    /// Hidden with every peer that will have it so, and in the open with one that will not.
+    #[default]
+    Preferred,
+    /// Hidden or not at all: a peer that will not hide is no peer of ours.
+    Required,
+    /// In the open with everybody.
+    Off,
+}
+
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -86,6 +100,20 @@ pub struct Settings {
     /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,
     /// nobody can come and nothing is asked of the web; torrents go on when it is back.
     pub network: Option<String>,
+    /// What goes between peers and us is hidden: with whoever will, with everybody or
+    /// nobody, or not at all.
+    pub encryption: Hiding,
+    /// A list of addresses to have nothing to do with, kept by somebody else (a
+    /// "blocklist"): a file of ranges of addresses, as PeerGuardian wrote them (`.p2p`),
+    /// as eMule did (`.dat`), or a range, an address or a network to a line. Nobody at
+    /// such an address is connected to, and nobody that comes from one is answered. It
+    /// is read at the start and when another file is named
+    /// ([`crate::Engine::read_ip_filter_again`] for one that was replaced).
+    pub ip_filter: Option<PathBuf>,
+    /// Addresses kept out by hand, each an address, a range (`1.2.3.4-1.2.3.9`) or a
+    /// network (`1.2.3.0/24`). Changed with the engine's own calls for them
+    /// ([`crate::Engine::ban`], [`crate::Engine::unban`]), not with the other settings.
+    pub banned: Vec<String>,
     /// The program a video is played in while it downloads (it is started with the stream's
     /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
     /// this; starting the player is the app's business.
@@ -120,6 +148,9 @@ impl Default for Settings {
             peers_per_torrent: None,
             proxy: None,
             network: None,
+            encryption: Hiding::default(),
+            ip_filter: None,
+            banned: Vec::new(),
             video_player: None,
         }
     }
@@ -196,6 +227,7 @@ impl Settings {
             || self.peers_per_torrent != new.peers_per_torrent
             || self.proxy != new.proxy
             || self.network() != new.network()
+            || self.encryption != new.encryption
     }
 
     /// The one network everything goes by, if one is named.

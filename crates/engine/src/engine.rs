@@ -19,23 +19,25 @@ use tokio::{
 use torrent_core::{
     bitfield::Bitfield,
     ids::{self, InfoHash},
+    kept_out::KeptOut,
     magnet,
     metainfo::{Info, Limits, Metainfo},
 };
 use torrent_drive::{
-    Config, DhtConfig, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers,
+    Config, DhtConfig, Encryption, Failure, ForwardConfig, HIGHEST, LsdConfig, NORMAL, Proxy, ROUTERS, SKIP, SpeedLimits, Tiers,
     Tracker, TrackerState, Transport, WebSeedState,
 };
 
 use crate::{
     care::{Book, Care, Priority, SeedRule, seeded_enough},
+    kept_out::{self, Listed},
     media,
     model::*,
     rss::{self, Feeds, Matcher},
     schedule::{self, Followed},
     session::{New, Session, Torrent, Want},
     takeover,
-    settings::Settings,
+    settings::{Hiding, Settings},
     shares::{self, Capacity, Claim, InLine},
     stream::{self, StreamServer},
 };
@@ -215,6 +217,8 @@ pub struct Engine {
     moving: Mutex<HashSet<String>>,
     /// What was done unasked and not yet told of.
     notices: Mutex<Vec<Notice>>,
+    /// What the list of those to keep out came to when it was last read.
+    listed: Mutex<Listed>,
     /// Feeds of torrents and the rules that download from them, kept in `rss.json`.
     feeds: Mutex<Feeds>,
     feeds_file: PathBuf,
@@ -255,8 +259,9 @@ impl Engine {
     /// [`Engine::start`], with the client set up as the settings say and then as `tune`
     /// says: for trying things out where everything is on one machine.
     async fn start_with(paths: Paths, tune: impl Fn(&mut Config)) -> anyhow::Result<Arc<Self>> {
-        let config = |settings: &Settings, port| {
+        let config = |settings: &Settings, port, kept_out: &Arc<KeptOut>| {
             let mut config = client_config(settings, &paths.state, port)?;
+            config.kept_out = kept_out.clone();
             tune(&mut config);
             anyhow::Ok(config)
         };
@@ -290,14 +295,21 @@ impl Engine {
             settings.save(&settings_file)?;
         }
 
+        // Those kept out are known before the first peer is met: by a list, which is
+        // read now, and by hand.
+        let listed = Listed::read(kept_out::file_of(settings.ip_filter.as_ref()));
+        if let Some(why) = &listed.failed {
+            tracing::warn!("the list of addresses to keep out: {why}");
+        }
+        let kept_out = Arc::new(listed.with(&settings.banned));
         let list = paths.state.join(LIST);
-        let session = match Session::start(config(&settings, settings.listen_port)?, list.clone()).await {
+        let session = match Session::start(config(&settings, settings.listen_port, &kept_out)?, list.clone()).await {
             Ok(s) => s,
             // Most often the port is taken (a second copy, another client). Any free port is
             // better than no session; the status bar shows the one we got.
             Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 tracing::warn!("starting on port {}: {e}; trying any free port", settings.listen_port);
-                Session::start(config(&settings, 0)?, list).await.context("starting the BitTorrent session")?
+                Session::start(config(&settings, 0, &kept_out)?, list).await.context("starting the BitTorrent session")?
             }
             Err(e) => return Err(e).context("starting the BitTorrent session"),
         };
@@ -346,6 +358,7 @@ impl Engine {
             moving: Mutex::default(),
             making: Mutex::default(),
             notices: Mutex::default(),
+            listed: Mutex::new(listed),
             feeds: Mutex::new(Feeds::load(&paths.state.join("rss.json"))),
             feeds_file: paths.state.join("rss.json"),
             checking_feeds: Mutex::default(),
@@ -851,6 +864,7 @@ impl Engine {
             now - u64::from(second) + u64::from(minutes) * 60
         });
         let feeds_unread = self.feeds.lock().unwrap().feeds.iter().flat_map(|f| &f.items).filter(|i| !i.read).count();
+        let listed = self.listed.lock().unwrap_or_else(PoisonError::into_inner);
         let own_addresses: Vec<OwnAddress> = client
             .own_addresses()
             .into_iter()
@@ -890,6 +904,9 @@ impl Engine {
                 peers_passed_over: client.peers_passed_over(),
                 provider_nat: client.router_hides_its_address() || own_addresses.iter().any(|a| a.router && a.inner),
                 network_away: client.only_by_there() == Some(false),
+                kept_out: client.kept_out().ranges(),
+                ip_filter_failed: listed.failed.clone(),
+                ip_filter_lines_unread: listed.lines_unread,
             },
         }
     }
@@ -2173,6 +2190,73 @@ impl Engine {
         self.update_held_settings(&held, new)
     }
 
+    /// [`Engine::update_settings`], with the settings as whoever shows them has them:
+    /// what is said there is as it is said, and a setting that is not said at all stays
+    /// as it is. An app that was made before a setting was does not know of it, and
+    /// is not to put it back as it was at first by saving the ones it does know.
+    pub fn update_settings_given(&self, given: serde_json::Value) -> anyhow::Result<bool> {
+        let (held, now) = self.settings_to_change();
+        let (serde_json::Value::Object(mut all), serde_json::Value::Object(given)) = (serde_json::to_value(&now)?, given)
+        else {
+            bail!("settings are names and what each is set to");
+        };
+        all.extend(given);
+        let new = serde_json::from_value(serde_json::Value::Object(all)).context("the settings as they were given")?;
+        self.update_held_settings(&held, new)
+    }
+
+    /// Keeps these addresses out from now, each an address, a range (`1.2.3.4-1.2.3.9`)
+    /// or a network (`1.2.3.0/24`): nobody there is connected to, nobody that comes from
+    /// there is answered, and whoever of them is a peer of some torrent is parted from.
+    /// Kept with the settings.
+    pub fn ban(&self, addresses: &[String]) -> anyhow::Result<()> {
+        let (held, mut settings) = self.settings_to_change();
+        for said in addresses.iter().map(|said| said.trim()) {
+            let range = torrent_core::kept_out::range(said).with_context(|| format!("not an address, a range of them or a network: {said}"))?;
+            if !settings.banned.iter().any(|kept| torrent_core::kept_out::range(kept) == Some(range)) {
+                settings.banned.push(said.to_owned());
+            }
+        }
+        self.apply_settings(&held, settings).map(drop)
+    }
+
+    /// Lets in again what was kept out by hand: each as it is written among those kept
+    /// out, or as anything that names the same addresses.
+    pub fn unban(&self, addresses: &[String]) -> anyhow::Result<()> {
+        let (held, mut settings) = self.settings_to_change();
+        let let_in: Vec<_> = addresses.iter().map(|said| (said.trim(), torrent_core::kept_out::range(said))).collect();
+        settings.banned.retain(|kept| {
+            let range = torrent_core::kept_out::range(kept);
+            !let_in.iter().any(|(said, of)| *said == kept.trim() || (of.is_some() && *of == range))
+        });
+        self.apply_settings(&held, settings).map(drop)
+    }
+
+    /// Reads the list of addresses to keep out again, as it is in its file now: for one
+    /// that was replaced by a newer. What it came to is in the snapshot.
+    pub fn read_ip_filter_again(&self) {
+        let (_held, settings) = self.settings_to_change();
+        self.keep_out(&settings, true);
+    }
+
+    /// Has the client keep out those the settings say: the list read again if it is
+    /// another file's by now, or if that is asked for.
+    fn keep_out(&self, settings: &Settings, again: bool) {
+        let file = kept_out::file_of(settings.ip_filter.as_ref());
+        let listed = || self.listed.lock().unwrap_or_else(PoisonError::into_inner);
+        // Read with nobody kept waiting who would know what it came to the last time:
+        // one change of the settings at a time is all that reads it.
+        if again || !listed().is_of(file) {
+            let read = Listed::read(file);
+            if let Some(why) = &read.failed {
+                tracing::warn!("the list of addresses to keep out: {why}");
+            }
+            *listed() = read;
+        }
+        let out = listed().with(&settings.banned);
+        self.session.client().keep_out(out);
+    }
+
     /// [`Engine::update_settings`], by one who holds the settings already.
     fn update_held_settings(&self, held: &ChangingSettings, mut new: Settings) -> anyhow::Result<bool> {
         new.alt_schedule.check()?;
@@ -2191,6 +2275,8 @@ impl Engine {
             new.categories = now.categories.clone();
             // Nor the folders saved into of late, which are kept as torrents are added.
             new.recent_folders = now.recent_folders.clone();
+            // Nor those kept out by hand, who are named where they are seen.
+            new.banned = now.banned.clone();
             new.alt_limits = now.alt_limits;
             if new.alt_schedule.on && new.alt_schedule != now.alt_schedule {
                 let says = new.alt_schedule.holds(schedule::now().0);
@@ -2214,6 +2300,13 @@ impl Engine {
         let [down, up] = new.speed_limits();
         self.session.client().set_limits(SpeedLimits::of(down.unwrap_or(0), up.unwrap_or(0)));
         let restart = self.started_with.needs_restart(&new);
+        let out_as_they_were = {
+            let now = self.settings.read().unwrap();
+            now.ip_filter == new.ip_filter && now.banned == new.banned
+        };
+        if !out_as_they_were {
+            self.keep_out(&new, false);
+        }
         *self.settings.write().unwrap() = new;
         self.share_out();
         self.disorder.notify_one();
@@ -2455,6 +2548,11 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
         forward: s.upnp.then(ForwardConfig::default),
         transport: if s.utp { Transport::Both } else { Transport::Tcp },
         limits: SpeedLimits::of(down.unwrap_or(0), up.unwrap_or(0)),
+        encryption: match s.encryption {
+            Hiding::Preferred => Encryption::Preferred,
+            Hiding::Required => Encryption::Required,
+            Hiding::Off => Encryption::Off,
+        },
         proxy,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
@@ -3218,6 +3316,67 @@ mod tests {
         drop(engine);
         let engine = Engine::start_with(paths(), alone).await.unwrap();
         assert!(engine.snapshot().torrents.is_empty(), "one taken out of the list does not come back");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Those kept out are kept out from the start, by a list and by hand; and a setting
+    /// that an app does not say, not knowing of it, stays as it is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn those_kept_out_are_so_from_the_start_and_a_setting_that_is_not_said_stays_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-kept-out", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, list) = (dir.join("state"), dir.join("list.dat"));
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(&list, "001.002.003.000 - 001.002.003.255 , 000 , Somebody\nwhat is this\n").unwrap();
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        (settings.ip_filter, settings.banned) = (Some(list.clone()), vec!["10.0.0.0/8".into()]);
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let paths = || Paths { state: state.clone(), default_downloads: dir.join("downloads") };
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        let kept_out = |engine: &Engine| engine.snapshot().session.kept_out;
+        let session = engine.snapshot().session;
+        assert_eq!((session.kept_out, session.ip_filter_lines_unread, session.ip_filter_failed), (2, 1, None));
+
+        // By hand, at once: and not twice over for being written another way.
+        engine.ban(&["2001:db8::/32".into(), " 10.0.0.0-10.255.255.255 ".into()]).unwrap();
+        assert_eq!((engine.settings().banned.len(), kept_out(&engine)), (2, 3));
+        assert!(engine.ban(&["nobody".into()]).is_err() && engine.settings().banned.len() == 2);
+
+        // An app that knows of the speed limits and no more saves them: the list stays
+        // the list. Nor are those kept out by hand changed with the other settings.
+        let given = serde_json::json!({ "download_limit": 1000, "banned": [], "encryption": "required" });
+        assert!(engine.update_settings_given(given).unwrap(), "what is hidden is so from the next start");
+        let now = engine.settings();
+        assert_eq!((now.download_limit, now.ip_filter.as_ref(), now.banned.len()), (Some(1000), Some(&list), 2));
+        assert_eq!((now.encryption, kept_out(&engine)), (Hiding::Required, 3));
+        assert!(engine.update_settings_given(serde_json::json!([])).is_err());
+
+        // The list replaced by another is read when that is asked for.
+        std::fs::write(&list, "1.2.3.4\n5.6.7.8\n").unwrap();
+        assert_eq!(kept_out(&engine), 3);
+        engine.read_ip_filter_again();
+        assert_eq!(kept_out(&engine), 4);
+        engine.unban(&["10.0.0.0 - 10.255.255.255".into()]).unwrap();
+        assert_eq!((engine.settings().banned, kept_out(&engine)), (vec!["2001:db8::/32".to_owned()], 3));
+        // One that is gone keeps nobody out, and says so; none is none.
+        std::fs::remove_file(&list).unwrap();
+        engine.read_ip_filter_again();
+        assert!(engine.snapshot().session.ip_filter_failed.is_some() && kept_out(&engine) == 1);
+        engine.update_settings_given(serde_json::json!({ "ip_filter": null })).unwrap();
+        assert!(engine.snapshot().session.ip_filter_failed.is_none() && kept_out(&engine) == 1);
+        engine.shutdown().await;
+        drop(engine);
+
+        // And at the next start whoever was kept out by hand is so still.
+        let engine = Engine::start_with(paths(), alone).await.unwrap();
+        assert_eq!((kept_out(&engine), engine.settings().encryption), (1, Hiding::Required));
+        assert!(!engine.restart_pending());
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

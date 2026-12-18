@@ -55,6 +55,12 @@
 //! the torrent, for one being added or one in the list. `--map` prints each torrent's piece
 //! maps when they change: of what is chosen (the list's), and of the whole torrent (the
 //! details'), where `·` is what nobody asked for.
+//! `--ip-filter FILE` names a list of addresses to have nothing to do with (a blocklist, as
+//! PeerGuardian or eMule wrote them, or a range to a line), `--ip-filter off` none; `--ban
+//! ADDR` keeps an address, a range (`1.2.3.4-1.2.3.9`) or a network (`1.2.3.0/24`) out by
+//! hand and `--unban ADDR` lets it in again (all saved). How many ranges are kept out is
+//! printed at the start. `--encryption preferred|required|off` is whether what goes
+//! between peers and us is hidden (saved; it holds from the next start).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -125,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
     };
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
+    let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -153,6 +160,20 @@ async fn main() -> anyhow::Result<()> {
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
+            "--ip-filter" => {
+                let file = args.next().context("--ip-filter needs a file, or off")?;
+                ip_filter = Some(if file == "off" { None } else { Some(std::path::absolute(file)?) });
+            }
+            "--ban" => ban.push(args.next().context("--ban needs an address, a range or a network")?),
+            "--unban" => unban.push(args.next().context("--unban needs an address, a range or a network")?),
+            "--encryption" => {
+                encryption = Some(match args.next().as_deref() {
+                    Some("preferred") => torrent_engine::Hiding::Preferred,
+                    Some("required") => torrent_engine::Hiding::Required,
+                    Some("off") => torrent_engine::Hiding::Off,
+                    _ => anyhow::bail!("--encryption needs preferred, required or off"),
+                });
+            }
             "--trackers" => show_trackers = true,
             "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
             "--every-tier" => every_tier = Some(on_off(args.next(), "--every-tier")?),
@@ -268,6 +289,29 @@ async fn main() -> anyhow::Result<()> {
     }
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
+    }
+    if ip_filter.is_some() || encryption.is_some() {
+        let mut settings = engine.settings();
+        if let Some(file) = ip_filter {
+            settings.ip_filter = file;
+        }
+        if let Some(hiding) = encryption {
+            settings.encryption = hiding;
+        }
+        if engine.update_settings(settings)? {
+            println!("some of what was set holds from the next start");
+        }
+    }
+    engine.ban(&ban)?;
+    engine.unban(&unban)?;
+    let session = engine.snapshot().session;
+    if session.kept_out > 0 || session.ip_filter_failed.is_some() {
+        let unread = match session.ip_filter_lines_unread {
+            0 => String::new(),
+            lines => format!(" ({lines} line(s) of the list were not read)"),
+        };
+        let failed = session.ip_filter_failed.map(|why| format!("; the list: {why}")).unwrap_or_default();
+        println!("{} range(s) of addresses are kept out{unread}{failed}", session.kept_out);
     }
     if !watch.is_empty() {
         let mut settings = engine.settings();

@@ -467,6 +467,15 @@ pub struct SessionSummary {
     /// The one network everything goes by (the `network` of the settings) is away:
     /// nothing is sent, nobody can come, and torrents go on when it is back.
     pub network_away: bool,
+    /// How many ranges of addresses are kept out: by the list of the settings
+    /// (`ip_filter`) and by hand (`banned`), those that touch being one.
+    pub kept_out: usize,
+    /// The list of the settings could not be read, or nothing in it is an address: why.
+    /// Nobody is kept out by it.
+    pub ip_filter_failed: Option<String>,
+    /// Lines of the list that were not read: neither a range of addresses nor a line
+    /// that says nothing.
+    pub ip_filter_lines_unread: usize,
 }
 
 /// One of the addresses we are seen at, and what says so.

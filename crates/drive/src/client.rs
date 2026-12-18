@@ -32,6 +32,7 @@ use tokio::{
 use torrent_core::{
     Bitfield, InfoHash, PeerId, choice, hash,
     ids::Sha256Digest,
+    kept_out::KeptOut,
     layers,
     layout::BLOCK,
     magnet::Magnet,
@@ -150,6 +151,10 @@ pub struct Config {
     /// no time on the network, and on some disks no room. Not of a torrent that has
     /// to do with nobody ([`Add::quiet`]), nor of one that had files ([`Add::had`]).
     pub here_already: bool,
+    /// Those kept out from the first: nobody is gone to at such an address, and
+    /// nobody that comes from one is heard. Others are said while the client runs
+    /// ([`Client::keep_out`]).
+    pub kept_out: Arc<KeptOut>,
 }
 
 impl Default for Config {
@@ -174,6 +179,7 @@ impl Default for Config {
             proxy: None,
             only_by: None,
             here_already: true,
+            kept_out: Arc::default(),
         }
     }
 }
@@ -542,6 +548,9 @@ struct Shared {
     no_later: watch::Sender<Option<Instant>>,
     /// The trackers of torrents that stopped and did not wait for them to hear it.
     parting: Mutex<Parting>,
+    /// Those kept out ([`Client::keep_out`]): nobody is gone to at such an address
+    /// and nobody taken from one, by any torrent.
+    kept_out: watch::Sender<Arc<KeptOut>>,
 }
 
 /// The tiers of torrents that stopped and did not wait for their trackers to hear
@@ -629,6 +638,11 @@ impl Shared {
     /// is its own.
     fn is_us(&self, addr: SocketAddr) -> bool {
         self.own().is_ours(addr, self.port, self.now())
+    }
+
+    /// Whether whoever has the client would have nothing to do with this address.
+    fn keeps_out(&self, ip: IpAddr) -> bool {
+        self.kept_out.borrow().has(ip)
     }
 
     fn torrents(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], mpsc::Sender<Event>>> {
@@ -1520,6 +1534,7 @@ impl Client {
                 portmap::start(net.clone(), forward, config.torrent.trust, port, dht_answers || utp, beat.clone())
             });
         let limits = Pair::new(config.limits);
+        let kept_out = watch::Sender::new(config.kept_out.clone());
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -1541,6 +1556,7 @@ impl Client {
             reading: Arc::new(Semaphore::new(READ_AT_ONCE)),
             no_later: watch::Sender::new(None),
             parting: Mutex::default(),
+            kept_out,
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -1645,6 +1661,10 @@ impl Client {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         continue;
                     };
+                    // One that is kept out is not heard so far as to say who it is.
+                    if shared.keeps_out(addr.ip()) {
+                        continue;
+                    }
                     let Ok(turn) = greetings.clone().try_acquire_owned() else { continue };
                     let Some(one) = greeting.one_more(addr.ip(), GREETINGS_FROM_ONE) else { continue };
                     let shared = shared.clone();
@@ -1787,6 +1807,20 @@ impl Client {
     /// waiting its turn as for what comes after.
     pub fn set_limits(&self, limits: SpeedLimits) {
         self.shared.limits.set(limits);
+    }
+
+    /// Those kept out, from now, in place of whoever was: nobody is gone to at such
+    /// an address and nobody that comes from one is heard, by any torrent, and each
+    /// torrent parts within a second from those of its peers that are at one. It is
+    /// peers that are kept out: a tracker or a web server a torrent names is asked
+    /// wherever it is, and the node of the DHT speaks with whoever speaks to it.
+    pub fn keep_out(&self, out: KeptOut) {
+        self.shared.kept_out.send_replace(Arc::new(out));
+    }
+
+    /// Those kept out.
+    pub fn kept_out(&self) -> Arc<KeptOut> {
+        self.shared.kept_out.borrow().clone()
     }
 
     pub fn limits(&self) -> SpeedLimits {
@@ -2074,6 +2108,7 @@ impl Client {
             queued: HashSet::new(),
             tried: HashMap::new(),
             banned: HashSet::new(),
+            kept_out: self.shared.kept_out.subscribe(),
             gone: VecDeque::new(),
             dialing: HashMap::new(),
             error: None,
@@ -3130,6 +3165,8 @@ struct Running {
     tried: HashMap<SocketAddr, Tried>,
     /// Where a peer that lied came from. Nothing from there is taken again.
     banned: HashSet<IpAddr>,
+    /// Those the client keeps out, looked at again when they are others.
+    kept_out: watch::Receiver<Arc<KeptOut>>,
     /// The last peers to have gone, where each was, and where it could be gone to.
     gone: VecDeque<(PeerKey, Whence, Option<SocketAddr>)>,
     /// Peers being gone to, each in the one way or through a hole in its router or
@@ -3244,6 +3281,32 @@ impl Running {
         self.quiet || self.error.is_some()
     }
 
+    /// Whether nobody at this address is this torrent's peer: one from there lied to
+    /// it, or whoever has the client keeps the address out.
+    fn shut(&self, ip: IpAddr) -> bool {
+        self.banned.contains(&ip) || self.shared.keeps_out(ip)
+    }
+
+    /// Parts from the peers that are kept out, when those kept out are others than
+    /// they were: a web server is no peer, and is where the torrent says it is.
+    fn part_from_those_kept_out(&mut self) {
+        if !self.kept_out.has_changed().unwrap_or(false) {
+            return;
+        }
+        let out = self.kept_out.borrow_and_update().clone();
+        let theirs = |conn: &Conn| conn.seed.is_none() && out.has(conn.addr.ip());
+        let keys: Vec<PeerKey> = self.lines.iter().filter(|(_, conn)| theirs(conn)).map(|(key, _)| *key).collect();
+        for key in keys {
+            let listens = self.lines.get(&key).and_then(|conn| conn.listens);
+            self.part(key);
+            // It did nothing to be left alone for: let in again, it is gone to as
+            // one that was never here.
+            if let Some(listens) = listens {
+                self.tried.remove(&listens);
+            }
+        }
+    }
+
     fn in_the_dht(&self) -> bool {
         self.shared.dht.is_some() && !self.kept_close() && !self.quiet
     }
@@ -3286,7 +3349,7 @@ impl Running {
         let wanting = !matches!(&self.what, What::Here(whole) if whole.torrent.is_finished());
         let resting = self.tried.get(&addr).is_some_and(|tried| tried.at.elapsed() < tried.rest(wanting));
         let connected = self.lines.values().any(|conn| conn.addr == addr);
-        let not_one = self.banned.contains(&addr.ip()) || self.shared.is_us(addr);
+        let not_one = self.shut(addr.ip()) || self.shared.is_us(addr);
         resting || connected || self.going_to(addr) || not_one
     }
 
@@ -3424,6 +3487,7 @@ impl Running {
                 }
                 _ = second.tick() => {
                     let now = self.now();
+                    self.part_from_those_kept_out();
                     self.held_to();
                     self.pressing();
                     match &mut self.what {
@@ -4419,7 +4483,7 @@ impl Running {
             return;
         }
         let opening = matches!(self.what, What::Opening(..));
-        if opening || self.alone() || self.banned.contains(&addr.ip()) {
+        if opening || self.alone() || self.shut(addr.ip()) {
             return;
         }
         let already = self.lines.iter().find(|(_, conn)| conn.id == theirs.peer_id);
@@ -4836,7 +4900,7 @@ impl Running {
             let idle = !fetching
                 && self.tried.get(&addr).is_some_and(|tried| tried.idle && tried.at.elapsed() < tried.rest(false));
             if idle
-                || self.banned.contains(&addr.ip())
+                || self.shut(addr.ip())
                 || self.lines.values().any(|conn| conn.addr == addr)
                 || self.passed_over(addr)
             {
@@ -4891,7 +4955,7 @@ impl Running {
         // It was tried a moment ago, which is why it is gone to this way: that is not
         // held against it. Being us, or shut out, or here, is.
         if self.alone()
-            || self.banned.contains(&addr.ip())
+            || self.shut(addr.ip())
             || self.passed_over_there(addr)
             || self.dialing.contains_key(&(addr, true))
             || self.lines.values().any(|conn| conn.addr == addr)

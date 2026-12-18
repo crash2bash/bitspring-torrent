@@ -607,13 +607,29 @@ pub fn run(
             settings: e.settings(),
             restart_pending: e.restart_pending(),
         }),
+        // The settings as the app has them: one it does not know of, having been made
+        // before it was, stays as it is.
         "update_settings" => {
             #[derive(Deserialize)]
             struct A {
-                settings: Settings,
+                settings: serde_json::Value,
             }
             let A { settings } = args(command, a)?;
-            answer(e.update_settings(settings).map_err(text)?)
+            answer(e.update_settings_given(settings).map_err(text)?)
+        }
+        // Addresses kept out by hand: an address, a range or a network each.
+        "ban" | "unban" => {
+            #[derive(Deserialize)]
+            struct A {
+                addresses: Vec<String>,
+            }
+            let A { addresses } = args(command, a)?;
+            let done = if command == "ban" { e.ban(&addresses) } else { e.unban(&addresses) };
+            answer(done.map_err(text)?)
+        }
+        "read_ip_filter_again" => {
+            e.read_ip_filter_again();
+            answer(())
         }
         _ => Err(format!("no such command: {command}")),
     }

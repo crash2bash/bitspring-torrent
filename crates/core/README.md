@@ -40,6 +40,7 @@ taken from its bytes as they were written, never from our own rewriting of them.
 | `wire` | The messages peers exchange, read in place from the buffer they arrived in |
 | `picker` | Which block to ask which peer for |
 | `own` | Where we are, as others see us: what the router, a tracker (BEP 24), peers (`yourip`) and a connection that came back to us say of our address, who is believed and for what (a peer only with a second on another network; and a peer is passed over as ourselves only on the router's word or where a connection truly came back, never on a tracker's or peers'), for how long, and with how much kept |
+| `kept_out` | Those kept out: ranges of addresses nobody is gone to at and nobody is taken from, read from the lists people keep of them (`Name:1.2.3.4-1.2.3.255` as PeerGuardian wrote them, `001.002.003.004 - 001.002.003.255 , 000 , Name` as eMule did, or a range, an address or a network to a line, of IPv6 as of IPv4), and whether an address is in one, which is a search among ranges put in order |
 | `pace` | How much to ask of each peer by its own measured speed; when a block is late; when to ask a second peer for it |
 | `time` | The moment, as whoever drives the crate says it is |
 | `torrent` | One torrent among its peers: told what happened, it says what to send, upload, hash and save, whom to upload to, whom to drop, and why nothing is coming when nothing is |

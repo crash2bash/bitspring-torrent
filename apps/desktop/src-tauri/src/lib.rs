@@ -580,10 +580,11 @@ fn get_settings(backend: State<'_, Backend>) -> Cmd<SettingsView> {
     Ok(SettingsView { settings: engine.settings(), restart_pending: engine.restart_pending() })
 }
 
-/// Saves the settings. Returns whether some of them wait for a restart.
+/// Saves the settings. Returns whether some of them wait for a restart. A setting the
+/// page does not know of, having been made before it was, stays as it is.
 #[tauri::command(async)]
-fn update_settings(backend: State<'_, Backend>, settings: Settings) -> Cmd<bool> {
-    backend.engine()?.update_settings(settings).map_err(text)
+fn update_settings(backend: State<'_, Backend>, settings: serde_json::Value) -> Cmd<bool> {
+    backend.engine()?.update_settings_given(settings).map_err(text)
 }
 
 /// The OS's languages, most wanted first. The web view's own list is the browser engine's

@@ -56,6 +56,17 @@ before any of it is waited for, a peer that does not read what is written to it 
 dropped, no more than 64 strangers at a time may be saying who they are, and where a
 peer that sent wrong bytes came from is not connected to again.
 
+**Whoever has the client says who is kept out.** `Config::kept_out` and
+`Client::keep_out` take ranges of addresses (the core's `kept_out`, which reads the
+lists of them people keep, as PeerGuardian and eMule wrote them, and what is named by
+hand): nobody is gone to at such an address, whoever told of it and by whichever way,
+through a hole in a router included; one that comes from there is let go before it has
+said who it is; and when those kept out are others than they were, each torrent parts
+within a second from the peers it has there, holding nothing against them for it, so
+that one let in again is gone to as one never met. It is peers that are kept out: a
+tracker or a web server a torrent names is asked wherever it is, and the node of the
+DHT speaks with whoever speaks to it.
+
 **Who a tracker over HTTPS is, is the system's to say.** Its certificate is checked by
 the store of authorities and the rules of the system we run on, as a browser on it would,
 and not by a list carried along. A tracker asked in secret that sends us on to plain HTTP
