@@ -230,6 +230,10 @@ pub struct TorrentSummary {
     /// it is all there. Otherwise the pieces the fewest peers have come first, which is
     /// what gets a torrent few are sharing finished, and what a swarm lives by.
     pub in_order: bool,
+    /// With everything here, it shows it to its peers a piece at a time and does not say
+    /// it has it all ("super seeding"): for whoever gives something first, so that what
+    /// goes up goes to pieces the others have not. See [`crate::Engine::set_super_seed`].
+    pub super_seed: bool,
     /// What the last check of its files came to, in this run of the engine; `None` if
     /// they have not been checked in it.
     pub check: Option<CheckResult>,

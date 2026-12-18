@@ -150,6 +150,10 @@ pub(crate) struct Kept {
     /// files that were found are not its own; and nothing, once they were read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub found_from: Option<(PathBuf, bool)>,
+    /// With everything here as it starts, its peers are shown it a piece at a time
+    /// ([`torrent_drive::Add::super_seed`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub super_seed: bool,
     #[serde(default)]
     pub stood: Stood,
 }
@@ -303,6 +307,11 @@ impl Torrent {
 
     pub fn kept(&self) -> Kept {
         self.kept.lock().unwrap().clone()
+    }
+
+    /// See [`Kept::super_seed`].
+    pub fn super_seed(&self) -> bool {
+        self.kept.lock().unwrap().super_seed
     }
 
     /// Whether it is stopped, and stays so until it is started.
@@ -646,6 +655,7 @@ impl Session {
             named_before,
             had,
             found_from: None,
+            super_seed: false,
             stood,
         };
         let added = Arc::new(Torrent::of(kept).ok_or("a torrent is known by a hash")?);
@@ -949,6 +959,17 @@ impl Session {
         drop(here);
         self.save();
         Ok(())
+    }
+
+    /// Whether a torrent that has everything shows it to its peers a piece at a time
+    /// ([`Kept::super_seed`]): kept, and said to it as it runs. Over, its peers are
+    /// told of everything at once; begun, it is so from when it next starts.
+    pub async fn set_super_seed(&self, torrent: &Torrent, on: bool) {
+        torrent.kept.lock().unwrap().super_seed = on;
+        self.save();
+        if let Some(Here { handle, .. }) = torrent.here.read().await.as_ref() {
+            let _ = handle.set_super_seed(on).await;
+        }
     }
 
     /// Tells a torrent in what order its pieces are to be fetched, as it was last said
@@ -1672,6 +1693,7 @@ impl Session {
             // Asked again when its disk is opened, of each of its files: which may be
             // long after this, if it waits its turn to be read.
             had,
+            super_seed: kept.super_seed,
         };
         let handle = match self.client.add(add).await {
             Ok(handle) => handle,

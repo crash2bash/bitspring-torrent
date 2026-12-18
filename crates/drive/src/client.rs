@@ -296,6 +296,14 @@ pub struct Add {
     /// files are to be read. Not of the reading that is asked for later
     /// ([`Handle::recheck`]), by one who says where the files are now.
     pub had: bool,
+    /// Of a torrent all of which is here, and nowhere else yet: peers are not told so,
+    /// and each is shown a piece or two that few have, and another when it says it
+    /// has one of those (BEP 16, "super seeding"). So what goes up goes to the pieces
+    /// the others have not, and all of it is out among them having been given little
+    /// more than once: for whoever gives something first, on a line that is slow.
+    /// Only of one that has everything when it begins; and until it is said to be
+    /// over ([`Handle::set_super_seed`]), which nothing here does by itself.
+    pub super_seed: bool,
 }
 
 /// Which files of a torrent are wanted.
@@ -332,6 +340,7 @@ impl Add {
             files: Wanted::All,
             quiet: false,
             had: false,
+            super_seed: false,
         }
     }
 
@@ -358,6 +367,7 @@ impl Add {
             files: magnet.select_only.clone().map_or(Wanted::All, Wanted::Only),
             quiet: false,
             had: false,
+            super_seed: false,
         }
     }
 }
@@ -501,6 +511,11 @@ pub(crate) enum Choice {
     },
     Order {
         order: Order,
+        answer: oneshot::Sender<Result<(), String>>,
+    },
+    /// [`Handle::set_super_seed`].
+    SuperSeed {
+        on: bool,
         answer: oneshot::Sender<Result<(), String>>,
     },
     /// Which of its files that are of these lengths (in order) it has whole, and
@@ -1959,6 +1974,7 @@ impl Client {
             files,
             quiet,
             had,
+            super_seed,
         } = add;
         let limits = Through::of(self.shared.limits.clone(), Pair::new(limits));
         let its_own = limits.torrent.clone();
@@ -2085,7 +2101,7 @@ impl Client {
         let what = match opened {
             Ok(Some((info, Opened::Now(disk, have, found)))) => {
                 check = found.map(Arc::new);
-                What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files)))
+                What::Here(Box::new(Whole::new(&self.shared, info, disk, &have, &files, super_seed)))
             }
             // Its files are read from now, behind it: it is as one whose description
             // has just come, and goes on from there when they have been.
@@ -2174,6 +2190,7 @@ impl Client {
             start,
             folder,
             had,
+            super_seed,
             swarm,
             only_v2,
             undescribed: None,
@@ -2507,6 +2524,14 @@ impl Handle {
     /// otherwise.
     pub async fn set_order(&self, order: Order) -> Result<(), String> {
         self.asked(|answer| Choice::Order { order, answer }).await
+    }
+
+    /// Whether peers are shown what is here a piece at a time ([`Add::super_seed`]).
+    /// Said to be over, the peers it has are told of everything at once. Said to
+    /// begin, it is so from the next time the torrent starts with everything here:
+    /// the peers it has now know what is here, and are not untold it.
+    pub async fn set_super_seed(&self, on: bool) -> Result<(), String> {
+        self.asked(|answer| Choice::SuperSeed { on, answer }).await
     }
 
     async fn asked<T>(&self, ask: impl FnOnce(oneshot::Sender<Result<T, String>>) -> Choice) -> Result<T, String> {
@@ -3075,7 +3100,7 @@ struct Whole {
 }
 
 impl Whole {
-    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield, chosen: &Wanted) -> Whole {
+    fn new(shared: &Shared, info: Arc<Info>, disk: Disk, have: &Bitfield, chosen: &Wanted, super_seed: bool) -> Whole {
         let layout = Arc::new(info.layout.clone());
         // A torrent marked private is its tracker's affair: its peers are not told of
         // one another, nor is anybody with only its hash told what it is.
@@ -3091,6 +3116,7 @@ impl Whole {
             holepunch: open && shared.going.utp.is_some(),
             dht: open && shared.dht.is_some(),
             dht_port: (open && shared.dht.is_some() && shared.dht_answers).then_some(shared.port),
+            super_seed,
             ..shared.config.torrent.clone()
         };
         let missing = layout.size() - have.ones().map(|piece| u64::from(layout.piece_len(piece))).sum::<u64>();
@@ -3226,6 +3252,8 @@ struct Running {
     folder: Folder,
     /// [`Add::had`].
     had: bool,
+    /// [`Add::super_seed`], as it was last said.
+    super_seed: bool,
     swarm: [u8; 20],
     /// It is known by the longer hash of the second version and no other.
     only_v2: bool,
@@ -3899,6 +3927,17 @@ impl Running {
                 }
                 let _ = answer.send(Ok(()));
             }
+            Choice::SuperSeed { on, answer } => {
+                self.super_seed = on;
+                // Over: its peers are told of all the rest at once. Begun, it is so
+                // for the peers of the next time it has everything as it starts:
+                // those it has know what is here.
+                if !on && let Some(whole) = self.whole() {
+                    whole.torrent.show_everything(now);
+                    self.act();
+                }
+                let _ = answer.send(Ok(()));
+            }
             Choice::Info { answer } => {
                 let info = match &self.what {
                     What::Here(whole) => Ok(whole.info.clone()),
@@ -4482,7 +4521,7 @@ impl Running {
             self.check = Some(Arc::new(Check { asked: self.again, ..check }));
         }
         self.decoder = Decoder::for_pieces(info.piece_count());
-        let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen);
+        let mut whole = Whole::new(&self.shared, info, disk, have, &self.chosen, self.super_seed);
         whole.torrent.set_order(self.order);
         if whole.torrent.have().all() {
             // Found whole, and not made so by us. One that was made whole while it

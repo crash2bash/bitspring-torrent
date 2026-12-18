@@ -1529,6 +1529,24 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether a torrent that has everything shows it to its peers a piece at a time
+    /// (see [`TorrentSummary::super_seed`]). Begun for one that is seeding, it is
+    /// started over, so that the peers it has, who know it has everything, come to it
+    /// anew; over, its peers are told of everything at once. Kept from run to run.
+    pub async fn set_super_seed(&self, id: &str, on: bool) -> anyhow::Result<()> {
+        let t = self.torrent(id)?;
+        self.not_moving(id)?;
+        if t.super_seed() == on {
+            return Ok(());
+        }
+        self.session.set_super_seed(&t, on).await;
+        if on && !t.paused() && t.stats().finished {
+            self.session.pause(&t).await;
+            self.session.resume(&t).await.map_err(|why| anyhow!(why))?;
+        }
+        Ok(())
+    }
+
     /// Whether the torrent is downloaded from each file's start to its end, and not the
     /// rarest pieces first (see [`TorrentSummary::in_order`]).
     pub fn set_in_order(&self, id: &str, in_order: bool) -> anyhow::Result<()> {
@@ -2748,6 +2766,7 @@ fn summarize(t: &Torrent, stats: &torrent_drive::Stats) -> TorrentSummary {
         upload_share: None,
         pieces: Vec::new(),
         in_order: false,
+        super_seed: t.super_seed(),
         check: None,
         moving: None,
         holdup: holdup_of(state, stats),
@@ -3471,6 +3490,15 @@ mod tests {
         assert_eq!(states(&engine), [Queued, Seeding, Queued]);
         engine.resume(&ids[0]).await.unwrap();
         assert_eq!(states(&engine), [Seeding, Seeding, Queued]);
+        // One that shows what it has a piece at a time is started over for it, keeps
+        // its place, and is so still when the list is read again.
+        engine.set_super_seed(&ids[1], true).await.unwrap();
+        until("it to seed again", || states(&engine) == [Seeding, Seeding, Queued]).await;
+        let shows = |e: &Engine| e.snapshot().torrents.into_iter().map(|t| t.super_seed).collect::<Vec<_>>();
+        assert_eq!(shows(&engine), [false, true, false]);
+        assert!(engine.torrent(&ids[1]).unwrap().kept().super_seed);
+        engine.set_super_seed(&ids[1], false).await.unwrap();
+        assert_eq!((shows(&engine), states(&engine)), (vec![false; 3], vec![Seeding, Seeding, Queued]));
         // No more than one of all runs: what downloads would come first, and nothing does.
         let mut settings = engine.settings();
         (settings.active_uploads, settings.active_torrents) = (None, Some(1));

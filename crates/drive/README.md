@@ -75,6 +75,15 @@ has more peers than it and one to spare, which parts from the peer of its own th
 nothing comes from and nothing goes to, a peer a second: the places are evened out
 between the torrents that want them, and are nobody's for having been there first.
 
+**One that has everything can show it a piece at a time.** With `Add::super_seed`
+(BEP 16) a torrent all of which is here when it starts does not tell its peers so: each
+is told it has nothing, and is shown a piece or two that the fewest peers have and
+the fewest are being shown, and another when it says that one of those has come. It
+is given what it was shown and nothing else. So what goes up goes to the pieces the
+others have not, and all of it is out among them having been given little more than
+once: for whoever gives something first, on a line that is slow. When that is said
+to be over (`Handle::set_super_seed`), the peers are told of all the rest at once.
+
 **The client need not say what it is.** With `Config::nameless` its name among peers
 is letters and digits that are nobody's mark, peers are not told what it is called
 when the two greet each other, and a tracker or a web server asked over HTTP is not

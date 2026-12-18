@@ -355,7 +355,7 @@ pub async fn run(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
             routers = ROUTERS.map(str::to_owned).to_vec();
         }
         let one_per_address = !config.torrent.trust.this_machine;
-        config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, read_only: false });
+        config.dht = Some(DhtConfig { routers, state: Some(nodes), one_per_address, ..DhtConfig::default() });
     }
     let (asked, over_ipv6) = (config.lsd.is_some(), config.listen6.is_some());
     let client = Client::start(config).await.context("opening the port peers come to")?;

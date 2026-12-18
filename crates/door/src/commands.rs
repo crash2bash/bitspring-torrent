@@ -302,6 +302,18 @@ pub fn run(
             }
             answer(())
         }
+        "set_super_seed" => {
+            #[derive(Deserialize)]
+            struct A {
+                ids: Vec<String>,
+                on: bool,
+            }
+            let A { ids, on } = args(command, a)?;
+            for id in ids {
+                rt.block_on(e.set_super_seed(&id, on)).map_err(text)?;
+            }
+            answer(())
+        }
         "set_in_order" => {
             #[derive(Deserialize)]
             struct A {

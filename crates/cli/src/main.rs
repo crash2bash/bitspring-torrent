@@ -14,6 +14,8 @@
 //! 0 for none; they are saved, as in the app); `--priority`, `--own-limit`, `--in-order` and
 //! `--check` are for the torrent that follows them. `--in-order` downloads it from each
 //! file's start to its end, where otherwise the pieces the fewest peers have come first.
+//! `--super-seed on|off` is for one in the list that has everything: it shows its peers
+//! what it has a piece at a time, and does not say it has it all (saved).
 //! `--active-seeds N` is how many torrents that have everything seed at once, the rest
 //! waiting their turn, and `--active-all N` how many run at once, downloading and seeding
 //! together (0 for no such limit; saved).
@@ -89,6 +91,7 @@ struct Source {
     priority: Priority,
     own_limit: Option<u32>,
     in_order: bool,
+    super_seed: Option<bool>,
     check: bool,
     trackers: Vec<String>,
     move_to: Option<String>,
@@ -114,6 +117,7 @@ async fn main() -> anyhow::Result<()> {
     let mut downloads = std::env::temp_dir().join("bst-downloads");
     let mut sources: Vec<Source> = Vec::new();
     let (mut priority, mut own_limit, mut in_order, mut check) = (Priority::Normal, None, false, false);
+    let mut super_seed = None;
     let mut trackers: Vec<String> = Vec::new();
     let mut move_to: Option<String> = None;
     let mut take_found = false;
@@ -232,6 +236,7 @@ async fn main() -> anyhow::Result<()> {
                 files = Some(list.split(',').map(|n| n.trim().parse()).collect::<Result<_, _>>().context("--files needs numbers, as 0,2")?);
             }
             "--in-order" => in_order = true,
+            "--super-seed" => super_seed = Some(on_off(args.next(), "--super-seed")?),
             "--check" => check = true,
             "--priority" => {
                 priority = match args.next().as_deref() {
@@ -252,6 +257,7 @@ async fn main() -> anyhow::Result<()> {
                 priority: std::mem::take(&mut priority),
                 own_limit: own_limit.take(),
                 in_order: std::mem::take(&mut in_order),
+                super_seed: super_seed.take(),
                 check: std::mem::take(&mut check),
                 trackers: std::mem::take(&mut trackers),
                 move_to: move_to.take(),
@@ -410,11 +416,14 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    for Source { what: s, priority, own_limit, in_order, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {
+    for Source { what: s, priority, own_limit, in_order, super_seed, check, trackers, move_to, take_found, files, web_seeds, category, tags } in sources {
         // One that is in the list is not looked for again: it is checked, or left as it is.
         if let Some(id) = listed(&engine, &s) {
             engine.set_priority(&id, priority)?;
             engine.set_in_order(&id, in_order)?;
+            if let Some(on) = super_seed {
+                engine.set_super_seed(&id, on).await?;
+            }
             if let Some(files) = files {
                 engine.set_files(&id, files).await?;
             }

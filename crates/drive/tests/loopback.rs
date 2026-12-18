@@ -4583,3 +4583,58 @@ async fn a_client_that_does_not_say_what_it_is_is_known_to_a_peer_and_a_tracker_
     let _ = fs::remove_dir_all(seed_dir);
     let _ = fs::remove_dir_all(leech_dir);
 }
+
+/// One that has everything and shows it a piece at a time (BEP 16): a peer takes it
+/// for one that is getting the torrent itself, and gets all of it all the same; and
+/// told that this is over, a peer is told of everything at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_torrent_shown_a_piece_at_a_time_comes_whole_and_its_giver_is_taken_for_no_seed() {
+    let (seed_dir, dirs) = (scratch("piecewise-seed"), [scratch("piecewise-a"), scratch("piecewise-b")]);
+    let files: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(2 * 1024 * 1024, 31))];
+    let torrent = make(&seed_dir.join("files"), "stuff", &files, 64 * 1024, &[]);
+    let seeding = client().await;
+    let adding_it = Add { super_seed: true, ..adding(&torrent, &seed_dir, Start::Check) };
+    let mut seed = seeding.add(adding_it).await.unwrap();
+    whole(&mut seed).await;
+    let at_seed: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
+
+    let (first, second) = (client().await, client().await);
+    let mut one = first.add(adding(&torrent, &dirs[0], Start::Journal)).await.unwrap();
+    one.set_limits(SpeedLimits::of(256 * 1024, 0));
+    one.add_peers(vec![at_seed]);
+    until(&mut one, |stats| stats.have >= 3).await;
+    // It has some pieces, of one that by its word has no more than it was shown.
+    let giver = one.peers().await.unwrap().into_iter().find(|peer| peer.addr == at_seed).unwrap().view.unwrap();
+    assert!(!giver.seed && !giver.upload_only && giver.has < 32, "{giver:?}");
+    one.set_limits(SpeedLimits::default());
+    whole(&mut one).await;
+
+    // Over: the next that comes, slow as it is, knows at once that all of it is there.
+    let mut two = second.add(adding(&torrent, &dirs[1], Start::Journal)).await.unwrap();
+    two.set_limits(SpeedLimits::of(128 * 1024, 0));
+    one.stop().await;
+    two.add_peers(vec![at_seed]);
+    until(&mut two, |stats| stats.have >= 1).await;
+    seed.set_super_seed(false).await.unwrap();
+    let wait = async {
+        loop {
+            let peers = two.peers().await.unwrap();
+            if peers.iter().any(|peer| peer.addr == at_seed && peer.view.as_ref().is_some_and(|view| view.has == 32)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(LONG, wait).await.expect("in a minute");
+    assert!(!two.stats().finished);
+    two.set_limits(SpeedLimits::default());
+    whole(&mut two).await;
+    two.stop().await;
+    seed.stop().await;
+    for dir in &dirs {
+        same(&seed_dir.join("files/stuff"), &dir.join("files/stuff"), &files);
+    }
+    for dir in dirs.into_iter().chain([seed_dir]) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}
