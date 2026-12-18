@@ -102,7 +102,10 @@ func theWindowsChangesReachTheEngine() async throws {
     model.change { $0.slow = Slow(download: 4096, upload: 1024, secs: 30) }
     model.change { $0.seedIdleMinutes = 45; $0.seededThen = "remove_with_files" }
     model.change { $0.preallocate = true }
-    var now = try await has { $0.preallocate }
+    model.change { $0.uploadSlotsAll = 20; $0.dscp = 8 }
+    model.change { $0.trackersForNew = ["udp://one.example:6969/announce", "", "http://two.example/announce"] }
+    model.change { $0.skippedNames = ["*.lnk", "Thumbs.db"] }
+    var now = try await has { $0.preallocate && $0.skippedNames.count == 2 }
     #expect(model.settings == now)
     #expect(now.encryption == "required")
     #expect(now.anonymous)
@@ -114,6 +117,10 @@ func theWindowsChangesReachTheEngine() async throws {
     #expect(now.seedIdleMinutes == 45)
     #expect(now.seededThen == "remove_with_files")
     #expect(now.preallocate)
+    #expect(now.uploadSlotsAll == 20)
+    #expect(now.dscp == 8)
+    #expect(now.trackersForNew == ["udp://one.example:6969/announce", "", "http://two.example/announce"])
+    #expect(now.skippedNames == ["*.lnk", "Thumbs.db"])
     // Some of those wait for the engine to be started again, and it says so.
     #expect(model.restartPending)
     // What was not spoken of is as it was.
@@ -159,7 +166,11 @@ func theWindowsChangesReachTheEngine() async throws {
     // And all of it put back, a thing set to nothing among it.
     #expect(await model.keepOut(["10.1.0.0/16"], letIn: true) == nil)
     model.change { $0.ipFilter = nil; $0.slow = nil; $0.encryption = "preferred"; $0.seededThen = "stop"; $0.seedIdleMinutes = nil }
-    now = try await has { $0.ipFilter == nil && $0.slow == nil && $0.seededThen == "stop" }
+    model.change { $0.uploadSlotsAll = nil; $0.dscp = nil; $0.trackersForNew = []; $0.skippedNames = [] }
+    now = try await has { $0.ipFilter == nil && $0.slow == nil && $0.seededThen == "stop" && $0.skippedNames.isEmpty }
+    #expect(now.uploadSlotsAll == nil)
+    #expect(now.dscp == nil)
+    #expect(now.trackersForNew.isEmpty)
     #expect(now.ipFilter == nil)
     #expect(now.slow == nil)
     #expect(now.encryption == "preferred")

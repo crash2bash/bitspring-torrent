@@ -444,6 +444,17 @@ public struct Settings: Codable, Sendable, Hashable {
     public var connections: Int? = nil
     /// To how many peers of one torrent pieces are given at once. From the next start.
     public var uploadSlots: Int? = nil
+    /// To how many peers of all the torrents together pieces are given at once; nil for no
+    /// such limit. From the next start.
+    public var uploadSlotsAll: Int? = nil
+    /// The class what goes between peers and us is marked with (DSCP, 0 to 63); nil for no
+    /// mark. From the next start.
+    public var dscp: Int? = nil
+    /// Trackers every torrent added from now on is given besides its own: an address each,
+    /// and an empty one before the next tier.
+    public var trackersForNew: [String] = []
+    /// Names of files that are not fetched unless asked for: as they are, or with * and ?.
+    public var skippedNames: [String] = []
     public var proxy: String?
     /// Everything goes by this network and no other (a VPN's, by the system's name for it).
     public var network: String? = nil
@@ -493,6 +504,10 @@ public struct Settings: Codable, Sendable, Hashable {
         try c.encode(peersPerTorrent, forKey: .peersPerTorrent)
         try c.encode(connections, forKey: .connections)
         try c.encode(uploadSlots, forKey: .uploadSlots)
+        try c.encode(uploadSlotsAll, forKey: .uploadSlotsAll)
+        try c.encode(dscp, forKey: .dscp)
+        try c.encode(trackersForNew, forKey: .trackersForNew)
+        try c.encode(skippedNames, forKey: .skippedNames)
         try c.encode(proxy, forKey: .proxy)
         try c.encode(network, forKey: .network)
         try c.encode(encryption, forKey: .encryption)

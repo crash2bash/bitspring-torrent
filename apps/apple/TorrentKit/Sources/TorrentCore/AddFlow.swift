@@ -96,7 +96,9 @@ public final class AddFlow: Identifiable {
             do {
                 let p: Preview = try await model.backend.call("preview", A(source: source))
                 preview = p
-                chosen = Set(p.files.map(\.index))
+                // As the engine has them: a file it leaves out by its name (the settings'
+                // list) comes not chosen.
+                chosen = Set(p.files.filter(\.included).map(\.index))
                 // The engine looked in the download folder; a category's own folder (one the
                 // list was narrowed to) is looked in now, before anything can be added.
                 if base == nil {
@@ -152,7 +154,9 @@ public final class AddFlow: Identifiable {
     public func commit(watch: Bool = false) {
         guard let preview, let model, canAdd else { return }
         stage = .adding
-        let all = chosen.count == preview.files.count
+        // All of them, and all as the engine would have them with nothing said: one it
+        // leaves out by its name and that is chosen here has to be asked for by name.
+        let all = chosen.count == preview.files.count && preview.files.allSatisfy(\.included)
         let options = AddOptions(
             folder: folder,
             onlyFiles: all ? nil : chosen.sorted(),
