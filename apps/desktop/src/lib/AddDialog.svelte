@@ -107,7 +107,9 @@
   let attempt = 0;
 
   const chosenBytes = $derived(preview ? preview.files.filter((f) => chosen.has(f.index)).reduce((a, f) => a + f.length, 0) : 0);
-  const allChosen = $derived(preview != null && chosen.size === preview.files.length);
+  // All of them, and all as the engine would have them with nothing said: one it leaves out
+  // by its name and that is chosen here has to be asked for by name.
+  const allChosen = $derived(preview != null && chosen.size === preview.files.length && preview.files.every((f) => f.included));
 
   async function look(source: Source) {
     const mine = ++attempt;
@@ -117,7 +119,9 @@
       const p = await api.preview(source);
       if (mine !== attempt) return;
       preview = p;
-      chosen = new Set(p.files.map((f) => f.index));
+      // As the engine has them: a file it leaves out by its name (the settings' list) comes
+      // not chosen.
+      chosen = new Set(p.files.filter((f) => f.included).map((f) => f.index));
       find = "";
       existing = p.existing_files;
       overExisting = false;
