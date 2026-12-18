@@ -3,6 +3,25 @@ import Foundation
 /// Numbers as a person reads them, as apps/desktop/src/lib/format.ts writes them. Sizes are
 /// binary (1 MiB = 1024 KiB), as file managers and every other torrent client show them.
 public enum Format {
+    /// How trackers are asked, by the setting for it: "same" (as everything else), "direct",
+    /// or "own" (through a proxy of their own).
+    public static func trackersVia(_ proxyTrackers: String?) -> String {
+        let said = proxyTrackers?.trimmingCharacters(in: .whitespaces) ?? ""
+        return said.isEmpty ? "same" : said == "direct" ? "direct" : "own"
+    }
+
+    /// The setting for how trackers are asked, from the way chosen and the address typed for
+    /// a proxy of their own. With that way chosen and no address yet it stays as it `was`:
+    /// there is nothing to say to the engine till one is typed.
+    public static func proxyTrackers(way: String, address: String, was: String?) -> String? {
+        let address = address.trimmingCharacters(in: .whitespaces)
+        switch way {
+        case "direct": return "direct"
+        case "own": return address.isEmpty ? was : address
+        default: return nil
+        }
+    }
+
     /// What was typed a line under another, as a list: each line without the spaces around
     /// it and none of the empty ones, unless they are `kept`: then one empty line stays
     /// between two that are not (the tiers of trackers).

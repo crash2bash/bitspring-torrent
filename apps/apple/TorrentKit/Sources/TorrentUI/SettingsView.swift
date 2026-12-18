@@ -21,6 +21,10 @@ public struct SettingsView: View {
     @State private var slowUpload = ""
     @State private var slowSecs = ""
     @State private var dscp = ""
+    /// How trackers are asked ("same", "direct" or "own"), and the address of a proxy of
+    /// their own, as it is being typed.
+    @State private var trackersVia = "same"
+    @State private var trackersProxy = ""
     /// Lists typed a line under another, saved when their box is left: the trackers every
     /// new torrent is given, and the names of files that are not fetched unasked.
     @State private var trackersForNew = ""
@@ -152,6 +156,21 @@ public struct SettingsView: View {
                                 .autocorrectionDisabled()
                                 .help(s.t("settings.proxyHint"))
                                 .onSubmit { model.change { $0.proxy = proxy.trimmingCharacters(in: .whitespaces).isEmpty ? nil : proxy } }
+                            Picker(selection: Binding(get: { trackersVia }, set: { way in
+                                trackersVia = way
+                                sayTrackers()
+                            })) {
+                                ForEach(["same", "direct", "own"], id: \.self) { Text(s.t("settings.proxyTrackers.\($0)")).tag($0) }
+                            } label: {
+                                Text(s.t("settings.proxyTrackers"))
+                                Text(s.t("settings.proxyTrackersHint"))
+                            }
+                            if trackersVia == "own" {
+                                TextField(s.t("settings.proxyTrackersAddress"), text: $trackersProxy, prompt: Text(verbatim: "socks5://host:port"))
+                                    .autocorrectionDisabled()
+                                    .help(s.t("settings.proxyHint"))
+                                    .onSubmit { sayTrackers() }
+                            }
                             TextField(s.t("settings.network"), text: $network, prompt: Text(verbatim: "utun4, wg0, Wi-Fi"))
                                 .autocorrectionDisabled()
                                 .help(s.t("settings.networkHint"))
@@ -209,6 +228,12 @@ public struct SettingsView: View {
         }
     }
 
+    /// How trackers are asked, said to the engine: a proxy of their own once its address
+    /// is typed, and till then nothing.
+    private func sayTrackers() {
+        model.change { $0.proxyTrackers = Format.proxyTrackers(way: trackersVia, address: trackersProxy, was: $0.proxyTrackers) }
+    }
+
     /// The list typed in a box, said to the engine as it is now. Nothing is said of one
     /// that is as the engine has it.
     private func save(_ box: Typed?) {
@@ -230,6 +255,11 @@ public struct SettingsView: View {
         minutes = settings.seedMinutes.map { "\($0)" } ?? ""
         idle = settings.seedIdleMinutes.map { "\($0)" } ?? ""
         proxy = settings.proxy ?? ""
+        // A proxy of their own chosen and its address not typed yet is left as it is chosen.
+        if !(trackersVia == "own" && trackersProxy.trimmingCharacters(in: .whitespaces).isEmpty) {
+            trackersVia = Format.trackersVia(settings.proxyTrackers)
+            trackersProxy = trackersVia == "own" ? settings.proxyTrackers ?? "" : ""
+        }
         network = settings.network ?? ""
         let slow = settings.slow ?? Slow()
         slowDownload = String(format: "%g", Double(slow.download) / 1024)
