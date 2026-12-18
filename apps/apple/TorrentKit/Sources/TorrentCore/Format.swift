@@ -3,6 +3,22 @@ import Foundation
 /// Numbers as a person reads them, as apps/desktop/src/lib/format.ts writes them. Sizes are
 /// binary (1 MiB = 1024 KiB), as file managers and every other torrent client show them.
 public enum Format {
+    /// What was typed a line under another, as a list: each line without the spaces around
+    /// it and none of the empty ones, unless they are `kept`: then one empty line stays
+    /// between two that are not (the tiers of trackers).
+    public static func lines(_ typed: String, kept: Bool = false) -> [String] {
+        var list: [String] = []
+        for line in typed.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map({ $0.trimmingCharacters(in: .whitespaces) }) {
+            if !line.isEmpty {
+                list.append(line)
+            } else if kept, let last = list.last, !last.isEmpty {
+                list.append("")
+            }
+        }
+        if list.last == "" { list.removeLast() }
+        return list
+    }
+
     static let units = ["unit.b", "unit.kib", "unit.mib", "unit.gib", "unit.tib"]
 
     /// The number and its unit apart: (1.5, "MiB"). One decimal below 100 of a unit, none above.

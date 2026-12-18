@@ -20,6 +20,14 @@ public struct SettingsView: View {
     @State private var slowDownload = ""
     @State private var slowUpload = ""
     @State private var slowSecs = ""
+    @State private var dscp = ""
+    /// Lists typed a line under another, saved when their box is left: the trackers every
+    /// new torrent is given, and the names of files that are not fetched unasked.
+    @State private var trackersForNew = ""
+    @State private var skippedNames = ""
+    @FocusState private var typing: Typed?
+
+    private enum Typed { case trackers, skipped }
     /// An address to keep out, as it is being typed, and what the engine said of the last.
     @State private var toBan = ""
     @State private var banError: String?
@@ -54,6 +62,7 @@ public struct SettingsView: View {
                                 Text(s.t("settings.preallocate"))
                                 Text("\(s.t("settings.preallocateHint")) \(s.t("settings.afterRestart"))")
                             }
+                            lines(s.t("settings.skippedNames"), s.t("settings.skippedNamesHint"), $skippedNames, .skipped)
                         }
                         Section(s.t("settings.queue")) {
                             Picker(s.t("settings.active"), selection: Binding(get: { settings.activeDownloads ?? 0 }, set: { v in model.change { $0.activeDownloads = v == 0 ? nil : v } })) {
@@ -128,6 +137,12 @@ public struct SettingsView: View {
                             }
                             count(s.t("settings.connections"), s.t("settings.connectionsHint"), none: s.t("settings.auto"), [100, 200, 300, 500, 1000, 2000], \.connections)
                             count(s.t("settings.uploadSlots"), s.t("settings.uploadSlotsHint"), none: s.t("settings.auto"), [2, 4, 6, 8, 12, 20], \.uploadSlots)
+                            count(s.t("settings.uploadSlotsAll"), s.t("settings.uploadSlotsAllHint"), none: s.t("seed.noLimit"), [4, 8, 12, 20, 30, 50, 100], \.uploadSlotsAll)
+                            TextField(text: $dscp, prompt: Text(s.t("settings.dscpNone"))) {
+                                Text(s.t("settings.dscp"))
+                                Text(s.t("settings.dscpHint"))
+                            }
+                            .onSubmit { model.change { $0.dscp = Int(dscp.trimmingCharacters(in: .whitespaces)).map { min(max($0, 0), 63) } } }
                             toggle(s.t("settings.upnp"), s.t("settings.upnpHint"), \.upnp)
                             toggle(s.t("settings.utp"), s.t("settings.utpHint"), \.utp)
                             toggle(s.t("settings.dht"), s.t("settings.dhtHint"), \.dht)
@@ -150,6 +165,7 @@ public struct SettingsView: View {
                             toggle(s.t("settings.everyTracker"), s.t("settings.everyTrackerHint"), \.announceEveryTracker)
                             toggle(s.t("settings.everyTier"), s.t("settings.everyTierHint"), \.announceEveryTier)
                             toggle(s.t("settings.localTrackers"), s.t("settings.localTrackersHint"), \.localTrackers)
+                            lines(s.t("settings.trackersForNew"), s.t("settings.trackersForNewHint"), $trackersForNew, .trackers)
                         }
                     }
                     .formStyle(.grouped)
@@ -161,6 +177,9 @@ public struct SettingsView: View {
                         .tag("privacy")
                 }
                 .onAppear { fill(settings) }
+                // A list is saved when its box is left, and when the window is.
+                .onChange(of: typing) { was, _ in save(was) }
+                .onDisappear { save(.trackers); save(.skipped) }
                 // What the engine came to have, when it answers: the boxes say that, and not
                 // what was typed into them.
                 .onChange(of: settings) { _, now in fill(now) }
@@ -172,8 +191,39 @@ public struct SettingsView: View {
         .task { await model.loadSettings() }
     }
 
+    /// A list typed a line under another, with what it is for under it.
+    private func lines(_ title: String, _ hint: String, _ text: Binding<String>, _ box: Typed) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            TextEditor(text: text)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+                .scrollContentBackground(.hidden)
+                .padding(.vertical, 4)
+                .frame(minHeight: 60, maxHeight: 120)
+                .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 6))
+                .focused($typing, equals: box)
+                .accessibilityLabel(title)
+            Text(hint).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    /// The list typed in a box, said to the engine as it is now. Nothing is said of one
+    /// that is as the engine has it.
+    private func save(_ box: Typed?) {
+        switch box {
+        case .trackers: model.change { $0.trackersForNew = Format.lines(trackersForNew, kept: true) }
+        case .skipped: model.change { $0.skippedNames = Format.lines(skippedNames) }
+        case nil: break
+        }
+    }
+
     /// The boxes that are typed into, as the settings have them.
     private func fill(_ settings: TorrentCore.Settings) {
+        dscp = settings.dscp.map { "\($0)" } ?? ""
+        // Not under the hands of whoever is typing in one.
+        if typing != .trackers { trackersForNew = settings.trackersForNew.joined(separator: "\n") }
+        if typing != .skipped { skippedNames = settings.skippedNames.joined(separator: "\n") }
         port = "\(settings.listenPort)"
         ratio = settings.seedRatio.map { String(format: "%g", $0) } ?? ""
         minutes = settings.seedMinutes.map { "\($0)" } ?? ""

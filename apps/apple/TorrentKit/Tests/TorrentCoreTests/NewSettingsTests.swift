@@ -146,3 +146,71 @@ private final class Listening: Backend, @unchecked Sendable {
     let silent = #"{"url":"http://tracker.example/announce","tier":1,"status":"waiting","message":null,"peers":null,"seeders":null,"leechers":null,"downloaded":null,"last_at":null,"next_in_secs":0}"#
     #expect(try Wire.decoder().decode(TrackerEntry.self, from: Data(silent.utf8)).downloaded == nil)
 }
+
+/// Lines typed one under another are a list; of the tiers of trackers one empty line
+/// between two stays, and none at the ends.
+@Test func linesTypedOneUnderAnotherAreAList() {
+    #expect(Format.lines("  *.lnk \r\n\r\n Thumbs.db\n\n") == ["*.lnk", "Thumbs.db"])
+    #expect(Format.lines(" \n \n").isEmpty)
+    #expect(Format.lines("\nudp://a.example:1/announce\nhttp://b.example/announce\n\n\n udp://c.example:2/announce \n\n", kept: true)
+        == ["udp://a.example:1/announce", "http://b.example/announce", "", "udp://c.example:2/announce"])
+}
+
+/// The stand-in, as an engine told to leave pictures out unless they are asked for: the
+/// last file of what it shows comes not chosen. What it is told to add is kept.
+private final class Picky: Backend, @unchecked Sendable {
+    let demo = DemoBackend()
+    private let lock = NSLock()
+    private var asked: [[Int]?] = []
+    /// The files each adding named; nil for one that named none.
+    var onlyFiles: [[Int]?] { lock.withLock { asked } }
+
+    func invoke(_ command: String, argsJSON: Data) async throws -> Data {
+        let answer = try await demo.invoke(command, argsJSON: argsJSON)
+        if command == "add" {
+            let options = ((try? JSONSerialization.jsonObject(with: argsJSON)) as? [String: Any])?["options"] as? [String: Any]
+            lock.withLock { asked.append(options?["only_files"] as? [Int]) }
+        }
+        guard command == "preview", var preview = try JSONSerialization.jsonObject(with: answer) as? [String: Any],
+              var files = preview["files"] as? [[String: Any]], !files.isEmpty else { return answer }
+        files[files.count - 1]["included"] = false
+        preview["files"] = files
+        return try JSONSerialization.data(withJSONObject: preview)
+    }
+
+    func shutdown() {}
+}
+
+/// A file the engine leaves out by its name comes unticked in the add sheet, and one that
+/// is ticked there is asked for by name: an engine told nothing of the files would leave it
+/// out again.
+@MainActor
+@Test func whatTheEngineLeavesOutComesUntickedAndIsAskedForByNameWhenTicked() async throws {
+    let engine = Picky()
+    let model = AppModel(backend: engine, strings: Strings(folder: nil))
+    await model.refresh()
+
+    func looked() async throws -> (AddFlow, Preview) {
+        let flow = AddFlow(model: model, source: .link("magnet:?xt=urn:btih:5e1f1e4a0f2d4c3b8a7e6d5c4b3a291807f6e5d4"))
+        flow.look()
+        for _ in 0..<100 where !flow.canAdd { try await Task.sleep(for: .milliseconds(20)) }
+        return (flow, try #require(flow.preview))
+    }
+    func added(_ count: Int) async throws {
+        for _ in 0..<100 where engine.onlyFiles.count < count { try await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    var (flow, preview) = try await looked()
+    let last = try #require(preview.files.last?.index)
+    let rest = preview.files.map(\.index).filter { $0 != last }
+    #expect(flow.chosen == Set(rest))
+    flow.commit()
+    try await added(1)
+    #expect(engine.onlyFiles.last == .some(rest))
+
+    (flow, preview) = try await looked()
+    flow.chosen.insert(last)
+    flow.commit()
+    try await added(2)
+    #expect(engine.onlyFiles.last == .some(preview.files.map(\.index).sorted()))
+}
