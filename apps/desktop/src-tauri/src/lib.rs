@@ -282,6 +282,16 @@ fn set_in_order(backend: State<'_, Backend>, ids: Vec<String>, in_order: bool) -
     Ok(())
 }
 
+/// Whether torrents that have everything show it to their peers a piece at a time.
+#[tauri::command]
+async fn set_super_seed(backend: State<'_, Backend>, ids: Vec<String>, on: bool) -> Cmd<()> {
+    let engine = backend.engine()?;
+    for id in ids {
+        engine.set_super_seed(&id, on).await.map_err(text)?;
+    }
+    Ok(())
+}
+
 /// The speed limits over all torrents, from where they are set without the settings dialog.
 #[tauri::command(async)]
 fn set_speed_limits(backend: State<'_, Backend>, download: Option<u32>, upload: Option<u32>) -> Cmd<()> {
@@ -587,6 +597,26 @@ fn update_settings(backend: State<'_, Backend>, settings: serde_json::Value) -> 
     backend.engine()?.update_settings_given(settings).map_err(text)
 }
 
+/// Addresses kept out by hand from now: an address, a range or a network each.
+#[tauri::command(async)]
+fn ban(backend: State<'_, Backend>, addresses: Vec<String>) -> Cmd<()> {
+    backend.engine()?.ban(&addresses).map_err(text)
+}
+
+/// Addresses kept out by hand let in again.
+#[tauri::command(async)]
+fn unban(backend: State<'_, Backend>, addresses: Vec<String>) -> Cmd<()> {
+    backend.engine()?.unban(&addresses).map_err(text)
+}
+
+/// The list of addresses to keep out, read again from its file: for one that was replaced
+/// by a newer. What it came to is in the snapshot.
+#[tauri::command(async)]
+fn read_ip_filter_again(backend: State<'_, Backend>) -> Cmd<()> {
+    backend.engine()?.read_ip_filter_again();
+    Ok(())
+}
+
 /// The OS's languages, most wanted first. The web view's own list is the browser engine's
 /// idea of them, which on some systems is just "en-US".
 #[tauri::command]
@@ -682,6 +712,7 @@ pub fn run() {
             remove_web_seeds,
             announce,
             set_in_order,
+            set_super_seed,
             set_seeding,
             set_speed_limits,
             set_alt_limits,
@@ -717,6 +748,9 @@ pub fn run() {
             play,
             get_settings,
             update_settings,
+            ban,
+            unban,
+            read_ip_filter_again,
             system_locales,
             speed_wording,
         ])
