@@ -65,12 +65,12 @@
 //! ADDR` keeps an address, a range (`1.2.3.4-1.2.3.9`) or a network (`1.2.3.0/24`) out by
 //! hand and `--unban ADDR` lets it in again (all saved). How many ranges are kept out is
 //! printed at the start. `--encryption preferred|required|off` is whether what goes
-//! between peers and us is hidden (saved; it holds from the next start).
-//! `--anonymous on|off` is whether the engine keeps to itself what client it is (saved; it
-//! holds from the next start).
+//! between peers and us is hidden (saved).
+//! `--anonymous on|off` is whether the engine keeps to itself what client it is (saved).
+//! All of these hold from before the first torrent of the list has to do with anybody.
 //! `--connections N` is how many peers all the torrents have together and `--upload-slots
 //! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
-//! number of either; saved; they hold from the next start).
+//! number of either; saved).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -270,7 +270,42 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let engine = Engine::start(Paths { state, default_downloads: downloads }).await?;
+    // What is to hold before the first torrent of the list has to do with anybody is
+    // set before the engine starts: who is kept out, and how the engine goes about.
+    for said in ban.iter().chain(&unban) {
+        torrent_core::kept_out::range(said).with_context(|| format!("not an address, a range of them or a network: {said}"))?;
+    }
+    let engine = Engine::start_having(Paths { state, default_downloads: downloads }, |settings| {
+        if let Some(file) = ip_filter {
+            settings.ip_filter = file;
+        }
+        if let Some(hiding) = encryption {
+            settings.encryption = hiding;
+        }
+        if let Some(on) = anonymous {
+            settings.anonymous = on;
+        }
+        if let Some(n) = active_seeds {
+            settings.active_uploads = Some(n).filter(|&n| n > 0);
+        }
+        if let Some(n) = active_all {
+            settings.active_torrents = Some(n).filter(|&n| n > 0);
+        }
+        if let Some(most) = connections {
+            settings.connections = Some(most).filter(|&most| most > 0);
+        }
+        if let Some(slots) = upload_slots {
+            settings.upload_slots = Some(slots).filter(|&slots| slots > 0);
+        }
+        let range = torrent_core::kept_out::range;
+        settings.banned.retain(|kept| !unban.iter().any(|said| range(said) == range(kept)));
+        for said in ban {
+            if !settings.banned.iter().any(|kept| range(kept) == range(&said)) {
+                settings.banned.push(said);
+            }
+        }
+    })
+    .await?;
     let mut settings = engine.settings();
     println!("saving to {}", settings.download_folder.display());
     if limit.is_some() || up_limit.is_some() || active.is_some() || seed_ratio.is_some() || seed_minutes.is_some() || alt_limit.is_some() || alt_up_limit.is_some() || alt_at.is_some() || every_tracker.is_some() || every_tier.is_some() {
@@ -312,35 +347,6 @@ async fn main() -> anyhow::Result<()> {
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
     }
-    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() || active_seeds.is_some() || active_all.is_some() || anonymous.is_some() {
-        let mut settings = engine.settings();
-        if let Some(file) = ip_filter {
-            settings.ip_filter = file;
-        }
-        if let Some(hiding) = encryption {
-            settings.encryption = hiding;
-        }
-        if let Some(on) = anonymous {
-            settings.anonymous = on;
-        }
-        if let Some(n) = active_seeds {
-            settings.active_uploads = Some(n).filter(|&n| n > 0);
-        }
-        if let Some(n) = active_all {
-            settings.active_torrents = Some(n).filter(|&n| n > 0);
-        }
-        if let Some(most) = connections {
-            settings.connections = Some(most).filter(|&most| most > 0);
-        }
-        if let Some(slots) = upload_slots {
-            settings.upload_slots = Some(slots).filter(|&slots| slots > 0);
-        }
-        if engine.update_settings(settings)? {
-            println!("some of what was set holds from the next start");
-        }
-    }
-    engine.ban(&ban)?;
-    engine.unban(&unban)?;
     let session = engine.snapshot().session;
     if session.kept_out > 0 || session.ip_filter_failed.is_some() {
         let unread = match session.ip_filter_lines_unread {

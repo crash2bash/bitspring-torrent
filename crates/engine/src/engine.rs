@@ -253,12 +253,29 @@ impl Engine {
     /// Starts the session and picks up the torrents of the last run where they were left.
     /// Call it inside a Tokio runtime.
     pub async fn start(paths: Paths) -> anyhow::Result<Arc<Self>> {
-        Self::start_with(paths, |_| {}).await
+        Self::start_as(paths, None::<fn(&mut Settings)>, |_| {}).await
+    }
+
+    /// [`Engine::start`], with the settings as they were left and then as `settle` has
+    /// them, which is kept: for what is to hold before the first torrent of the list
+    /// has to do with anybody, as who is kept out is. Those kept out by hand are
+    /// `settle`'s to say here; one that is no address keeps nobody out.
+    pub async fn start_having(paths: Paths, settle: impl FnOnce(&mut Settings)) -> anyhow::Result<Arc<Self>> {
+        Self::start_as(paths, Some(settle), |_| {}).await
     }
 
     /// [`Engine::start`], with the client set up as the settings say and then as `tune`
     /// says: for trying things out where everything is on one machine.
+    #[cfg(test)]
     async fn start_with(paths: Paths, tune: impl Fn(&mut Config)) -> anyhow::Result<Arc<Self>> {
+        Self::start_as(paths, None::<fn(&mut Settings)>, tune).await
+    }
+
+    async fn start_as(
+        paths: Paths,
+        settle: Option<impl FnOnce(&mut Settings)>,
+        tune: impl Fn(&mut Config),
+    ) -> anyhow::Result<Arc<Self>> {
         let config = |settings: &Settings, port, kept_out: &Arc<KeptOut>| {
             let mut config = client_config(settings, &paths.state, port)?;
             config.kept_out = kept_out.clone();
@@ -286,6 +303,10 @@ impl Engine {
         }
         let settings_file = paths.state.join("settings.json");
         let mut settings = Settings::load(&settings_file, &paths.default_downloads);
+        if let Some(settle) = settle {
+            settle(&mut settings);
+            settings.save(&settings_file)?;
+        }
         // The set of speed limits the clock says holds now is the one to start with.
         let mut clock = Followed::default();
         let by_the_clock = settings.alt_schedule.on.then(|| settings.alt_schedule.holds(schedule::now().0)).and_then(|says| clock.look(says, false));
@@ -2268,6 +2289,10 @@ impl Engine {
                 settings.banned.push(said.to_owned());
             }
         }
+        // Nothing is written for nothing said, or for what was said before.
+        if settings.banned == self.settings().banned {
+            return Ok(());
+        }
         self.apply_settings(&held, settings).map(drop)
     }
 
@@ -2280,6 +2305,9 @@ impl Engine {
             let range = torrent_core::kept_out::range(kept);
             !let_in.iter().any(|(said, of)| *said == kept.trim() || (of.is_some() && *of == range))
         });
+        if settings.banned == self.settings().banned {
+            return Ok(());
+        }
         self.apply_settings(&held, settings).map(drop)
     }
 

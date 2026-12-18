@@ -584,7 +584,8 @@ struct Shared {
     /// Those kept out ([`Client::keep_out`]): nobody is gone to at such an address
     /// and nobody taken from one, by any torrent.
     kept_out: watch::Sender<Arc<KeptOut>>,
-    /// How many peers the torrents have, all together ([`Config::most_peers_in_all`]).
+    /// How many peers the torrents have, all together, with those they are going to
+    /// ([`Config::most_peers_in_all`]).
     peers: Arc<AtomicUsize>,
     /// How many peers the torrent has that found no place for one more, with every
     /// place taken, and has the fewest of those that did; [`NOBODY_WANTS`] when none
@@ -696,27 +697,23 @@ impl Shared {
         self.kept_out.borrow().has(ip)
     }
 
-    /// Whether every place among the peers of all the torrents is taken, with as many
-    /// besides as a torrent is going to (`with`).
-    fn full(&self, with: usize) -> bool {
-        self.config.most_peers_in_all.is_some_and(|most| self.peers.load(Ordering::Relaxed) + with >= most)
+    /// Whether every place among the peers of all the torrents is taken.
+    fn full(&self) -> bool {
+        self.config.most_peers_in_all.is_some_and(|most| self.peers.load(Ordering::Relaxed) >= most)
     }
 
-    /// A place for one more peer, if there is one. If there is none, the torrent that
-    /// asked, which has so many (`has`), is in want of one: see [`Running::make_room`].
-    fn a_place(&self, has: usize) -> Option<Place> {
+    /// A place for one more peer, if there is one: taken before a peer is gone to, so
+    /// that those being gone to are counted with those that are here, and by one
+    /// that came when it has said who it is.
+    fn a_place(&self) -> Option<Place> {
         let most = self.config.most_peers_in_all.unwrap_or(usize::MAX);
         let one_more = |peers: usize| (peers < most).then_some(peers + 1);
-        match self.peers.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more) {
-            Ok(_) => Some(Place(self.peers.clone())),
-            Err(_) => {
-                self.wants(has);
-                None
-            }
-        }
+        let taken = self.peers.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more);
+        taken.ok().map(|_| Place(self.peers.clone()))
     }
 
-    /// A torrent that has so many peers found no place for one more.
+    /// A torrent that has so many peers, with those it is going to, found no place
+    /// for one more: see [`Running::make_room`].
     fn wants(&self, has: usize) {
         self.wanting.fetch_min(has, Ordering::Relaxed);
     }
@@ -1585,8 +1582,15 @@ impl Client {
             );
         }
         let (came_over_utp, mut coming_over_utp) = mpsc::channel(CAME_OVER_UTP);
-        let udp6 = udp6_held.clone().map(|socket| utp::Socket::start(socket, true, None, came_over_utp.clone()));
-        let udp = udp_held.clone().map(|socket| utp::Socket::start(socket, utp, to_the_node, came_over_utp));
+        // Those kept out are not answered over uTP either, from the first packet.
+        let kept_out = watch::Sender::new(config.kept_out.clone());
+        let out = || Some(kept_out.subscribe());
+        let udp6 = udp6_held
+            .clone()
+            .map(|socket| utp::Socket::start_keeping_out(socket, true, None, came_over_utp.clone(), out()));
+        let udp = udp_held
+            .clone()
+            .map(|socket| utp::Socket::start_keeping_out(socket, utp, to_the_node, came_over_utp, out()));
         // Through a proxy nobody is gone to over uTP, there being no way through it
         // for that; nor then through a hole in its router, which is made over uTP.
         let proxy = config.proxy.clone().map(Arc::new);
@@ -1624,7 +1628,6 @@ impl Client {
                 portmap::start(net.clone(), forward, config.torrent.trust, port, dht_answers || utp, beat.clone())
             });
         let limits = Pair::new(config.limits);
-        let kept_out = watch::Sender::new(config.kept_out.clone());
         let shared = Arc::new(Shared {
             peer_id,
             port,
@@ -2936,6 +2939,8 @@ struct Dial {
     task: tokio::task::AbortHandle,
     /// On a stranger's word alone.
     stranger: bool,
+    /// Its place among the peers of all the torrents, which it has from now.
+    place: Place,
 }
 
 /// How many of the peers a torrent is added with by a name are looked up, how many of
@@ -3402,6 +3407,14 @@ impl Running {
             return;
         }
         let out = self.kept_out.borrow_and_update().clone();
+        // Nor is one of them gone to any further, that was being gone to.
+        self.dialing.retain(|(addr, _), dial| {
+            let theirs = out.has(addr.ip());
+            if theirs {
+                dial.task.abort();
+            }
+            !theirs
+        });
         let theirs = |conn: &Conn| conn.seed.is_none() && out.has(conn.addr.ip());
         let keys: Vec<PeerKey> = self.lines.iter().filter(|(_, conn)| theirs(conn)).map(|(key, _)| *key).collect();
         for key in keys {
@@ -3432,7 +3445,7 @@ impl Running {
         if wanting == NOBODY_WANTS {
             return;
         }
-        if !self.shared.full(0) {
+        if !self.shared.full() {
             // There is room: whoever wanted a place has one for the taking.
             self.shared.wanting.store(NOBODY_WANTS, Ordering::Relaxed);
             return;
@@ -3819,7 +3832,7 @@ impl Running {
                 self.moving = None;
                 self.stand_still(why)
             }
-            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false),
+            Event::Came { stream, theirs, addr } => self.meet(stream, theirs, addr, false, false, None),
             // One that was called off meanwhile is not taken up, though it got through.
             Event::Dialed { addr, punched, result } => match (self.dialing.remove(&(addr, punched)), result) {
                 (None, _) => {}
@@ -3834,7 +3847,7 @@ impl Running {
                     if let Some(other) = self.dialing.remove(&(addr, !punched)) {
                         other.task.abort();
                     }
-                    self.meet(stream, theirs, addr, true, dial.stranger);
+                    self.meet(stream, theirs, addr, true, dial.stranger, Some(dial.place));
                 }
                 (Some(dial), Err(unmet)) => {
                     self.leave_alone(addr, !unmet.reached, dial.stranger, false);
@@ -4627,7 +4640,15 @@ impl Running {
     }
 
     /// A peer and we have shaken hands, or it has and we are about to.
-    fn meet(&mut self, stream: Sock, theirs: Handshake, addr: SocketAddr, we_went: bool, stranger: bool) {
+    fn meet(
+        &mut self,
+        stream: Sock,
+        theirs: Handshake,
+        addr: SocketAddr,
+        we_went: bool,
+        stranger: bool,
+        place: Option<Place>,
+    ) {
         let addr = normalised(addr);
         // One that has to do with nobody says nothing to one that comes, not who it
         // is either: it is let go as it would be were the torrent not here.
@@ -4675,8 +4696,12 @@ impl Running {
         {
             return;
         }
-        // Nor among the peers of all the torrents: then this one is in want of a place.
-        let Some(place) = self.shared.a_place(self.peers_of_ours()) else { return };
+        // Nor among the peers of all the torrents, for one that came: one gone to has
+        // had its place since it was. Then this torrent is in want of a place.
+        let Some(place) = place.or_else(|| self.shared.a_place()) else {
+            self.shared.wants(self.peers_of_ours() + self.dialing.len());
+            return;
+        };
         let key = PeerKey(self.next_key);
         self.next_key += 1;
         let mut greeting = Vec::new();
@@ -5004,6 +5029,18 @@ impl Running {
                     }
                 }
                 output @ (Output::Discard { .. } | Output::DiscardBlocks { .. }) => whole.let_go(output),
+                // Let go to be met anew: it did nothing to be left alone for, and is
+                // gone to again before anybody else.
+                Output::Close { peer, why: Why::ToBeMetAnew } => {
+                    let listens = self.lines.get(&peer).and_then(|conn| conn.listens);
+                    self.shut_out(peer, false, false);
+                    if let Some(listens) = listens {
+                        self.tried.remove(&listens);
+                        if self.queued.insert(listens) {
+                            self.came_forward.push_front(listens);
+                        }
+                    }
+                }
                 Output::Close { peer, why } => self.shut_out(peer, why == Why::Lied, why == Why::NothingToTrade),
                 Output::Lied { peer } => self.lied_and_left(peer),
                 Output::Peers { addrs, .. } => self.found(addrs, true),
@@ -5057,22 +5094,29 @@ impl Running {
             && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
-            // Every place among the peers of all the torrents is taken: nobody is gone
-            // to, and with somebody to go to this torrent is in want of a place.
-            if self.shared.full(self.dialing.len()) {
-                // Those it is going to are as good as its peers here: or room would be
-                // made for the same want twice.
-                if !(self.came_forward.is_empty() && self.known.is_empty() && self.hearsay.is_empty()) {
+            // One that wants nothing goes to those it hears of only while half its
+            // places are empty: see below.
+            let places = if fetching { config.most_peers } else { config.most_peers.div_ceil(2) };
+            // A place among the peers of all the torrents, from before it is gone to:
+            // one being gone to is a connection through the router as much as one that
+            // is here. With every place taken nobody is gone to; and if there is
+            // somebody this torrent would go to, it is in want of a place. Those it is
+            // going to are as good as its peers here: or room would be made for the
+            // same want twice.
+            let Some(a_place) = self.shared.a_place() else {
+                let further = self.lines.len() + self.dialing.len() < places;
+                let somebody =
+                    !self.came_forward.is_empty() || (further && !(self.known.is_empty() && self.hearsay.is_empty()));
+                if somebody {
                     self.shared.wants(self.peers_of_ours() + self.dialing.len());
                 }
                 break;
-            }
+            };
             let forward = self.came_forward.pop_front();
             // One that wants nothing goes to those it hears of all the same: one of them
             // may want what is here and be unable to come for it, being behind a router
             // that lets nobody in. But only while half its places are empty: the rest are
             // for those that come, who are known to want something of us.
-            let places = if fetching { config.most_peers } else { config.most_peers.div_ceil(2) };
             let further = forward.is_none() && self.lines.len() + self.dialing.len() < places;
             let vouched = if further { self.known.pop_front() } else { None };
             let heard = if further && vouched.is_none() { self.hearsay.pop_front() } else { None };
@@ -5117,7 +5161,7 @@ impl Running {
                 let _ = events.send(Event::Dialed { addr, punched: false, result }).await;
             });
             let stranger = vouched.is_none() && !self.vouched.contains(&addr);
-            self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger });
+            self.dialing.insert((addr, false), Dial { task: task.abort_handle(), stranger, place: a_place });
         }
         // Those put off wait where they waited, each among those it was heard of as.
         for (addr, among) in put_off {
@@ -5152,6 +5196,8 @@ impl Running {
         {
             return;
         }
+        // Nor with every place among the peers of all the torrents taken.
+        let Some(place) = self.shared.a_place() else { return };
         let holes = &self.shared.holes;
         if !holes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).may(addr, Instant::now()) {
             return;
@@ -5164,7 +5210,7 @@ impl Running {
             let _ = events.send(Event::Dialed { addr, punched: true, result }).await;
         });
         let stranger = !self.vouched.contains(&addr);
-        self.dialing.insert((addr, true), Dial { task: task.abort_handle(), stranger });
+        self.dialing.insert((addr, true), Dial { task: task.abort_handle(), stranger, place });
     }
 
     /// Says how the torrent stands, to whoever watches and to the trackers.

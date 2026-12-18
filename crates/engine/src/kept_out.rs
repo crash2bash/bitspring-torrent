@@ -7,6 +7,7 @@
 //! hand is kept out at once and the file is not read for it.
 
 use std::{
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -32,9 +33,17 @@ impl Listed {
     /// Reads the list, if one is named.
     pub(crate) fn read(file: Option<&Path>) -> Listed {
         let Some(file) = file else { return Listed::default() };
-        let read = std::fs::metadata(file).and_then(|is| match is.len() {
-            longer if longer > LONGEST_LIST => Err(std::io::Error::other("it is too long to be a list of addresses")),
-            _ => std::fs::read(file),
+        // A file, and no more of it than a list is long, whatever it says of its
+        // length: what is named may be anything, and one that never ends, or gives
+        // nothing until somebody writes to it, would keep the engine from starting.
+        let too_long = || std::io::Error::other("it is too long to be a list of addresses");
+        let read = std::fs::metadata(file).and_then(|is| {
+            if !is.is_file() {
+                return Err(std::io::Error::other("it is not a file"));
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(file)?.take(LONGEST_LIST + 1).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > LONGEST_LIST { Err(too_long()) } else { Ok(bytes) }
         });
         match read {
             Ok(bytes) => {

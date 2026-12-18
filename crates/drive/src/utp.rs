@@ -42,11 +42,12 @@ use std::{
 
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 use torrent_core::{
     dht::krpc::LONGEST_PACKET,
+    kept_out::KeptOut,
     time::Time,
     utp::{self, Connection, Kind, Packet, State, Why},
 };
@@ -327,11 +328,26 @@ impl Socket {
     /// With `speaks`, those who come by uTP are answered and handed to `came` once they
     /// are known to be where they say, and connections can be asked for; without, what
     /// is uTP is let lie.
+    #[cfg(test)]
     pub(crate) fn start(
         udp: Arc<Udp>,
         speaks: bool,
         others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
         came: mpsc::Sender<(Stream, SocketAddr)>,
+    ) -> Socket {
+        Socket::start_keeping_out(udp, speaks, others, came, None)
+    }
+
+    /// [`Socket::start`], with those to whom uTP is not spoken at all, as they are
+    /// from one moment to the next: what comes from one of them as uTP is let lie,
+    /// unanswered, as it is where uTP is not spoken. What is not uTP is the others'
+    /// still, whoever sent it.
+    pub(crate) fn start_keeping_out(
+        udp: Arc<Udp>,
+        speaks: bool,
+        others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
+        came: mpsc::Sender<(Stream, SocketAddr)>,
+        kept_out: Option<watch::Receiver<Arc<KeptOut>>>,
     ) -> Socket {
         let (prods, prodded) = mpsc::unbounded_channel();
         let mux = Mux {
@@ -345,6 +361,7 @@ impl Socket {
             came,
             others,
             speaks,
+            kept_out,
             began: Instant::now(),
             datagram: Vec::with_capacity(utp::DATAGRAM),
             refused: (Time::START, 0),
@@ -394,6 +411,8 @@ struct Mux {
     came: mpsc::Sender<(Stream, SocketAddr)>,
     others: Option<mpsc::Sender<(Vec<u8>, SocketAddr)>>,
     speaks: bool,
+    /// Those to whom it is not spoken.
+    kept_out: Option<watch::Receiver<Arc<KeptOut>>>,
     began: Instant,
     datagram: Vec<u8>,
     /// Since when packets for nobody are counted, and how many were answered since.
@@ -505,7 +524,7 @@ impl Mux {
             }
             return;
         };
-        if !self.speaks {
+        if !self.speaks || self.kept_out.as_ref().is_some_and(|out| out.borrow().has(from.ip())) {
             return;
         }
         let now = self.now();

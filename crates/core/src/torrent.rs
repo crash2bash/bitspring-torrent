@@ -516,6 +516,10 @@ pub enum Why {
     Silent,
     /// It has everything and so have we.
     NothingToTrade,
+    /// It did nothing: what it was told of what is here holds no longer, and there
+    /// is more to tell it than is told a piece at a time. Met anew, it is told all of
+    /// it at once: so it is one to go to again now, and not to leave alone.
+    ToBeMetAnew,
 }
 
 /// A rule of the protocol that a peer broke.
@@ -666,17 +670,31 @@ struct Peer {
 }
 
 /// What a peer has been shown of what is here, a piece at a time.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Shown {
     /// Every piece it was shown: these it may ask for, and no other.
-    all: BTreeSet<u32>,
-    /// Those it has not said it has: another is shown when it does.
+    all: Bitfield,
+    /// Those it has not said it has, the one shown longest ago first: another is
+    /// shown when it says it has one.
     now: Vec<u32>,
+    /// When it was last shown one.
+    at: Time,
 }
 
 /// How many pieces a peer is shown that it has not said it has: one to fetch, and one
 /// to go on to while it says so.
 const SHOWN_AT_ONCE: usize = 2;
+/// A peer that wants nothing of us, with as many pieces shown to it as are shown at
+/// once, is shown another after so long: it may want some of the files and not those
+/// the pieces it was shown are of, and would wait for ever to be shown one it wants.
+const SHOWN_ANOTHER_AFTER: Duration = Duration::from_secs(30);
+/// Of so many pieces that a peer has not and was not shown, the one to show it is
+/// chosen: not of all there are, which with a hundred thousand pieces would be gone
+/// through as many times.
+const LOOKED_AT_TO_SHOW: usize = 256;
+/// A peer is told of so many pieces one by one, when showing a piece at a time is
+/// over: one with more to hear of is met anew, and told all of it in one word.
+const MOST_TOLD_ONE_BY_ONE: usize = 512;
 
 impl Peer {
     /// Remembers a block as asked of this peer and not waited for any more.
@@ -1214,7 +1232,11 @@ impl Torrent {
             told_of_node: false,
             server: hello.server,
             // A web server is told nothing of what is here at all.
-            shown: (self.showing && !hello.server).then(Shown::default),
+            shown: (self.showing && !hello.server).then(|| Shown {
+                all: Bitfield::new(self.layout.piece_count()),
+                now: Vec::new(),
+                at: now,
+            }),
         };
         if hello.extended {
             // And where we see it, which it may not know: it is behind a router as
@@ -1258,19 +1280,30 @@ impl Torrent {
     }
 
     /// Peers are shown what is here a piece at a time no more: each is told of all
-    /// the rest at once, and is from now a peer of one that has everything.
+    /// the rest at once, and is from now a peer of one that has everything. One
+    /// with more to hear of than is said piece by piece is let go to be met anew
+    /// ([`Why::ToBeMetAnew`]): a word for every piece of a large torrent, to every
+    /// peer, is more than is to be said at once.
     pub fn show_everything(&mut self, now: Time) {
         if !std::mem::take(&mut self.showing) {
             return;
         }
         let have = self.picker.have();
+        let mut anew = Vec::new();
         for (key, peer) in &mut self.peers {
             let Some(shown) = peer.shown.take() else { continue };
-            let rest: Vec<u32> =
-                have.ones().filter(|piece| !shown.all.contains(piece) && !peer.has.get(*piece)).collect();
+            let rest = have.ones().filter(|piece| !shown.all.get(*piece) && !peer.has.get(*piece));
+            let rest: Vec<u32> = rest.take(MOST_TOLD_ONE_BY_ONE + 1).collect();
+            if rest.len() > MOST_TOLD_ONE_BY_ONE {
+                anew.push(*key);
+                continue;
+            }
             for piece in rest {
                 say(&mut self.out, *key, peer, now, Outgoing::Have(piece));
             }
+        }
+        for key in anew {
+            self.close(key, Why::ToBeMetAnew);
         }
         self.tell_whether_we_want(now);
     }
@@ -1290,7 +1323,8 @@ impl Torrent {
             let Some(peer) = self.peers.get_mut(&key) else { return };
             if let Some(shown) = &mut peer.shown {
                 shown.now.push(piece);
-                shown.all.insert(piece);
+                shown.all.set(piece, true);
+                shown.at = now;
             }
             say(&mut self.out, key, peer, now, Outgoing::Have(piece));
         }
@@ -1298,7 +1332,8 @@ impl Torrent {
 
     /// The piece to show a peer next: one it has not and was not shown, that the
     /// fewest peers have, and of those one that the fewest are being shown; and of
-    /// those any, so that two peers that came together are not shown the same.
+    /// those any, so that two peers that came together are not shown the same. Of
+    /// so many such pieces, from anywhere in the torrent on, and not of all of them.
     fn piece_to_show(&mut self, key: PeerKey) -> Option<u32> {
         let pieces = self.layout.piece_count();
         let from = (self.roll() % u64::from(pieces.max(1))) as u32;
@@ -1311,7 +1346,8 @@ impl Torrent {
         let have = self.picker.have();
         (0..pieces)
             .map(|at| (from + at) % pieces)
-            .filter(|piece| have.get(*piece) && !peer.has.get(*piece) && !shown.all.contains(piece))
+            .filter(|piece| have.get(*piece) && !peer.has.get(*piece) && !shown.all.get(*piece))
+            .take(LOOKED_AT_TO_SHOW)
             .min_by_key(|piece| (self.picker.availability(*piece), being_shown.get(piece).copied().unwrap_or(0)))
     }
 
@@ -1835,6 +1871,23 @@ impl Torrent {
         for key in dead {
             self.close(key, Why::Silent);
         }
+        // One shown a piece at a time that wants none of what it was shown is shown
+        // another in place of the one shown longest ago, which it may ask for still.
+        if self.showing {
+            let waits = |peer: &Peer| {
+                let shown = peer.shown.as_ref()?;
+                let long = shown.now.len() >= SHOWN_AT_ONCE && now.since(shown.at) >= SHOWN_ANOTHER_AFTER;
+                (long && !peer.interested_in_us && !peer.seed).then_some(())
+            };
+            let waiting: Vec<PeerKey> =
+                self.peers.iter().filter(|(_, peer)| waits(peer).is_some()).map(|(key, _)| *key).collect();
+            for key in waiting {
+                if let Some(shown) = self.peers.get_mut(&key).and_then(|peer| peer.shown.as_mut()) {
+                    shown.now.remove(0);
+                }
+                self.show(key, now);
+            }
+        }
         // A piece in doubt that is wanted no more is asked about no more: wrong is
         // all there is to know of it.
         let unwanted: Vec<u32> =
@@ -2262,7 +2315,7 @@ impl Torrent {
         let Some(peer) = self.peers.get_mut(&key) else { return };
         // One that is shown what is here a piece at a time is given what it was shown.
         let can = !peer.choked_by_us
-            && peer.shown.as_ref().is_none_or(|shown| shown.all.contains(&request.piece))
+            && peer.shown.as_ref().is_none_or(|shown| shown.all.get(request.piece))
             && request.length <= BLOCK
             && self.layout.holds(request.piece, request.begin, request.length)
             && self.picker.have().get(request.piece)
@@ -2595,19 +2648,32 @@ mod tests {
         torrent.message(PeerKey(1), &Message::Have(second[0]), at(4));
         assert!(shown_to(&mut torrent, 1).is_empty());
 
+        // One that wants none of what it was shown, and says so by saying nothing, is
+        // shown another after a while, and may still ask for those it was shown.
+        torrent.peer_connected(PeerKey(3), FAST, at(7));
+        let third = shown_to(&mut torrent, 3);
+        torrent.tick(at(8));
+        assert!(shown_to(&mut torrent, 3).is_empty());
+        torrent.tick(at(7 + SHOWN_ANOTHER_AFTER.as_millis() as u64));
+        let more = shown_to(&mut torrent, 3);
+        assert!(more.len() == 1 && !third.contains(&more[0]), "{third:?} {more:?}");
+        torrent.peer_closed(PeerKey(3), at(40_000));
+        drain(&mut torrent);
+
         // Over: each is told of all it was not shown and has not, and that we want nothing.
-        torrent.show_everything(at(5));
+        torrent.show_everything(at(40_001));
         assert!(!torrent.shows_piecewise());
         let rest = said(&drain(&mut torrent), 2);
         let told: Vec<u32> =
             rest.iter().filter_map(|m| if let Outgoing::Have(p) = m { Some(*p) } else { None }).collect();
-        assert_eq!(told.len() as u32, PIECES - SHOWN_AT_ONCE as u32);
+        // (It was shown one more meanwhile, as one that wanted nothing of the first two.)
+        assert_eq!(told.len() as u32, PIECES - SHOWN_AT_ONCE as u32 - 1);
         assert!(told.iter().all(|piece| !second.contains(piece)));
         let again =
             rest.iter().find_map(|m| if let Outgoing::Extended { id: 0, payload } = m { Some(payload) } else { None });
         assert!(ExtendedHandshake::decode(again.unwrap()).unwrap().upload_only);
-        torrent.message(PeerKey(2), &Message::Interested, at(6));
-        torrent.message(PeerKey(2), &Message::Request(ask(told[0])), at(6));
+        torrent.message(PeerKey(2), &Message::Interested, at(40_002));
+        torrent.message(PeerKey(2), &Message::Request(ask(told[0])), at(40_002));
         assert!(drain(&mut torrent).contains(&Output::Upload { peer: PeerKey(2), request: ask(told[0]) }));
     }
 
