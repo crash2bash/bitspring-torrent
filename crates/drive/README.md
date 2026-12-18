@@ -509,6 +509,16 @@ as ever, and a name is refused by its look alone, one that is local by it
 where we do not (`127.1`, `0x7f.0.0.1`); which keeps out what a torrent names in
 passing, and nobody who has a name of their own lead there.
 
+**A tracker that answered is asked how the swarm stands.** Not every tracker says
+with its answer how many have the torrent and how many have not, and none says there
+how often it was fetched whole: so after a tracker has answered what it is told of us
+it is asked that and nothing else (`announce::scrape`; BEP 48 over HTTP, where its
+address says where, and one more thing asked under the number it gave over UDP),
+behind the asking itself, which does not wait for it, and no more often than every
+quarter of an hour. What it says is kept beside it (`Tracker::scraped`). It is asked
+the way it is told of us and no other: through the proxy, or not at all where that
+cannot be, and by no name where the client says none.
+
 **Trackers are given and taken away while a torrent runs.** `Handle::add_trackers`
 gives a torrent more of them, in tiers: the trackers of a tier are each other's
 stand-ins, and each tier given is asked by itself from then on, as those the torrent
