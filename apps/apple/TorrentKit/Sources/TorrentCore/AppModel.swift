@@ -220,9 +220,13 @@ public final class AppModel {
 
     public func loadSettings() async {
         if let view: SettingsView = try? await backend.call("get_settings") {
-            settings = view.settings
+            if settings != view.settings { settings = view.settings }
+            restartPending = view.restartPending
         }
     }
+
+    /// Settings saved since the start that hold only once the app is started again.
+    public private(set) var restartPending = false
 
     // MARK: The list
 
@@ -304,6 +308,12 @@ public final class AppModel {
     public func setInOrder(_ ids: [String], _ on: Bool) {
         struct A: Encodable { let ids: [String]; let inOrder: Bool }
         run { try await self.backend.send("set_in_order", A(ids: ids, inOrder: on)) }
+    }
+
+    /// Whether torrents that have everything show it to their peers a piece at a time.
+    public func setSuperSeed(_ ids: [String], _ on: Bool) {
+        struct A: Encodable { let ids: [String]; let on: Bool }
+        run { try await self.backend.send("set_super_seed", A(ids: ids, on: on)) }
     }
 
     public func setCategory(_ ids: [String], _ name: String?) {
@@ -426,23 +436,35 @@ public final class AppModel {
         changeSettings { try await self.backend.send("forget_folders", A(folder: folder)) }
     }
 
-    /// The settings with a change made: the limits of a set, the schedule.
+    /// The settings with a change made: the limits of a set, the schedule. Only what the
+    /// change made different is said to the engine, which leaves the rest as it has it; what
+    /// is shown after is what the engine then has, not what was asked.
     public func change(_ edit: @escaping (inout Settings) -> Void) {
-        guard var s = settings else { return }
+        guard let before = settings else { return }
+        var s = before
         edit(&s)
+        guard let said = try? s.changed(from: before), !said.isEmpty,
+              let args = try? JSONSerialization.data(withJSONObject: ["settings": said]) else { return }
         settings = s
-        struct A: Encodable { let settings: Settings }
-        changeSettings { _ = try await self.backend.call("update_settings", A(settings: s), as: Bool.self) }
+        changeSettings {
+            let answer = try await self.backend.invoke("update_settings", argsJSON: args)
+            self.restartPending = (try? Wire.decoder().decode(Bool.self, from: answer)) ?? self.restartPending
+        }
     }
 
     /// The last change of the settings sent, which the next one waits for.
     private var settingsChange: Task<Void, Never>?
+    /// Changes of the settings made here that the engine has not answered yet.
+    private var unsaved = 0
 
     /// Sends a change of the settings after the ones before it. The engine applies a change to
     /// the settings it holds and writes them whole, so two at once could undo one another (or
-    /// trip over the file being replaced); a change it refuses puts back what it has.
+    /// trip over the file being replaced); a change it refuses puts back what it has. The
+    /// settings are read back once the last of them is answered, and not between two, where
+    /// it would undo the later for a moment.
     private func changeSettings(_ work: @escaping @MainActor () async throws -> Void) {
         let before = settingsChange
+        unsaved += 1
         settingsChange = Task {
             await before?.value
             do {
@@ -450,9 +472,35 @@ public final class AppModel {
                 await refresh()
             } catch {
                 say(error)
-                await loadSettings()
             }
+            unsaved -= 1
+            if unsaved == 0 { await loadSettings() }
         }
+    }
+
+    /// Keeps addresses out by hand from now (an address, a range or a network each), or lets
+    /// those kept out so in again. What the engine said against it, if it would not: an
+    /// address that is none.
+    public func keepOut(_ addresses: [String], letIn: Bool = false) async -> String? {
+        let list = addresses.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        guard !list.isEmpty else { return nil }
+        var refused: String?
+        do {
+            try await backend.send(letIn ? "unban" : "ban", ["addresses": list])
+        } catch {
+            refused = (error as? EngineError)?.message ?? error.localizedDescription
+        }
+        // Those kept out are among the settings, and come back with them.
+        await settingsChange?.value
+        await loadSettings()
+        await refresh()
+        return refused
+    }
+
+    /// Reads the list of addresses to keep out again from its file, for one that was replaced
+    /// by a newer. What it came to is in the next snapshot.
+    public func readIpFilterAgain() {
+        run { try await self.backend.send("read_ip_filter_again") }
     }
 
     // MARK: Files and players
