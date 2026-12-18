@@ -290,4 +290,23 @@ public sealed class FeedsTests
         await f.Match();
         Assert.True(f.Matches.Count > 1);
     }
+
+    [Fact]
+    public async Task A_tracker_says_how_many_fetched_the_torrent_whole()
+    {
+        var en = new Strings(Repo.Locales, "en");
+        // As the engine's names go: through the door's JSON, from the stand-in.
+        var demo = new DemoBackend();
+        var first = (await demo.Call<Snapshot>("snapshot")).Torrents[0];
+        var details = await demo.Call<TorrentDetails>("details", Wire.Args(("id", first.Id)));
+        Assert.Contains(details.Trackers, tr => tr.Downloaded == 1540);
+        Assert.Contains(details.Trackers, tr => tr.Downloaded == null);
+
+        var asked = new TrackerEntry { Seeders = 212, Leechers = 38, Downloaded = 1540 };
+        Assert.Equal("212 / 38 · Completed: 1540", InspectorPanel.Swarm(asked, en));
+        Assert.Equal("212 / 38", InspectorPanel.Swarm(asked with { Downloaded = null }, en));
+        Assert.Equal("Completed: 7", InspectorPanel.Swarm(new TrackerEntry { Downloaded = 7 }, en));
+        Assert.Equal("", InspectorPanel.Swarm(new TrackerEntry(), en));
+        Assert.Equal("212 / 38 · Скачали: 1540", InspectorPanel.Swarm(asked, new Strings(Repo.Locales, "ru")));
+    }
 }

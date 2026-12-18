@@ -151,7 +151,7 @@ public sealed class InspectorPanel : Observable
             Replace(TrackerRows, d.Trackers.Select(tr => new TrackerRow(
                 tr.Url,
                 s.T("trackers.is." + TrackerKey(tr.Status)),
-                tr.Seeders is { } seeds && tr.Leechers is { } leeches ? $"{seeds} / {leeches}" : "",
+                Swarm(tr, s),
                 tr.Status == TrackerStatus.Working,
                 tr.Status is TrackerStatus.Failed,
                 tr.Tier)).ToList());
@@ -162,6 +162,15 @@ public sealed class InspectorPanel : Observable
                 w.Status == WebSeedStatus.Working,
                 w.Status == WebSeedStatus.Failed)).ToList());
         }
+    }
+
+    /// <summary>What a tracker said of the swarm: its seeds and leeches, and how many fetched
+    /// the torrent whole, of one that was asked how the swarm stands and said.</summary>
+    public static string Swarm(TrackerEntry tr, Strings s)
+    {
+        var peers = tr.Seeders is { } seeds && tr.Leechers is { } leeches ? $"{seeds} / {leeches}" : "";
+        var fetched = tr.Downloaded is { } n ? s.T("trackers.downloadedN", ("n", n.ToString())) : "";
+        return peers.Length > 0 && fetched.Length > 0 ? $"{peers} · {fetched}" : peers + fetched;
     }
 
     /// <summary>The last two folders of a path: "Media \ Films".</summary>

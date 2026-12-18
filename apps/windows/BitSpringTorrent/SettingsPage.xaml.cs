@@ -361,7 +361,7 @@ public sealed partial class SettingsPage : UserControl
             var v = proxy.Text.Trim();
             model.Change(st => st with { Proxy = v.Length == 0 ? null : v });
         };
-        Add(Card("", S.T("settings.proxy"), null, proxy));
+        Add(Card("", S.T("settings.proxy"), S.T("settings.proxyHint"), proxy));
         var network = new TextBox { Text = s.Network ?? "", Width = 260, PlaceholderText = "Wi-Fi, Ethernet 2" };
         network.LostFocus += (_, _) =>
         {

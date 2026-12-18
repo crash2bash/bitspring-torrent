@@ -207,6 +207,9 @@ public sealed record TrackerEntry
     public uint? Peers { get; init; }
     public uint? Seeders { get; init; }
     public uint? Leechers { get; init; }
+    /// <summary>How many times the torrent was fetched whole, by the tracker's count: known of
+    /// one that was asked how the swarm stands, and said.</summary>
+    public uint? Downloaded { get; init; }
     public ulong? LastAt { get; init; }
     public ulong? NextInSecs { get; init; }
 }

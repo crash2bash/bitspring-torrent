@@ -347,7 +347,7 @@ public sealed class DemoBackend : IBackend
         var now = (ulong)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         List<TrackerEntry> trackers =
         [
-            new() { Url = "udp://tracker.opentrackr.org:1337/announce", Tier = 0, Status = TrackerStatus.Working, Peers = 50, Seeders = 212, Leechers = 38, LastAt = now - 240, NextInSecs = 1560 },
+            new() { Url = "udp://tracker.opentrackr.org:1337/announce", Tier = 0, Status = TrackerStatus.Working, Peers = 50, Seeders = 212, Leechers = 38, Downloaded = 1540, LastAt = now - 240, NextInSecs = 1560 },
             new() { Url = "udp://explodie.org:6969/announce", Tier = 1, Status = TrackerStatus.Working, Peers = 31, Seeders = 140, Leechers = 22, LastAt = now - 600, NextInSecs = 1200 },
             new() { Url = "wss://tracker.webtorrent.dev", Tier = 2, Status = TrackerStatus.Unsupported },
             new() { Url = "http://tracker.example.org/announce", Tier = 3, Status = TrackerStatus.Failed, Message = "connection timed out", LastAt = now - 60, NextInSecs = 300 },
