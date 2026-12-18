@@ -75,6 +75,14 @@ pub struct Config {
     pub listen6: Option<Ipv6Addr>,
     /// The most peers one torrent is connected to.
     pub most_peers: usize,
+    /// The most peers all the torrents have together, if there is to be a most: a
+    /// router keeps count of every connection through it, and one at home gives up
+    /// at some thousands. With every place taken nobody new is gone to, and one that
+    /// comes is let go; and a torrent that found no place for one more is made room
+    /// for by one that has more peers than it has, a peer a second, the one of its
+    /// own that nothing comes from or goes to: so the places are nobody's for having
+    /// been there first. A web server asked as a peer takes no place.
+    pub most_peers_in_all: Option<usize>,
     /// The most peers being reached at once, for one torrent.
     pub dials_at_once: usize,
     /// The most peers of one torrent that are at one address, whatever their ports and
@@ -163,6 +171,7 @@ impl Default for Config {
             listen: ([0, 0, 0, 0], 6881).into(),
             listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
+            most_peers_in_all: None,
             dials_at_once: 8,
             peers_from_one_address: 4,
             torrent: torrent_core::torrent::Config::default(),
@@ -551,6 +560,24 @@ struct Shared {
     /// Those kept out ([`Client::keep_out`]): nobody is gone to at such an address
     /// and nobody taken from one, by any torrent.
     kept_out: watch::Sender<Arc<KeptOut>>,
+    /// How many peers the torrents have, all together ([`Config::most_peers_in_all`]).
+    peers: Arc<AtomicUsize>,
+    /// How many peers the torrent has that found no place for one more, with every
+    /// place taken, and has the fewest of those that did; [`NOBODY_WANTS`] when none
+    /// did, or when room was made for it.
+    wanting: AtomicUsize,
+}
+
+/// [`Shared::wanting`], when no torrent is in want of a place.
+const NOBODY_WANTS: usize = usize::MAX;
+
+/// A place among the peers of all the torrents, taken for as long as this is kept.
+struct Place(Arc<AtomicUsize>);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The tiers of torrents that stopped and did not wait for their trackers to hear
@@ -643,6 +670,31 @@ impl Shared {
     /// Whether whoever has the client would have nothing to do with this address.
     fn keeps_out(&self, ip: IpAddr) -> bool {
         self.kept_out.borrow().has(ip)
+    }
+
+    /// Whether every place among the peers of all the torrents is taken, with as many
+    /// besides as a torrent is going to (`with`).
+    fn full(&self, with: usize) -> bool {
+        self.config.most_peers_in_all.is_some_and(|most| self.peers.load(Ordering::Relaxed) + with >= most)
+    }
+
+    /// A place for one more peer, if there is one. If there is none, the torrent that
+    /// asked, which has so many (`has`), is in want of one: see [`Running::make_room`].
+    fn a_place(&self, has: usize) -> Option<Place> {
+        let most = self.config.most_peers_in_all.unwrap_or(usize::MAX);
+        let one_more = |peers: usize| (peers < most).then_some(peers + 1);
+        match self.peers.try_update(Ordering::Relaxed, Ordering::Relaxed, one_more) {
+            Ok(_) => Some(Place(self.peers.clone())),
+            Err(_) => {
+                self.wants(has);
+                None
+            }
+        }
+    }
+
+    /// A torrent that has so many peers found no place for one more.
+    fn wants(&self, has: usize) {
+        self.wanting.fetch_min(has, Ordering::Relaxed);
     }
 
     fn torrents(&self) -> std::sync::MutexGuard<'_, HashMap<[u8; 20], mpsc::Sender<Event>>> {
@@ -1557,6 +1609,8 @@ impl Client {
             no_later: watch::Sender::new(None),
             parting: Mutex::default(),
             kept_out,
+            peers: Arc::default(),
+            wanting: AtomicUsize::new(NOBODY_WANTS),
         });
         // The node of the DHT is told where we are seen from outside, as that comes to
         // be known and when it is another (`for_the_node`). Told again and again,
@@ -2520,6 +2574,8 @@ struct Conn {
     /// What it has said that the torrent is to hear, of one met while it was asked
     /// what the torrent is: until the torrent is here to hear it.
     heard: Option<Heard>,
+    /// Its place among the peers of all the torrents: a web server has none.
+    _place: Option<Place>,
 }
 
 /// What a peer said to one that could not tell what it meant, for the torrent to hear
@@ -3307,6 +3363,55 @@ impl Running {
         }
     }
 
+    /// How many peers the torrent has: a web server asked as one is none.
+    fn peers_of_ours(&self) -> usize {
+        self.lines.values().filter(|conn| conn.seed.is_none()).count()
+    }
+
+    /// Makes room for a torrent that found no place for one more peer, with every
+    /// place among the peers of all the torrents taken, if this one has more peers
+    /// than that one and one to spare: it parts from the peer nothing comes from and
+    /// nothing goes to, or the one with the least of that, and of those the one it
+    /// has had longest, who had the most time to be of use. One peer for one want,
+    /// by one torrent: so the places are evened out a peer a second, and only while
+    /// somebody is in want of one.
+    fn make_room(&mut self) {
+        let wanting = self.shared.wanting.load(Ordering::Relaxed);
+        if wanting == NOBODY_WANTS {
+            return;
+        }
+        if !self.shared.full(0) {
+            // There is room: whoever wanted a place has one for the taking.
+            self.shared.wanting.store(NOBODY_WANTS, Ordering::Relaxed);
+            return;
+        }
+        if self.peers_of_ours() <= wanting.saturating_add(1) {
+            return;
+        }
+        let torrent = match &self.what {
+            What::Here(whole) => Some(&whole.torrent),
+            _ => None,
+        };
+        let passes = |key: PeerKey| match torrent.and_then(|torrent| torrent.peer(key)) {
+            Some(view) => (view.down_rate + view.up_rate, view.owed == 0),
+            None => (0.0, true),
+        };
+        let mut ours: Vec<PeerKey> =
+            self.lines.iter().filter(|(_, conn)| conn.seed.is_none()).map(|(key, _)| *key).collect();
+        ours.sort_by_key(|key| key.0);
+        // One that is owed nothing by it before one that is: what was asked of that
+        // one would be asked of another again.
+        let least = ours.into_iter().min_by(|a, b| {
+            let ((rate_a, idle_a), (rate_b, idle_b)) = (passes(*a), passes(*b));
+            idle_b.cmp(&idle_a).then(rate_a.total_cmp(&rate_b))
+        });
+        let Some(least) = least else { return };
+        let told = self.shared.wanting.compare_exchange(wanting, NOBODY_WANTS, Ordering::Relaxed, Ordering::Relaxed);
+        if told.is_ok() {
+            self.part(least);
+        }
+    }
+
     fn in_the_dht(&self) -> bool {
         self.shared.dht.is_some() && !self.kept_close() && !self.quiet
     }
@@ -3488,6 +3593,7 @@ impl Running {
                 _ = second.tick() => {
                     let now = self.now();
                     self.part_from_those_kept_out();
+                    self.make_room();
                     self.held_to();
                     self.pressing();
                     match &mut self.what {
@@ -4506,6 +4612,8 @@ impl Running {
         {
             return;
         }
+        // Nor among the peers of all the torrents: then this one is in want of a place.
+        let Some(place) = self.shared.a_place(self.peers_of_ours()) else { return };
         let key = PeerKey(self.next_key);
         self.next_key += 1;
         let mut greeting = Vec::new();
@@ -4534,7 +4642,8 @@ impl Running {
         // Met while it is asked what the torrent is, what it says is kept for the torrent.
         let asking = matches!(self.what, What::Asking(_));
         let heard = asking.then(|| Heard { hello, frames: Vec::new(), bytes: 0, told_nothing: false, asking: 0 });
-        let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id: theirs.peer_id, seed: None, heard };
+        let (id, _place) = (theirs.peer_id, Some(place));
+        let conn = Conn { line, addr, we_went, stranger, listens, hidden, utp, id, seed: None, heard, _place };
         self.lines.insert(key, conn);
         let now = self.now();
         match &mut self.what {
@@ -4740,6 +4849,7 @@ impl Running {
                 id: PeerId(id),
                 seed: Some(at),
                 heard: None,
+                _place: None,
             };
             self.lines.insert(key, conn);
             // It has everything, asks for nothing, and is not somewhere peers are told of.
@@ -4884,6 +4994,16 @@ impl Running {
             && self.dialing.keys().filter(|(_, punched)| !punched).count() < config.dials_at_once
             && self.lines.len() + self.dialing.len() < config.most_peers
         {
+            // Every place among the peers of all the torrents is taken: nobody is gone
+            // to, and with somebody to go to this torrent is in want of a place.
+            if self.shared.full(self.dialing.len()) {
+                // Those it is going to are as good as its peers here: or room would be
+                // made for the same want twice.
+                if !(self.came_forward.is_empty() && self.known.is_empty() && self.hearsay.is_empty()) {
+                    self.shared.wants(self.peers_of_ours() + self.dialing.len());
+                }
+                break;
+            }
             let forward = self.came_forward.pop_front();
             // One that wants nothing goes to those it hears of all the same: one of them
             // may want what is here and be unable to come for it, being behind a router

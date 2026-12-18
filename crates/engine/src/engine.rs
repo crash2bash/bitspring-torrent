@@ -2560,6 +2560,10 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
     if let Some(peers) = s.peers_per_torrent {
         config.most_peers = peers.max(1);
     }
+    config.most_peers_in_all = Some(s.connections.unwrap_or(crate::settings::CONNECTIONS).max(1));
+    if let Some(slots) = s.upload_slots {
+        config.torrent.upload_slots = slots.max(1);
+    }
     Ok(config)
 }
 

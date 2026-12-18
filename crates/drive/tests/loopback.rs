@@ -4466,3 +4466,62 @@ async fn nobody_kept_out_is_gone_to_or_heard_and_one_that_is_a_peer_is_parted_fr
     let _ = fs::remove_dir_all(seed_dir);
     let _ = fs::remove_dir_all(leech_dir);
 }
+
+/// With a most to the peers of all the torrents together, a torrent that finds every
+/// place taken goes to nobody; and one that has more peers than it, and one to spare,
+/// makes room for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_places_among_the_peers_of_all_the_torrents_are_evened_out_between_those_that_want_them() {
+    let dirs: Vec<PathBuf> = (0..3).map(|n| scratch(&format!("places-seed-{n}"))).collect();
+    let leech_dir = scratch("places-leech");
+    let first: Vec<(&[&str], Vec<u8>)> = vec![(&["one.bin"], bytes(4 * 1024 * 1024, 11))];
+    let second: Vec<(&[&str], Vec<u8>)> = vec![(&["two.bin"], bytes(1024 * 1024, 12))];
+    let mut seeds = Vec::new();
+    let (mut one, mut two) = (Vec::new(), Vec::new());
+    for dir in &dirs {
+        one = make(&dir.join("files"), "first", &first, 64 * 1024, &[]);
+        two = make(&dir.join("other").join("files"), "second", &second, 64 * 1024, &[]);
+        let seeding = client().await;
+        let mut seed = seeding.add(adding(&one, dir, Start::Check)).await.unwrap();
+        whole(&mut seed).await;
+        let mut other = seeding.add(adding(&two, &dir.join("other"), Start::Check)).await.unwrap();
+        whole(&mut other).await;
+        seeds.push((seeding, seed, other));
+    }
+    let at: Vec<SocketAddr> = seeds.iter().map(|(client, ..)| ([127, 0, 0, 1], client.port()).into()).collect();
+
+    let trust = Trust { this_machine: true };
+    let torrent = torrent_core::torrent::Config { trust, ..Default::default() };
+    let listen = "127.0.0.1:0".parse().unwrap();
+    let leeching = started(Config { listen, torrent, most_peers_in_all: Some(3), ..Config::default() }).await;
+    // The first has every place there is, and is slow about what it fetches.
+    let mut leech = leeching.add(adding(&one, &leech_dir, Start::Journal)).await.unwrap();
+    leech.set_limits(SpeedLimits::of(64 * 1024, 0));
+    leech.add_peers(at.clone());
+    until(&mut leech, |stats| stats.peers == 3).await;
+    // The second is told of two, and has a place of the first's: one, with which the
+    // first has one more than it and none to spare.
+    let mut other = leeching.add(adding(&two, &leech_dir.join("other"), Start::Journal)).await.unwrap();
+    other.set_limits(SpeedLimits::of(64 * 1024, 0));
+    other.add_peers(at[..2].to_vec());
+    until(&mut other, |stats| stats.peers == 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!((leech.stats().peers, other.stats().peers), (2, 1));
+    assert!(!leech.stats().finished && !other.stats().finished);
+
+    other.set_limits(SpeedLimits::default());
+    leech.set_limits(SpeedLimits::default());
+    whole(&mut other).await;
+    whole(&mut leech).await;
+    leech.stop().await;
+    other.stop().await;
+    for (_, seed, other) in seeds {
+        seed.stop().await;
+        other.stop().await;
+    }
+    same(&dirs[0].join("files/first"), &leech_dir.join("files/first"), &first);
+    same(&dirs[0].join("other/files/second"), &leech_dir.join("other/files/second"), &second);
+    for dir in dirs.into_iter().chain([leech_dir]) {
+        let _ = fs::remove_dir_all(dir);
+    }
+}

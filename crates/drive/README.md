@@ -67,6 +67,14 @@ that one let in again is gone to as one never met. It is peers that are kept out
 tracker or a web server a torrent names is asked wherever it is, and the node of the
 DHT speaks with whoever speaks to it.
 
+**The peers of all the torrents together may have a most.** `Config::most_peers_in_all`
+is for the router, which keeps count of every connection through it whichever
+torrent's it is. With every place taken nobody new is gone to and one that comes is
+let go; a torrent that then finds no place for one more is made room for by one that
+has more peers than it and one to spare, which parts from the peer of its own that
+nothing comes from and nothing goes to, a peer a second: the places are evened out
+between the torrents that want them, and are nobody's for having been there first.
+
 **Who a tracker over HTTPS is, is the system's to say.** Its certificate is checked by
 the store of authorities and the rules of the system we run on, as a browser on it would,
 and not by a list carried along. A tracker asked in secret that sends us on to plain HTTP

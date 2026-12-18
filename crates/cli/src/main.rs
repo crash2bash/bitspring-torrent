@@ -61,6 +61,9 @@
 //! hand and `--unban ADDR` lets it in again (all saved). How many ranges are kept out is
 //! printed at the start. `--encryption preferred|required|off` is whether what goes
 //! between peers and us is hidden (saved; it holds from the next start).
+//! `--connections N` is how many peers all the torrents have together and `--upload-slots
+//! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
+//! number of either; saved; they hold from the next start).
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -132,6 +135,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
+    let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -174,6 +178,8 @@ async fn main() -> anyhow::Result<()> {
                     _ => anyhow::bail!("--encryption needs preferred, required or off"),
                 });
             }
+            "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
+            "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
             "--trackers" => show_trackers = true,
             "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
             "--every-tier" => every_tier = Some(on_off(args.next(), "--every-tier")?),
@@ -290,13 +296,19 @@ async fn main() -> anyhow::Result<()> {
     if let Some(second) = alt {
         engine.set_alt_limits(second)?;
     }
-    if ip_filter.is_some() || encryption.is_some() {
+    if ip_filter.is_some() || encryption.is_some() || connections.is_some() || upload_slots.is_some() {
         let mut settings = engine.settings();
         if let Some(file) = ip_filter {
             settings.ip_filter = file;
         }
         if let Some(hiding) = encryption {
             settings.encryption = hiding;
+        }
+        if let Some(most) = connections {
+            settings.connections = Some(most).filter(|&most| most > 0);
+        }
+        if let Some(slots) = upload_slots {
+            settings.upload_slots = Some(slots).filter(|&slots| slots > 0);
         }
         if engine.update_settings(settings)? {
             println!("some of what was set holds from the next start");

@@ -91,7 +91,11 @@ mod tests {
         let listed = Listed::read(Some(&file));
         assert!(listed.failed.is_some() && listed.with(&[]).is_empty());
         let gone = Listed::read(Some(&dir.join("none")));
-        assert!(gone.failed.is_some() && gone.is_of(Some(&dir.join("none"))) && gone.with(&["8.8.8.8".into()]).ranges() == 1);
+        assert!(
+            gone.failed.is_some()
+                && gone.is_of(Some(&dir.join("none")))
+                && gone.with(&["8.8.8.8".into()]).ranges() == 1
+        );
         assert!(Listed::read(None).failed.is_none() && file_of(Some(&PathBuf::new())).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }

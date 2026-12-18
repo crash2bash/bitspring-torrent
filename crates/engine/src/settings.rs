@@ -30,6 +30,10 @@ pub enum Hiding {
     Off,
 }
 
+/// How many peers all the torrents have together, unless the settings say
+/// ([`Settings::connections`]).
+pub const CONNECTIONS: usize = 500;
+
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,6 +98,15 @@ pub struct Settings {
     pub seed_in_background: bool,
     /// Connected peers per torrent; `None` for the engine's own limit.
     pub peers_per_torrent: Option<usize>,
+    /// Connected peers of all the torrents together; `None` for the engine's own limit
+    /// ([`CONNECTIONS`]). A router at home keeps count of every connection through
+    /// it, and gives up at some thousands: with many torrents it is this, and not what
+    /// each may have, that keeps the rest of the house on the network. The places are
+    /// evened out between the torrents that want them.
+    pub connections: Option<usize>,
+    /// To how many peers of one torrent pieces are given at once; `None` for the
+    /// engine's own number. More of them, and each gets less of what goes up.
+    pub upload_slots: Option<usize>,
     /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
     pub proxy: Option<String>,
     /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
@@ -146,6 +159,8 @@ impl Default for Settings {
             seed_minutes: None,
             seed_in_background: false,
             peers_per_torrent: None,
+            connections: None,
+            upload_slots: None,
             proxy: None,
             network: None,
             encryption: Hiding::default(),
@@ -225,6 +240,8 @@ impl Settings {
             || self.announce_every_tracker != new.announce_every_tracker
             || self.announce_every_tier != new.announce_every_tier
             || self.peers_per_torrent != new.peers_per_torrent
+            || self.connections != new.connections
+            || self.upload_slots != new.upload_slots
             || self.proxy != new.proxy
             || self.network() != new.network()
             || self.encryption != new.encryption
