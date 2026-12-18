@@ -37,6 +37,16 @@ What it cannot be believed about is looked at: an entry carries a check of itsel
 crash can leave a file longer than what was written to it; and a file that is gone or
 shorter than the journal has it loses the pieces past its end, and only those.
 
+**Or all a file will be long is set aside for it, where that is asked for.** With
+`Config::preallocate` a file is made as long as it will be when the first of it is
+written, and its disk is asked to keep the room: in one place if there is one
+(`fallocate`, `F_PREALLOCATE`), so that on a disk that turns the file is not in as many
+places as its pieces came in, and a disk with no room for all of it says so at once
+and not at the last piece. A disk that cannot set room aside has the file made as long
+all the same. On Windows such a file is not asked to be kept thin, which is the
+setting aside there; and so what is said below of zeros holds for it, as whoever asks
+for this is told. A file that is there already is left as it is.
+
 **What is not written of a file takes no room, on Windows as anywhere.** A torrent's
 file is written wherever a piece of it belongs, its end as likely first as its
 beginning, and first of all for a film that is watched while it comes. A disk of

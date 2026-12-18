@@ -1046,6 +1046,63 @@ fn thin(file: &File) {
     let _ = file;
 }
 
+/// Has the disk set aside all a file will be long, in one place where it can, and
+/// makes the file that long: a file that grows as its pieces come, in whatever order
+/// they do, is in as many places on a disk that turns as there were pieces, and
+/// there may be no room for the last of it when it comes. A disk that cannot set
+/// room aside has the file made as long as it will be all the same; one that has
+/// no room says so now. Nothing, of a file that is as long already.
+///
+/// On Windows the file is made as long, and not as one whose unwritten parts are
+/// nothing: the system keeps the room for it, and fills with zeros all that comes
+/// before what is written far into it, when that is written.
+fn set_aside(file: &File, length: u64) -> io::Result<()> {
+    let is = file.metadata()?.len();
+    if is >= length {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(to) = libc::off_t::try_from(length) else { return file.set_len(length) };
+        // SAFETY: a call that takes numbers, on a file that is open here.
+        if unsafe { libc::fallocate(file.as_raw_fd(), 0, 0, to) } == 0 {
+            return Ok(());
+        }
+        let why = io::Error::last_os_error();
+        if why.raw_os_error() == Some(libc::ENOSPC) {
+            return Err(why);
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        use std::os::fd::AsRawFd;
+        let Ok(more) = libc::off_t::try_from(length - is) else { return file.set_len(length) };
+        let mut asked = libc::fstore_t {
+            fst_flags: libc::F_ALLOCATECONTIG | libc::F_ALLOCATEALL,
+            fst_posmode: libc::F_PEOFPOSMODE,
+            fst_offset: 0,
+            fst_length: more,
+            fst_bytesalloc: 0,
+        };
+        // In one place if there is one, and in as many as it takes if not.
+        // SAFETY: the system is given what it asks for and writes only in it.
+        let mut done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut asked) };
+        if done == -1 {
+            asked.fst_flags = libc::F_ALLOCATEALL;
+            // SAFETY: as above.
+            done = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PREALLOCATE, &mut asked) };
+        }
+        if done == -1 {
+            let why = io::Error::last_os_error();
+            if why.raw_os_error() == Some(libc::ENOSPC) {
+                return Err(why);
+            }
+        }
+    }
+    file.set_len(length)
+}
+
 /// How often it is said how far the reading of a torrent's files has come.
 const TOLD_EVERY: Duration = Duration::from_millis(250);
 
@@ -1156,6 +1213,10 @@ struct Files {
     /// not of a file that is only read, which is as whoever has it left it.
     #[cfg(windows)]
     thinned: Vec<bool>,
+    /// All a file will be long is set aside for it before the first of it is written
+    /// ([`set_aside`]), and of each file, whether that was done since the disk was open.
+    whole: bool,
+    set_aside: Vec<bool>,
     /// Files written to since they were last made safe.
     dirty: BTreeSet<usize>,
     /// Of each file, whether it is not wanted.
@@ -1203,6 +1264,8 @@ impl Files {
             was_open: Vec::new(),
             #[cfg(windows)]
             thinned: Vec::new(),
+            whole: false,
+            set_aside: Vec::new(),
             dirty: BTreeSet::new(),
             apart: Vec::new(),
             parts: parts.to_owned(),
@@ -1212,6 +1275,7 @@ impl Files {
         reached_as_one(dir, &files.paths)?;
         files.apart = files.said_apart(apart);
         files.was_open = vec![false; files.paths.len()];
+        files.set_aside = vec![false; files.paths.len()];
         #[cfg(windows)]
         {
             files.thinned = vec![false; files.paths.len()];
@@ -1255,6 +1319,7 @@ impl Files {
         self.names = names;
         self.open.clear();
         self.was_open = vec![false; self.paths.len()];
+        self.set_aside = vec![false; self.paths.len()];
         #[cfg(windows)]
         {
             self.thinned = vec![false; self.paths.len()];
@@ -1482,10 +1547,23 @@ impl Files {
             }
             self.open.insert(index, file);
         }
+        // All it will be long is set aside for it before the first of it is written,
+        // where that is wanted: once for each time it is opened to be written to,
+        // which is nothing for one that is as long already.
+        if create
+            && self.whole
+            && let Some(done) = self.set_aside.get_mut(index).filter(|done| !**done)
+            && let Some(file) = self.open.get(&index)
+        {
+            set_aside(file, self.layout.files()[index].length)?;
+            *done = true;
+        }
         // It is to be written to, wherever in it: which is not to be the writing
-        // of all that comes before.
+        // of all that comes before. (Not of one that is set aside whole: its disk
+        // is to keep all of it for it.)
         #[cfg(windows)]
         if create
+            && !self.whole
             && let Some(thinned) = self.thinned.get_mut(index).filter(|thinned| !**thinned)
             && let Some(file) = self.open.get(&index)
         {
@@ -3139,6 +3217,7 @@ impl Disk {
     /// This reads the disk, and with [`Start::Check`] all of it: not for a thread that
     /// has anything else to do. That reading is given up when `off` says so, with
     /// nothing found out and nothing written down of it.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn open(
         dir: &Path,
@@ -3152,7 +3231,29 @@ impl Disk {
         report: impl Fn(Done) + Send + 'static,
         behind: Arc<Behind>,
     ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
+        Disk::open_setting_aside(dir, journal, info, id, start, folder, apart, off, report, behind, false)
+    }
+
+    /// [`Disk::open`]; with `whole`, all a file will be long is set aside on its disk
+    /// when the first of it is written, and it is that long from then
+    /// ([`set_aside`]). Without, a file is as long as what was written of it, and
+    /// takes what was.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_setting_aside(
+        dir: &Path,
+        journal: &Path,
+        info: Arc<Info>,
+        id: [u8; 20],
+        start: Start,
+        folder: Folder,
+        apart: &[bool],
+        off: &AtomicBool,
+        report: impl Fn(Done) + Send + 'static,
+        behind: Arc<Behind>,
+        whole: bool,
+    ) -> io::Result<(Disk, Bitfield, Option<Check>)> {
         let mut files = Files::new(dir, &info, &journal.with_extension("parts"), apart, folder)?;
+        files.whole = whole;
         let pieces = info.piece_count();
         // Names its files were found by, and not read since: they are read by those,
         // and are the torrent's from when what was written down of them is seen to be
@@ -3970,6 +4071,37 @@ mod tests {
         for (part, like) in found.iter().enumerate() {
             assert_eq!((like.file, &like.at), (part, &here_are[part].1));
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_set_aside_whole_is_as_long_as_it_will_be_from_the_first_of_it_that_is_written() {
+        let dir = scratch("whole");
+        let (info, all) = three_files();
+        for whole in [false, true] {
+            let files_in = dir.join(if whole { "whole" } else { "as it comes" });
+            let parts = dir.join(format!("state/{whole}.parts"));
+            let mut files = Files::new(&files_in, &info, &parts, &[false; 3], Folder::Named).unwrap();
+            files.whole = whole;
+            // The first piece is the ten bytes of the first file and six of the
+            // second, which is twenty long; the third is not written to.
+            files.write(0, &all[..16]).unwrap();
+            let length = |name: &str| fs::metadata(files_in.join("three").join(name)).unwrap().len();
+            assert_eq!((length("a"), length("b")), (10, if whole { 20 } else { 6 }));
+            assert!(!files_in.join("three/c").exists());
+            // What was written is what is read, whatever was set aside after it.
+            let mut read = vec![0; 16];
+            files.read(0, 0, &mut read).unwrap();
+            assert_eq!(read, &all[..16]);
+        }
+        // And the disk has kept the room, where it says what a file takes of it.
+        let path = dir.join("set aside");
+        let file = File::create(&path).unwrap();
+        set_aside(&file, 1 << 20).unwrap();
+        set_aside(&file, 1 << 10).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), 1 << 20);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        assert!(std::os::unix::fs::MetadataExt::blocks(&file.metadata().unwrap()) * 512 >= 1 << 20);
         fs::remove_dir_all(dir).unwrap();
     }
 

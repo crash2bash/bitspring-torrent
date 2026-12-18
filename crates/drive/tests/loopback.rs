@@ -4598,7 +4598,15 @@ async fn a_torrent_shown_a_piece_at_a_time_comes_whole_and_its_giver_is_taken_fo
     whole(&mut seed).await;
     let at_seed: SocketAddr = ([127, 0, 0, 1], seeding.port()).into();
 
-    let (first, second) = (client().await, client().await);
+    // The second sets all its file will be long aside from the first of it that comes.
+    let torrent_config = torrent_core::torrent::Config { trust: Trust { this_machine: true }, ..Default::default() };
+    let setting_aside = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        torrent: torrent_config,
+        preallocate: true,
+        ..Config::default()
+    };
+    let (first, second) = (client().await, started(setting_aside).await);
     let mut one = first.add(adding(&torrent, &dirs[0], Start::Journal)).await.unwrap();
     one.set_limits(SpeedLimits::of(256 * 1024, 0));
     one.add_peers(vec![at_seed]);
@@ -4615,6 +4623,7 @@ async fn a_torrent_shown_a_piece_at_a_time_comes_whole_and_its_giver_is_taken_fo
     one.stop().await;
     two.add_peers(vec![at_seed]);
     until(&mut two, |stats| stats.have >= 1).await;
+    assert_eq!(std::fs::metadata(dirs[1].join("files/stuff/one.bin")).unwrap().len(), 2 * 1024 * 1024);
     seed.set_super_seed(false).await.unwrap();
     let wait = async {
         loop {

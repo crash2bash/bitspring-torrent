@@ -83,6 +83,12 @@ pub struct Config {
     /// own that nothing comes from or goes to: so the places are nobody's for having
     /// been there first. A web server asked as a peer takes no place.
     pub most_peers_in_all: Option<usize>,
+    /// All a file will be long is set aside on its disk when the first of it is
+    /// written, and it is that long from then: in one place, where a disk that turns
+    /// would have it in as many as its pieces came in, and with room for the last of
+    /// it known to be there. Off (as a rule), a file is as long as what was written of
+    /// it and takes what was.
+    pub preallocate: bool,
     /// The most peers being reached at once, for one torrent.
     pub dials_at_once: usize,
     /// The most peers of one torrent that are at one address, whatever their ports and
@@ -180,6 +186,7 @@ impl Default for Config {
             listen6: Some(Ipv6Addr::UNSPECIFIED),
             most_peers: 50,
             most_peers_in_all: None,
+            preallocate: false,
             dials_at_once: 8,
             peers_from_one_address: 4,
             torrent: torrent_core::torrent::Config::default(),
@@ -1262,6 +1269,8 @@ struct Open {
     /// It had files where they are kept ([`Add::had`]): it is not opened with none of
     /// them there.
     had: bool,
+    /// [`Config::preallocate`].
+    whole: bool,
     /// Files of it that are here already, as other torrents' files: put where its own
     /// go before its disk is opened, and read then ([`Config::here_already`]).
     like: Vec<Like>,
@@ -1434,7 +1443,8 @@ fn in_turn_with_what_is_here(
 
 /// Opens the disk of a torrent, on a thread that may wait.
 fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check>)> {
-    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, like } = with;
+    let Open { swarm, dir, state, mut start, folder, chosen, events, disk, off, heard, behind, had, whole, like } =
+        with;
     // Asked here, on the thread that opens it and at the moment it does: which is
     // after its turn has come to be read, if it waited for one, and not when it
     // was added.
@@ -1476,7 +1486,8 @@ fn open(info: Arc<Info>, with: Open) -> io::Result<(Disk, Bitfield, Option<Check
             _ => {}
         }
     }
-    let opened = Disk::open(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind)?;
+    let opened =
+        Disk::open_setting_aside(&dir, &journal, info, swarm, start, folder, &apart, &off, report, behind, whole)?;
     // Read, and written down as what it was found to be.
     if start != Start::Journal {
         let _ = std::fs::remove_file(&unread);
@@ -2054,6 +2065,7 @@ impl Client {
         // and with that, its disk.
         let off = Arc::new(Off::default());
         let looks = self.shared.config.here_already && !quiet && !had;
+        let preallocate = self.shared.config.preallocate;
         let opening = {
             let (dir, state, events, chosen) = (dir.clone(), state.clone(), events.clone(), files.clone());
             let (off, behind, bare) = (off.clone(), limits.disk.clone(), given.is_some());
@@ -2089,9 +2101,23 @@ impl Client {
                 let fresh = looks
                     && start == Start::Journal
                     && disk::nothing_yet(&dir, &journal, &info, &swarm, folder).unwrap_or(false);
-                let like = Vec::new();
-                let with =
-                    Open { swarm, dir, state, start, folder, chosen, events, disk: 0, off, heard, behind, had, like };
+                let (like, whole) = (Vec::new(), preallocate);
+                let with = Open {
+                    swarm,
+                    dir,
+                    state,
+                    start,
+                    folder,
+                    chosen,
+                    events,
+                    disk: 0,
+                    off,
+                    heard,
+                    behind,
+                    had,
+                    whole,
+                    like,
+                };
                 if fresh {
                     return Ok(Some((info, Opened::Fresh(with))));
                 }
@@ -4356,6 +4382,7 @@ impl Running {
             heard: true,
             behind: self.limits.disk.clone(),
             had,
+            whole: self.shared.config.preallocate,
             like: Vec::new(),
         }
     }

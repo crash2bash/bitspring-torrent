@@ -127,6 +127,12 @@ pub struct Settings {
     /// How many torrents run at once, downloading and seeding together; `None` for no
     /// such limit. Those that download come first: what is left is for those that seed.
     pub active_torrents: Option<usize>,
+    /// All a file will be long is set aside on its disk when the first of it is
+    /// written: on a disk that turns the file is then in one place and not in as many
+    /// as its pieces came in, and there is known to be room for all of it. Off (the
+    /// default), a file takes what was written of it. On Windows, writing far into a
+    /// file set aside so waits for the system to fill all before it with zeros.
+    pub preallocate: bool,
     /// One that runs and hardly moves takes no place among those that download at
     /// once or seed at once, and the next in line goes in its stead: with a few dead
     /// torrents at the head of the line the rest would wait for ever. It still is one
@@ -213,6 +219,7 @@ impl Default for Settings {
             watch: Vec::new(),
             recent_folders: Vec::new(),
             active_downloads: None,
+            preallocate: false,
             slow: None,
             active_uploads: None,
             active_torrents: None,
@@ -314,6 +321,7 @@ impl Settings {
             || self.upload_slots != new.upload_slots
             || self.proxy != new.proxy
             || self.network() != new.network()
+            || self.preallocate != new.preallocate
             || self.encryption != new.encryption
             || self.anonymous != new.anonymous
     }

@@ -2703,6 +2703,7 @@ fn client_config(s: &Settings, state: &Path, port: u16) -> anyhow::Result<Config
             Hiding::Off => Encryption::Off,
         },
         nameless: s.anonymous,
+        preallocate: s.preallocate,
         proxy,
         only_by: s.network().map(str::to_owned),
         ..Config::default()
