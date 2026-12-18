@@ -468,6 +468,10 @@ public sealed record Settings
     /// with * and ? in them.</summary>
     public List<string> SkippedNames { get; init; } = [];
     public string? Proxy { get; init; }
+    /// <summary>How trackers are asked, where that is not as everything else is: a proxy of
+    /// their own, written as <see cref="Proxy"/> is, or <c>direct</c>. Feeds and .torrent
+    /// files fetched by a link go the same way. From the next start.</summary>
+    public string? ProxyTrackers { get; init; }
     /// <summary>Everything goes by this network and no other (a VPN's, by the system's
     /// name for it).</summary>
     public string? Network { get; init; }
