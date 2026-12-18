@@ -428,6 +428,9 @@ public struct Settings: Codable, Sendable, Hashable {
     public var activeTorrents: Int? = nil
     /// All a file will be long is set aside on its disk from the first. From the next start.
     public var preallocate: Bool = false
+    /// A file that is not all here yet goes by its name with ".!bst" after it, and by its
+    /// own when the last of it is written. From the next start.
+    public var markUnfinished: Bool = false
     /// One that runs and hardly moves takes no place in the line; nil for every running one
     /// taking its place.
     public var slow: Slow? = nil
@@ -495,6 +498,7 @@ public struct Settings: Codable, Sendable, Hashable {
         try c.encode(activeUploads, forKey: .activeUploads)
         try c.encode(activeTorrents, forKey: .activeTorrents)
         try c.encode(preallocate, forKey: .preallocate)
+        try c.encode(markUnfinished, forKey: .markUnfinished)
         try c.encode(slow, forKey: .slow)
         try c.encode(seedRatio, forKey: .seedRatio)
         try c.encode(seedMinutes, forKey: .seedMinutes)

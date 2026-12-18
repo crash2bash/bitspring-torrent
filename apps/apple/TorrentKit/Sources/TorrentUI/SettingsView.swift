@@ -62,6 +62,7 @@ public struct SettingsView: View {
                                 Text(s.t("settings.preallocate"))
                                 Text("\(s.t("settings.preallocateHint")) \(s.t("settings.afterRestart"))")
                             }
+                            toggle(s.t("settings.markUnfinished"), "\(s.t("settings.markUnfinishedHint")) \(s.t("settings.afterRestart"))", \.markUnfinished)
                             lines(s.t("settings.skippedNames"), s.t("settings.skippedNamesHint"), $skippedNames, .skipped)
                         }
                         Section(s.t("settings.queue")) {

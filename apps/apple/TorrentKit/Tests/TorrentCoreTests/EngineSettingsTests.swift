@@ -103,6 +103,7 @@ func theWindowsChangesReachTheEngine() async throws {
     model.change { $0.seedIdleMinutes = 45; $0.seededThen = "remove_with_files" }
     model.change { $0.preallocate = true }
     model.change { $0.uploadSlotsAll = 20; $0.dscp = 8 }
+    model.change { $0.markUnfinished = true }
     model.change { $0.trackersForNew = ["udp://one.example:6969/announce", "", "http://two.example/announce"] }
     model.change { $0.skippedNames = ["*.lnk", "Thumbs.db"] }
     var now = try await has { $0.preallocate && $0.skippedNames.count == 2 }
@@ -118,6 +119,7 @@ func theWindowsChangesReachTheEngine() async throws {
     #expect(now.seededThen == "remove_with_files")
     #expect(now.preallocate)
     #expect(now.uploadSlotsAll == 20)
+    #expect(now.markUnfinished)
     #expect(now.dscp == 8)
     #expect(now.trackersForNew == ["udp://one.example:6969/announce", "", "http://two.example/announce"])
     #expect(now.skippedNames == ["*.lnk", "Thumbs.db"])
@@ -166,9 +168,10 @@ func theWindowsChangesReachTheEngine() async throws {
     // And all of it put back, a thing set to nothing among it.
     #expect(await model.keepOut(["10.1.0.0/16"], letIn: true) == nil)
     model.change { $0.ipFilter = nil; $0.slow = nil; $0.encryption = "preferred"; $0.seededThen = "stop"; $0.seedIdleMinutes = nil }
-    model.change { $0.uploadSlotsAll = nil; $0.dscp = nil; $0.trackersForNew = []; $0.skippedNames = [] }
+    model.change { $0.uploadSlotsAll = nil; $0.dscp = nil; $0.trackersForNew = []; $0.skippedNames = []; $0.markUnfinished = false }
     now = try await has { $0.ipFilter == nil && $0.slow == nil && $0.seededThen == "stop" && $0.skippedNames.isEmpty }
     #expect(now.uploadSlotsAll == nil)
+    #expect(!now.markUnfinished)
     #expect(now.dscp == nil)
     #expect(now.trackersForNew.isEmpty)
     #expect(now.ipFilter == nil)
