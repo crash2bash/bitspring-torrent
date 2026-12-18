@@ -416,6 +416,8 @@
   "settings.preallocate": "Set aside the whole of a file at once",
   "settings.preallocateHint": "A file takes all its room on the disk when the first of it is written: on a disk that turns it lies in one place, and there is known to be room for all of it.",
   "settings.preallocateWindows": "On Windows, writing far into a file set aside so waits for the system to fill everything before it with zeros.",
+  "settings.markUnfinished": "Append .!bst to the names of unfinished files",
+  "settings.markUnfinishedHint": "Until a file is whole it lies on the disk as film.mkv.!bst, and takes its own name when its last piece is written.",
   "settings.afterRestart": "Applies after you restart the app.",
   "settings.privacy": "Privacy",
   "settings.encryption": "Encryption between peers",

@@ -434,6 +434,9 @@ public sealed record Settings
     /// <summary>All a file will be long is set aside on its disk from the first. From the
     /// next start.</summary>
     public bool Preallocate { get; init; }
+    /// <summary>A file that is not all here yet goes by its name with ".!bst" after it, and
+    /// by its own when the last of it is written. From the next start.</summary>
+    public bool MarkUnfinished { get; init; }
     /// <summary>One that runs and hardly moves takes no place in the line; null for every
     /// running one taking its place.</summary>
     public Slow? Slow { get; init; }
