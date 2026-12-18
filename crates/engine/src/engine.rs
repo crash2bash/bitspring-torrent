@@ -37,7 +37,7 @@ use crate::{
     schedule::{self, Followed},
     session::{New, Session, Torrent, Want},
     takeover,
-    settings::{Hiding, Settings},
+    settings::{Hiding, SeededThen, Settings},
     shares::{self, Capacity, Claim, InLine},
     stream::{self, StreamServer},
 };
@@ -143,6 +143,18 @@ struct Count {
     seeded_ms: u64,
     /// The session's own count of bytes given when it was last looked at.
     seen: u64,
+    /// For how long on end it has run and hardly moved, by now ([`Settings::slow`]):
+    /// of this run of the engine, and nothing once it moves or stands still.
+    slow_ms: u64,
+    /// For how long on end it has seeded with nothing going from it to anybody, by
+    /// now ([`Settings::seed_idle_minutes`]): of this run of the engine as well.
+    idle_ms: u64,
+}
+
+impl Count {
+    fn of(care: &Care) -> Count {
+        Count { uploaded: care.uploaded, seeded_ms: care.seeded_secs * 1000, seen: 0, slow_ms: 0, idle_ms: 0 }
+    }
 }
 
 impl Count {
@@ -1283,7 +1295,7 @@ impl Engine {
         let stats = t.stats();
         let broken = broken(&t, &stats);
         // Whether only so many may do at once what it is to do: download, or seed.
-        let [downloads, seeds] = self.settings().places(0).map(|places| places.is_some());
+        let [downloads, seeds] = self.settings().lines();
         let queued = if stats.finished { seeds } else { downloads };
         if !t.paused() && !broken {
             // Running; "now" still means the queue is not to stop it.
@@ -1962,6 +1974,7 @@ impl Engine {
     /// writes the counts down now and then (`now`: at once).
     fn count(&self, now: bool) {
         let torrents = self.all();
+        let slow = self.settings.read().unwrap().slow;
         let mut counts = self.counts.lock().unwrap();
         let round = counts.looked.elapsed();
         counts.looked = Instant::now();
@@ -1969,17 +1982,25 @@ impl Engine {
         for t in &torrents {
             let id = t.id();
             let (stats, running) = (t.stats(), !t.paused());
-            let count = counts.of.entry(id).or_insert_with_key(|id| {
-                let care = self.book.get(id);
-                Count { uploaded: care.uploaded, seeded_ms: care.seeded_secs * 1000, seen: 0 }
-            });
+            let count = counts.of.entry(id).or_insert_with_key(|id| Count::of(&self.book.get(id)));
             // The session's count starts over with every start of the torrent.
             let given = if running { stats.uploaded } else { 0 };
+            let had_given = count.uploaded;
             count.give(given);
             // Not one that stands still, as for its disk being away: it seeds nothing.
-            if running && stats.finished && !broken(t, &stats) {
+            let moves = running && !broken(t, &stats);
+            if moves && stats.finished {
                 count.seeded_ms += round_ms;
             }
+            let seeds_for_nobody = moves && stats.finished && count.uploaded == had_given;
+            count.idle_ms = if seeds_for_nobody { count.idle_ms + round_ms } else { 0 };
+            // Hardly moving: what it is there for, which is to fetch or else to give,
+            // goes on at less than the settings call moving.
+            let hardly = slow.is_some_and(|slow| match stats.finished {
+                true => stats.up_rate < f64::from(slow.upload),
+                false => stats.down_rate < f64::from(slow.download),
+            });
+            count.slow_ms = if moves && hardly { count.slow_ms + round_ms } else { 0 };
         }
         if now || counts.saved.elapsed() >= COUNT_SAVED_EVERY {
             counts.saved = Instant::now();
@@ -2008,9 +2029,16 @@ impl Engine {
     }
 
     /// Stops the torrents that have seeded enough: given so many times their size, or
-    /// seeded for so long, by their own limits or the settings'. One a person started
-    /// with its limit reached is theirs to stop.
+    /// seeded for so long, by their own limits or the settings'; or, of those that go
+    /// by the settings, seeded for so long with nothing going to anybody. One a person
+    /// started with its limit reached is theirs to stop. Where the settings have
+    /// something else become of one that has seeded enough, that is done in place of
+    /// stopping it ([`Settings::seeded_then`]).
     async fn stop_seeding(&self) {
+        let (idle_minutes, then) = {
+            let settings = self.settings.read().unwrap();
+            (settings.seed_idle_minutes.filter(|minutes| *minutes > 0), settings.seeded_then)
+        };
         for t in self.all() {
             // Nothing more is stopped by the queue on the way out.
             if self.stopped.load(Ordering::Relaxed) {
@@ -2025,11 +2053,35 @@ impl Engine {
             let id = t.id();
             let care = self.book.get(&id);
             let (uploaded, seeded_secs) = self.counted(&id);
-            if care.seed_on || !seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&care)) {
+            let idle_ms = self.counts.lock().unwrap().of.get(&id).map_or(0, |count| count.idle_ms);
+            let wanted_by_nobody = care.seeding == SeedRule::Common
+                && idle_minutes.is_some_and(|minutes| idle_ms >= u64::from(minutes) * 60_000);
+            let enough =
+                wanted_by_nobody || seeded_enough(uploaded, stats.wanted, seeded_secs, self.seed_limits(&care));
+            if care.seed_on || !enough {
                 continue;
             }
-            self.session.pause(&t).await;
-            tracing::info!("{id} has seeded enough ({uploaded} bytes given, {seeded_secs} s) and is stopped");
+            let said = format!("{id} has seeded enough ({uploaded} bytes given, {seeded_secs} s)");
+            match then {
+                SeededThen::Stop => {
+                    self.session.pause(&t).await;
+                    tracing::info!("{said} and is stopped");
+                }
+                // Once: it goes on so, and has seeded enough at every look from now.
+                SeededThen::SuperSeed if t.super_seed() => {}
+                SeededThen::SuperSeed => match self.set_super_seed(&id, true).await {
+                    Ok(()) => tracing::info!("{said} and shows what it has a piece at a time from now"),
+                    Err(why) => tracing::warn!("{said} and could not be made to show a piece at a time: {why:#}"),
+                },
+                SeededThen::Remove | SeededThen::RemoveWithFiles => {
+                    let with_files = then == SeededThen::RemoveWithFiles;
+                    match self.remove(&id, with_files).await {
+                        Ok(()) if with_files => tracing::info!("{said} and is gone from the list, its files with it"),
+                        Ok(()) => tracing::info!("{said} and is gone from the list"),
+                        Err(why) => tracing::warn!("{said} and could not be taken off the list: {why:#}"),
+                    }
+                }
+            }
         }
     }
 
@@ -2040,7 +2092,16 @@ impl Engine {
     /// own, for the places those that download leave.
     async fn line_up(&self) {
         let settings = self.settings();
-        let seeds_wait = settings.places(0)[1].is_some();
+        let seeds_wait = settings.lines()[1];
+        // Those that have run and hardly moved for as long as the settings say.
+        let slow: HashSet<String> = match settings.slow {
+            Some(slow) => {
+                let long = |count: &Count| count.slow_ms >= u64::from(slow.secs) * 1000;
+                let counts = self.counts.lock().unwrap();
+                counts.of.iter().filter(|(_, count)| long(count)).map(|(id, _)| id.clone()).collect()
+            }
+            None => HashSet::new(),
+        };
         let mut line = Vec::new();
         let mut seats = Vec::new();
         let (mut seeds, mut seed_seats) = (Vec::new(), Vec::new());
@@ -2083,7 +2144,8 @@ impl Engine {
                 let (uploaded, _) = self.counted(&id);
                 let given = uploaded.saturating_mul(1000) / stats.wanted.max(1);
                 let (priority, out_of_turn) = (care.priority, care.out_of_turn);
-                seeds.push(InLine { priority, given, order: t.order, running: !stopped, out_of_turn });
+                let slow = !stopped && slow.contains(&id);
+                seeds.push(InLine { priority, given, order: t.order, running: !stopped, out_of_turn, slow });
                 seed_seats.push((t, id, stopped));
                 continue;
             }
@@ -2105,13 +2167,15 @@ impl Engine {
                 continue;
             }
             let (priority, out_of_turn) = (care.priority, care.out_of_turn);
-            line.push(InLine { priority, given: 0, order: t.order, running: !stopped, out_of_turn });
+            let slow = !stopped && slow.contains(&id);
+            line.push(InLine { priority, given: 0, order: t.order, running: !stopped, out_of_turn, slow });
             seats.push((t, id, stopped));
         }
-        let downloads = shares::line_up(settings.places(0)[0], &line);
+        let downloads = shares::line_up(settings.active_downloads, settings.active_torrents, &line);
         // What is started past the queue takes no place of those that seed either.
         let downloading = downloads.iter().zip(&line).filter(|(runs, in_line)| **runs && !in_line.out_of_turn).count();
-        let seeding = shares::line_up(settings.places(downloading)[1], &seeds);
+        let left = settings.active_torrents.map(|all| all.saturating_sub(downloading));
+        let seeding = shares::line_up(settings.active_uploads, left, &seeds);
         let turns = seats.into_iter().zip(downloads).chain(seed_seats.into_iter().zip(seeding));
         for ((t, id, stopped), runs) in turns {
             // Nothing more is started or stopped by the queue on the way out.
@@ -3198,7 +3262,7 @@ mod tests {
 
     #[test]
     fn what_is_given_adds_up_over_starts() {
-        let mut count = Count { uploaded: 100, seeded_ms: 0, seen: 0 };
+        let mut count = Count { uploaded: 100, seeded_ms: 0, seen: 0, slow_ms: 0, idle_ms: 0 };
         count.give(10);
         count.give(25);
         assert_eq!(count.uploaded, 125);
@@ -3544,6 +3608,41 @@ mod tests {
         engine.update_settings(settings).unwrap();
         engine.keep_order().await;
         assert_eq!(states(&engine), [Seeding; 3]);
+        // One at a time again, and two wait. But one that runs and gives hardly
+        // anything takes no place, where the settings have it so: the next goes on
+        // in its stead, and the one after.
+        engine.pause(&ids[0]).await.unwrap();
+        engine.resume(&ids[0]).await.unwrap();
+        let mut settings = engine.settings();
+        settings.active_uploads = Some(1);
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        assert_eq!(states(&engine).iter().filter(|state| **state == Seeding).count(), 1);
+        let mut settings = engine.settings();
+        settings.slow = Some(crate::Slow { secs: 0, ..Default::default() });
+        engine.update_settings(settings).unwrap();
+        engine.keep_order().await;
+        engine.keep_order().await;
+        assert_eq!(states(&engine), [Seeding; 3]);
+        // Nothing goes from any of them to anybody. After as long of that as the
+        // settings say one has seeded enough, and what they say becomes of it: it
+        // shows what it has a piece at a time, or is gone from the list, with its
+        // files where they were.
+        let mut settings = engine.settings();
+        (settings.seed_idle_minutes, settings.seeded_then) = (Some(1), SeededThen::SuperSeed);
+        engine.update_settings(settings).unwrap();
+        engine.stop_seeding().await;
+        assert_eq!(shows(&engine), [false; 3]);
+        engine.counts.lock().unwrap().of.get_mut(&ids[2]).unwrap().idle_ms = 60_000;
+        engine.stop_seeding().await;
+        until("the last to show a piece at a time", || shows(&engine) == [false, false, true]).await;
+        let mut settings = engine.settings();
+        settings.seeded_then = SeededThen::Remove;
+        engine.update_settings(settings).unwrap();
+        engine.counts.lock().unwrap().of.get_mut(&ids[2]).unwrap().idle_ms = 60_000;
+        engine.stop_seeding().await;
+        until("the last to be gone from the list", || states(&engine).len() == 2).await;
+        assert!(files.join("c.bin").exists() && engine.torrent(&ids[2]).is_err());
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

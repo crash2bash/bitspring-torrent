@@ -67,6 +67,13 @@
 //! printed at the start. `--encryption preferred|required|off` is whether what goes
 //! between peers and us is hidden (saved).
 //! `--anonymous on|off` is whether the engine keeps to itself what client it is (saved).
+//! `--seed-idle-minutes M` is for how long a torrent seeds with nothing going to anybody
+//! before it has seeded enough (0 for no such limit), and `--seeded-then
+//! stop|remove|remove-files|super-seed` what becomes of one that has seeded enough: it is
+//! stopped, taken off the list, taken off the list and its files off the disk, or goes on
+//! showing what it has a piece at a time (both saved).
+//! `--slow-free on|off` is whether a torrent that runs and hardly moves (under 2 KiB/s
+//! for a minute) takes no place among those that download or seed at once (saved).
 //! All of these hold from before the first torrent of the list has to do with anybody.
 //! `--connections N` is how many peers all the torrents have together and `--upload-slots
 //! N` to how many peers of one torrent pieces are given at once (0 for the engine's own
@@ -83,7 +90,7 @@ mod own;
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use anyhow::Context;
-use torrent_engine::{AddOptions, AddSource, Engine, NewTorrent, Paths, Priority, Span, TorrentState, TrackerEntry, TrackerStatus};
+use torrent_engine::{AddOptions, AddSource, Engine, NewTorrent, Paths, Priority, SeededThen, Span, TorrentState, TrackerEntry, TrackerStatus};
 
 /// A torrent to add or to find in the list, with what was asked for it.
 struct Source {
@@ -143,10 +150,12 @@ async fn main() -> anyhow::Result<()> {
     };
     let (mut limit, mut up_limit, mut active) = (None, None, None);
     let (mut seed_ratio, mut seed_minutes) = (None, None);
+    let (mut seed_idle_minutes, mut seeded_then) = (None, None);
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
     let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
     let mut anonymous = None;
+    let mut slow_free = None;
     let (mut alt_limit, mut alt_up_limit, mut alt, mut alt_at): (_, _, Option<bool>, Option<Vec<Span>>) = (None, None, None, None);
     let kib = |v: Option<String>, what: &str| -> anyhow::Result<u32> {
         Ok(v.with_context(|| format!("{what} needs a number of KiB/s"))?.parse::<u32>().with_context(|| format!("{what} needs a number of KiB/s"))? * 1024)
@@ -174,6 +183,16 @@ async fn main() -> anyhow::Result<()> {
             "--active" => active = Some(args.next().context("--active needs a number")?.parse::<usize>().context("--active needs a number")?),
             "--own-limit" => own_limit = Some(kib(args.next(), "--own-limit")?),
             "--seed-ratio" => seed_ratio = Some(args.next().context("--seed-ratio needs a number")?.parse::<f32>().context("--seed-ratio needs a number")?),
+            "--seed-idle-minutes" => seed_idle_minutes = Some(args.next().context("--seed-idle-minutes needs a number")?.parse::<u32>().context("--seed-idle-minutes needs a number")?),
+            "--seeded-then" => {
+                seeded_then = Some(match args.next().as_deref() {
+                    Some("stop") => SeededThen::Stop,
+                    Some("remove") => SeededThen::Remove,
+                    Some("remove-files") => SeededThen::RemoveWithFiles,
+                    Some("super-seed") => SeededThen::SuperSeed,
+                    _ => anyhow::bail!("--seeded-then needs stop, remove, remove-files or super-seed"),
+                })
+            }
             "--seed-minutes" => seed_minutes = Some(args.next().context("--seed-minutes needs a number")?.parse::<u32>().context("--seed-minutes needs a number")?),
             "--ip-filter" => {
                 let file = args.next().context("--ip-filter needs a file, or off")?;
@@ -192,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
             "--active-seeds" => active_seeds = Some(args.next().context("--active-seeds needs a number")?.parse().context("--active-seeds needs a number")?),
             "--active-all" => active_all = Some(args.next().context("--active-all needs a number")?.parse().context("--active-all needs a number")?),
             "--anonymous" => anonymous = Some(on_off(args.next(), "--anonymous")?),
+            "--slow-free" => slow_free = Some(on_off(args.next(), "--slow-free")?),
             "--connections" => connections = Some(args.next().context("--connections needs a number")?.parse().context("--connections needs a number")?),
             "--upload-slots" => upload_slots = Some(args.next().context("--upload-slots needs a number")?.parse().context("--upload-slots needs a number")?),
             "--trackers" => show_trackers = true,
@@ -281,6 +301,15 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(hiding) = encryption {
             settings.encryption = hiding;
+        }
+        if let Some(minutes) = seed_idle_minutes {
+            settings.seed_idle_minutes = Some(minutes).filter(|&minutes| minutes > 0);
+        }
+        if let Some(then) = seeded_then {
+            settings.seeded_then = then;
+        }
+        if let Some(on) = slow_free {
+            settings.slow = on.then(|| settings.slow.unwrap_or_default());
         }
         if let Some(on) = anonymous {
             settings.anonymous = on;

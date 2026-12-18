@@ -36,4 +36,4 @@ pub mod storage {
 pub use engine::{Engine, Paths};
 pub use model::*;
 pub use schedule::{Schedule, Span};
-pub use settings::{Hiding, Settings};
+pub use settings::{Hiding, SeededThen, Settings, Slow};

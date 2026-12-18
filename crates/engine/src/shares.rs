@@ -128,22 +128,35 @@ pub(crate) struct InLine {
     pub running: bool,
     /// Started past the queue: runs, and takes no place.
     pub out_of_turn: bool,
+    /// It runs and hardly moves, and the settings have such a one take no place among
+    /// those that download or seed at once: only among those that run at all.
+    pub slow: bool,
 }
 
-/// Which of the torrents in line run now (`true`), when `places` may at once. Higher
-/// priority goes first and takes the place of a lower one that is running; among equals
-/// one that is running keeps its place, after that the one that has given the least of
-/// itself goes first (of those that seed: the swarm has had least of it), and after that
-/// the older.
-pub(crate) fn line_up(places: Option<usize>, line: &[InLine]) -> Vec<bool> {
-    let Some(places) = places else {
+/// Which of the torrents in line run now (`true`), when `places` may at once, and
+/// `most` with those that are slow, which take none of the places. Higher priority goes
+/// first and takes the place of a lower one that is running; among equals one that is
+/// running keeps its place, after that the one that has given the least of itself goes
+/// first (of those that seed: the swarm has had least of it), and after that the older.
+pub(crate) fn line_up(places: Option<usize>, most: Option<usize>, line: &[InLine]) -> Vec<bool> {
+    if places.is_none() && most.is_none() {
         return vec![true; line.len()];
-    };
+    }
     let mut turn: Vec<usize> = (0..line.len()).filter(|&i| !line[i].out_of_turn).collect();
     turn.sort_by_key(|&i| (std::cmp::Reverse(line[i].priority), !line[i].running, line[i].given, line[i].order));
     let mut runs: Vec<bool> = line.iter().map(|l| l.out_of_turn).collect();
-    for &i in turn.iter().take(places) {
+    let (mut taken, mut running) = (0, 0);
+    for i in turn {
+        if most.is_some_and(|most| running >= most) {
+            break;
+        }
+        let place = !line[i].slow;
+        if place && places.is_some_and(|places| taken >= places) {
+            continue;
+        }
         runs[i] = true;
+        taken += usize::from(place);
+        running += 1;
     }
     runs
 }
@@ -223,29 +236,36 @@ mod tests {
     }
 
     fn in_line(priority: Priority, order: usize, running: bool) -> InLine {
-        InLine { priority, given: 0, order, running, out_of_turn: false }
+        InLine { priority, given: 0, order, running, out_of_turn: false, slow: false }
     }
 
     #[test]
     fn the_line() {
         // No limit on how many: everybody runs.
-        assert_eq!(line_up(None, &[in_line(Low, 0, false), in_line(High, 1, false)]), [true, true]);
+        assert_eq!(line_up(None, None, &[in_line(Low, 0, false), in_line(High, 1, false)]), [true, true]);
         // Two places, three equals: the oldest two.
-        assert_eq!(line_up(Some(2), &[in_line(Normal, 2, false), in_line(Normal, 0, false), in_line(Normal, 1, false)]), [false, true, true]);
+        assert_eq!(line_up(Some(2), None, &[in_line(Normal, 2, false), in_line(Normal, 0, false), in_line(Normal, 1, false)]), [false, true, true]);
         // Among equals the one that is running is not stopped for an older one.
-        assert_eq!(line_up(Some(1), &[in_line(Normal, 0, false), in_line(Normal, 1, true)]), [false, true]);
+        assert_eq!(line_up(Some(1), None, &[in_line(Normal, 0, false), in_line(Normal, 1, true)]), [false, true]);
         // A higher priority takes the place of a lower one that is running.
-        assert_eq!(line_up(Some(1), &[in_line(Normal, 0, true), in_line(High, 1, false)]), [false, true]);
-        assert_eq!(line_up(Some(2), &[in_line(Low, 0, true), in_line(Normal, 1, true), in_line(High, 2, false)]), [false, true, true]);
+        assert_eq!(line_up(Some(1), None, &[in_line(Normal, 0, true), in_line(High, 1, false)]), [false, true]);
+        assert_eq!(line_up(Some(2), None, &[in_line(Low, 0, true), in_line(Normal, 1, true), in_line(High, 2, false)]), [false, true, true]);
         // No places at all: nobody, but for what was started past the line.
         let past = InLine { out_of_turn: true, ..in_line(Low, 5, false) };
-        assert_eq!(line_up(Some(0), &[in_line(High, 0, true), past]), [false, true]);
+        assert_eq!(line_up(Some(0), None, &[in_line(High, 0, true), past]), [false, true]);
         // And it takes nobody's place.
-        assert_eq!(line_up(Some(1), &[past, in_line(Normal, 0, false), in_line(Normal, 1, false)]), [true, true, false]);
+        assert_eq!(line_up(Some(1), None, &[past, in_line(Normal, 0, false), in_line(Normal, 1, false)]), [true, true, false]);
         // Of those that seed, the one that has given the least of itself goes first,
         // whichever is older: but not in the place of one that is seeding.
+        // One that runs and hardly moves takes no place: the next goes in its stead,
+        // and it is not stopped for that. But no more run at all than may.
+        let slow = |order| InLine { slow: true, ..in_line(Normal, order, true) };
+        assert_eq!(line_up(Some(1), None, &[slow(0), in_line(Normal, 1, false), in_line(Normal, 2, false)]), [true, true, false]);
+        assert_eq!(line_up(Some(1), Some(2), &[slow(0), slow(1), in_line(Normal, 2, false)]), [true, true, false]);
+        assert_eq!(line_up(Some(2), Some(1), &[in_line(Normal, 0, true), in_line(Normal, 1, true)]), [true, false]);
+        assert_eq!(line_up(None, Some(1), &[in_line(Normal, 0, false), in_line(High, 1, false)]), [false, true]);
         let seed = |given, order, running| InLine { given, ..in_line(Normal, order, running) };
-        assert_eq!(line_up(Some(1), &[seed(2000, 0, false), seed(300, 1, false)]), [false, true]);
-        assert_eq!(line_up(Some(1), &[seed(2000, 0, true), seed(300, 1, false)]), [true, false]);
+        assert_eq!(line_up(Some(1), None, &[seed(2000, 0, false), seed(300, 1, false)]), [false, true]);
+        assert_eq!(line_up(Some(1), None, &[seed(2000, 0, true), seed(300, 1, false)]), [true, false]);
     }
 }

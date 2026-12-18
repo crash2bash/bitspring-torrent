@@ -30,9 +30,42 @@ pub enum Hiding {
     Off,
 }
 
+/// What becomes of a torrent that has seeded enough ([`Settings::seeded_then`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeededThen {
+    /// It is stopped, and stays in the list with its files.
+    #[default]
+    Stop,
+    /// It is taken off the list; its files stay where they are.
+    Remove,
+    /// It is taken off the list and its files off the disk.
+    RemoveWithFiles,
+    /// It goes on, showing what it has a piece at a time ([`crate::Engine::set_super_seed`]):
+    /// from now it gives only what the swarm has least of.
+    SuperSeed,
+}
+
 /// How many peers all the torrents have together, unless the settings say
 /// ([`Settings::connections`]).
 pub const CONNECTIONS: usize = 500;
+
+/// What a torrent that hardly moves is ([`Settings::slow`]): one that downloads with
+/// less than so many bytes a second coming, or has everything with less than so many
+/// going, for so many seconds on end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Slow {
+    pub download: u32,
+    pub upload: u32,
+    pub secs: u32,
+}
+
+impl Default for Slow {
+    fn default() -> Self {
+        Slow { download: 2 * 1024, upload: 2 * 1024, secs: 60 }
+    }
+}
 
 /// Every field has a default, so a settings file written by an older version still loads.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,11 +127,24 @@ pub struct Settings {
     /// How many torrents run at once, downloading and seeding together; `None` for no
     /// such limit. Those that download come first: what is left is for those that seed.
     pub active_torrents: Option<usize>,
+    /// One that runs and hardly moves takes no place among those that download at
+    /// once or seed at once, and the next in line goes in its stead: with a few dead
+    /// torrents at the head of the line the rest would wait for ever. It still is one
+    /// of those that run at all (`active_torrents`). `None` (the default) for every
+    /// running torrent taking its place, however it moves.
+    pub slow: Option<Slow>,
     /// A torrent that has everything stops seeding when it has given this many times its
     /// size, or has seeded for this many minutes, whichever comes first; `None` for no
     /// such limit. A torrent can have limits of its own, or none, in place of these.
     pub seed_ratio: Option<f32>,
     pub seed_minutes: Option<u32>,
+    /// A torrent that has everything, and no rule of its own for how long it seeds, has
+    /// also seeded enough when nothing has gone from it to anybody for this many
+    /// minutes on end: nobody wants it. Counted while the engine runs, from when the
+    /// torrent last gave anything or was started. `None` for no such limit.
+    pub seed_idle_minutes: Option<u32>,
+    /// What becomes of one that has seeded enough.
+    pub seeded_then: SeededThen,
     /// On a phone: the app keeps seeding when it is not on screen, as it keeps
     /// downloading. Off (the default), what only seeds waits for the app to be opened:
     /// a phone's battery and its data are not spent on others unasked.
@@ -167,10 +213,13 @@ impl Default for Settings {
             watch: Vec::new(),
             recent_folders: Vec::new(),
             active_downloads: None,
+            slow: None,
             active_uploads: None,
             active_torrents: None,
             seed_ratio: None,
             seed_minutes: None,
+            seed_idle_minutes: None,
+            seeded_then: SeededThen::Stop,
             seed_in_background: false,
             peers_per_torrent: None,
             connections: None,
@@ -238,15 +287,10 @@ impl Settings {
         true
     }
 
-    /// How many torrents may download at once, and how many may seed with so many
-    /// (`downloading`) taking a place by downloading; `None` for as many as there are.
-    pub(crate) fn places(&self, downloading: usize) -> [Option<usize>; 2] {
-        let fewer = |a: Option<usize>, b: Option<usize>| match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
-        let left = self.active_torrents.map(|all| all.saturating_sub(downloading));
-        [fewer(self.active_downloads, self.active_torrents), fewer(self.active_uploads, left)]
+    /// Whether those that download wait their turn, and whether those that have
+    /// everything do: there is a most of them at once, or of all that run.
+    pub(crate) fn lines(&self) -> [bool; 2] {
+        [self.active_downloads, self.active_uploads].map(|most| most.or(self.active_torrents).is_some())
     }
 
     /// The speed limits that hold now, down and up: the usual set's, or the second's.
