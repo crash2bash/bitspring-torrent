@@ -811,6 +811,7 @@ mod tests {
             peers: Some(3),
             seeders: None,
             leechers: None,
+            downloaded: None,
             last_at: None,
             next_in_secs: Some(0),
         };

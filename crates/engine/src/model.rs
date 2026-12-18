@@ -370,9 +370,14 @@ pub struct TrackerEntry {
     pub message: Option<String>,
     /// How many peers its last answer had.
     pub peers: Option<u32>,
-    /// How many peers it knows of with the whole torrent, and without.
+    /// How many peers it knows of with the whole torrent, and without: as it said with
+    /// its last answer, or, of one that says nothing of it there, as it said when it
+    /// was asked how the swarm stands.
     pub seeders: Option<u32>,
     pub leechers: Option<u32>,
+    /// How many times the torrent was fetched whole, by its count: known of one that
+    /// was asked how the swarm stands and said (a "scrape").
+    pub downloaded: Option<u32>,
     /// When it last answered or failed to, in seconds since 1970.
     pub last_at: Option<u64>,
     /// In how many seconds it is asked again; 0: any moment now.
