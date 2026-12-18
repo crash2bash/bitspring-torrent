@@ -828,11 +828,12 @@ fn tracker_line(r: &TrackerEntry) -> String {
     };
     let count = |n: Option<u32>| n.map_or("-".to_owned(), |n| n.to_string());
     format!(
-        "tier {:<2} {status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  next {:>6}  {}{}",
+        "tier {:<2} {status:<11} peers {:>3}  seeds {:>5}  leeches {:>5}  fetched {:>6}  next {:>6}  {}{}",
         r.tier + 1,
         count(r.peers),
         count(r.seeders),
         count(r.leechers),
+        count(r.downloaded),
         r.next_in_secs.map_or("-".to_owned(), |s| format!("{s} s")),
         r.url,
         r.message.as_deref().map(|m| format!("  ({m})")).unwrap_or_default(),

@@ -1,16 +1,20 @@
 //! Going somewhere through a proxy: SOCKS5 (RFC 1928), let in by nothing or by a name
-//! and a password (RFC 1929).
+//! and a password (RFC 1929); or one of the web that is asked to `CONNECT` (RFC 9110,
+//! 9.3.6), let in by nothing or by a name and a password said with what is asked
+//! (RFC 7617).
 //!
-//! What is said to the proxy and how its answers read. Each answer is of a length
-//! known before it is read, or said in its first bytes, so whoever has the socket
-//! reads just so many and no more: what comes after the last of them is not the
-//! proxy's but whoever we were taken to.
+//! What is said to the proxy and how its answers read. Each answer of a SOCKS5 proxy
+//! is of a length known before it is read, or said in its first bytes, so whoever has
+//! the socket reads just so many and no more: what comes after the last of them is
+//! not the proxy's but whoever we were taken to. One of the web answers in lines, the
+//! last of them empty: it is read a byte at a time up to that line, for the same.
 
 use std::net::{IpAddr, SocketAddr};
 
 /// A proxy to go through, as `socks5://[name:password@]host[:port]` says it. With
 /// `socks5h` in place of `socks5` it is the proxy that looks names up, and nobody
-/// here is asked whose they are.
+/// here is asked whose they are. With `http` it is one of the web, asked to
+/// `CONNECT`; and with `httph` that, looking names up.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Proxy {
     pub host: String,
@@ -19,23 +23,32 @@ pub struct Proxy {
     pub login: Option<(Vec<u8>, Vec<u8>)>,
     /// Names are the proxy's to look up.
     pub names: bool,
+    /// It is one of the web, asked to `CONNECT` ([`connect`]), and no SOCKS5 proxy.
+    pub http: bool,
 }
 
 /// The password is nobody's to read in a log.
 impl std::fmt::Debug for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let scheme = if self.names { "socks5h" } else { "socks5" };
+        let scheme = match (self.http, self.names) {
+            (false, false) => "socks5",
+            (false, true) => "socks5h",
+            (true, false) => "http",
+            (true, true) => "httph",
+        };
         let login = if self.login.is_some() { "…@" } else { "" };
         write!(f, "{scheme}://{login}{}:{}", self.host, self.port)
     }
 }
 
-/// The port a proxy is at if its address names none.
+/// The port a SOCKS5 proxy is at if its address names none.
 pub const USUAL_PORT: u16 = 1080;
+/// The port a proxy of the web is at if its address names none.
+pub const USUAL_HTTP_PORT: u16 = 8080;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
-    #[error("not the address of a SOCKS5 proxy")]
+    #[error("not the address of a proxy: socks5://, socks5h://, http:// or httph://, then where it is")]
     Address,
     #[error("a name or a password of more than 255 bytes, or a name of none")]
     Login,
@@ -43,6 +56,8 @@ pub enum Error {
     Name,
     #[error("what answered is not a SOCKS5 proxy")]
     NotSocks,
+    #[error("what answered is not a proxy of the web")]
+    NotHttp,
     #[error("the proxy wants to be let in by something we have not")]
     NoWayIn,
     #[error("the proxy would not let us in by that name and password")]
@@ -69,10 +84,12 @@ fn unpercent(text: &str) -> Option<Vec<u8>> {
 impl Proxy {
     pub fn parse(url: &str) -> Result<Proxy, Error> {
         let (scheme, rest) = url.trim().split_once("://").ok_or(Error::Address)?;
-        let names = match () {
-            () if scheme.eq_ignore_ascii_case("socks5") => false,
-            () if scheme.eq_ignore_ascii_case("socks5h") => true,
-            () => return Err(Error::Address),
+        let (http, names) = match scheme.to_ascii_lowercase().as_str() {
+            "socks5" => (false, false),
+            "socks5h" => (false, true),
+            "http" => (true, false),
+            "httph" => (true, true),
+            _ => return Err(Error::Address),
         };
         let rest = rest.strip_suffix('/').unwrap_or(rest);
         // Nothing after where it is: an `@` there would be taken for the end of the
@@ -108,13 +125,41 @@ impl Proxy {
         };
         let port = match port {
             Some(port) => port.parse().ok().filter(|port| *port != 0).ok_or(Error::Address)?,
+            None if http => USUAL_HTTP_PORT,
             None => USUAL_PORT,
         };
         let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | ':');
         if host.is_empty() || host.len() > 255 || !host.chars().all(fits) {
             return Err(Error::Address);
         }
-        Ok(Proxy { host: host.to_owned(), port, login, names })
+        Ok(Proxy { host: host.to_owned(), port, login, names, http })
+    }
+
+    /// The address as others read it (`reqwest`, a browser): with nothing after the
+    /// name of the kind of proxy that only this engine reads, and with the name and
+    /// the password written so that they can be in an address.
+    pub fn address(&self) -> String {
+        let scheme = match (self.http, self.names) {
+            (true, _) => "http",
+            (false, false) => "socks5",
+            (false, true) => "socks5h",
+        };
+        let mut login = String::new();
+        if let Some((name, password)) = &self.login {
+            for (part, ends) in [(name, ':'), (password, '@')] {
+                for byte in part {
+                    match byte {
+                        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                            login.push(*byte as char)
+                        }
+                        other => login.push_str(&format!("%{other:02X}")),
+                    }
+                }
+                login.push(ends);
+            }
+        }
+        let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
+        format!("{scheme}://{login}{host}:{}", self.port)
     }
 }
 
@@ -261,6 +306,148 @@ pub fn taken(head: [u8; 4]) -> Result<Rest, Error> {
     }
 }
 
+/// What is said to a proxy of the web, and what is made of what it says.
+pub mod connect {
+    use std::net::{IpAddr, SocketAddr};
+
+    use super::{Error, Proxy, To};
+
+    /// No more of an answer than this is read for its end: one that goes on longer
+    /// is no answer to what was asked.
+    pub const LONGEST_ANSWER: usize = 8 * 1024;
+
+    /// Asks to be taken somewhere. What is said back is lines, the last of them
+    /// empty ([`answered`] reads it, whole and no further).
+    pub fn take_us(proxy: &Proxy, to: To<'_>) -> Result<Vec<u8>, Error> {
+        let there = match to {
+            To::Addr(addr) => match addr {
+                // One that is an IPv4 address written as an IPv6 one is asked for as what it is.
+                SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+                    Some(v4) => format!("{v4}:{}", v6.port()),
+                    None => format!("[{}]:{}", v6.ip(), v6.port()),
+                },
+                SocketAddr::V4(v4) => v4.to_string(),
+            },
+            To::Name(name, port) => match name.parse::<IpAddr>() {
+                Ok(ip) => return take_us(proxy, To::Addr(SocketAddr::new(ip, port))),
+                // Nothing in a name that would end the line it is said in, or be
+                // taken for the end of it.
+                Err(_) => {
+                    let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_');
+                    if name.is_empty() || name.len() > 255 || !name.chars().all(fits) {
+                        return Err(Error::Name);
+                    }
+                    format!("{name}:{port}")
+                }
+            },
+        };
+        let mut said = format!("CONNECT {there} HTTP/1.1\r\nHost: {there}\r\n");
+        if let Some((name, password)) = &proxy.login {
+            // The name ends at the first colon: one with a colon in it would be
+            // another name and the rest of it a password.
+            if name.is_empty() || name.contains(&b':') {
+                return Err(Error::Login);
+            }
+            let both = [&name[..], b":", &password[..]].concat();
+            said.push_str(&format!("Proxy-Authorization: Basic {}\r\n", base64(&both)));
+        }
+        said.push_str("\r\n");
+        Ok(said.into_bytes())
+    }
+
+    /// Whether what was read so far of the proxy's answer is all of it: it ends
+    /// with an empty line.
+    pub fn whole(answer: &[u8]) -> bool {
+        answer.ends_with(b"\r\n\r\n")
+    }
+
+    /// Reads the proxy's answer: whether it took us. After one that did, what comes
+    /// is from where we were taken.
+    pub fn answered(answer: &[u8]) -> Result<(), Error> {
+        let line = answer.split(|byte| *byte == b'\r').next().unwrap_or_default();
+        let line = std::str::from_utf8(line).map_err(|_| Error::NotHttp)?;
+        let mut parts = line.split(' ');
+        let (version, status) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        if !version.starts_with("HTTP/1.") || status.len() != 3 {
+            return Err(Error::NotHttp);
+        }
+        match status.parse::<u16>().map_err(|_| Error::NotHttp)? {
+            200..=299 => Ok(()),
+            407 => Err(Error::NotLetIn),
+            403 | 405 => Err(Error::Failed("it is not allowed to")),
+            404 | 502 | 503 => Err(Error::Failed("the host cannot be reached")),
+            504 => Err(Error::Failed("it is too far")),
+            _ => Err(Error::Failed("it did not say why")),
+        }
+    }
+
+    /// Bytes in the sixty-four letters a name and a password are said in.
+    fn base64(bytes: &[u8]) -> String {
+        const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for three in bytes.chunks(3) {
+            let all = three.iter().fold(0u32, |all, byte| all << 8 | u32::from(*byte)) << (8 * (3 - three.len()));
+            for letter in 0..4 {
+                match letter <= three.len() {
+                    true => out.push(LETTERS[(all >> (18 - 6 * letter) & 63) as usize] as char),
+                    false => out.push('='),
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_proxy_of_the_web_is_asked_to_take_us_and_says_whether_it_did() {
+            let open = Proxy::parse("http://proxy.example").unwrap();
+            let named = Proxy::parse("httph://Aladdin:open%20sesame@proxy.example:3128").unwrap();
+            assert_eq!((open.port, open.http, open.names), (super::super::USUAL_HTTP_PORT, true, false));
+            assert_eq!((named.port, named.http, named.names), (3128, true, true));
+            assert_eq!(format!("{named:?}"), "httph://…@proxy.example:3128");
+            // As others read it: `http`, whoever looks names up.
+            assert_eq!(named.address(), "http://Aladdin:open%20sesame@proxy.example:3128");
+            assert_eq!(Proxy::parse("socks5h://[2001:db8::1]").unwrap().address(), "socks5h://[2001:db8::1]:1080");
+
+            let said = |proxy: &Proxy, to| String::from_utf8(take_us(proxy, to).unwrap()).unwrap();
+            let v4 = said(&open, To::Addr("203.0.113.7:6881".parse().unwrap()));
+            assert_eq!(v4, "CONNECT 203.0.113.7:6881 HTTP/1.1\r\nHost: 203.0.113.7:6881\r\n\r\n");
+            assert_eq!(said(&open, To::Addr("[::ffff:203.0.113.7]:6881".parse().unwrap())), v4);
+            assert_eq!(said(&open, To::Name("203.0.113.7", 6881)), v4);
+            let v6 = said(&open, To::Addr("[2001:db8::1]:80".parse().unwrap()));
+            assert!(v6.starts_with("CONNECT [2001:db8::1]:80 HTTP/1.1\r\n"), "{v6}");
+            // The name and the password of RFC 7617's own example.
+            let by_name = said(&named, To::Name("tracker.example", 443));
+            let wanted = "CONNECT tracker.example:443 HTTP/1.1\r\nHost: tracker.example:443\r\n\
+                Proxy-Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n";
+            assert_eq!(by_name, wanted);
+            // Nothing that would be another line of what is asked, or another name.
+            assert_eq!(take_us(&open, To::Name("a\r\nHost: b", 80)), Err(Error::Name));
+            assert_eq!(take_us(&open, To::Name("", 80)), Err(Error::Name));
+            let colon = Proxy { login: Some((b"na:me".to_vec(), b"word".to_vec())), ..open.clone() };
+            assert_eq!(take_us(&colon, To::Name("tracker.example", 80)), Err(Error::Login));
+            assert_eq!(
+                (base64(b""), base64(b"f"), base64(b"fo"), base64(b"foo")),
+                ("".into(), "Zg==".into(), "Zm8=".into(), "Zm9v".into())
+            );
+
+            assert!(!whole(b"HTTP/1.1 200 Connection established\r\n"));
+            assert!(whole(b"HTTP/1.1 200 Connection established\r\nVia: 1.1 proxy\r\n\r\n"));
+            assert_eq!(answered(b"HTTP/1.1 200 Connection established\r\n\r\n"), Ok(()));
+            assert_eq!(answered(b"HTTP/1.0 200 OK\r\n\r\n"), Ok(()));
+            assert_eq!(answered(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n"), Err(Error::NotLetIn));
+            assert_eq!(answered(b"HTTP/1.1 403 Forbidden\r\n\r\n"), Err(Error::Failed("it is not allowed to")));
+            assert!(matches!(answered(b"HTTP/1.1 502 Bad Gateway\r\n\r\n"), Err(Error::Failed(_))));
+            // What answers otherwise is something else: a SOCKS5 proxy, say.
+            assert_eq!(answered(&[5, 0xff]), Err(Error::NotHttp));
+            assert_eq!(answered(b"SSH-2.0-OpenSSH\r\n"), Err(Error::NotHttp));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -281,7 +468,7 @@ mod tests {
         for not_one in [
             "",
             "proxy.example:1080",
-            "http://proxy.example:8080",
+            "https://proxy.example:8080",
             "socks4://proxy.example",
             "socks5://",
             "socks5://proxy.example:0",

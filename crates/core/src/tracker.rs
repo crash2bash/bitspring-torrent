@@ -341,6 +341,69 @@ pub fn http_reply(bytes: &[u8]) -> Result<HttpReply, Error> {
     }
 }
 
+/// How a swarm stands, as its tracker counts it when asked that and nothing else
+/// (a "scrape", BEP 48): nobody is told of us for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Scrape {
+    /// Those that have all of it.
+    pub seeders: u32,
+    /// Those that have not.
+    pub leechers: u32,
+    /// How many times it was fetched whole, by the tracker's count.
+    pub downloaded: u32,
+}
+
+/// Where a tracker over HTTP is asked how a swarm stands, by where it is told of us:
+/// the last part of the path with `scrape` where it begins with `announce`, and all
+/// else as it is, a passkey with it. Nothing for one whose address is not made so:
+/// it has no such place.
+pub fn scrape_url(announce: &str) -> Option<String> {
+    let path_ends = announce.find(['?', '#']).unwrap_or(announce.len());
+    let last = announce[..path_ends].rfind('/')? + 1;
+    // After `://` and the name: the path, and not the two strokes before the name.
+    let within = announce.find("://")? + 3;
+    if last <= within {
+        return None;
+    }
+    let rest = announce[last..].strip_prefix("announce")?;
+    Some(format!("{}scrape{rest}", &announce[..last]))
+}
+
+/// The request to send a tracker over HTTP to be told how a swarm stands, all of it,
+/// as [`http_request`] is: `url` is where that is asked ([`scrape_url`]).
+pub fn http_scrape_request(url: &HttpUrl<'_>, swarm: &[u8; 20], agent: &str) -> Vec<u8> {
+    let mut query = String::with_capacity(80);
+    query.push_str("info_hash=");
+    percent(swarm, &mut query);
+    let joint = if url.path.contains('?') { '&' } else { '?' };
+    let agent: String = agent.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
+    let agent = if agent.trim().is_empty() { String::new() } else { format!("User-Agent: {agent}\r\n") };
+    format!(
+        "GET {}{joint}{query} HTTP/1.1\r\nHost: {}\r\n{agent}Accept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        url.path,
+        url.host_line(),
+    )
+    .into_bytes()
+}
+
+/// Reads what a tracker said over HTTP of how a swarm stands. One that knows nothing
+/// of the swarm has not answered what was asked.
+pub fn http_scraped(body: &[u8], swarm: &[u8; 20]) -> Result<Scrape, Error> {
+    let document = bencode::decode(body, bencode::Limits::MESSAGE).map_err(|_| Error::NotAnAnswer("not bencoded"))?;
+    let root = &document.root;
+    if root.as_dict().is_none() {
+        return Err(Error::NotAnAnswer("not a dictionary"));
+    }
+    if let Some(reason) = root.bytes("failure reason") {
+        return Err(Error::Refused(words(reason)));
+    }
+    let files =
+        root.get("files").and_then(|files| files.as_dict()).ok_or(Error::NotAnAnswer("nothing of any swarm"))?;
+    let (_, of_it) = files.iter().find(|(key, _)| *key == swarm).ok_or(Error::NotAnAnswer("nothing of this swarm"))?;
+    let count = |key: &str| of_it.u64(key).map_or(0, |count| count.min(u64::from(u32::MAX)) as u32);
+    Ok(Scrape { seeders: count("complete"), leechers: count("incomplete"), downloaded: count("downloaded") })
+}
+
 /// Reads a tracker's answer over HTTP.
 pub fn http_answer(body: &[u8]) -> Result<Answer, Error> {
     let document = bencode::decode(body, bencode::Limits::MESSAGE).map_err(|_| Error::NotAnAnswer("not bencoded"))?;
@@ -399,6 +462,7 @@ pub mod udp {
     const MAGIC: u64 = 0x0417_2710_1980;
     const CONNECT: u32 = 0;
     const ANNOUNCE: u32 = 1;
+    const SCRAPE: u32 = 2;
     const ERROR: u32 = 3;
 
     /// How long a number a tracker gave may be spoken under.
@@ -464,6 +528,24 @@ pub mod udp {
         packet
     }
 
+    /// Asks how a swarm stands, under the number the tracker gave.
+    pub fn scrape(connection: u64, transaction: u32, swarm: &[u8; 20]) -> [u8; 36] {
+        let mut packet = [0; 36];
+        packet[..8].copy_from_slice(&connection.to_be_bytes());
+        packet[8..12].copy_from_slice(&SCRAPE.to_be_bytes());
+        packet[12..16].copy_from_slice(&transaction.to_be_bytes());
+        packet[16..].copy_from_slice(swarm);
+        packet
+    }
+
+    /// What a tracker said of how the one swarm it was asked of stands.
+    pub fn scraped(packet: &[u8], transaction: u32) -> Result<Scrape, Error> {
+        let rest = answer_to(packet, transaction, SCRAPE)?;
+        let counts = rest.first_chunk::<12>().ok_or(Error::NotAnAnswer("too short"))?;
+        let number = |at: usize| u32::from_be_bytes([counts[at], counts[at + 1], counts[at + 2], counts[at + 3]]);
+        Ok(Scrape { seeders: number(0), downloaded: number(4), leechers: number(8) })
+    }
+
     /// What a tracker answered. The addresses are of the kind the tracker itself was
     /// reached at: `v6` says it was reached over IPv6.
     pub fn announced(packet: &[u8], transaction: u32, v6: bool) -> Result<Answer, Error> {
@@ -492,6 +574,54 @@ mod tests {
 
     use super::*;
     use crate::bencode::Item;
+
+    #[test]
+    fn a_tracker_is_asked_how_a_swarm_stands_where_its_address_says_and_its_count_is_read() {
+        // The last part of the path, where it begins as it does where we are told of.
+        let made = |announce: &str| scrape_url(announce);
+        assert_eq!(made("http://tracker.example/announce").as_deref(), Some("http://tracker.example/scrape"));
+        assert_eq!(
+            made("https://tracker.example:8443/a1b2c3/announce.php?passkey=x/y").as_deref(),
+            Some("https://tracker.example:8443/a1b2c3/scrape.php?passkey=x/y")
+        );
+        assert_eq!(made("http://tracker.example/announce/a1b2c3"), None);
+        assert_eq!(made("http://tracker.example/a/b"), None);
+        assert_eq!(made("http://tracker.example"), None);
+        assert_eq!(made("http://announce.example"), None);
+        assert_eq!(made("announce"), None);
+
+        let swarm = told().swarm;
+        let url = HttpUrl::parse("http://tracker.example/scrape?passkey=abc").unwrap();
+        let request = String::from_utf8(http_scrape_request(&url, &swarm, "BitSpring/0.2")).unwrap();
+        assert!(request.starts_with("GET /scrape?passkey=abc&info_hash=%00%0D%1A%274A"), "{request}");
+        assert!(request.contains("\r\nHost: tracker.example\r\nUser-Agent: BitSpring/0.2\r\n"), "{request}");
+        assert!(!request.contains("peer_id"), "{request}");
+        let nameless = String::from_utf8(http_scrape_request(&url, &swarm, "")).unwrap();
+        assert!(!nameless.contains("User-Agent"), "{nameless}");
+
+        let counts = Item::dict([
+            ("complete", Item::from(5u32)),
+            ("downloaded", Item::from(50u32)),
+            ("incomplete", Item::from(7u32)),
+        ]);
+        let other = Item::dict([("complete", Item::from(1u32))]);
+        let files = Item::dict([(vec![9; 20], other), (swarm.to_vec(), counts)]);
+        let body = Item::dict([("files", files)]).encode();
+        assert_eq!(http_scraped(&body, &swarm), Ok(Scrape { seeders: 5, leechers: 7, downloaded: 50 }));
+        // One that knows nothing of it, or will not say, has not said how it stands.
+        assert!(matches!(http_scraped(&body, &[8; 20]), Err(Error::NotAnAnswer(_))));
+        let refused = Item::dict([("failure reason", Item::from("no scraping here"))]).encode();
+        assert_eq!(http_scraped(&refused, &swarm), Err(Error::Refused("no scraping here".to_owned())));
+
+        // Over UDP: asked under the number it gave, and three counts said back.
+        let packet = udp::scrape(0x0102_0304_0506_0708, 77, &swarm);
+        assert_eq!(&packet[..16], &[1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 2, 0, 0, 0, 77]);
+        assert_eq!(&packet[16..], &swarm);
+        let said = [&[0, 0, 0, 2, 0, 0, 0, 77][..], &[0, 0, 0, 5, 0, 0, 0, 50, 0, 0, 0, 7]].concat();
+        assert_eq!(udp::scraped(&said, 77), Ok(Scrape { seeders: 5, leechers: 7, downloaded: 50 }));
+        assert_eq!(udp::scraped(&said, 78), Err(Error::AnotherTransaction));
+        assert!(matches!(udp::scraped(&said[..12], 77), Err(Error::NotAnAnswer(_))));
+    }
 
     fn told() -> Announce {
         let mut swarm = [0; 20];

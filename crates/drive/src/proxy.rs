@@ -1,5 +1,6 @@
-//! Going somewhere through the proxy the client is set up with: what is said to it is
-//! `torrent_core::socks`'s, and here is the socket it is said over.
+//! Going somewhere through the proxy the client is set up with, a SOCKS5 proxy or one
+//! of the web: what is said to it is `torrent_core::socks`'s, and here is the socket
+//! it is said over.
 
 use std::io;
 
@@ -7,7 +8,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
 };
-use torrent_core::socks::{self, Proxy, Rest, To, Way};
+use torrent_core::socks::{self, Proxy, Rest, To, Way, connect};
 
 use crate::net::Net;
 
@@ -28,10 +29,34 @@ pub(crate) async fn went(net: &Net, proxy: &Proxy, to: To<'_>) -> Result<TcpStre
 
 async fn talked(net: &Net, proxy: &Proxy, to: To<'_>, there: &mut bool) -> io::Result<TcpStream> {
     // What cannot be asked for is not gone to the proxy with.
-    let take_us = socks::take_us(to).map_err(io::Error::other)?;
+    let take_us = match proxy.http {
+        true => connect::take_us(proxy, to),
+        false => socks::take_us(to),
+    };
+    let take_us = take_us.map_err(io::Error::other)?;
     let not_there = |error: io::Error| io::Error::new(error.kind(), format!("the proxy cannot be reached: {error}"));
     let mut stream = reached(net, proxy).await.map_err(not_there)?;
     let _ = stream.set_nodelay(true);
+    if proxy.http {
+        stream.write_all(&take_us).await?;
+        // A byte at a time, up to the empty line its answer ends with and no
+        // further: what comes after that is from where we were taken, and is not
+        // to be read here. It is a few lines, once for each one gone to.
+        let mut answer = Vec::with_capacity(128);
+        while !connect::whole(&answer) {
+            if answer.len() >= connect::LONGEST_ANSWER {
+                return Err(io::Error::other(socks::Error::NotHttp));
+            }
+            answer.push(stream.read_u8().await?);
+        }
+        return match connect::answered(&answer) {
+            Ok(()) => Ok(stream),
+            Err(error) => {
+                *there = matches!(error, socks::Error::Failed(_));
+                Err(io::Error::other(error))
+            }
+        };
+    }
     let mut two = [0; 2];
     stream.write_all(&socks::greeting(proxy)).await?;
     stream.read_exact(&mut two).await?;
