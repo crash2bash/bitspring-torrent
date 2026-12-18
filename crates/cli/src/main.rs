@@ -82,6 +82,10 @@
 //! number of either; saved). `--upload-slots-all N` is to how many peers of all the
 //! torrents together pieces are given at once (0 for no such limit; saved), and `--dscp
 //! N|off` the class all that goes between us and peers is marked with, 0 to 63 (saved).
+//! `--trackers-for-new URL[,URL…]|none` are trackers every torrent added from now on is
+//! given besides its own, each in a tier of its own (a private torrent is given none), and
+//! `--skip-names NAME[,NAME…]|none` the names of files that are not fetched unless asked
+//! for, with `*` and `?` in them for any letters and any one (`*.lnk,*.url,Thumbs.db`): both saved.
 //! The addresses the world sees us at (from the router, trackers, peers, or a connection
 //! that reached us ourselves) are printed whenever they change, with how many peers were
 //! not connected to as they were us.
@@ -158,6 +162,7 @@ async fn main() -> anyhow::Result<()> {
     let (mut ip_filter, mut ban, mut unban, mut encryption) = (None, Vec::new(), Vec::new(), None);
     let (mut connections, mut upload_slots): (Option<usize>, Option<usize>) = (None, None);
     let (mut upload_slots_all, mut dscp): (Option<usize>, Option<Option<u8>>) = (None, None);
+    let (mut trackers_for_new, mut skip_names): (Option<Vec<String>>, Option<Vec<String>>) = (None, None);
     let (mut active_seeds, mut active_all): (Option<usize>, Option<usize>) = (None, None);
     let mut anonymous = None;
     let mut slow_free = None;
@@ -228,6 +233,15 @@ async fn main() -> anyhow::Result<()> {
                     "off" => None,
                     class => Some(class.parse().ok().filter(|class| *class <= 63).context("--dscp needs a class from 0 to 63, or off")?),
                 });
+            }
+            "--trackers-for-new" | "--skip-names" => {
+                let said = args.next().with_context(|| format!("{a} needs a list with commas between, or none"))?;
+                let list: Vec<String> = said.split(',').map(str::trim).filter(|one| !one.is_empty() && *one != "none").map(str::to_owned).collect();
+                match a.as_str() {
+                    // Each in a tier of its own: an empty line between them.
+                    "--trackers-for-new" => trackers_for_new = Some(list.into_iter().flat_map(|url| [url, String::new()]).collect()),
+                    _ => skip_names = Some(list),
+                }
             }
             "--trackers" => show_trackers = true,
             "--every-tracker" => every_tracker = Some(on_off(args.next(), "--every-tracker")?),
@@ -349,6 +363,12 @@ async fn main() -> anyhow::Result<()> {
         }
         if let Some(class) = dscp {
             settings.dscp = class;
+        }
+        if let Some(trackers) = trackers_for_new {
+            settings.trackers_for_new = trackers;
+        }
+        if let Some(names) = skip_names {
+            settings.skipped_names = names;
         }
         let range = torrent_core::kept_out::range;
         settings.banned.retain(|kept| !unban.iter().any(|said| range(said) == range(kept)));

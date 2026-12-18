@@ -125,6 +125,8 @@ struct Resolved {
     web_seeds: Vec<String>,
     /// Peers the link names: the download starts with them.
     peers: Vec<SocketAddr>,
+    /// Its peers are its trackers' affair: it is given no trackers but its own.
+    private: bool,
 }
 
 /// How far the making of a torrent has got, and whether it is to go on.
@@ -1043,13 +1045,14 @@ impl Engine {
     pub async fn preview(&self, source: AddSource) -> anyhow::Result<Preview> {
         let r = self.resolve(source).await?;
         let folder = self.settings().download_folder.join(&r.subfolder);
+        let skipped = skipped(&self.settings().skipped_names, &r.files);
         Ok(Preview {
             existing_files: existing(&folder, &r.files),
             id: r.id.clone(),
             name: r.name.clone(),
             total_bytes: r.files.iter().map(|f| f.length).sum(),
             play_file: media::pick_playable_file(&r.files),
-            files: r.files.clone(),
+            files: r.files.iter().map(|f| FileEntry { included: !skipped.contains(&f.index), ..f.clone() }).collect(),
             output_folder: folder.to_string_lossy().into_owned(),
         })
     }
@@ -1097,7 +1100,11 @@ impl Engine {
                 folder.display()
             );
         }
-        let wanted = match options.only_files {
+        // With nothing said of which files are wanted, all but those that are not
+        // fetched unless asked for, by their names.
+        let skipped = skipped(&self.settings().skipped_names, &r.files);
+        let unsaid = (!skipped.is_empty()).then(|| r.files.iter().map(|f| f.index).filter(|f| !skipped.contains(f)).collect());
+        let wanted = match options.only_files.or(unsaid) {
             None => Want::All,
             Some(only) => {
                 if let Some(f) = only.iter().find(|&&f| f >= r.file_count) {
@@ -1110,7 +1117,7 @@ impl Engine {
             torrent: r.torrent_file.clone(),
             hash: r.hash,
             name: Some(r.name.clone()),
-            trackers: r.trackers.clone(),
+            trackers: with_those_for_new(&r.trackers, &self.settings().trackers_for_new, r.private),
             web_seeds: r.web_seeds.clone(),
             folder,
             paused: options.paused,
@@ -2635,6 +2642,60 @@ fn wanted_files(wanted: &Want, files: usize) -> Vec<bool> {
     }
 }
 
+/// Whether a file's name is one a pattern stands for: `*` for any letters or none, `?`
+/// for any one, everything else for itself, a capital letter as a small one.
+fn named_so(pattern: &str, name: &str) -> bool {
+    let lower = |text: &str| text.chars().flat_map(char::to_lowercase).collect::<Vec<char>>();
+    let (pattern, name) = (lower(pattern.trim()), lower(name));
+    // Where the last `*` was, and how much of the name it had taken: gone back to
+    // and given one letter more when what comes after it does not fit.
+    let (mut p, mut n, mut star) = (0, 0, None);
+    while n < name.len() {
+        match pattern.get(p) {
+            Some('*') => {
+                star = Some((p, n));
+                p += 1;
+            }
+            Some(&c) if c == '?' || c == name[n] => (p, n) = (p + 1, n + 1),
+            _ => match star {
+                Some((at, taken)) => (p, n, star) = (at + 1, taken + 1, Some((at, taken + 1))),
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '*')
+}
+
+/// The files, by index, that are not fetched unless asked for: those whose own names
+/// (and not the folders they are in) one of the patterns stands for.
+fn skipped(patterns: &[String], files: &[FileEntry]) -> Vec<usize> {
+    let patterns: Vec<&str> = patterns.iter().map(|pattern| pattern.trim()).filter(|pattern| !pattern.is_empty()).collect();
+    let name = |file: &FileEntry| file.path.rsplit('/').next().unwrap_or_default().to_owned();
+    files.iter().filter(|file| patterns.iter().any(|pattern| named_so(pattern, &name(file)))).map(|file| file.index).collect()
+}
+
+/// A torrent's trackers with those every new torrent is given
+/// ([`Settings::trackers_for_new`]) after them, in tiers of their own: but for one
+/// it has already, and all of them for a private torrent.
+fn with_those_for_new(own: &[Vec<String>], for_new: &[String], private: bool) -> Vec<Vec<String>> {
+    let mut trackers = own.to_vec();
+    if private {
+        return trackers;
+    }
+    let mut tier: Vec<String> = Vec::new();
+    // (Cut at line ends by hand: an entry with nothing in it is an empty line too.)
+    for line in for_new.iter().flat_map(|typed| typed.split('\n')).map(str::trim).chain([""]) {
+        if line.is_empty() {
+            if !tier.is_empty() {
+                trackers.push(std::mem::take(&mut tier));
+            }
+        } else if address(line).is_ok() && !trackers.iter().flatten().chain(&tier).any(|has| has == line) {
+            tier.push(line.to_owned());
+        }
+    }
+    trackers
+}
+
 /// Of `files`, those `chosen`: a choice that names a file past the last names none.
 fn chosen_files(files: usize, chosen: impl IntoIterator<Item = usize>) -> Vec<bool> {
     let mut each = vec![false; files];
@@ -2930,6 +2991,7 @@ fn resolved(
         trackers,
         web_seeds,
         peers,
+        private: info.private,
     }
 }
 
@@ -3799,6 +3861,63 @@ mod tests {
         assert_eq!(serde_json::to_value(nobody).unwrap(), serde_json::json!({"why": "no_peers", "count": 0}));
         engine.pause(&added.id).await.unwrap();
         assert_eq!(first(&engine), Some((TorrentState::Paused, None)));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A torrent that is added is given the trackers every new one is given, after
+    /// its own, and is added without the files that are not fetched unless asked
+    /// for; a private one is given no trackers, and whoever names the files has them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_torrent_is_given_the_trackers_all_are_and_not_the_files_nobody_asked_for() {
+        assert!(named_so("*.lnk", "Film.LNK") && named_so("thumbs.db", "Thumbs.db") && named_so("*", ""));
+        assert!(named_so("s??ple*.m*v", "Sample-720.mkv") && named_so("*a*b", "xaxbab") && named_so("a**", "a"));
+        assert!(!named_so("*.lnk", "film.lnk.mkv") && !named_so("?", "") && !named_so("a*b", "ab c") && !named_so("", "a"));
+        let ours = vec![vec!["http://own.example/announce".to_owned()]];
+        let typed = ["udp://one.example:1/announce\nnot an address\nhttp://own.example/announce\n\nudp://two.example:2/announce".to_owned()];
+        let (one, two) = ("udp://one.example:1/announce".to_owned(), "udp://two.example:2/announce".to_owned());
+        assert_eq!(with_those_for_new(&ours, &typed, false), [ours[0].clone(), vec![one.clone()], vec![two.clone()]]);
+        assert_eq!(with_those_for_new(&ours, &typed, true), ours);
+
+        let dir = std::env::temp_dir().join(format!("torrent-engine-test-{}-for-new", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (state, source) = (dir.join("state"), dir.join("source/Gift"));
+        std::fs::create_dir_all(source.join("Extras")).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(source.join("film.mkv"), vec![9; 100_000]).unwrap();
+        std::fs::write(source.join("Visit Us.URL"), vec![7; 100]).unwrap();
+        std::fs::write(source.join("Extras/Thumbs.db"), vec![5; 100]).unwrap();
+        // (One whose peers are its trackers' affair has a tracker, or it is no torrent.)
+        let make = |private: bool| {
+            let trackers = if private { ours.clone() } else { Vec::new() };
+            torrent_drive::make(&source, torrent_drive::Making { private, trackers, ..Default::default() }, |_, _| true).unwrap().0
+        };
+        let mut settings = Settings::load(&state.join("settings.json"), &dir.join("downloads"));
+        (settings.dht, settings.upnp, settings.local_discovery) = (false, false, false);
+        settings.trackers_for_new = vec![format!("{one}\n\n{two}")];
+        settings.skipped_names = vec!["*.url".to_owned(), " thumbs.db ".to_owned()];
+        settings.save(&state.join("settings.json")).unwrap();
+        let alone = |config: &mut Config| {
+            config.listen = (Ipv4Addr::LOCALHOST, 0).into();
+            config.listen6 = None;
+        };
+        let engine = Engine::start_with(Paths { state, default_downloads: dir.join("downloads") }, alone).await.unwrap();
+        let chosen = |files: &[FileEntry]| files.iter().filter(|f| f.included).map(|f| f.path.clone()).collect::<Vec<_>>();
+        // As it is shown before it is added, and as it is added with nothing said.
+        let shown = engine.preview(AddSource::File(make(false))).await.unwrap();
+        assert_eq!(chosen(&shown.files), ["film.mkv"]);
+        let paused = || AddOptions { paused: true, ..Default::default() };
+        let added = engine.add(AddSource::Previewed(shown.id), paused()).await.unwrap();
+        let details = engine.details(&added.id).await.unwrap();
+        assert_eq!(chosen(&details.files), ["film.mkv"]);
+        assert_eq!(details.trackers.iter().map(|t| (t.url.clone(), t.tier)).collect::<Vec<_>>(), [(one, 0), (two, 1)]);
+        engine.remove(&added.id, false).await.unwrap();
+        // A private one keeps to its own trackers, of which it has one; and whoever
+        // names the files that are wanted has them, whatever they are called.
+        let all = AddOptions { only_files: Some(vec![0, 1, 2]), ..paused() };
+        let added = engine.add(AddSource::File(make(true)), all).await.unwrap();
+        let details = engine.details(&added.id).await.unwrap();
+        assert_eq!((chosen(&details.files).len(), details.trackers.len(), details.private), (3, 1, true));
         engine.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

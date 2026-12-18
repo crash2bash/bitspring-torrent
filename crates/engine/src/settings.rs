@@ -205,6 +205,19 @@ pub struct Settings {
     /// network (`1.2.3.0/24`). Changed with the engine's own calls for them
     /// ([`crate::Engine::ban`], [`crate::Engine::unban`]), not with the other settings.
     pub banned: Vec<String>,
+    /// Trackers every torrent added from now on is given besides its own, as they
+    /// are typed for one torrent: an address to a line, an empty line before the
+    /// next tier. They go after the torrent's own tiers. A private torrent is given
+    /// none: its peers are its trackers' affair and nobody else's. A line that is
+    /// no address is passed over.
+    pub trackers_for_new: Vec<String>,
+    /// Files that are not fetched unless they are asked for, by their names: each a
+    /// name as it is (`Thumbs.db`), or with `*` for any letters and `?` for any one
+    /// (`*.lnk`, `*.url`), a capital letter being the same as a small one. A torrent
+    /// is shown with such files not chosen ([`crate::Engine::preview`]), and one
+    /// added with nothing said of which files are wanted is added without them.
+    /// Whoever names the files that are wanted has them, whatever they are called.
+    pub skipped_names: Vec<String>,
     /// The program a video is played in while it downloads (it is started with the stream's
     /// address). `None` for BitSpring Video wherever it is installed. The engine only keeps
     /// this; starting the player is the app's business.
@@ -247,6 +260,8 @@ impl Default for Settings {
             upload_slots: None,
             upload_slots_all: None,
             dscp: None,
+            trackers_for_new: Vec::new(),
+            skipped_names: Vec::new(),
             proxy: None,
             network: None,
             encryption: Hiding::default(),

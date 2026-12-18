@@ -1187,8 +1187,8 @@ machine, over real sockets and a real disk; nothing outside is spoken to.
   it goes to itself, of whom its trackers tell it, and to no others); a web seed asked by its
   name through a proxy that looks names up, for whoever says the proxy is to be
   believed about where names lead; anything over UDP through it (what SOCKS5 calls UDP ASSOCIATE, which
-  few proxies have), and so trackers over UDP, uTP and the DHT through it; a proxy
-  spoken to over HTTP (`CONNECT`); one proxy for peers and another for trackers;
+  few proxies have), and so trackers over UDP, uTP and the DHT through it; one proxy
+  for peers and another for trackers;
   and trying it with a real one, which is somebody's to allow.
 - Of peers: which country each is in, and what part of what we asked of it has
   come; and of those that have gone, anything.
