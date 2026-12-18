@@ -269,6 +269,8 @@ public sealed partial class SettingsPage : UserControl
         // Windows fills a file with zeros up to where it is written, which is said here.
         Add(Card("\uEDA2", S.T("settings.preallocate"), $"{S.T("settings.preallocateHint")} {S.T("settings.preallocateWindows")} {S.T("settings.afterRestart")}",
             Switch(s.Preallocate, (st, on) => st with { Preallocate = on })));
+        Add(Card("\uE8AC", S.T("settings.markUnfinished"), $"{S.T("settings.markUnfinishedHint")} {S.T("settings.afterRestart")}",
+            Switch(s.MarkUnfinished, (st, on) => st with { MarkUnfinished = on })));
         Add(Card("\uE711", S.T("settings.skippedNames"), S.T("settings.skippedNamesHint"), null,
             LinesBox(s.SkippedNames, "*.lnk", false, (st, lines) => st with { SkippedNames = lines })));
         if (s.RecentFolders.Count > 0)
