@@ -180,6 +180,9 @@ public struct TrackerEntry: Codable, Sendable, Hashable, Identifiable {
     public var peers: UInt32?
     public var seeders: UInt32?
     public var leechers: UInt32?
+    /// How many times the torrent was fetched whole, by the tracker's count: known of one
+    /// that was asked how the swarm stands, and said.
+    public var downloaded: UInt32? = nil
     public var lastAt: UInt64?
     public var nextInSecs: UInt64?
     public var id: String { url }

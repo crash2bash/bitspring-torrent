@@ -432,7 +432,7 @@ public final class DemoBackend: Backend, @unchecked Sendable {
             PeerEntry(address: "203.0.113.\(10 + i * 7):\(51000 + i * 13)", client: ["qBittorrent 5.1", "Transmission 4.1", "libtorrent 2.0", "BitSpring 0.4"][i % 4], connection: i % 3 == 0 ? "utp" : "tcp", downloadedBytes: UInt64(9_000_000 / (i + 1)), uploadedBytes: UInt64(1_200_000 / (i + 1)))
         }
         let trackers = [
-            TrackerEntry(url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, status: .working, message: nil, peers: 50, seeders: 212, leechers: 38, lastAt: UInt64(Date().timeIntervalSince1970) - 240, nextInSecs: 1560),
+            TrackerEntry(url: "udp://tracker.opentrackr.org:1337/announce", tier: 0, status: .working, message: nil, peers: 50, seeders: 212, leechers: 38, downloaded: 1540, lastAt: UInt64(Date().timeIntervalSince1970) - 240, nextInSecs: 1560),
             TrackerEntry(url: "udp://explodie.org:6969/announce", tier: 1, status: .working, message: nil, peers: 31, seeders: 140, leechers: 22, lastAt: UInt64(Date().timeIntervalSince1970) - 600, nextInSecs: 1200),
             TrackerEntry(url: "wss://tracker.webtorrent.dev", tier: 2, status: .unsupported, message: nil, peers: nil, seeders: nil, leechers: nil, lastAt: nil, nextInSecs: nil),
             TrackerEntry(url: "http://tracker.example.org/announce", tier: 3, status: .failed, message: "connection timed out", peers: nil, seeders: nil, leechers: nil, lastAt: UInt64(Date().timeIntervalSince1970) - 60, nextInSecs: 300),

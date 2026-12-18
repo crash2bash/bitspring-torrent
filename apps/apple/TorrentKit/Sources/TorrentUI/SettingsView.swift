@@ -133,6 +133,8 @@ public struct SettingsView: View {
                             toggle(s.t("settings.dht"), s.t("settings.dhtHint"), \.dht)
                             toggle(s.t("settings.lsd"), s.t("settings.lsdHint"), \.localDiscovery)
                             TextField(s.t("settings.proxy"), text: $proxy, prompt: Text(verbatim: "socks5://host:port"))
+                                .autocorrectionDisabled()
+                                .help(s.t("settings.proxyHint"))
                                 .onSubmit { model.change { $0.proxy = proxy.trimmingCharacters(in: .whitespaces).isEmpty ? nil : proxy } }
                             TextField(s.t("settings.network"), text: $network, prompt: Text(verbatim: "utun4, wg0, Wi-Fi"))
                                 .autocorrectionDisabled()

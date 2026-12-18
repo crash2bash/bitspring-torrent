@@ -324,6 +324,11 @@ struct CardTrackers: View {
                     Text("\(seeds) / \(leeches)").font(Look.font(.figures, 12)).foregroundStyle(Look.mistDim)
                         .help("\(s.t("trackers.seeds")) / \(s.t("trackers.leeches"))")
                 }
+                // Known of a tracker that was asked how the swarm stands, and said.
+                if let fetched = tr.downloaded {
+                    Text(s.t("trackers.downloadedN", ["n": fetched])).font(Look.font(.figures, 12)).foregroundStyle(Look.mistDim)
+                        .help(s.t("trackers.downloadedHint"))
+                }
             }
             if on {
                 HStack(spacing: 6) {

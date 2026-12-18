@@ -135,3 +135,14 @@ private final class Listening: Backend, @unchecked Sendable {
     #expect(session.ipFilterFailed == "no such file")
     #expect(session.ipFilterLinesUnread == 1)
 }
+
+/// A tracker that was asked how the swarm stands says how many fetched the torrent whole;
+/// one that was not says nothing of it.
+@Test func aTrackerSaysHowManyFetchedTheTorrentWhole() throws {
+    let asked = #"{"url":"udp://tracker.example:6969/announce","tier":0,"status":"working","message":null,"peers":50,"seeders":212,"leechers":38,"downloaded":1540,"last_at":1700000000,"next_in_secs":1560}"#
+    let entry = try Wire.decoder().decode(TrackerEntry.self, from: Data(asked.utf8))
+    #expect(entry.downloaded == 1540)
+    #expect(entry.seeders == 212)
+    let silent = #"{"url":"http://tracker.example/announce","tier":1,"status":"waiting","message":null,"peers":null,"seeders":null,"leechers":null,"downloaded":null,"last_at":null,"next_in_secs":0}"#
+    #expect(try Wire.decoder().decode(TrackerEntry.self, from: Data(silent.utf8)).downloaded == nil)
+}
