@@ -57,6 +57,10 @@
   let connections = $state("");
   let uploadSlots = $state("");
   let uploadSlotsAll = $state("");
+  // How trackers are asked: as everything else, from here, or through a proxy of their
+  // own, with its address.
+  let trackersVia = $state<"same" | "direct" | "own">("same");
+  let trackersProxy = $state("");
   let dscp = $state("");
   // Lists typed a line under another: the trackers every new torrent is given (an empty
   // line before the next tier), and the names of files that are not fetched unasked.
@@ -94,6 +98,9 @@
       connections = view.settings.connections ? String(view.settings.connections) : "";
       uploadSlots = view.settings.upload_slots ? String(view.settings.upload_slots) : "";
       uploadSlotsAll = view.settings.upload_slots_all ? String(view.settings.upload_slots_all) : "";
+      const theirs = view.settings.proxy_trackers?.trim() ?? "";
+      trackersVia = theirs === "" ? "same" : theirs === "direct" ? "direct" : "own";
+      trackersProxy = trackersVia === "own" ? theirs : "";
       dscp = view.settings.dscp == null ? "" : String(view.settings.dscp);
       trackersForNew = (view.settings.trackers_for_new ?? []).join("\n");
       skippedNames = (view.settings.skipped_names ?? []).join("\n");
@@ -208,6 +215,8 @@
         trackers_for_new: lines(trackersForNew, true),
         skipped_names: lines(skippedNames),
         proxy: s.proxy?.trim() ? s.proxy.trim() : null,
+        // Their own proxy chosen and no address typed: as everything else.
+        proxy_trackers: trackersVia === "direct" ? "direct" : trackersVia === "own" && trackersProxy.trim() ? trackersProxy.trim() : null,
         network: s.network?.trim() ? s.network.trim() : null,
         ip_filter: s.ip_filter?.trim() ? s.ip_filter.trim() : null,
         video_player: s.video_player?.trim() ? s.video_player.trim() : null,
@@ -497,6 +506,19 @@
             <input id="set-proxy" class="field" bind:value={s.proxy} placeholder="socks5://host:1080" spellcheck="false" autocapitalize="off" title={t("settings.proxyHint")} />
           </div>
           <div class="row">
+            <!-- The box below is named by the same words for those who do not see them. -->
+            <span class="label" aria-hidden="true">{t("settings.proxyTrackers")}</span>
+            <Combo
+              bind:value={trackersVia}
+              label={t("settings.proxyTrackers")}
+              choices={(["same", "direct", "own"] as const).map((way) => ({ value: way, label: t(`settings.proxyTrackers.${way}`) }))}
+            />
+            {#if trackersVia === "own"}
+              <input class="field theirs" bind:value={trackersProxy} placeholder="socks5://host:1080" spellcheck="false" autocapitalize="off" aria-label={t("settings.proxyTrackersAddress")} title={t("settings.proxyHint")} />
+            {/if}
+            <p class="note after">{t("settings.proxyTrackersHint")}</p>
+          </div>
+          <div class="row">
             <label for="set-network" title={t("settings.networkHint")}>{t("settings.network")}</label>
             <input id="set-network" class="field" bind:value={s.network} placeholder="utun4, wg0, Wi-Fi" spellcheck="false" autocapitalize="off" title={t("settings.networkHint")} />
           </div>
@@ -578,7 +600,11 @@
     gap: 12px;
     margin-top: 8px;
   }
-  .row label {
+  .row .theirs {
+    margin-top: 8px;
+  }
+  .row label,
+  .row .label {
     display: block;
     margin-bottom: 4px;
     color: var(--mist);
