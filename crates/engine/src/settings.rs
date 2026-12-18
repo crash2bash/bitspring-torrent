@@ -166,7 +166,9 @@ pub struct Settings {
     /// To how many peers of one torrent pieces are given at once; `None` for the
     /// engine's own number. More of them, and each gets less of what goes up.
     pub upload_slots: Option<usize>,
-    /// All connections to peers through this proxy: `socks5://[user:password@]host:port`.
+    /// Everything that is gone to, through this proxy: `socks5://[user:password@]host:port`,
+    /// or `http://…` for a proxy of the web that is asked to `CONNECT`. With `socks5h://`
+    /// or `httph://` it is the proxy that looks names up, and nobody here is asked.
     pub proxy: Option<String>,
     /// Everything goes by this network and no other, as by a VPN's tunnel: the name the
     /// system has for it (`utun4`, `wg0`, `Wi-Fi`). While it is away nothing is sent,

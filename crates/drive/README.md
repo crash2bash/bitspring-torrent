@@ -617,8 +617,10 @@ given, how many pieces it has, and what each of us wants of the other. Web serve
 asked as peers are not among them: `Stats::seeds` has those.
 
 **Everything gone to is gone to through a proxy, where one is set.** `Config::proxy`
-(`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy
-(`torrent_core::socks` has what is said to it, `proxy.rs` the socket): peers,
+(`--proxy socks5://[name:password@]host:port`) is a SOCKS5 proxy, or with `http://`
+one of the web that is asked to `CONNECT` and takes us where it is asked to, the name
+and the password said with what is asked (`httph://` for one that looks names up)
+(`torrent_core::socks` has what is said to either, `proxy.rs` the socket): peers,
 trackers over HTTP and HTTPS, and web seeds are gone to through it and no other
 way, with a name and a password where it wants them. `socks5h://` has the proxy
 look names up, so that nobody here is asked whose a tracker's name is; a web seed's

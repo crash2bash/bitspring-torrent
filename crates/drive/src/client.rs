@@ -132,7 +132,8 @@ pub struct Config {
     /// How fast, at the most, for all the torrents together: [`Client::set_limits`]
     /// changes it. Each torrent may have limits of its own besides ([`Add::limits`]).
     pub limits: SpeedLimits,
-    /// A proxy (SOCKS5) that everything we go to is gone to through: peers, trackers
+    /// A proxy (SOCKS5, or one of the web that takes us where it is asked to with
+    /// `CONNECT`) that everything we go to is gone to through: peers, trackers
     /// over HTTP and HTTPS, web seeds. What cannot go through it is not gone to at
     /// all: nobody over uTP or through a hole in a router, and no tracker over UDP,
     /// each of which would be told where we are, which is what a proxy is set to
@@ -140,7 +141,7 @@ pub struct Config {
     /// router are asked as ever: whoever sets a proxy to be hidden turns those off.
     /// With [`Transport::Utp`] there would be nobody to go to, and the client is not
     /// started. A web seed is not asked by its name through a proxy that looks names
-    /// up (`socks5h`), only by an address: where the name leads, on the proxy's side,
+    /// up (`socks5h`, `httph`), only by an address: where the name leads, on the proxy's side,
     /// is not ours to see, and may be where a torrent may send nobody.
     pub proxy: Option<Proxy>,
     /// The one network everything goes by, if there is to be one: a network of this

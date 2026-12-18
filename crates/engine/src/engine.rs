@@ -2792,6 +2792,9 @@ fn web_client(s: &Settings, network: Option<&str>) -> anyhow::Result<reqwest::Cl
         }
     }
     if let Some(proxy) = s.proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        // As this client reads it: `httph` is the engine's own word, and a proxy of
+        // the web is given names by whoever asks it anything.
+        let proxy = Proxy::parse(proxy).map_err(|e| anyhow!("the proxy in the settings: {e}"))?.address();
         client = client.proxy(reqwest::Proxy::all(proxy).context("the proxy in the settings")?);
     }
     client.build().context("making the web client")
