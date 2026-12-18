@@ -7,6 +7,21 @@ namespace BitSpringTorrent.Core;
 /// torrent client show them.</summary>
 public static class Format
 {
+    /// <summary>What was typed a line under another, as a list: each line without the
+    /// spaces around it, and none of the empty ones, unless they are <paramref name="kept"/>:
+    /// then one empty line stays between two that are not (the tiers of trackers).</summary>
+    public static List<string> Lines(string typed, bool kept = false)
+    {
+        var lines = new List<string>();
+        foreach (var line in typed.Split(['\r', '\n']).Select(l => l.Trim()))
+        {
+            if (line.Length > 0) lines.Add(line);
+            else if (kept && lines.Count > 0 && lines[^1].Length > 0) lines.Add("");
+        }
+        if (lines.Count > 0 && lines[^1].Length == 0) lines.RemoveAt(lines.Count - 1);
+        return lines;
+    }
+
     private static readonly string[] Units = ["unit.b", "unit.kib", "unit.mib", "unit.gib", "unit.tib"];
 
     private static (double Value, int Unit) Scale(ulong bytes)

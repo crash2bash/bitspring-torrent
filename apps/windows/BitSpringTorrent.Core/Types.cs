@@ -451,6 +451,19 @@ public sealed record Settings
     public int? Connections { get; init; }
     /// <summary>To how many peers of one torrent pieces are given at once. From the next start.</summary>
     public int? UploadSlots { get; init; }
+    /// <summary>To how many peers of all the torrents together pieces are given at once;
+    /// null for no such limit. From the next start.</summary>
+    public int? UploadSlotsAll { get; init; }
+    /// <summary>The class what goes between peers and us is marked with (DSCP, 0 to 63);
+    /// null for no mark. From the next start. Windows marks nothing without a policy of
+    /// its own.</summary>
+    public int? Dscp { get; init; }
+    /// <summary>Trackers every torrent added from now on is given besides its own: an
+    /// address each, and an empty one before the next tier.</summary>
+    public List<string> TrackersForNew { get; init; } = [];
+    /// <summary>Names of files that are not fetched unless asked for: as they are, or
+    /// with * and ? in them.</summary>
+    public List<string> SkippedNames { get; init; } = [];
     public string? Proxy { get; init; }
     /// <summary>Everything goes by this network and no other (a VPN's, by the system's
     /// name for it).</summary>
